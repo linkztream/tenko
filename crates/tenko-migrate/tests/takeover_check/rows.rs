@@ -1,0 +1,1473 @@
+//! Step 1 refuses a scope that Tenko would serve otherwise than Windows does: the pool, the
+//! exclusions, the lease times, the classes, the options, the policies, the DNS settings, the
+//! scope's own state and its reservations. One difference at a time, each with the act that
+//! ends it and the case beside it that passes.
+//!
+//! Every refusal is 409 `migrate.takeover.diff` with each `item` once and their `count`, and
+//! ends by what the person does next: the window again, or a new run where only that helps.
+//!
+//! | Row | Given | `item` | Act, or what passes |
+//! |---|---|---|---|
+//! | 1 | a pool range or an exclusion on one side alone | `pool <first>-<last>`, `exclusion <first>-<last>` | the ranges as in Windows; a host of IPAM in the pool passes |
+//! | 2 | the default, shortest or longest lease of the scope, the pool or the range is not Windows' | `lease_secs`, `pool:lease_secs` | Windows' time; T1 and T2, and a source without a time, pass |
+//! | 3 | the pool names classes or holds an option value | `pool:classes`, `pool:<code>` | none on the pool |
+//! | 4 | the scope names classes, a server identifier or a shared network | `classes`, `server_id`, `shared_network` | none; a shared network passes with a superscope loss |
+//! | 5 | a code Windows gives reaches the client otherwise | `scope:1`, `192.0.2.10:6` | the same value; a managed code passes |
+//! | 6 | a code only Tenko gives, in the scope's or the reservation's own set, or 3, 108, 121, 249, 15 from above | `scope:42`, `server:121`, `shared_network:15` | taken away; other codes from above pass |
+//! | 7 | a policy that serves its clients otherwise | `policy:<name>`, `server:policy:<name>` | switched off; the scope's own passes with a policy loss |
+//! | 8 | Windows updates DNS with another setting, or under a suffix Tenko does not know | `ddns` | the same settings; a forward zone |
+//! | 9 | the scope is active on neither server | `active` | activated; active on the partner alone passes |
+//! | 10 | Windows' reservation is not served at its address | `192.0.2.10` | the address active, and the interface with that one address |
+//! | E | the endings of the texts, one item that needs a new run among others | — | — |
+//! | O | an option of a type of its own on each side | `scope:<code>` | the same octets |
+
+use tenko_core::{
+    RangeId,
+    dhcp::{
+        AddressRange, Class, ClassId, Condition, DdnsConflict, ExclusionId, ExclusionRange, Join,
+        LeaseTimes, Match, OptionDef, OptionDefId, OptionSpace, Policy, PolicyAction, PolicyId,
+        PoolSettings, SharedNetwork, Term,
+        tables::{CLASSES, EXCLUSIONS, OPTION_DEFS, POLICIES, POOLS, SHARED_NETWORKS},
+    },
+    ipam::{Range, RangeRole},
+    ir::{LossEntry, dhcp::IrRange},
+};
+use tenko_ipam::tables::{PREFIX_RANGES, RANGES};
+
+use super::*;
+
+/// How a refusal ends that a person can clear while the run's window stays.
+pub(super) const BY_HAND: &str = "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page, then run the script again.";
+
+/// How a refusal ends that only a new run clears.
+pub(super) const NEW_RUN: &str = "Run the script with -Reverse to the run's start, have a person close the run, then start a new one.";
+
+/// The fixture's lease time.
+const LONG: u32 = 691_200;
+
+/// The server's Tenko level, and the shared network's.
+const SERVER: &str = "server";
+const NETWORK: &str = "shared_network";
+
+/// Refused with `migrate.takeover.diff` for exactly `items`, each once in any order, and their
+/// count; the text.
+fn differing(result: Result<Checked, CodedError>, items: &[&str]) -> String {
+    let error = result.expect_err("refused");
+    assert_eq!(
+        (error.code.as_ref(), error.status),
+        (codes::TAKEOVER_DIFF, 409),
+        "{}",
+        error.detail
+    );
+    let mut found: Vec<&str> = error.params["item"].split(',').collect();
+    found.sort_unstable();
+    let mut expected = items.to_vec();
+    expected.sort_unstable();
+    assert_eq!(found, expected, "{}", error.detail);
+    assert_eq!(error.params["count"], items.len().to_string());
+    assert!(
+        !error.detail.contains("prepare the scope again"),
+        "{}",
+        error.detail
+    );
+    error.detail
+}
+
+/// [`differing`], and the text ends as one a person clears by hand.
+fn by_hand(result: Result<Checked, CodedError>, items: &[&str]) -> String {
+    let detail = differing(result, items);
+    assert!(detail.ends_with(BY_HAND), "{items:?}: {detail}");
+    detail
+}
+
+/// A loss of the exporter at `column`: an address of a scope places it there, anything else in
+/// every scope.
+pub(super) fn loss(code: &'static str, column: &str) -> LossEntry {
+    LossEntry {
+        location: SourceLocation {
+            column: Some(column.to_owned()),
+            ..SourceLocation::default()
+        },
+        code: code.into(),
+        detail: "not carried".to_owned(),
+    }
+}
+
+/// Another scope of the source, `198.51.100.0/24`, that serves nobody: a loss at one of its
+/// addresses is its own.
+fn other_scope(snapshot: &mut MirrorSnapshot) {
+    let mut other = snapshot.dhcp.scopes[0].clone();
+    other.cidr = "198.51.100.0/24".parse().expect("net");
+    (other.active, other.name) = (false, Some("other".to_owned()));
+    other.ranges = vec![IrRange {
+        first: [198, 51, 100, 100].into(),
+        last: [198, 51, 100, 199].into(),
+    }];
+    other.exclusions.clear();
+    other.options.clear();
+    snapshot.dhcp.scopes.push(other);
+}
+
+/// `192.0.2.<last>`.
+fn at(last: u8) -> std::net::IpAddr {
+    [192, 0, 2, last].into()
+}
+
+impl Lab {
+    fn stamp(&self) -> Stamp {
+        Stamp::new(self.env.now(), self.admin.principal.clone())
+    }
+
+    /// Tenko's ranges in the scope.
+    pub(super) async fn ranges(&self) -> Vec<Range> {
+        let view = self.view().await;
+        let rows = view.scan_typed(&RANGES, KeyRange::all(), 10, false);
+        (rows.expect("ranges").into_iter())
+            .map(|(_, range, _)| range)
+            .collect()
+    }
+
+    /// The scope's one range.
+    async fn range(&self) -> Range {
+        let mut ranges = self.ranges().await;
+        assert_eq!(ranges.len(), 1, "one range");
+        ranges.remove(0)
+    }
+
+    async fn put_range(&self, range: &Range) {
+        self.write(|batch| {
+            batch.put_typed(&RANGES, &range.id, range).expect("range");
+            batch
+                .put_typed(&PREFIX_RANGES, &(range.prefix, range.id), &())
+                .expect("index");
+        })
+        .await;
+    }
+
+    pub(super) async fn delete_range(&self, id: RangeId) {
+        self.write(|batch| {
+            batch.delete_typed(&RANGES, &id);
+            batch.delete_typed(&PREFIX_RANGES, &(self.scope, id));
+        })
+        .await;
+    }
+
+    /// A pool range of a person's own at `192.0.2.<first>` to `192.0.2.<last>`.
+    fn another_range(&self, first: u8, last: u8) -> Range {
+        Range {
+            id: RangeId::generate(),
+            prefix: self.scope,
+            first: at(first),
+            last: at(last),
+            role: RangeRole::DhcpPool,
+            lease_secs: None,
+            delegated_len: None,
+            status: Status::Active,
+            meta: Meta::new(self.stamp()),
+        }
+    }
+
+    /// Tenko's exclusion of `192.0.2.<first>` to `192.0.2.<last>`.
+    async fn exclude(&self, first: u8, last: u8) -> ExclusionId {
+        let exclusion = ExclusionRange {
+            id: ExclusionId::generate(),
+            scope: self.scope,
+            first: at(first),
+            last: at(last),
+            description: None,
+            created: self.stamp(),
+        };
+        self.write(|batch| {
+            batch
+                .put_typed(&EXCLUSIONS, &(self.scope, exclusion.id), &exclusion)
+                .expect("exclusion");
+        })
+        .await;
+        exclusion.id
+    }
+
+    pub(super) async fn include(&self, id: ExclusionId) {
+        self.write(|batch| {
+            batch.delete_typed(&EXCLUSIONS, &(self.scope, id));
+        })
+        .await;
+    }
+
+    pub(super) async fn exclusions(&self) -> Vec<ExclusionId> {
+        let view = self.view().await;
+        let rows = view.scan_typed(&EXCLUSIONS, KeyRange::all(), 10, false);
+        (rows.expect("exclusions").into_iter())
+            .map(|((_, id), ..)| id)
+            .collect()
+    }
+
+    /// The settings of the scope's one pool.
+    async fn pool(&self, classes: Vec<ClassId>, lease: Option<LeaseTimes>) {
+        let settings = PoolSettings {
+            range: self.range().await.id,
+            classes,
+            lease,
+            updated: self.stamp(),
+        };
+        self.write(|batch| {
+            batch
+                .put_typed(&POOLS, &settings.range, &settings)
+                .expect("pool");
+        })
+        .await;
+    }
+
+    /// A class of one MAC address.
+    async fn class(&self) -> ClassId {
+        let class = Class {
+            id: ClassId::generate(),
+            name: "phones".to_owned(),
+            matches: vec![Match::Mac {
+                pattern: mac_pattern(0x30),
+            }],
+            description: None,
+            created: self.stamp(),
+            updated: self.stamp(),
+        };
+        self.write(|batch| {
+            batch.put_typed(&CLASSES, &class.id, &class).expect("class");
+        })
+        .await;
+        class.id
+    }
+
+    async fn shared_network(&self) -> SharedNetworkId {
+        let network = SharedNetwork {
+            id: SharedNetworkId::generate(),
+            name: "campus".to_owned(),
+            interface: None,
+            description: None,
+            created: self.stamp(),
+            updated: self.stamp(),
+        };
+        self.write(|batch| {
+            batch
+                .put_typed(&SHARED_NETWORKS, &network.id, &network)
+                .expect("shared network");
+        })
+        .await;
+        network.id
+    }
+
+    /// The policy `id` of `scope`, of the whole server when there is none, for the clients of
+    /// one MAC address, switched on or off.
+    async fn policy(
+        &self,
+        id: PolicyId,
+        scope: Option<PrefixId>,
+        enabled: bool,
+        action: &PolicyAction,
+    ) {
+        let policy = Policy {
+            id,
+            name: "Printers".to_owned(),
+            scope,
+            order: 1,
+            enabled,
+            condition: Condition {
+                join: Join::And,
+                terms: vec![Term::Match(Match::Mac {
+                    pattern: mac_pattern(0x31),
+                })],
+            },
+            action: action.clone(),
+            description: None,
+            created: self.stamp(),
+            updated: self.stamp(),
+        };
+        self.write(|batch| {
+            batch.put_typed(&POLICIES, &id, &policy).expect("policy");
+        })
+        .await;
+    }
+
+    /// Tenko's own definition of the option `code`.
+    async fn define(&self, id: OptionDefId, code: u16, kind: OptionKind) {
+        let def = OptionDef {
+            id,
+            space: OptionSpace::dhcp4(),
+            code,
+            name: "own".to_owned(),
+            kind,
+            array: false,
+            vendor_class: None,
+            description: None,
+            created: self.stamp(),
+            updated: self.stamp(),
+        };
+        self.write(|batch| {
+            batch
+                .put_typed(&OPTION_DEFS, &id, &def)
+                .expect("definition");
+        })
+        .await;
+    }
+
+    /// A person acknowledges every loss of the newest push of `id`, as the window's start
+    /// needs it.
+    pub(super) async fn acknowledge(&self, id: MirrorId) {
+        let losses = self.service.losses(id).await.expect("the losses");
+        let keys: Vec<String> = (losses.entries.into_iter()).map(|item| item.key).collect();
+        let acks = self
+            .service
+            .ack(&self.admin, id, losses.sequence, &keys)
+            .await;
+        acks.expect("acknowledged");
+    }
+
+    /// The mirror's push at `sequence` with the loss `code` at `column`, acknowledged.
+    async fn push_loss(&self, sequence: u64, code: &'static str, column: &str) {
+        self.push(sequence, |snapshot| {
+            snapshot.losses.entries.push(loss(code, column));
+        })
+        .await;
+        self.acknowledge(self.mirror).await;
+    }
+
+    /// The mirror's new partner, its push the bare fixture changed by `change`.
+    async fn partner(&self, change: impl FnOnce(&mut MirrorSnapshot)) -> (MirrorId, RequestCtx) {
+        let (partner, pusher) = self.create("dhcp2").await;
+        self.push_as(partner, &pusher, 1, change).await;
+        let pair = MirrorPatch {
+            partner: Some(Some(partner)),
+            ..MirrorPatch::default()
+        };
+        let paired = self.service.update(&self.admin, self.mirror, pair).await;
+        paired.expect("paired");
+        (partner, pusher)
+    }
+
+    /// Step 1 of the pair with `partner`, both bound in the window.
+    async fn check_pair(&self, partner: MirrorId) -> Result<Checked, CodedError> {
+        let mut run = self.run().await;
+        self.bind(&mut run, partner, "dhcp2.corp.example.test")
+            .await;
+        self.check_with(&run, &plan(), None).await
+    }
+
+    /// Tenko's option set of the scope.
+    async fn scope_set(&self, values: Vec<OptionValue>) {
+        self.set(OptionOwner::Scope(self.scope), values).await;
+    }
+}
+
+/// A scope as the prepare writes it, its options set by a person, passes; a push that says the
+/// same again changes nothing.
+#[tokio::test]
+async fn a_prepared_scope_with_its_options_set_is_ready() {
+    let lab = Lab::new().await;
+    lab.check().await.expect("ready");
+    let given = |snapshot: &mut MirrorSnapshot| {
+        snapshot.dhcp.server_options = windows(&[(6, 5)]);
+        snapshot.dhcp.scopes[0].options = windows(&[(3, 1)]);
+        snapshot.dhcp.scopes[0].options.push(option(15, &[FORWARD]));
+    };
+    lab.push(2, given).await;
+    by_hand(lab.check().await, &["server:6", "scope:3", "scope:15"]);
+    lab.set(OptionOwner::Server, tenko(&[(6, 5)])).await;
+    let mut values = tenko(&[(3, 1)]);
+    values.push(OptionValue::v4(15, FORWARD.as_bytes().to_vec()));
+    lab.scope_set(values).await;
+    lab.check().await.expect("ready");
+    lab.push(3, given).await;
+    lab.check().await.expect("ready");
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 1: the pool and the exclusions.
+
+/// Row 1: a pool range one side alone has is refused by its addresses, Windows' and Tenko's
+/// alike, until Tenko's range is Windows'.
+#[tokio::test]
+async fn a_pool_range_of_one_side_alone_is_refused() {
+    let lab = Lab::new().await;
+    // Tenko has none: Windows' range.
+    let prepared = lab.range().await;
+    lab.delete_range(prepared.id).await;
+    by_hand(lab.check().await, &["pool 192.0.2.100-192.0.2.199"]);
+    lab.put_range(&prepared).await;
+    lab.check().await.expect("ready");
+
+    // Tenko has one more.
+    let more = lab.another_range(20, 29);
+    lab.put_range(&more).await;
+    by_hand(lab.check().await, &["pool 192.0.2.20-192.0.2.29"]);
+    lab.delete_range(more.id).await;
+    lab.check().await.expect("ready");
+
+    // Windows' range moves: the one Tenko lacks and the one it has.
+    lab.push(2, |snapshot| {
+        let range = &mut snapshot.dhcp.scopes[0].ranges[0];
+        (range.first, range.last) = (at(50), at(60));
+    })
+    .await;
+    by_hand(
+        lab.check().await,
+        &["pool 192.0.2.50-192.0.2.60", "pool 192.0.2.100-192.0.2.199"],
+    );
+    let mut moved = prepared;
+    (moved.first, moved.last) = (at(50), at(60));
+    lab.put_range(&moved).await;
+    lab.check().await.expect("ready");
+}
+
+/// Row 1: an exclusion one side alone has is refused by its addresses until both have it.
+#[tokio::test]
+async fn an_exclusion_of_one_side_alone_is_refused() {
+    let lab = Lab::new().await;
+    let more = lab.exclude(160, 161).await;
+    by_hand(lab.check().await, &["exclusion 192.0.2.160-192.0.2.161"]);
+    lab.include(more).await;
+    lab.check().await.expect("ready");
+
+    lab.push(2, |snapshot| {
+        let scope = &mut snapshot.dhcp.scopes[0];
+        let mut one = scope.exclusions[0];
+        (one.first, one.last) = (at(155), at(156));
+        scope.exclusions.push(one);
+    })
+    .await;
+    by_hand(lab.check().await, &["exclusion 192.0.2.155-192.0.2.156"]);
+    lab.exclude(155, 156).await;
+    lab.check().await.expect("ready");
+}
+
+/// Row 1 judges the exclusions a person writes, not the addresses IPAM holds: a reserved host
+/// and a static one in the pool, which the engine never leases to others, pass.
+#[tokio::test]
+async fn a_host_of_ipam_in_the_pool_is_no_exclusion() {
+    let lab = Lab::new().await;
+    let person = || lab.admin.principal.clone();
+    lab.host_at(person(), AssignmentMode::Reserved, (0x40, None), 150)
+        .await;
+    lab.host_at(person(), AssignmentMode::Static, (0x41, None), 151)
+        .await;
+    lab.check().await.expect("ready");
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 2: the lease times.
+
+/// The lease times of a scope whose clients get another time than Windows' one, one for each
+/// of the default, the shortest and the longest. The default lies between the two others, so
+/// a scope with another default has another shortest time too.
+fn other_times() -> [LeaseTimes; 3] {
+    let windows = LeaseTimes::fixed(LONG);
+    [
+        LeaseTimes {
+            default_secs: 86_400,
+            min_secs: 3_600,
+            ..windows
+        },
+        LeaseTimes {
+            min_secs: 3_600,
+            ..windows
+        },
+        LeaseTimes {
+            max_secs: 2 * LONG,
+            ..windows
+        },
+    ]
+}
+
+/// Row 2: the scope's default, shortest and longest lease are each Windows' one time, whether
+/// the scope or Tenko's server says them. T1 and T2 are the person's list's, not refused.
+#[tokio::test]
+async fn a_lease_time_of_the_scope_that_is_not_windows_is_refused() {
+    let lab = Lab::new().await;
+    for times in other_times() {
+        lab.put_scope(|scope| scope.lease = Some(times)).await;
+        // The pool has the scope's own three times: it is not named beside it.
+        by_hand(lab.check().await, &["lease_secs"]);
+    }
+    lab.put_scope(|scope| {
+        scope.lease = Some(LeaseTimes {
+            t1_secs: Some(LONG / 4),
+            t2_secs: Some(LONG / 2),
+            ..LeaseTimes::fixed(LONG)
+        });
+    })
+    .await;
+    lab.check().await.expect("T1 and T2 are not compared");
+
+    // The scope says none: Tenko's server decides.
+    lab.put_scope(|scope| scope.lease = None).await;
+    by_hand(lab.check().await, &["lease_secs"]);
+    let settings = DhcpSettings {
+        lease: LeaseTimes::fixed(LONG),
+        ..DhcpSettings::default()
+    };
+    lab.write(|batch| {
+        batch
+            .put_typed(&SETTINGS, &(), &settings)
+            .expect("settings");
+    })
+    .await;
+    lab.check().await.expect("the server's time is Windows'");
+}
+
+/// Row 2: a source that gives no lease time is not compared.
+#[tokio::test]
+async fn a_lease_time_windows_does_not_give_is_not_compared() {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| snapshot.dhcp.scopes[0].lease_secs = None)
+        .await;
+    lab.put_scope(|scope| scope.lease = Some(LeaseTimes::fixed(3_600)))
+        .await;
+    lab.check().await.expect("ready");
+}
+
+/// Row 2: a pool's own times are judged as the scope's, by an item of their own, and the time
+/// of the range in IPAM is the pool's when it sets none.
+#[tokio::test]
+async fn a_lease_time_of_the_pool_that_is_not_windows_is_refused() {
+    let lab = Lab::new().await;
+    for times in other_times() {
+        lab.pool(Vec::new(), Some(times)).await;
+        by_hand(lab.check().await, &["pool:lease_secs"]);
+    }
+    lab.pool(Vec::new(), Some(LeaseTimes::fixed(LONG))).await;
+    lab.check().await.expect("Windows' time on the pool too");
+    lab.pool(Vec::new(), None).await;
+    lab.check().await.expect("ready");
+
+    let mut range = lab.range().await;
+    for (secs, passes) in [(Some(3_600), false), (Some(LONG), true), (None, true)] {
+        range.lease_secs = secs;
+        lab.put_range(&range).await;
+        let result = lab.check().await;
+        if passes {
+            result.unwrap_or_else(|error| panic!("{secs:?}: {error:?}"));
+        } else {
+            by_hand(result, &["pool:lease_secs"]);
+        }
+    }
+
+    // Both wrong: the pool is named beside the scope only for times of its own.
+    let hour = LeaseTimes::fixed(3_600);
+    lab.put_scope(|scope| scope.lease = Some(hour)).await;
+    lab.pool(Vec::new(), Some(hour)).await;
+    by_hand(lab.check().await, &["lease_secs"]);
+    lab.pool(Vec::new(), Some(LeaseTimes::fixed(7_200))).await;
+    by_hand(lab.check().await, &["lease_secs", "pool:lease_secs"]);
+    lab.pool(Vec::new(), Some(LeaseTimes::fixed(LONG))).await;
+    by_hand(lab.check().await, &["lease_secs"]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 3: what only a pool of Tenko's has.
+
+/// Row 3: Windows has no pool level, so a pool that names classes or gives any option, also
+/// one the scope gives with the same value, is refused.
+#[tokio::test]
+async fn a_pool_with_classes_or_options_is_refused() {
+    let lab = Lab::new().await;
+    let class = lab.class().await;
+    lab.pool(vec![class], None).await;
+    by_hand(lab.check().await, &["pool:classes"]);
+    lab.pool(Vec::new(), None).await;
+    lab.check().await.expect("ready");
+
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = windows(&[(6, 5)]);
+    })
+    .await;
+    lab.scope_set(tenko(&[(6, 5)])).await;
+    let pool = OptionOwner::Pool(lab.range().await.id);
+    lab.set(pool, tenko(&[(6, 5)])).await;
+    by_hand(lab.check().await, &["pool:6"]);
+    lab.set(pool, tenko(&[(42, 9)])).await;
+    by_hand(lab.check().await, &["pool:42"]);
+    lab.set(pool, Vec::new()).await;
+    lab.check().await.expect("ready");
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 4: the scope's classes, server identifier and shared network.
+
+/// Row 4: a scope that names classes serves fewer clients than Windows does.
+#[tokio::test]
+async fn a_scope_with_classes_is_refused() {
+    let lab = Lab::new().await;
+    let class = lab.class().await;
+    lab.put_scope(|scope| scope.classes = vec![class]).await;
+    by_hand(lab.check().await, &["classes"]);
+    lab.put_scope(|_| {}).await;
+    lab.check().await.expect("ready");
+}
+
+/// Row 4: a scope with a server identifier of its own is refused, and since nothing clears one
+/// the text asks for a new run. So does a refusal of more items when one of them needs it.
+#[tokio::test]
+async fn a_server_identifier_of_the_scope_needs_a_new_run() {
+    let lab = Lab::new().await;
+    lab.put_scope(|scope| scope.server_id = Some([192, 0, 2, 2].into()))
+        .await;
+    let detail = differing(lab.check().await, &["server_id"]);
+    assert!(detail.ends_with(NEW_RUN), "{detail}");
+
+    lab.scope_set(tenko(&[(42, 9)])).await;
+    let detail = differing(lab.check().await, &["server_id", "scope:42"]);
+    assert!(detail.ends_with(NEW_RUN), "{detail}");
+    assert!(!detail.contains(BY_HAND), "{detail}");
+
+    lab.put_scope(|_| {}).await;
+    by_hand(lab.check().await, &["scope:42"]);
+}
+
+/// Row 4: a scope in a shared network is refused unless the push says the source has a
+/// superscope, by a loss of any name.
+#[tokio::test]
+async fn a_shared_network_needs_a_superscope_loss() {
+    let lab = Lab::new().await;
+    let network = lab.shared_network().await;
+    lab.put_scope(|scope| scope.shared_network = Some(network))
+        .await;
+    by_hand(lab.check().await, &["shared_network"]);
+    lab.push_loss(2, losses::SUPERSCOPE, "superscope:Campus")
+        .await;
+    lab.check().await.expect("Windows has a superscope");
+    lab.push(3, |_| {}).await;
+    by_hand(lab.check().await, &["shared_network"]);
+    lab.put_scope(|_| {}).await;
+    lab.check().await.expect("ready");
+}
+
+// ---------------------------------------------------------------------------------------
+// Rows 5 and 6: the options.
+
+/// Row 5: option 1 that Windows gives is the mask Tenko gives without a value; another one is
+/// refused until Tenko gives it too. A code Tenko's server writes itself is not compared.
+#[tokio::test]
+async fn the_mask_and_the_managed_codes_need_no_value_of_tenkos() {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = vec![option(1, &["255.255.255.0"])];
+    })
+    .await;
+    lab.check().await.expect("the network's mask");
+    lab.push(3, |snapshot| {
+        snapshot.dhcp.scopes[0].options = vec![option(1, &["255.255.0.0"])];
+    })
+    .await;
+    by_hand(lab.check().await, &["scope:1"]);
+    lab.scope_set(vec![OptionValue::v4(1, vec![255, 255, 0, 0])])
+        .await;
+    lab.check().await.expect("ready");
+
+    lab.scope_set(Vec::new()).await;
+    lab.push(4, |snapshot| {
+        snapshot.dhcp.scopes[0].options = vec![option(97, &["1"])];
+    })
+    .await;
+    lab.check().await.expect("a managed code");
+}
+
+/// Rows 5 and 6: a reservation with an option of its own on either side is compared for its
+/// client: another value than the scope's, and a code only Tenko gives it.
+#[tokio::test]
+async fn an_option_of_a_reservation_on_either_side_is_compared() {
+    let lab = Lab::new().await;
+    let person = lab.admin.principal.clone();
+    let eth0 = lab
+        .host_at(person, AssignmentMode::Reserved, (1, None), 10)
+        .await;
+    lab.push(2, |snapshot| {
+        reserving(&[(10, 1)])(snapshot);
+        snapshot.dhcp.scopes[0].options = windows(&[(6, 5)]);
+    })
+    .await;
+    lab.scope_set(tenko(&[(6, 5)])).await;
+    lab.check().await.expect("ready");
+    let host = OptionOwner::Host(eth0);
+    for (own, item) in [(6, "192.0.2.10:6"), (42, "192.0.2.10:42")] {
+        lab.set(host, vec![OptionValue::v4(own, vec![192, 0, 2, 7])])
+            .await;
+        by_hand(lab.check().await, &[item]);
+        lab.set(host, Vec::new()).await;
+        lab.check().await.expect("ready");
+    }
+}
+
+/// The codes that choose a client's routes, its use of IPv6 and the zone of its names, with a
+/// value of each.
+fn steering() -> [(u8, Vec<u8>); 5] {
+    [
+        (3, vec![192, 0, 2, 1]),
+        (108, vec![0, 0, 0, 60]),
+        (121, vec![0, 192, 0, 2, 1]),
+        (249, vec![0, 192, 0, 2, 1]),
+        (15, FORWARD.as_bytes().to_vec()),
+    ]
+}
+
+/// Row 6: a code only Tenko gives is refused in the scope's own set. From the server or a
+/// shared network it is refused only when it steers the client: 3, 108, 121, 249, and 15 while
+/// the scope's names have no zone of their own. The item names the most specific level.
+#[tokio::test]
+async fn a_code_only_tenko_gives_is_refused_where_it_steers_the_client() {
+    let lab = Lab::new().await;
+    lab.scope_set(tenko(&[(42, 9)])).await;
+    by_hand(lab.check().await, &["scope:42"]);
+    lab.scope_set(Vec::new()).await;
+    lab.check().await.expect("ready");
+
+    let network = lab.shared_network().await;
+    lab.push_loss(2, losses::SUPERSCOPE, "superscope:Campus")
+        .await;
+    let member = |scope: &mut Scope| {
+        scope.shared_network = Some(network);
+        scope.ddns.forward_zone = None;
+    };
+    lab.put_scope(member).await;
+    let levels = [
+        (SERVER, OptionOwner::Server),
+        (NETWORK, OptionOwner::SharedNetwork(network)),
+    ];
+    for (code, data) in steering() {
+        let value = || vec![OptionValue::v4(code, data.clone())];
+        for (level, owner) in levels {
+            lab.set(owner, value()).await;
+            by_hand(lab.check().await, &[&format!("{level}:{code}")]);
+            lab.set(owner, Vec::new()).await;
+        }
+        // On both levels, the client gets the shared network's.
+        for (_, owner) in levels {
+            lab.set(owner, value()).await;
+        }
+        by_hand(lab.check().await, &[&format!("{NETWORK}:{code}")]);
+        for (_, owner) in levels {
+            lab.set(owner, Vec::new()).await;
+        }
+    }
+    // Any other code from there is Tenko's own business.
+    lab.put_scope(|scope| scope.shared_network = Some(network))
+        .await;
+    for (level, owner) in levels {
+        lab.set(owner, tenko(&[(42, 9)])).await;
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("{level}: {error:?}"));
+        lab.set(owner, Vec::new()).await;
+    }
+}
+
+/// Row 6: option 15 of Tenko's server chooses no zone when the scope names its forward zone,
+/// and none when Tenko writes no name, as Windows writes none.
+#[tokio::test]
+async fn a_domain_only_tenkos_server_gives_passes_when_it_chooses_no_zone() {
+    let lab = Lab::new().await;
+    let domain = OptionValue::v4(15, FORWARD.as_bytes().to_vec());
+    lab.set(OptionOwner::Server, vec![domain]).await;
+    lab.put_scope(|scope| scope.ddns.forward_zone = None).await;
+    by_hand(lab.check().await, &["server:15"]);
+    lab.put_scope(|_| {}).await;
+    lab.check().await.expect("the scope names its zone");
+
+    lab.push(2, |snapshot| {
+        let ddns = snapshot.dhcp.scopes[0].ddns.as_mut();
+        ddns.expect("the fixture's").enabled = false;
+    })
+    .await;
+    lab.put_scope(|scope| {
+        (scope.ddns.enabled, scope.ddns.forward_zone) = (false, None);
+    })
+    .await;
+    lab.check().await.expect("no names on either side");
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 7: the policies.
+
+/// What a policy of Tenko's does, and its own options.
+struct Does {
+    what: &'static str,
+    action: PolicyAction,
+    options: Vec<OptionValue>,
+}
+
+impl Does {
+    fn act(what: &'static str, action: PolicyAction) -> Self {
+        Self {
+            what,
+            action,
+            options: Vec::new(),
+        }
+    }
+
+    fn give(what: &'static str, options: Vec<OptionValue>) -> Self {
+        Self {
+            what,
+            action: PolicyAction::default(),
+            options,
+        }
+    }
+}
+
+/// The scope whose policies are judged: Windows and Tenko give option 6 of `192.0.2.5`.
+async fn with_dns_server() -> Lab {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = windows(&[(6, 5)]);
+    })
+    .await;
+    lab.scope_set(tenko(&[(6, 5)])).await;
+    lab
+}
+
+/// The DDNS settings of Tenko's scope.
+async fn scope_ddns(lab: &Lab) -> DdnsPolicy {
+    let view = lab.view().await;
+    let row = view.get_typed(&SCOPES, &lab.scope).expect("read");
+    row.expect("scope").0.ddns
+}
+
+/// Row 7: an enabled policy that gives its clients a range, a lease, DNS settings or an option
+/// otherwise than Windows does is refused, the scope's own and the server's by an item of its
+/// level, until it is switched off.
+#[tokio::test]
+async fn a_policy_that_serves_its_clients_otherwise_is_refused() {
+    let lab = with_dns_server().await;
+    let mut refused = vec![
+        Does::act(
+            "a range",
+            PolicyAction {
+                range: Some(AddressRange {
+                    first: at(150),
+                    last: at(160),
+                }),
+                ..PolicyAction::default()
+            },
+        ),
+        Does::act(
+            "another lease",
+            PolicyAction {
+                lease: Some(LeaseTimes::fixed(3_600)),
+                ..PolicyAction::default()
+            },
+        ),
+        Does::act(
+            "other DNS settings",
+            PolicyAction {
+                ddns: Some(DdnsPolicy {
+                    enabled: false,
+                    ..scope_ddns(&lab).await
+                }),
+                ..PolicyAction::default()
+            },
+        ),
+        Does::give("another DNS server", tenko(&[(6, 7)])),
+    ];
+    let routes = steering().into_iter().filter(|(code, _)| *code != 15);
+    refused.extend(routes.map(|(code, data)| {
+        Does::give(
+            "a code that steers the client",
+            vec![OptionValue::v4(code, data)],
+        )
+    }));
+    for (owner, item) in [
+        (Some(lab.scope), "policy:Printers"),
+        (None, "server:policy:Printers"),
+    ] {
+        for does in &refused {
+            let id = PolicyId::generate();
+            lab.set(OptionOwner::Policy(id), does.options.clone()).await;
+            lab.policy(id, owner, true, &does.action).await;
+            let detail = by_hand(lab.check().await, &[item]);
+            lab.policy(id, owner, false, &does.action).await;
+            let result = lab.check().await;
+            result.unwrap_or_else(|error| panic!("{} off: {error:?}\n{detail}", does.what));
+        }
+    }
+}
+
+/// Row 7: a policy that gives what Windows gives, or one more option that steers nothing,
+/// passes: the clients it matches lose nothing.
+#[tokio::test]
+async fn a_policy_that_changes_nothing_windows_does_passes() {
+    let lab = with_dns_server().await;
+    let passing = [
+        Does::act(
+            "Windows' lease time",
+            PolicyAction {
+                lease: Some(LeaseTimes::fixed(LONG)),
+                ..PolicyAction::default()
+            },
+        ),
+        Does::act(
+            "the scope's DNS settings",
+            PolicyAction {
+                ddns: Some(scope_ddns(&lab).await),
+                ..PolicyAction::default()
+            },
+        ),
+        Does::give("Windows' DNS server", tenko(&[(6, 5)])),
+        Does::give("a time server of its own", tenko(&[(42, 9)])),
+        Does::give(
+            "a domain of its own, which chooses no zone",
+            vec![OptionValue::v4(15, b"other.example.test".to_vec())],
+        ),
+    ];
+    for owner in [Some(lab.scope), None] {
+        for does in &passing {
+            let id = PolicyId::generate();
+            lab.set(OptionOwner::Policy(id), does.options.clone()).await;
+            lab.policy(id, owner, true, &does.action).await;
+            let result = lab.check().await;
+            result.unwrap_or_else(|error| panic!("{} ({owner:?}): {error:?}", does.what));
+            lab.policy(id, owner, false, &does.action).await;
+        }
+    }
+}
+
+/// Row 7: a policy of the scope itself passes once the push says Windows has one it does not
+/// carry, for this scope or for none; a loss of another scope does not say so, and no loss
+/// lets a policy of the whole server pass.
+#[tokio::test]
+async fn only_the_scopes_own_policy_passes_with_a_policy_loss() {
+    const OTHER: &str = "198.51.100.0:Printers";
+    let lab = Lab::new().await;
+    let action = PolicyAction {
+        lease: Some(LeaseTimes::fixed(3_600)),
+        ..PolicyAction::default()
+    };
+    let (own, server) = (PolicyId::generate(), PolicyId::generate());
+    let mut sequence = 2;
+    for code in [losses::POLICY, losses::OPTION_POLICY] {
+        for (column, passes) in [
+            ("192.0.2.0:Printers", true),
+            ("policy:Printers", true),
+            (OTHER, false),
+        ] {
+            // The push holds the other scope too, so that its loss has a place.
+            lab.push(sequence, |snapshot| {
+                other_scope(snapshot);
+                snapshot.losses.entries.push(loss(code, column));
+            })
+            .await;
+            lab.acknowledge(lab.mirror).await;
+            sequence += 1;
+
+            lab.policy(own, Some(lab.scope), true, &action).await;
+            let result = lab.check().await;
+            if passes {
+                result.unwrap_or_else(|error| panic!("{code} {column}: {error:?}"));
+            } else {
+                by_hand(result, &["policy:Printers"]);
+            }
+            lab.policy(own, Some(lab.scope), false, &action).await;
+
+            lab.policy(server, None, true, &action).await;
+            by_hand(lab.check().await, &["server:policy:Printers"]);
+            lab.policy(server, None, false, &action).await;
+            lab.check().await.expect("both switched off");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 8: the DNS settings.
+
+/// Row 8 (a): while Windows updates DNS, each setting that decides whose names are written, and
+/// how, is Windows' in Tenko. Either side may be the one that differs; the settings set on
+/// both sides are the act. When Windows updates nothing, no setting is compared.
+#[tokio::test]
+async fn a_dns_setting_that_is_not_windows_is_refused() {
+    let settings: [(&str, fn(&mut DdnsPolicy)); 5] = [
+        ("reverse", |ddns| ddns.reverse = !ddns.reverse),
+        ("conflict", |ddns| ddns.conflict = DdnsConflict::Replace),
+        ("client_may_update_a", |ddns| {
+            ddns.client_may_update_a = !ddns.client_may_update_a;
+        }),
+        ("legacy_clients", |ddns| {
+            ddns.legacy_clients = !ddns.legacy_clients;
+        }),
+        ("refuse_foreign", |ddns| {
+            ddns.refuse_foreign = !ddns.refuse_foreign;
+        }),
+    ];
+    let lab = Lab::new().await;
+    for ((setting, change), sequence) in settings.into_iter().zip((2..).step_by(2)) {
+        lab.put_scope(|scope| change(&mut scope.ddns)).await;
+        by_hand(lab.check().await, &["ddns"]);
+        lab.push(sequence, |snapshot| {
+            let ddns = snapshot.dhcp.scopes[0].ddns.as_mut();
+            change(ddns.expect("the fixture's"));
+        })
+        .await;
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("{setting} on both sides: {error:?}"));
+        // Now Windows alone.
+        lab.put_scope(|_| {}).await;
+        by_hand(lab.check().await, &["ddns"]);
+        lab.push(sequence + 1, |_| {}).await;
+        lab.check().await.expect("as prepared");
+    }
+
+    lab.put_scope(|scope| scope.ddns.enabled = false).await;
+    by_hand(lab.check().await, &["ddns"]);
+    lab.push(20, |snapshot| {
+        let ddns = snapshot.dhcp.scopes[0].ddns.as_mut();
+        ddns.expect("the fixture's").enabled = false;
+    })
+    .await;
+    lab.check().await.expect("off on both sides");
+    // Names Tenko writes while Windows writes none, whatever the settings.
+    for (setting, change) in settings {
+        lab.put_scope(|scope| change(&mut scope.ddns)).await;
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("{setting}, Windows off: {error:?}"));
+    }
+}
+
+/// Row 8: a lifetime of the records that Tenko's scope sets is not compared.
+#[tokio::test]
+async fn the_ttl_of_the_names_is_not_compared() {
+    let lab = Lab::new().await;
+    lab.put_scope(|scope| scope.ddns.ttl = Some(300)).await;
+    lab.check().await.expect("ready");
+}
+
+/// Row 8: Hardened never replaces another client's name, so Windows' `replace` against
+/// Tenko's `protect` passes there and is refused under every other profile.
+#[tokio::test]
+async fn hardened_does_not_compare_the_conflict_setting() {
+    let lab = Lab::new().await;
+    for zone in [FORWARD, REVERSE] {
+        lab.change_zone(zone, |zone| zone.update.dhcp = Some(true))
+            .await;
+    }
+    lab.push(2, |snapshot| {
+        let ddns = snapshot.dhcp.scopes[0].ddns.as_mut();
+        ddns.expect("the fixture's").conflict = DdnsConflict::Replace;
+    })
+    .await;
+    for profile in [Profile::Home, Profile::Standard] {
+        lab.profile(profile).await;
+        by_hand(lab.check().await, &["ddns"]);
+    }
+    lab.profile(Profile::Hardened).await;
+    lab.check().await.expect("Hardened protects names");
+}
+
+/// Row 8 (b): a DNS suffix the push does not carry means that Windows writes the names under
+/// another domain than option 15: refused, for a loss of this scope or of none and of the
+/// partner's push too, until the scope names its forward zone. A loss of another scope says
+/// nothing of this one, and without Windows' updates there is no name to miss.
+#[tokio::test]
+async fn a_dns_suffix_windows_uses_needs_a_forward_zone() {
+    let domain = |snapshot: &mut MirrorSnapshot| {
+        snapshot.dhcp.scopes[0].options = vec![option(15, &[FORWARD])];
+    };
+    let lab = Lab::new().await;
+    lab.scope_set(vec![OptionValue::v4(15, FORWARD.as_bytes().to_vec())])
+        .await;
+    for (sequence, column, refused) in [
+        (2, "192.0.2.0", true),
+        (3, "server", true),
+        (4, "198.51.100.0", false),
+    ] {
+        lab.push(sequence, |snapshot| {
+            domain(snapshot);
+            other_scope(snapshot);
+            let suffix = loss(losses::DDNS_SUFFIX, column);
+            snapshot.losses.entries.push(suffix);
+        })
+        .await;
+        lab.acknowledge(lab.mirror).await;
+        lab.put_scope(|scope| scope.ddns.forward_zone = None).await;
+        let result = lab.check().await;
+        if refused {
+            by_hand(result, &["ddns"]);
+        } else {
+            result.unwrap_or_else(|error| panic!("{column}: {error:?}"));
+        }
+        lab.put_scope(|_| {}).await;
+        let named = lab.check().await;
+        named.unwrap_or_else(|error| panic!("{column}, a forward zone: {error:?}"));
+    }
+
+    // Windows writes no names at all.
+    lab.push(5, |snapshot| {
+        domain(snapshot);
+        let ddns = snapshot.dhcp.scopes[0].ddns.as_mut();
+        ddns.expect("the fixture's").enabled = false;
+        let suffix = loss(losses::DDNS_SUFFIX, "192.0.2.0");
+        snapshot.losses.entries.push(suffix);
+    })
+    .await;
+    lab.acknowledge(lab.mirror).await;
+    lab.put_scope(|scope| {
+        (scope.ddns.enabled, scope.ddns.forward_zone) = (false, None);
+    })
+    .await;
+    lab.check().await.expect("no names on either side");
+
+    // The partner's push alone holds the loss.
+    lab.push(6, domain).await;
+    let (partner, _) = lab
+        .partner(|snapshot| {
+            domain(snapshot);
+            let suffix = loss(losses::DDNS_SUFFIX, "192.0.2.0");
+            snapshot.losses.entries.push(suffix);
+        })
+        .await;
+    lab.acknowledge(partner).await;
+    lab.put_scope(|scope| scope.ddns.forward_zone = None).await;
+    by_hand(lab.check_pair(partner).await, &["ddns"]);
+    lab.put_scope(|_| {}).await;
+    lab.check_pair(partner).await.expect("a forward zone");
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 9: a scope nobody serves.
+
+/// Row 9: a scope that is active on neither server is refused, since Windows' clients there
+/// get nothing today; one that the partner alone serves passes.
+#[tokio::test]
+async fn a_scope_active_on_neither_server_is_refused() {
+    let inactive = |snapshot: &mut MirrorSnapshot| snapshot.dhcp.scopes[0].active = false;
+    let lab = Lab::new().await;
+    lab.push(2, inactive).await;
+    by_hand(lab.check().await, &["active"]);
+    lab.push(3, |_| {}).await;
+    lab.check().await.expect("active");
+
+    let (partner, pusher) = lab.partner(inactive).await;
+    lab.push(4, inactive).await;
+    by_hand(lab.check_pair(partner).await, &["active"]);
+    lab.push_as(partner, &pusher, 2, |_| {}).await;
+    lab.check_pair(partner)
+        .await
+        .expect("the partner serves it");
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 10: a reservation Tenko holds and would not serve.
+
+/// The interface's one address in the scope.
+async fn address_of(lab: &Lab, interface: InterfaceId) -> Address {
+    let view = lab.view().await;
+    let rows = view.scan_typed(&ADDRESSES, KeyRange::all(), 10, false);
+    let mut held: Vec<Address> = (rows.expect("addresses").into_iter())
+        .map(|(_, address, _)| address)
+        .filter(|address| address.interface == Some(interface))
+        .collect();
+    assert_eq!(held.len(), 1, "one address");
+    held.remove(0)
+}
+
+/// The run's own row of the reservation of `00:00:5e:00:53:01` at `192.0.2.10`, as the prepare
+/// writes it, under Windows' key.
+async fn prepared_reservation(lab: &Lab) -> InterfaceId {
+    let view = lab.view().await;
+    let row = view.get_typed(&MIRRORS, &lab.mirror).expect("read");
+    let (mut mirror, _) = row.expect("mirror");
+    mirror.created = Stamp::new(lab.env.now(), lab.principal());
+    let eth0 = lab
+        .host_at(lab.principal(), AssignmentMode::Reserved, (1, Some(1)), 10)
+        .await;
+    let view = lab.view().await;
+    let row = view.get_typed(&INTERFACES, &eth0).expect("read");
+    let (mut interface, _) = row.expect("eth0");
+    let key = MacAddr::new([0, 0, 0x5e, 0, 0x53, 1]);
+    interface.client_id = None;
+    interface.windows_key = Some(HexBytes(key.octets().to_vec()));
+    lab.write(|batch| {
+        batch
+            .put_typed(&MIRRORS, &mirror.id, &mirror)
+            .expect("mirror");
+        batch
+            .put_typed(&INTERFACES, &eth0, &interface)
+            .expect("eth0");
+    })
+    .await;
+    lab.push(2, reserving(&[(10, 1)])).await;
+    lab.check().await.expect("as prepared");
+    eth0
+}
+
+impl Lab {
+    async fn put_address(&self, address: &Address) {
+        self.write(|batch| {
+            let id = address.id;
+            batch.put_typed(&ADDRESSES, &id, address).expect("address");
+            let at = (address.vrf, address.ip);
+            batch.put_typed(&ADDRESS_IPS, &at, &id).expect("index");
+            if let Some(interface) = address.interface {
+                batch
+                    .put_typed(&INTERFACE_ADDRESSES, &(interface, id), &())
+                    .expect("index");
+            }
+        })
+        .await;
+    }
+
+    async fn delete_address(&self, address: &Address) {
+        self.write(|batch| {
+            batch.delete_typed(&ADDRESSES, &address.id);
+            batch.delete_typed(&ADDRESS_IPS, &(address.vrf, address.ip));
+            if let Some(interface) = address.interface {
+                batch.delete_typed(&INTERFACE_ADDRESSES, &(interface, address.id));
+            }
+        })
+        .await;
+    }
+}
+
+/// Row 10: the run's own reservation at a deprecated address is no row of the diff, and the
+/// engine serves no such address: refused by its address until a person makes it active.
+#[tokio::test]
+async fn a_reservation_at_a_deprecated_address_is_refused() {
+    let lab = Lab::new().await;
+    let eth0 = prepared_reservation(&lab).await;
+    let mut address = address_of(&lab, eth0).await;
+    address.status = Status::Deprecated;
+    lab.put_address(&address).await;
+    assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
+    by_hand(lab.check().await, &["192.0.2.10"]);
+    address.status = Status::Active;
+    lab.put_address(&address).await;
+    lab.check().await.expect("ready");
+}
+
+/// Row 10: an interface with two addresses in the scope is served one of them. When that is
+/// not Windows', the reservation is refused by its address until the other one is gone; the
+/// diff lists only the address Windows does not reserve, which blocks nothing by itself.
+#[tokio::test]
+async fn a_reservation_behind_a_second_address_is_refused() {
+    let lab = Lab::new().await;
+    let eth0 = prepared_reservation(&lab).await;
+    let reserved = address_of(&lab, eth0).await;
+    // The image takes an interface's addresses in the order of their identifiers.
+    let first: AddressId = "00000000-0000-7000-8000-000000000001".parse().expect("id");
+    assert!(first < reserved.id, "before the reserved address");
+    let second = Address {
+        id: first,
+        ip: at(9),
+        ..reserved
+    };
+    lab.put_address(&second).await;
+    assert_eq!(
+        lab.rows().await,
+        [("192.0.2.9".to_owned(), DiffAction::Remove)]
+    );
+    by_hand(lab.check().await, &["192.0.2.10"]);
+    lab.delete_address(&second).await;
+    lab.check().await.expect("ready");
+}
+
+/// Row 10: a second interface that holds the reservation's key is refused by the reserved
+/// address until that interface is gone.
+#[tokio::test]
+async fn a_second_interface_with_the_reservations_key_is_refused() {
+    let lab = Lab::new().await;
+    let eth0 = prepared_reservation(&lab).await;
+    let person = lab.admin.principal.clone();
+    let second = lab
+        .host_at(person, AssignmentMode::Reserved, (1, None), 11)
+        .await;
+    by_hand(lab.check().await, &["192.0.2.10"]);
+    let address = address_of(&lab, second).await;
+    lab.delete_address(&address).await;
+    let view = lab.view().await;
+    let interface = |id| {
+        let row = view.get_typed(&INTERFACES, &id).expect("read");
+        row.expect("the interface").0
+    };
+    let (kept, gone) = (interface(eth0), interface(second));
+    let row = view.get_typed(&HOSTS, &gone.host).expect("read");
+    let (host, _) = row.expect("the second host");
+    lab.write(|batch| {
+        batch.delete_typed(&INTERFACES, &second);
+        batch.delete_typed(&HOST_INTERFACES, &(gone.host, second));
+        batch.delete_typed(&HOSTS, &gone.host);
+        let mac = gone.mac.expect("its MAC address");
+        batch.delete_typed(&INTERFACE_MACS, &(mac, second));
+        // Both hosts have one name here, and the index holds the last one written.
+        batch
+            .put_typed(&HOST_NAMES, &(host.tenant, host.name.clone()), &kept.host)
+            .expect("index");
+    })
+    .await;
+    lab.check().await.expect("ready");
+}
+
+// ---------------------------------------------------------------------------------------
+// The endings of an unwritten reservation.
+
+/// An unwritten reservation of a MAC address is a person's to write, and the text says how;
+/// written by hand it passes. One that Windows keys by anything else only a prepare writes,
+/// which a run with a window does not do: a new run, also when the other rows need none.
+#[tokio::test]
+async fn an_unwritten_reservation_says_who_writes_it() {
+    let lab = Lab::new().await;
+    lab.push(2, reserving(&[(10, 1)])).await;
+    let detail = by_hand(lab.check().await, &["192.0.2.10"]);
+    assert!(
+        detail.contains("make a host with this MAC address and reserve the address for it"),
+        "{detail}"
+    );
+    let person = lab.admin.principal.clone();
+    lab.host_at(person, AssignmentMode::Reserved, (1, None), 10)
+        .await;
+    lab.check().await.expect("reserved by hand");
+
+    let long_key = |snapshot: &mut MirrorSnapshot| {
+        let reservations = &mut snapshot.dhcp.scopes[0].reservations;
+        let last = reservations.last_mut().expect("a reservation");
+        last.client = IrClientId {
+            mac: None,
+            client_id: Some(HexBytes(vec![0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60])),
+        };
+    };
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        reserving(&[(10, 1)])(snapshot);
+        long_key(snapshot);
+    })
+    .await;
+    let detail = differing(lab.check().await, &["192.0.2.10"]);
+    assert!(detail.ends_with(NEW_RUN), "{detail}");
+    lab.push(3, |snapshot| {
+        reserving(&[(10, 1), (11, 2)])(snapshot);
+        long_key(snapshot);
+    })
+    .await;
+    let detail = differing(lab.check().await, &["192.0.2.10", "192.0.2.11"]);
+    assert!(detail.ends_with(NEW_RUN), "{detail}");
+}
+
+// ---------------------------------------------------------------------------------------
+// The octets a client gets.
+
+/// The operator's own definition of `code` on Windows.
+fn windows_def(code: u16, kind: OptionKind) -> IrOptionDef {
+    IrOptionDef {
+        code,
+        name: "own".to_owned(),
+        kind,
+        array: false,
+        vendor_class: None,
+        description: None,
+        origin: SourceLocation::default(),
+    }
+}
+
+/// A code of the operator's own is compared by what each side sends: Windows' text by Windows'
+/// definition, Tenko's value as it stands. The word 5 is not the octet 5, and the text `65` is
+/// not the octet `A`. The act is the right definition and the value again.
+#[tokio::test]
+async fn an_own_option_is_compared_by_its_octets() {
+    for (code, kind, text, wrong, right) in [
+        (230, OptionKind::U16, "5", vec![5], vec![0, 5]),
+        (231, OptionKind::String, "65", vec![0x41], b"65".to_vec()),
+    ] {
+        let lab = Lab::new().await;
+        lab.push(2, |snapshot| {
+            snapshot.dhcp.option_defs.push(windows_def(code, kind));
+            snapshot.dhcp.scopes[0].options = vec![option(code, &[text])];
+        })
+        .await;
+        let item = format!("scope:{code}");
+        let own = u8::try_from(code).expect("a DHCPv4 code");
+        let def = OptionDefId::generate();
+        lab.define(def, code, OptionKind::U8).await;
+        lab.scope_set(vec![OptionValue::v4(own, wrong)]).await;
+        by_hand(lab.check().await, &[&item]);
+        lab.scope_set(Vec::new()).await;
+        lab.define(def, code, kind).await;
+        by_hand(lab.check().await, &[&item]);
+        lab.scope_set(vec![OptionValue::v4(own, right)]).await;
+        assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
+        lab.check().await.expect("the same octets");
+    }
+}
+
+/// The values of the catalog's types that Windows writes as text: equal ones leave no row and
+/// pass, other ones are refused.
+#[tokio::test]
+async fn a_catalog_option_is_compared_by_its_octets() {
+    let names = b"\x04corp\x07example\x04test\x00";
+    let others = b"\x05other\x07example\x04test\x00";
+    let cases: [(u8, &[&str], &[u8], &[u8]); 8] = [
+        (2, &["3600"], &[0, 0, 0x0e, 0x10], &[0, 0, 0, 0]),
+        (
+            6,
+            &["192.0.2.5", "192.0.2.6"],
+            &[192, 0, 2, 5, 192, 0, 2, 6],
+            // The same servers in another order.
+            &[192, 0, 2, 6, 192, 0, 2, 5],
+        ),
+        (15, &["corp.example.test"], b"corp.example.test", b"corp"),
+        (19, &["1"], &[1], &[0]),
+        (26, &["1500"], &[0x05, 0xdc], &[0, 5]),
+        (46, &["8"], &[8], &[4]),
+        (108, &["1800"], &[0, 0, 0x07, 0x08], &[0, 0, 0, 60]),
+        (119, &["Corp.Example.Test."], names, others),
+    ];
+    for (code, text, right, wrong) in cases {
+        let lab = Lab::new().await;
+        lab.push(2, |snapshot| {
+            snapshot.dhcp.scopes[0].options = vec![option(code.into(), text)];
+        })
+        .await;
+        lab.scope_set(vec![OptionValue::v4(code, wrong.to_vec())])
+            .await;
+        by_hand(lab.check().await, &[&format!("scope:{code}")]);
+        lab.scope_set(vec![OptionValue::v4(code, right.to_vec())])
+            .await;
+        assert_eq!(
+            lab.rows().await,
+            Vec::<(String, DiffAction)>::new(),
+            "{code}"
+        );
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("option {code}: {error:?}"));
+    }
+}
+
+/// A value of a vendor space of Tenko's travels in option 43, and its octets cannot be read
+/// from Windows' text: Windows' option 43 is refused while Tenko gives none, and passes once a
+/// person set one. Where Windows gives no option 43, the value is one only Tenko gives.
+#[tokio::test]
+async fn a_vendor_value_of_tenkos_counts_as_option_43() {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = vec![option(43, &["0x01", "0x01", "0x02"])];
+    })
+    .await;
+    by_hand(lab.check().await, &["scope:43"]);
+    let space = OptionSpace::new("phones").expect("a vendor space");
+    let def = OptionDef {
+        id: OptionDefId::generate(),
+        space: space.clone(),
+        code: 1,
+        name: "mode".to_owned(),
+        kind: OptionKind::U8,
+        array: false,
+        vendor_class: Some("phones".to_owned()),
+        description: None,
+        created: lab.stamp(),
+        updated: lab.stamp(),
+    };
+    lab.write(|batch| {
+        batch
+            .put_typed(&OPTION_DEFS, &def.id, &def)
+            .expect("definition");
+    })
+    .await;
+    lab.scope_set(vec![OptionValue {
+        space,
+        code: 1,
+        data: HexBytes(vec![2]),
+    }])
+    .await;
+    lab.check().await.expect("a person set it");
+    lab.push(3, |_| {}).await;
+    by_hand(lab.check().await, &["scope:43"]);
+}
