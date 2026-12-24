@@ -5,10 +5,10 @@
 //! none, and a row never promises what the prepare cannot do.
 //!
 //! - The network is looked up in the default VRF, where the prepare creates it.
-//! - Option data is compared in text form, the form the IR carries: Tenko's value is decoded
-//!   with its definition and written as the mirror writes it. Domain names compare without
-//!   case and without the final dot; every other value compares as written (a boot file name
-//!   keeps its case). A code Tenko has no definition for cannot be compared and is the
+//! - Option data is compared by the octets on the wire: the mirror's text is read by the type
+//!   of its definition, else Tenko's (`octets`), and Tenko's value is its stored octets. Domain
+//!   names compare without case; every other value as it is (a boot file name keeps its case).
+//!   A text that cannot be read equals nothing. A code Tenko has no definition for is the
 //!   operator's decision. An option the source sets for a vendor or user class is the
 //!   operator's decision too: Tenko's option sets carry no class (it sets such options
 //!   through a class and a policy), and it never takes part in the matching of the plain code.
@@ -39,7 +39,7 @@ use tenko_core::{
         lease::WINDOWS_KEY_TAG,
         tables::{FILTERS, OPTION_SETS, SCOPES},
     },
-    dns::{DnsName, tables::ZONES},
+    dns::tables::ZONES,
     ipam::RangeRole,
     ir::{
         LossEntry,
@@ -208,9 +208,11 @@ enum Alike {
     Unread,
 }
 
-/// The octets of the text Windows writes for an option of `kind`, or why there are none.
-/// shortcut: the text of byte and binary data (`0x01`), of routes and of names as octets is
-/// not measured; the lab confirms it before it is read here.
+/// The octets Windows sends for the text it writes of an option of `kind`, a text without the
+/// zero that closes it there; or why there are none. The forms are measured on Windows Server
+/// (build 10.0.26100), alike at every level: numbers of two and four octets in decimal, all
+/// else that is no address and no text one octet per element, `0x05`. The other form is the
+/// value of another type than its definition, which Windows keeps and sends as it was.
 fn octets(kind: OptionKind, source: &[String]) -> Result<Vec<u8>, Alike> {
     let number = |text: &str, width: usize, min: i64, max: i64| {
         let value: i128 = text.parse().map_err(|_| Alike::Unread)?;
@@ -220,11 +222,22 @@ fn octets(kind: OptionKind, source: &[String]) -> Result<Vec<u8>, Alike> {
             Err(Alike::No)
         }
     };
+    let octet = |text: &str| {
+        (text.strip_prefix("0x"))
+            .filter(|digits| digits.len() == 2 && digits.bytes().all(|d| d.is_ascii_hexdigit()))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+            .map(|octet| vec![octet])
+            .ok_or(Alike::Unread)
+    };
     if kind == OptionKind::String {
         return match source {
-            [text] => Ok(text.trim_end_matches('\0').as_bytes().to_vec()),
+            // Outside ASCII Windows sends one octet per letter, and one zero for no text.
+            [text] if text.is_ascii() && !text.is_empty() => Ok(text.as_bytes().to_vec()),
             _ => Err(Alike::Unread),
         };
+    }
+    if source.is_empty() {
+        return Err(Alike::Unread);
     }
     let mut out = Vec::new();
     for text in source.iter().map(|text| text.trim()) {
@@ -234,18 +247,17 @@ fn octets(kind: OptionKind, source: &[String]) -> Result<Vec<u8>, Alike> {
                 address.octets().to_vec()
             }
             OptionKind::U32 => number(text, 4, 0, u32::MAX.into())?,
-            OptionKind::I32 => number(text, 4, i32::MIN.into(), i32::MAX.into())?,
+            // Windows writes the 32 bits without their sign: 4294963696 is -3600.
+            OptionKind::I32 => number(text, 4, i32::MIN.into(), u32::MAX.into())?,
             OptionKind::U16 => number(text, 2, 0, u16::MAX.into())?,
-            OptionKind::U8 | OptionKind::Bool => number(text, 1, 0, u8::MAX.into())?,
-            OptionKind::Fqdn => {
-                let name = DnsName::new(text.trim_end_matches('.')).map_err(|_| Alike::No)?;
-                name.to_wire()
-            }
+            OptionKind::U8
+            | OptionKind::Bool
+            | OptionKind::Binary
+            | OptionKind::ClasslessRoutes
+            | OptionKind::Fqdn => octet(text)?,
             OptionKind::String
             | OptionKind::Ipv6Address
             | OptionKind::Ipv6Prefix
-            | OptionKind::ClasslessRoutes
-            | OptionKind::Binary
             | OptionKind::Empty => return Err(Alike::Unread),
         });
     }
@@ -261,7 +273,7 @@ struct Kinds<'a> {
 
 impl Kinds<'_> {
     /// The one comparison of an option: the source's text of `code` with the octets Tenko
-    /// stores, names without case.
+    /// stores, names without case, a text with or without the zero Windows closes it with.
     fn compare(&self, code: u16, source: &[String], ours: &[u8]) -> Alike {
         let tenko = kind_of(&OptionSpace::dhcp4(), code, self.tenko);
         let Some(kind) = (self.source.get(&code).copied()).or(tenko.map(|(kind, _)| kind)) else {
@@ -277,11 +289,10 @@ impl Kinds<'_> {
             return if fixed { Alike::Unread } else { Alike::No };
         }
         // A length octet is at most 63 and no letter, so the wire form folds as text does.
-        let equal = if kind == OptionKind::Fqdn {
-            ours.eq_ignore_ascii_case(&octets)
-        } else {
-            ours == octets
-        };
+        let names = tenko.is_some_and(|(kind, _)| kind == OptionKind::Fqdn);
+        let equal = ours == octets
+            || (names && ours.eq_ignore_ascii_case(&octets))
+            || (kind == OptionKind::String && ours.strip_suffix(&[0]) == Some(&octets));
         if equal { Alike::Yes } else { Alike::No }
     }
 }
@@ -1094,6 +1105,7 @@ mod tests {
     use tenko_core::{
         Principal, SystemComponent,
         dhcp::{OptionDefId, OptionKind as K},
+        dns::DnsName,
         ipam::Stamp,
     };
 
@@ -1117,99 +1129,168 @@ mod tests {
         }
     }
 
+    /// The octets of `list` as names in wire form.
+    fn wire(list: &[&str]) -> Vec<u8> {
+        let name = |name: &&str| DnsName::new(name).expect("a name").to_wire();
+        list.iter().flat_map(name).collect()
+    }
+
+    /// `octets` as Windows writes bytes: `0x05`, one element per octet.
+    fn hex(octets: &[u8]) -> Vec<String> {
+        octets
+            .iter()
+            .map(|octet| format!("0x{octet:02X}"))
+            .collect()
+    }
+
     /// One reading per code: Windows' text by the type of its definition, else Tenko's,
-    /// against the octets Tenko stores.
+    /// against the octets Tenko stores. The texts and the octets on the wire are the lab's.
     #[test]
     fn a_value_is_compared_by_its_octets() {
         use Alike::{No, Unread, Yes};
         // Code 200 as Windows defines it, its text; as Tenko does, its octets.
-        type Case = (
-            Option<K>,
-            &'static [&'static str],
-            (K, bool),
-            &'static [u8],
-            Alike,
-        );
-        let own: [Case; 15] = [
+        type Case = (K, &'static [&'static str], (K, bool), &'static [u8], Alike);
+        let (bytes, word) = ((K::Binary, false), (K::U16, true));
+        let own: &[Case] = &[
             (
-                None,
+                K::Ipv4Address,
                 &["192.0.2.1", "192.0.2.2"],
                 (K::Ipv4Address, true),
                 &[192, 0, 2, 1, 192, 0, 2, 2],
                 Yes,
             ),
             (
-                None,
+                K::Ipv4Address,
                 &["192.0.2.2", "192.0.2.1"],
                 (K::Ipv4Address, true),
                 &[192, 0, 2, 1, 192, 0, 2, 2],
                 No,
             ),
             (
-                Some(K::U32),
-                &["3600"],
-                (K::U32, false),
-                &[0, 0, 14, 16],
+                K::U32,
+                &["5", "4294967295"],
+                (K::U32, true),
+                &[0, 0, 0, 5, 255, 255, 255, 255],
+                Yes,
+            ),
+            (K::U32, &["4294967296"], (K::U32, false), &[0; 4], No),
+            (K::U16, &["1500"], (K::U16, false), &[5, 0xdc], Yes),
+            (K::U16, &["5", "1500"], word, &[0, 5, 5, 0xdc], Yes),
+            (K::U16, &["65536"], (K::U16, false), &[0, 0], No),
+            (K::U8, &["0x05"], (K::U8, false), &[5], Yes),
+            (K::U8, &["0x05"], (K::U8, false), &[4], No),
+            (
+                K::U8,
+                &["0x01", "0xAB", "0xC0"],
+                (K::U8, true),
+                &[1, 0xab, 0xc0],
                 Yes,
             ),
             (
-                Some(K::I32),
-                &["-3600"],
-                (K::I32, false),
-                &[255, 255, 241, 240],
+                K::Binary,
+                &["0x01", "0xAB", "0x00"],
+                bytes,
+                &[1, 0xab, 0],
                 Yes,
             ),
-            (Some(K::U16), &["5"], (K::U16, false), &[0, 5], Yes),
-            (Some(K::Bool), &["1"], (K::Bool, false), &[1], Yes),
+            (K::Binary, &["0x01", "0xAB", "0x00"], bytes, &[1, 0xab], No),
             // The same text, other octets on the wire.
-            (Some(K::U16), &["5"], (K::U8, false), &[5], No),
-            (Some(K::U16), &["5"], (K::U8, true), &[5], No),
-            (Some(K::String), &["65"], (K::U8, false), b"A", No),
-            (Some(K::String), &["a"], (K::String, false), b"a", Yes),
+            (K::U16, &["5"], (K::U8, false), &[5], No),
+            (K::U16, &["5"], (K::U8, true), &[5], No),
+            (K::String, &["65"], (K::U8, false), b"A", No),
+            // A value of another type than its definition: a Word where a Byte is defined, and
+            // a number of eight octets, whose definition travels as bytes.
+            (K::U8, &["5"], (K::U8, false), &[5], Unread),
             (
-                Some(K::String),
-                &["a", "b"],
+                K::Binary,
+                &["4294967298"],
+                bytes,
+                &[0, 0, 0, 1, 0, 0, 0, 2],
+                Unread,
+            ),
+            (K::U16, &["0x05"], (K::U16, false), &[0, 5], Unread),
+            (K::U8, &["0x5"], (K::U8, false), &[5], Unread),
+            (K::U8, &["0x+5"], (K::U8, false), &[5], Unread),
+            (K::Binary, &[], bytes, &[], Unread),
+            // Windows closes a text with a zero: Tenko's text without it, or its bytes with it.
+            (K::String, &["a"], (K::String, false), b"a", Yes),
+            (K::String, &["a"], bytes, b"a\0", Yes),
+            (K::String, &["a"], bytes, b"a\0\0", No),
+            (K::String, &["a", "b"], (K::String, false), b"a", Unread),
+            // One octet for the letter in Windows, two in Tenko's text; one zero for nothing.
+            (
+                K::String,
+                &["caf\u{e9}"],
                 (K::String, false),
-                b"a",
+                "caf\u{e9}".as_bytes(),
                 Unread,
             ),
-            (Some(K::U8), &["256"], (K::U8, false), &[0], No),
-            (Some(K::U8), &["0x05"], (K::U8, false), &[5], Unread),
+            (K::String, &[""], bytes, &[], Unread),
+            // Names are compared as names whatever Windows calls the type; a text is no name.
             (
-                Some(K::Binary),
-                &["1", "2"],
-                (K::Binary, false),
-                &[1, 2],
-                Unread,
-            ),
-            (
-                Some(K::Fqdn),
-                &["Example.test."],
+                K::Binary,
+                &["0x01", "0x41", "0x00"],
                 (K::Fqdn, false),
-                b"\x07example\x04test\0",
+                b"\x01a\0",
                 Yes,
             ),
+            (K::String, &["a"], (K::Fqdn, false), b"\x01a\0", No),
         ];
         for (source, text, (kind, array), ours, alike) in own {
-            let tenko = [tenko(200, kind, array)];
+            let tenko = [tenko(200, *kind, *array)];
             let kinds = Kinds {
-                source: source.map(|kind| (200, kind)).into_iter().collect(),
+                source: BTreeMap::from([(200, *source)]),
                 tenko: &tenko,
             };
             let text: Vec<String> = text.iter().map(ToString::to_string).collect();
             assert_eq!(
                 kinds.compare(200, &text, ours),
-                alike,
-                "{source:?} {text:?}"
+                *alike,
+                "{source:?} {text:?} {ours:?}"
             );
         }
-        // Nobody can redefine a code of the catalog: what its type cannot hold is by eye.
+    }
+
+    /// The same for the codes that no push defines, by the type of Tenko's catalog.
+    #[test]
+    fn a_catalog_value_is_compared_by_its_octets() {
+        use Alike::{No, Unread, Yes};
         let kinds = Kinds {
             source: BTreeMap::from([(3, K::U8)]),
             tenko: &[],
         };
-        assert_eq!(kinds.compare(3, &["1".to_owned()], &[192, 0, 2, 1]), Unread);
+        let compare = |code, text: &[&str], ours: &[u8]| {
+            let text: Vec<String> = text.iter().map(ToString::to_string).collect();
+            kinds.compare(code, &text, ours)
+        };
+        // -3600 seconds.
+        let west = [0xff, 0xff, 0xf1, 0xf0];
+        assert_eq!(compare(2, &["4294963696"], &west), Yes);
+        assert_eq!(compare(2, &["3600"], &west), No);
+        assert_eq!(compare(2, &["4294967296"], &[0; 4]), No);
+        assert_eq!(compare(19, &["0x01"], &[1]), Yes);
+        assert_eq!(compare(46, &["0x08"], &[8]), Yes);
+        assert_eq!(compare(46, &["8"], &[8]), Unread);
+        assert_eq!(compare(26, &["70000"], &[5, 0xdc]), No);
+        let routes = [0, 198, 51, 100, 1, 24, 192, 0, 2, 198, 51, 100, 1];
+        assert_eq!(kinds.compare(121, &hex(&routes), &routes), Yes);
+        assert_eq!(kinds.compare(121, &hex(&routes), &routes[5..]), No);
+        // The search list, without case; one compressed as RFC 3397 allows, which Tenko's
+        // type cannot hold, and one written as text.
+        let list = wire(&["corp.example.test", "example.test"]);
+        let shouted = wire(&["CORP.Example.test", "example.test"]);
+        assert_eq!(kinds.compare(119, &hex(&shouted), &list), Yes);
+        assert_eq!(
+            kinds.compare(119, &hex(&shouted), &wire(&["example.test"])),
+            No
+        );
+        let mut pointed = wire(&["corp.example.test"]);
+        pointed.extend([0xc0, 5]);
+        assert_eq!(kinds.compare(119, &hex(&pointed), &list), Unread);
+        assert_eq!(compare(119, &["corp.example.test"], &list), Unread);
+        // Nobody can redefine a code of the catalog: what its type cannot hold is by eye.
+        assert_eq!(compare(3, &["0x01"], &[192, 0, 2, 1]), Unread);
         // A code neither side defines.
-        assert_eq!(kinds.compare(201, &["1".to_owned()], &[1]), Unread);
+        assert_eq!(compare(201, &["1"], &[1]), Unread);
     }
 }

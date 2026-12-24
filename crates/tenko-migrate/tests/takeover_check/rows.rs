@@ -786,7 +786,8 @@ async fn a_domain_only_tenkos_server_gives_passes_when_it_chooses_no_zone() {
 /// Row 5: another value of Windows' server option on Tenko's server is a decision row, also for
 /// a scope that gives Windows' value itself. The wrong value is Tenko's, so the act is too:
 /// Windows' value on the server, or none there and Windows' on the scope. For a value Tenko
-/// cannot compare, option 43 here, only the second settles it.
+/// cannot read only the second settles it
+/// ([`an_unreadable_value_from_above_the_scope_is_refused_as_the_scopes`]).
 #[tokio::test]
 async fn another_value_on_tenkos_server_is_settled_in_tenko() {
     let lab = Lab::new().await;
@@ -821,12 +822,14 @@ async fn another_value_on_tenkos_server_is_settled_in_tenko() {
         snapshot.dhcp.server_options = vec![option(43, &["0x01", "0x01", "0x02"])];
     })
     .await;
-    let value = || vec![OptionValue::v4(43, vec![1, 1, 2])];
-    lab.set(OptionOwner::Server, value()).await;
+    let value = |last| vec![OptionValue::v4(43, vec![1, 1, last])];
+    lab.set(OptionOwner::Server, value(3)).await;
     refused("server:43").await;
+    lab.set(OptionOwner::Server, value(2)).await;
+    lab.check().await.expect("Windows' octets on the server");
     lab.set(OptionOwner::Server, Vec::new()).await;
-    lab.scope_set(value()).await;
-    lab.check().await.expect("a person set it on the scope");
+    lab.scope_set(value(2)).await;
+    lab.check().await.expect("Windows' octets on the scope");
 }
 
 /// Row 5a: a value Tenko cannot read, given by Tenko's server or a shared network, is nobody's
@@ -1785,16 +1788,39 @@ fn windows_def(code: u16, kind: OptionKind) -> IrOptionDef {
 
 /// A code of the operator's own is compared by what each side sends: Windows' text by Windows'
 /// definition, Tenko's value as it stands. The word 5 is not the octet 5, and the text `65` is
-/// not the octet `A`. The act is the right definition and the value again.
+/// not the octet `A`. The act is the right definition and the value again; for a text also
+/// Tenko's bytes with the zero that Windows closes it with.
 #[tokio::test]
 async fn an_own_option_is_compared_by_its_octets() {
-    for (code, kind, text, wrong, right) in [
-        (230, OptionKind::U16, "5", vec![5], vec![0, 5]),
-        (231, OptionKind::String, "65", vec![0x41], b"65".to_vec()),
+    for (code, windows, text, wrong, kind, right) in [
+        (
+            225,
+            OptionKind::U16,
+            "5",
+            vec![5],
+            OptionKind::U16,
+            vec![0, 5],
+        ),
+        (
+            233,
+            OptionKind::String,
+            "65",
+            vec![0x41],
+            OptionKind::String,
+            b"65".to_vec(),
+        ),
+        (
+            233,
+            OptionKind::String,
+            "65",
+            vec![0x41],
+            OptionKind::Binary,
+            b"65\0".to_vec(),
+        ),
     ] {
         let lab = Lab::new().await;
         lab.push(2, |snapshot| {
-            snapshot.dhcp.option_defs.push(windows_def(code, kind));
+            snapshot.dhcp.option_defs.push(windows_def(code, windows));
             snapshot.dhcp.scopes[0].options = vec![option(code, &[text])];
         })
         .await;
@@ -1813,16 +1839,22 @@ async fn an_own_option_is_compared_by_its_octets() {
     }
 }
 
-/// The values of the catalog's types that Windows writes as text: equal ones leave no row and
-/// pass, other ones are refused.
+/// The values of the catalog's types as Windows writes them: equal ones leave no row and pass,
+/// other ones are refused.
 #[tokio::test]
 async fn a_catalog_option_is_compared_by_its_octets() {
     /// A code, Windows' text, the same octets, other ones.
     type Case = (u8, &'static [&'static str], &'static [u8], &'static [u8]);
-    let names = b"\x04corp\x07example\x04test\x00";
-    let others = b"\x05other\x07example\x04test\x00";
+    let names = b"\x04corp\x04test\x00";
+    let others = b"\x05other\x04test\x00";
     let cases: [Case; 8] = [
-        (2, &["3600"], &[0, 0, 0x0e, 0x10], &[0, 0, 0, 0]),
+        // An hour west of UTC: Windows writes the 32 bits without their sign.
+        (
+            2,
+            &["4294963696"],
+            &[0xff, 0xff, 0xf1, 0xf0],
+            &[0, 0, 0x0e, 0x10],
+        ),
         (
             6,
             &["192.0.2.5", "192.0.2.6"],
@@ -1831,11 +1863,20 @@ async fn a_catalog_option_is_compared_by_its_octets() {
             &[192, 0, 2, 6, 192, 0, 2, 5],
         ),
         (15, &["corp.example.test"], b"corp.example.test", b"corp"),
-        (19, &["1"], &[1], &[0]),
-        (26, &["1500"], &[0x05, 0xdc], &[0, 5]),
-        (46, &["8"], &[8], &[4]),
+        (19, &["0x01"], &[1], &[0]),
+        (26, &["1500"], &[0x05, 0xdc], &[0x05, 0x78]),
+        (46, &["0x08"], &[8], &[4]),
         (108, &["1800"], &[0, 0, 0x07, 0x08], &[0, 0, 0, 60]),
-        (119, &["Corp.Example.Test."], names, others),
+        // `Corp.Test`, which Windows holds as the octets an operator typed.
+        (
+            119,
+            &[
+                "0x04", "0x43", "0x6F", "0x72", "0x70", "0x04", "0x54", "0x65", "0x73", "0x74",
+                "0x00",
+            ],
+            names,
+            others,
+        ),
     ];
     for (code, text, right, wrong) in cases {
         let lab = Lab::new().await;

@@ -482,7 +482,10 @@ async fn every_row_says_what_the_prepare_would_do() {
         code: 119,
         vendor_class: None,
         user_class: None,
-        values: vec!["CORP.example.test".to_owned()],
+        // `CORP.example.test` as an operator's definition of bytes holds it.
+        values: (b"\x04CORP\x07example\x04test\x00".iter())
+            .map(|octet| format!("0x{octet:02X}"))
+            .collect(),
         origin: tenko_core::ir::SourceLocation::default(),
     });
     let view = store.read(ReadConsistency::Local).await.expect("view");
