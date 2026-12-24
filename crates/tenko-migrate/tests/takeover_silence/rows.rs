@@ -29,6 +29,11 @@ use tenko_core::{
     },
     ipam::{Range, RangeRole},
 };
+use tenko_dhcp::config::{
+    ConfigService,
+    classes::PolicyChange,
+    effective::{ClientFacts, ImageMatcher},
+};
 use tenko_ipam::tables::{PREFIX_RANGES, RANGES};
 
 use super::*;
@@ -143,7 +148,7 @@ impl Lab {
     async fn policy(&self, id: PolicyId, scope: Option<PrefixId>, enabled: bool) {
         let policy = Policy {
             id,
-            name: "Printers".to_owned(),
+            name: "printers".to_owned(),
             scope,
             order: 1,
             enabled,
@@ -153,10 +158,7 @@ impl Lab {
                     pattern: MacPattern::exact([0, 0, 0x5e, 0, 0x53, 0x31]),
                 })],
             },
-            action: PolicyAction {
-                lease: Some(LeaseTimes::fixed(3_600)),
-                ..PolicyAction::default()
-            },
+            action: PolicyAction::default(),
             description: None,
             created: self.by_person(),
             updated: self.by_person(),
@@ -357,14 +359,14 @@ async fn a_domain_only_tenkos_server_gives_refuses_the_notice() {
     .await;
 }
 
-/// Row 7: a policy with another lease time, of the scope and of the whole server, until it is
-/// switched off.
+/// Row 7: a policy that is switched on after step 1, of the scope and of the whole server, until
+/// it is off again; it changes nothing that a client gets.
 #[tokio::test]
-async fn a_policy_that_serves_its_clients_otherwise_refuses_the_notice() {
+async fn a_policy_switched_on_refuses_the_notice() {
     let lab = window().await;
     for (owner, item) in [
-        (Some(lab.prefixes[K]), "policy:Printers"),
-        (None, "server:policy:Printers"),
+        (Some(lab.prefixes[K]), "policy:printers"),
+        (None, "server:policy:printers"),
     ] {
         let id = PolicyId::generate();
         lab.policy(id, owner, true).await;
@@ -372,6 +374,59 @@ async fn a_policy_that_serves_its_clients_otherwise_refuses_the_notice() {
         lab.policy(id, owner, false).await;
     }
     lab.notice().await.expect("noticed");
+}
+
+/// Row 7: a policy that waits, switched off, for the end of the takeover cannot be switched on
+/// while the job is open, before the notice or after it. After the commit it can, and its
+/// clients get its options.
+#[tokio::test]
+async fn a_policy_that_waits_is_switched_on_after_the_commit() {
+    let lab = window().await;
+    let prefix = lab.prefixes[K];
+    let id = PolicyId::generate();
+    lab.policy(id, Some(prefix), false).await;
+    let owner = OptionOwner::Policy(id);
+    let set = OptionSet {
+        owner,
+        values: vec![OptionValue::v4(42, vec![192, 0, 2, 9])],
+        updated: lab.by_person(),
+    };
+    lab.write(|batch| {
+        batch.put_typed(&OPTION_SETS, &owner, &set).expect("set");
+    })
+    .await;
+    let config = ConfigService::with_direct_jobs(lab.store.clone());
+    let switch_on = async || {
+        let change = PolicyChange {
+            enabled: Some(true),
+            ..PolicyChange::default()
+        };
+        config.update_policy(&lab.admin, id, change, None).await
+    };
+    let held = async || {
+        let error = switch_on().await.expect_err("held");
+        assert!(error.is(codes::TAKEOVER_RUNNING), "{error:?}");
+    };
+    let given = async || {
+        let view = lab.view().await;
+        let client = ClientFacts {
+            mac: Some([0, 0, 0x5e, 0, 0x53, 0x31]),
+            ..ClientFacts::default()
+        };
+        let given = ConfigService::effective_options(view.as_ref(), prefix, &client, &ImageMatcher);
+        let mut options = given.expect("the options").options.into_iter();
+        options.any(|option| option.value.code == 42)
+    };
+    held().await;
+    lab.notice().await.expect("noticed");
+    held().await;
+    lab.quiet().await;
+    lab.quiet().await;
+    lab.silence().await.expect("committed");
+    lab.assert_committed().await;
+    assert!(!given().await, "the scope's own until it is switched on");
+    switch_on().await.expect("switched on");
+    assert!(given().await, "the policy's option");
 }
 
 /// Row 8: a DNS setting that is not Windows' any more.

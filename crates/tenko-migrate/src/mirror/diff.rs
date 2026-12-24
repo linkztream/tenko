@@ -33,9 +33,8 @@ use ipnet::IpNet;
 use tenko_core::{
     MirrorId, PrefixId,
     dhcp::{
-        AddressRange, DhcpSettings, Filter, FilterKind, LeaseTimes, MacPattern, OptionData,
-        OptionDef, OptionKind, OptionOwner, OptionSpace, OptionValue, PolicyAction,
-        SERVER_MANAGED_V4, catalog_v4, kind_of,
+        DhcpSettings, Filter, FilterKind, LeaseTimes, MacPattern, OptionData, OptionDef,
+        OptionKind, OptionOwner, OptionSpace, OptionValue, SERVER_MANAGED_V4, catalog_v4, kind_of,
         lease::WINDOWS_KEY_TAG,
         tables::{FILTERS, OPTION_SETS, SCOPES},
     },
@@ -92,7 +91,7 @@ pub(crate) enum Unlike {
     SharedNetwork,
     /// An option by the level and code of its row (`server:6`).
     Option(String),
-    /// A policy of the scope, or of the server, by name.
+    /// A policy of the scope, or of the server, that is on, by name.
     Policy(String),
     ServerPolicy(String),
     /// The DDNS settings.
@@ -543,48 +542,29 @@ fn other_time(lease: &LeaseTimes, secs: u32) -> bool {
     lease.default_secs != secs || lease.max_secs != secs || lease.min_secs > secs
 }
 
-/// Whether `snapshot` names one of `codes` as a loss of `scope`, or of no scope.
-fn lost(snapshot: &Snapshot, scope: IpNet, codes: &[&str]) -> bool {
+/// Whether `snapshot` names `code` as a loss of `scope`, or of no scope.
+fn lost(snapshot: &Snapshot, scope: IpNet, code: &str) -> bool {
     let scopes = std::cell::LazyCell::new(|| mirrored(&snapshot.envelope));
     (snapshot.envelope.losses.entries.iter())
-        .filter(|entry| codes.contains(&&*entry.code))
+        .filter(|entry| entry.code == code)
         .any(|entry| entry_scope(entry, &scopes).is_none_or(|of| of == scope))
 }
 
-/// Whether the source has a policy on `scope` itself. Only such a one can have a range there,
-/// not one of its server.
-fn own_policy(snapshot: &Snapshot, scope: IpNet) -> bool {
-    let scopes = mirrored(&snapshot.envelope);
-    (snapshot.envelope.losses.entries.iter())
-        .filter(|entry| entry.code == losses::POLICY)
-        .any(|entry| entry_scope(entry, &scopes) == Some(scope))
-}
-
-/// Whether Tenko can lease an address of `range`: a policy with a range of none leaves the
-/// clients it matches without an address.
-fn leasable(range: &AddressRange, scope: &ScopeImage) -> bool {
-    let within = |at: Ipv4Addr| range.first <= at && range.last >= at;
-    (scope.pools.iter())
-        .flat_map(|pool| u32::from(pool.first)..=pool.last.into())
-        .map(Ipv4Addr::from)
-        .any(|at| within(at) && !scope.is_excluded(at))
-}
-
-/// The settings of Tenko's scope, pools and policies under which it would serve a client
-/// otherwise than the source, besides options, filters and DDNS. Every field of the
-/// image is judged here, beside this function, or named as one that says nothing:
-/// a new field does not build until it is.
+/// The settings of Tenko's scope and pools under which it would serve a client otherwise than
+/// the source, besides options, filters and DDNS, and Tenko's policies that are on. Every field
+/// of the image is judged here, beside this function, or named as one that says nothing: a new
+/// field does not build until it is.
 fn settings(
     snapshot: &Snapshot,
     ir: &IrScope,
-    (image, data): (&ConfigImage, &DhcpData),
+    image: &ConfigImage,
     answers: &Answers<'_>,
 ) -> Vec<Unlike> {
     let ScopeImage {
         prefix: _,
         revision: _,
         vrf: _,
-        network,
+        network: _,
         // Step 1 refuses a scope that answers as authoritative.
         authoritative: _,
         // `filters`.
@@ -593,13 +573,13 @@ fn settings(
         lease,
         shared_network,
         pools,
-        // The rows of the exclusions, and the range of a policy here; IPAM's own addresses
-        // and ranges are in it too.
+        // The rows of the exclusions; IPAM's own addresses and ranges are in it too.
         excluded: _,
         // `Answers`.
         options: _,
         classes,
-        ddns,
+        // The caller.
+        ddns: _,
     } = answers.levels.scope;
     let mut out = Vec::new();
     if let Some(secs) = ir.lease_secs {
@@ -640,48 +620,16 @@ fn settings(
     if shared_network.is_some() && !snapshot.envelope.losses.entries.iter().any(superscope) {
         out.push(Unlike::SharedNetwork);
     }
-    let carried = lost(snapshot, ir.cidr, &[losses::POLICY, losses::OPTION_POLICY]);
-    let own = std::cell::LazyCell::new(|| own_policy(snapshot, ir.cidr));
-    // A range is kept from every client the policy does not match.
-    let ranged = |range: &AddressRange| *own && leasable(range, answers.levels.scope);
-    let mask = network.netmask().octets();
-    for policy in image.policies() {
-        let PolicyAction {
-            range,
-            lease,
-            ddns: names,
-        } = &policy.action;
-        if policy.scope.is_some() && carried && range.as_ref().is_none_or(ranged) {
-            continue;
+    // The push names the source's policies and not what they give, so none of Tenko's can be
+    // compared: each one that is on is named, whatever it does. The image holds those of the
+    // scope and of the server that are on.
+    out.extend(image.policies().iter().map(|policy| {
+        let name = policy.name.clone();
+        match policy.scope {
+            Some(_) => Unlike::Policy(name),
+            None => Unlike::ServerPolicy(name),
         }
-        let set = data.option_sets.get(&OptionOwner::Policy(policy.id));
-        let set = set.map_or(&[][..], |set| &set.values[..]);
-        let raw = holds_raw(set);
-        let other = |value: &OptionValue| {
-            let Some(code) = code_of(value) else {
-                return !raw && answers.kinds.to_class(value);
-            };
-            match answers.given(code) {
-                Some((own, source)) => {
-                    answers.kinds.compare(own, source, &value.data.0) == Alike::No
-                }
-                None if code == 1 => value.data.0 != mask,
-                None => ROUTES.contains(&code),
-            }
-        };
-        if range.is_some()
-            || (lease.as_ref().zip(ir.lease_secs))
-                .is_some_and(|(lease, secs)| other_time(lease, secs))
-            || names.as_ref().is_some_and(|names| names != ddns)
-            || set.iter().any(other)
-        {
-            let name = policy.name.clone();
-            out.push(match policy.scope {
-                Some(_) => Unlike::Policy(name),
-                None => Unlike::ServerPolicy(name),
-            });
-        }
-    }
+    }));
     out
 }
 
@@ -1135,7 +1083,7 @@ pub(super) fn diff_with(
             // The source writes under a suffix the mirror does not carry, else under its option
             // 15, else in the domain the client itself sends (measured); and Tenko under the
             // scope's zone. A zone that is gone is refused as one.
-            let suffix = |snapshot: &Snapshot| lost(snapshot, scope, &[losses::DDNS_SUFFIX]);
+            let suffix = |snapshot: &Snapshot| lost(snapshot, scope, losses::DDNS_SUFFIX);
             let partner = partner.and_then(|(_, partner)| partner);
             let suffixed = suffix(snapshot) || partner.is_some_and(suffix);
             let domain = (answers.as_ref()).and_then(|answers| answers.source.get(&15));
@@ -1184,7 +1132,7 @@ pub(super) fn diff_with(
             DiffKind::Exclusion => Some(Unlike::Exclusion(row.item.clone())),
             _ => None,
         }));
-        unlike.extend(settings(snapshot, ir, (&image, &data), answers));
+        unlike.extend(settings(snapshot, ir, &image, answers));
     }
     let theirs = partner.and_then(|(_, theirs)| theirs?.envelope.scope(&scope));
     if !ir.active && !theirs.is_some_and(|scope| scope.active) {

@@ -305,8 +305,9 @@ pub struct ScopeDiff {
     pub rows: Vec<DiffRow>,
     /// How many loss entries of the scope are not acknowledged.
     pub losses_open: u32,
-    /// The settings under which Tenko would answer or name a client otherwise than the source
-    /// does, which a takeover refuses; not sent.
+    /// What a takeover refuses: the settings under which Tenko would answer or name a client
+    /// otherwise than the source does, and Tenko's policies that are on, which nothing compares
+    /// with the source's; not sent.
     #[serde(skip)]
     pub(crate) unlike: Vec<diff::Unlike>,
 }

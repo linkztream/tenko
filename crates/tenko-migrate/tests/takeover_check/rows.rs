@@ -14,12 +14,14 @@
 //! | 4 | the scope names classes, a server identifier or a shared network | `classes`, `server_id`, `shared_network` | none; a shared network passes with a superscope loss |
 //! | 5 | a code Windows gives reaches the client otherwise | `scope:1`, `192.0.2.10:6` | the same value; a managed code passes |
 //! | 6 | a code only Tenko gives, in the scope's or the reservation's own set, or 3, 108, 121, 249, 15 from above | `scope:42`, `server:121`, `shared_network:15` | taken away; other codes from above pass |
-//! | 7 | a policy that serves its clients otherwise | `policy:<name>`, `server:policy:<name>` | switched off; the scope's own passes with a policy loss, with a range only with one of this scope |
+//! | 7 | a policy of the scope or of Tenko's server level is on, whatever it does and whatever Windows has | `policy:<name>`, `server:policy:<name>` | switched off, with any content |
 //! | 8 | Windows updates DNS with another setting, under a suffix Tenko does not know, under another domain than the scope's forward zone, or without a domain for a scope that names no zone | `ddns` | the same settings; the forward zone of that suffix; none, or option 15's zone; the zone of its clients |
 //! | 9 | the scope is active on neither server | `active` | activated; active on the partner alone passes |
 //! | 10 | Windows' reservation is not served at its address | `192.0.2.10` | the address active, and the interface with that one address; renamed in Windows passes |
 //! | E | the endings of the texts, one item that needs a new run among others | — | — |
 //! | O | an option of a type of its own on each side | `scope:<code>` | the same octets |
+
+use std::net::Ipv4Addr;
 
 use tenko_core::{
     RangeId,
@@ -310,34 +312,20 @@ impl Lab {
         .await;
     }
 
-    /// The data of the option `code` that the client with the MAC address `k` gets in the scope.
-    async fn option_of(&self, k: u8, code: u16) -> Option<Vec<u8>> {
-        let view = self.view().await;
-        let client = ClientFacts {
-            mac: Some([0, 0, 0x5e, 0, 0x53, k]),
-            ..ClientFacts::default()
-        };
-        let given =
-            ConfigService::effective_options(view.as_ref(), self.scope, &client, &ImageMatcher);
-        let options = given.expect("the options").options;
-        let found = options.into_iter().find(|option| option.value.code == code);
-        found.map(|option| option.value.data.0)
-    }
-
-    /// The policy `printers` of [`PRINTER`], made with the calls' own code: POST /dhcp/policies,
+    /// The policy `name` of [`PRINTER`], made with the calls' own code: POST /dhcp/policies,
     /// then PUT /dhcp/option-sets/policy:{id}.
     async fn printers(
         &self,
-        scope: Option<PrefixId>,
+        (name, scope, enabled): (&str, Option<PrefixId>, bool),
         range: Option<AddressRange>,
         options: &[(u16, [u8; 4])],
     ) -> PolicyId {
         let config = ConfigService::with_direct_jobs(self.env.store.clone());
         let new = NewPolicy {
-            name: "printers".to_owned(),
+            name: name.to_owned(),
             scope,
             order: None,
-            enabled: None,
+            enabled: Some(enabled),
             condition: Condition {
                 join: Join::And,
                 terms: vec![Term::Match(Match::Mac {
@@ -363,30 +351,69 @@ impl Lab {
         policy.id
     }
 
-    /// PATCH /dhcp/policies/{id}.
-    async fn change_policy(&self, id: PolicyId, change: PolicyChange) {
+    /// PATCH /dhcp/policies/{id} with `enabled`.
+    async fn switch(&self, id: PolicyId, enabled: bool) {
         let config = ConfigService::with_direct_jobs(self.env.store.clone());
+        let change = PolicyChange {
+            enabled: Some(enabled),
+            ..PolicyChange::default()
+        };
         let changed = config.update_policy(&self.admin, id, change, None).await;
         changed.expect("changed");
     }
 
-    /// Each `last` of `asked` whose address `192.0.2.<last>` the scope, switched on, does not
-    /// lease to the client with the MAC address `k`.
-    async fn withheld_from(&self, k: u8, asked: impl Iterator<Item = u8>) -> Vec<u8> {
+    /// What the scope `prefix`, switched on, gives the client with the MAC address `k`: its
+    /// options by code, and the addresses that it may lease.
+    async fn gives(&self, prefix: PrefixId, k: u8) -> (Vec<(u16, Vec<u8>)>, Vec<Ipv4Addr>) {
         let view = self.view().await;
-        let data = load::switched_on(view.as_ref(), self.scope).expect("the scope");
+        let mac = Some([0, 0, 0x5e, 0, 0x53, k]);
+        let client = ClientFacts {
+            mac,
+            ..ClientFacts::default()
+        };
+        let given = ConfigService::effective_options(view.as_ref(), prefix, &client, &ImageMatcher);
+        let options = given.expect("the options").options.into_iter();
+        let options = options.map(|option| (option.value.code, option.value.data.0));
+
+        let data = load::switched_on(view.as_ref(), prefix).expect("the scope");
         let image = image::build(&data).image;
-        let scope = image.scope(self.scope).expect("switched on");
+        let scope = image.scope(prefix).expect("switched on");
         let client = Facts {
-            mac: Some([0, 0, 0x5e, 0, 0x53, k]),
+            mac,
             ..Facts::default()
         };
-        let decision = image.matcher().decide(self.scope, client);
-        let leased = |last: &u8| {
-            let address = [192, 0, 2, *last].into();
-            scope.is_dynamic(address) && decision.admits(scope, address)
-        };
-        asked.filter(|last| !leased(last)).collect()
+        let decision = image.matcher().decide(prefix, client);
+        let pools = (scope.pools.iter()).flat_map(|pool| u32::from(pool.first)..=pool.last.into());
+        let leased = pools
+            .map(Ipv4Addr::from)
+            .filter(|at| scope.is_dynamic(*at) && decision.admits(scope, *at));
+        (options.collect(), leased.collect())
+    }
+
+    /// Another network that Tenko serves, `198.51.100.0/24`, with a pool from .100 to .199.
+    async fn another_network(&self) -> PrefixId {
+        let view = self.view().await;
+        let row = view.get_typed(&PREFIXES, &self.scope).expect("read");
+        let (mut prefix, _) = row.expect("prefix");
+        let mut source = bare();
+        other_scope(&mut source);
+        let source = source.dhcp.scopes.pop().expect("the other scope");
+        (prefix.id, prefix.cidr) = (PrefixId::generate(), source.cidr);
+        let mut scope = prepared::scope(prefix.id, &source, None, &self.stamp());
+        scope.enabled = true;
+        self.write(|batch| {
+            batch
+                .put_typed(&PREFIXES, &prefix.id, &prefix)
+                .expect("prefix");
+            let index = (prefix.vrf, prefix.cidr);
+            batch
+                .put_typed(&PREFIX_CIDRS, &index, &prefix.id)
+                .expect("index");
+            batch.put_typed(&SCOPES, &prefix.id, &scope).expect("scope");
+            prepared::stage_ranges(batch, prefix.id, &source, &self.stamp());
+        })
+        .await;
+        prefix.id
     }
 
     /// Tenko's own definition of the option `code`.
@@ -779,16 +806,12 @@ async fn the_mask_and_the_managed_codes_need_no_value_of_tenkos() {
     lab.check().await.expect("ready");
     lab.scope_set(Vec::new()).await;
 
-    // Windows gives none: the network's own mask set in Tenko changes nothing, on the scope or
-    // in a policy; another one does, also from Tenko's server.
+    // Windows gives none: the network's own mask set in Tenko changes nothing; another one
+    // does, also from Tenko's server.
     lab.push(4, |_| {}).await;
     let mask = |third| vec![OptionValue::v4(1, vec![255, 255, third, 0])];
-    let policy = PolicyId::generate();
-    lab.policy(policy, Some(lab.scope), true, &PolicyAction::default())
-        .await;
     for (owner, item) in [
         (OptionOwner::Scope(lab.scope), "scope:1"),
-        (OptionOwner::Policy(policy), "policy:Printers"),
         (OptionOwner::Server, "server:1"),
     ] {
         lab.set(owner, mask(255)).await;
@@ -1171,164 +1194,10 @@ async fn an_unreadable_value_of_a_reservation_is_not_settled_by_the_scope() {
     lab.check().await.expect("the scope holds the scope's 249");
 }
 
-// ---------------------------------------------------------------------------------------
-// Row 7: the policies.
-
-/// What a policy of Tenko's does, and its own options.
-struct Does {
-    what: &'static str,
-    action: PolicyAction,
-    options: Vec<OptionValue>,
-}
-
-impl Does {
-    fn act(what: &'static str, action: PolicyAction) -> Self {
-        Self {
-            what,
-            action,
-            options: Vec::new(),
-        }
-    }
-
-    fn give(what: &'static str, options: Vec<OptionValue>) -> Self {
-        Self {
-            what,
-            action: PolicyAction::default(),
-            options,
-        }
-    }
-}
-
-/// The option of Windows' scope whose policies are judged.
-fn windows_dns() -> Vec<IrOption> {
-    windows(&[(6, 5)])
-}
-
-/// The scope whose policies are judged: Windows and Tenko give option 6 of `192.0.2.5`.
-async fn with_dns_server() -> Lab {
-    let lab = Lab::new().await;
-    lab.push(2, |snapshot| {
-        snapshot.dhcp.scopes[0].options = windows_dns();
-    })
-    .await;
-    lab.scope_set(tenko(&[(6, 5)])).await;
-    lab
-}
-
-/// The DDNS settings of Tenko's scope.
-async fn scope_ddns(lab: &Lab) -> DdnsPolicy {
-    let view = lab.view().await;
-    let row = view.get_typed(&SCOPES, &lab.scope).expect("read");
-    row.expect("scope").0.ddns
-}
-
-/// Row 7: an enabled policy that gives its clients a range, a lease, DNS settings or an option
-/// otherwise than Windows does is refused, the scope's own and the server's by an item of its
-/// level, until it is switched off.
+/// Row 5: a value that cannot be read passes once the scope holds one: Windows gives 150 as a
+/// text, which Tenko's catalog fixes as an address. The diff shows the same text on both sides.
 #[tokio::test]
-async fn a_policy_that_serves_its_clients_otherwise_is_refused() {
-    let lab = with_dns_server().await;
-    let mut refused = vec![
-        Does::act(
-            "a range",
-            PolicyAction {
-                range: Some(between(150, 160)),
-                ..PolicyAction::default()
-            },
-        ),
-        Does::act(
-            "another lease",
-            PolicyAction {
-                lease: Some(LeaseTimes::fixed(3_600)),
-                ..PolicyAction::default()
-            },
-        ),
-        Does::act(
-            "other DNS settings",
-            PolicyAction {
-                ddns: Some(DdnsPolicy {
-                    enabled: false,
-                    ..scope_ddns(&lab).await
-                }),
-                ..PolicyAction::default()
-            },
-        ),
-        Does::give("another DNS server", tenko(&[(6, 7)])),
-    ];
-    let routes = steering().into_iter().filter(|(code, _)| *code != 15);
-    refused.extend(routes.map(|(code, data)| {
-        Does::give(
-            "a code that steers the client",
-            vec![OptionValue::v4(code, data)],
-        )
-    }));
-    for (owner, item) in [
-        (Some(lab.scope), "policy:Printers"),
-        (None, "server:policy:Printers"),
-    ] {
-        for does in &refused {
-            let id = PolicyId::generate();
-            lab.set(OptionOwner::Policy(id), does.options.clone()).await;
-            lab.policy(id, owner, true, &does.action).await;
-            let detail = by_hand(lab.check().await, &[item]);
-            lab.policy(id, owner, false, &does.action).await;
-            let result = lab.check().await;
-            result.unwrap_or_else(|error| panic!("{} off: {error:?}\n{detail}", does.what));
-        }
-    }
-}
-
-/// Row 7: a policy that gives what Windows gives, or one more option that steers nothing,
-/// passes: the clients it matches lose nothing.
-#[tokio::test]
-async fn a_policy_that_changes_nothing_windows_does_passes() {
-    let lab = with_dns_server().await;
-    let passing = [
-        Does::act(
-            "Windows' lease time",
-            PolicyAction {
-                lease: Some(LeaseTimes::fixed(LONG)),
-                ..PolicyAction::default()
-            },
-        ),
-        Does::act(
-            "a shorter time on request",
-            PolicyAction {
-                lease: Some(shorter_on_request()),
-                ..PolicyAction::default()
-            },
-        ),
-        Does::act(
-            "the scope's DNS settings",
-            PolicyAction {
-                ddns: Some(scope_ddns(&lab).await),
-                ..PolicyAction::default()
-            },
-        ),
-        Does::give("Windows' DNS server", tenko(&[(6, 5)])),
-        Does::give("a time server of its own", tenko(&[(42, 9)])),
-        Does::give(
-            "a domain of its own, which chooses no zone",
-            vec![OptionValue::v4(15, b"other.example.test".to_vec())],
-        ),
-    ];
-    for owner in [Some(lab.scope), None] {
-        for does in &passing {
-            let id = PolicyId::generate();
-            lab.set(OptionOwner::Policy(id), does.options.clone()).await;
-            lab.policy(id, owner, true, &does.action).await;
-            let result = lab.check().await;
-            result.unwrap_or_else(|error| panic!("{} ({owner:?}): {error:?}", does.what));
-            lab.policy(id, owner, false, &does.action).await;
-        }
-    }
-}
-
-/// Row 7: a policy over an option whose value cannot be read passes, as the scope's own value
-/// does: Windows gives 150 as a text, which Tenko's catalog fixes as an address. The diff shows
-/// the same text on both sides.
-#[tokio::test]
-async fn a_policy_over_a_value_that_cannot_be_read_passes() {
+async fn a_text_for_an_option_of_addresses_passes_once_it_is_set() {
     let lab = Lab::new().await;
     lab.push(2, |snapshot| {
         let text = windows_def(150, OptionKind::String);
@@ -1341,352 +1210,249 @@ async fn a_policy_over_a_value_that_cannot_be_read_passes() {
     let update = ("scope:150".to_owned(), DiffAction::Update);
     assert_eq!(lab.rows().await, [update]);
     lab.check().await.expect("a person's to check");
-    let id = PolicyId::generate();
-    lab.policy(id, Some(lab.scope), true, &PolicyAction::default())
-        .await;
-    lab.set(OptionOwner::Policy(id), tenko(&[(150, 8)])).await;
-    lab.check().await.expect("a policy's too");
 }
 
-/// Row 7: a policy's 249 is compared with the routes of Windows' 121 when Windows has no 249.
-#[tokio::test]
-async fn a_policys_249_is_compared_with_windows_121() {
-    let lab = Lab::new().await;
-    lab.push(2, |snapshot| {
-        snapshot.dhcp.scopes[0].options = vec![routed(121, &ROUTES)];
-    })
-    .await;
-    let v4 = |code, routes: &[u8]| OptionValue::v4(code, routes.to_vec());
-    lab.scope_set(vec![v4(121, &ROUTES), v4(249, &ROUTES)])
-        .await;
-    let id = PolicyId::generate();
-    lab.policy(id, Some(lab.scope), true, &PolicyAction::default())
-        .await;
-    let policy = OptionOwner::Policy(id);
-    lab.set(policy, vec![v4(249, ONE_ROUTE)]).await;
-    by_hand(lab.check().await, &["policy:Printers"]);
-    lab.set(policy, vec![v4(249, &ROUTES)]).await;
-    lab.check().await.expect("Windows' routes");
-}
+// ---------------------------------------------------------------------------------------
+// Row 7: the policies.
 
-/// Row 7: a policy of the scope itself passes once the push says Windows has one it does not
-/// carry, for this scope or for none; a loss of another scope does not say so, and no loss
-/// lets a policy of the whole server pass.
-#[tokio::test]
-async fn only_the_scopes_own_policy_passes_with_a_policy_loss() {
-    const OTHER: &str = "198.51.100.0:Printers";
-    let lab = Lab::new().await;
-    let action = PolicyAction {
-        lease: Some(LeaseTimes::fixed(3_600)),
-        ..PolicyAction::default()
-    };
-    let (own, server) = (PolicyId::generate(), PolicyId::generate());
-    let mut sequence = 2;
-    for code in [losses::POLICY, losses::OPTION_POLICY] {
-        for (column, passes) in [
-            ("192.0.2.0:Printers", true),
-            ("policy:Printers", true),
-            (OTHER, false),
-        ] {
-            // The push holds the other scope too, so that its loss has a place.
-            lab.push(sequence, |snapshot| {
-                other_scope(snapshot);
-                snapshot.losses.entries.push(loss(code, column));
-            })
-            .await;
-            lab.acknowledge(lab.mirror).await;
-            sequence += 1;
-
-            lab.policy(own, Some(lab.scope), true, &action).await;
-            let result = lab.check().await;
-            if passes {
-                result.unwrap_or_else(|error| panic!("{code} {column}: {error:?}"));
-            } else {
-                by_hand(result, &["policy:Printers"]);
-            }
-            lab.policy(own, Some(lab.scope), false, &action).await;
-
-            lab.policy(server, None, true, &action).await;
-            by_hand(lab.check().await, &["server:policy:Printers"]);
-            lab.policy(server, None, false, &action).await;
-            lab.check().await.expect("both switched off");
-        }
-    }
-}
-
-/// Row 7: a range of the scope's own policy keeps its addresses from every other client, and
-/// one outside the pools leaves the policy's clients without any. It passes only when the push
-/// says that Windows has a policy on this scope, and when Tenko can lease an address of the range;
-/// otherwise the policy is refused until the range is taken away.
-#[tokio::test]
-async fn a_policys_range_passes_only_with_a_policy_of_this_scope() {
-    // A range of Tenko's, and whether it passes.
-    type Ranges = &'static [(u8, u8, bool)];
-    const REFUSED: Ranges = &[(150, 160, false)];
-    const HERE: Ranges = &[
-        (150, 160, true),
-        (20, 29, true),
-        (90, 99, false),
-        // The scope excludes .100 to .109.
-        (90, 109, false),
-        (90, 110, true),
-        (199, 210, true),
-        (200, 210, false),
-        (10, 250, true),
-    ];
-    let lab = Lab::new().await;
-    // A second pool on both sides: the range may lie in either.
-    lab.put_range(&lab.another_range(20, 29)).await;
-    let own = PolicyId::generate();
-    let states = [
-        (None, REFUSED),
-        (Some((losses::POLICY, "policy:Printers")), REFUSED),
-        (Some((losses::POLICY, "198.51.100.0:Printers")), REFUSED),
-        // It says that Windows has an option there, not the policy.
-        (Some((losses::OPTION_POLICY, "192.0.2.0:6")), REFUSED),
-        (Some((losses::POLICY, "192.0.2.0:Printers")), HERE),
-    ];
-    for ((loss_of, ranges), sequence) in states.into_iter().zip(2..) {
-        lab.push(sequence, |snapshot| {
-            other_scope(snapshot);
-            snapshot.dhcp.scopes[0].ranges.push(IrRange {
-                first: at(20),
-                last: at(29),
-            });
-            let entry = loss_of.map(|(code, column)| loss(code, column));
-            snapshot.losses.entries.extend(entry);
-        })
-        .await;
-        if loss_of.is_some() {
-            lab.acknowledge(lab.mirror).await;
-        }
-        for &(first, last, passes) in ranges {
-            let ranged = PolicyAction {
-                range: Some(between(first, last)),
-                ..PolicyAction::default()
-            };
-            lab.policy(own, Some(lab.scope), true, &ranged).await;
-            let result = lab.check().await;
-            if passes {
-                result.unwrap_or_else(|error| panic!("{loss_of:?} {first}-{last}: {error:?}"));
-            } else {
-                by_hand(result, &["policy:Printers"]);
-            }
-            let bare = PolicyAction::default();
-            lab.policy(own, Some(lab.scope), true, &bare).await;
-            let result = lab.check().await;
-            result.unwrap_or_else(|error| panic!("{loss_of:?}, no range: {error:?}"));
-        }
-    }
-    // Two addresses of the pool, of which a host of IPAM has the first.
-    lab.host_at(
-        lab.admin.principal.clone(),
-        AssignmentMode::Static,
-        (0x41, None),
-        150,
-    )
-    .await;
-    for (last, passes) in [(150, false), (151, true)] {
-        let ranged = PolicyAction {
-            range: Some(between(150, last)),
-            ..PolicyAction::default()
-        };
-        lab.policy(own, Some(lab.scope), true, &ranged).await;
-        let result = lab.check().await;
-        if passes {
-            result.unwrap_or_else(|error| panic!("150-{last}: {error:?}"));
-        } else {
-            by_hand(result, &["policy:Printers"]);
-        }
-    }
-}
-
-/// The last octet of the MAC address of the client that the policy matches.
+/// The last octet of the MAC address of the client that the policies match.
 const PRINTER: u8 = 0x31;
 
-/// Where Windows has the policy `Printers`; ranges, any number of them, only on a scope.
-#[derive(Debug, Clone, Copy)]
-enum Place {
-    Server,
-    Scope(&'static [(u8, u8)]),
+/// Tenko's scope gives option 6 as Windows does: `192.0.2.5`.
+async fn with_dns_server() -> Lab {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = windows(&[(6, 5)]);
+    })
+    .await;
+    lab.scope_set(tenko(&[(6, 5)])).await;
+    lab
 }
 
-impl Place {
-    fn column(self) -> &'static str {
-        match self {
-            Self::Server => "policy:Printers",
-            Self::Scope(_) => "192.0.2.0:Printers",
-        }
-    }
-
-    /// The range that Tenko's policy, which holds one, gets by the act.
-    fn range(self) -> Option<AddressRange> {
-        match self {
-            Self::Scope(&[(first, last)]) => Some(between(first, last)),
-            Self::Server | Self::Scope(_) => None,
-        }
-    }
-
-    /// The addresses of the pool that Windows gives a client that the policy matches, or not.
-    fn gives(self, matches: bool) -> impl Iterator<Item = u8> {
-        let ranges = match self {
-            Self::Server => &[],
-            Self::Scope(ranges) => ranges,
-        };
-        let held = |last| ranges.iter().any(|&(from, to)| from <= last && last <= to);
-        (110..=199).filter(move |last| ranges.is_empty() || held(*last) == matches)
-    }
-}
-
-/// What step 1 says of a state before anybody does anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum First {
-    Refused,
-    Passes,
-    /// Passes and takes addresses from clients: the push does not hold Windows' range, and the
-    /// guide's list names it to the person.
-    ByEye,
-}
-
-/// The act of a policy, carried out with the calls' own code while Windows has it at `place`,
-/// on both servers of a pair or on the partner alone. `first` is what step 1 says when Tenko has
-/// it on its server level, without and with a range, and on the scope: without a range, with
-/// that one, with one outside the pools. Each refusal ends in a pass, the policy's client has
-/// the policy's DNS server, and every client may have each address that Windows lets it have.
-async fn the_act_keeps_a_policy(place: Place, first: [First; 5]) {
-    use First::{ByEye, Refused};
-    let (inside, outside) = (Some(between(150, 160)), Some(between(20, 30)));
-    // Tenko's policy: whether it is the scope's, and its range.
-    let tenko = [
-        (false, None),
-        (false, inside),
-        (true, None),
-        (true, inside),
-        (true, outside),
+/// Row 7: a policy that is on is refused whatever it does, also when it does nothing or gives
+/// what Windows gives, the scope's own and the server's by an item of its level. Switched off
+/// it passes with the same content.
+#[tokio::test]
+async fn a_policy_that_is_on_is_refused_whatever_it_does() {
+    let lab = with_dns_server().await;
+    let view = lab.view().await;
+    let row = view.get_typed(&SCOPES, &lab.scope).expect("read");
+    let ddns = DdnsPolicy {
+        enabled: false,
+        ..row.expect("scope").0.ddns
+    };
+    let nothing = PolicyAction::default;
+    let ranged = PolicyAction {
+        range: Some(between(150, 160)),
+        ..nothing()
+    };
+    let leased = PolicyAction {
+        lease: Some(LeaseTimes::fixed(3_600)),
+        ..nothing()
+    };
+    let unnamed = PolicyAction {
+        ddns: Some(ddns),
+        ..nothing()
+    };
+    let no_ipv4 = vec![OptionValue::v4(108, vec![0, 0, 7, 8])];
+    let cases = [
+        ("nothing", nothing(), Vec::new()),
+        ("Windows' DNS server", nothing(), tenko(&[(6, 5)])),
+        ("a time server", nothing(), tenko(&[(42, 9)])),
+        ("a range", ranged, Vec::new()),
+        ("another lease time", leased, Vec::new()),
+        ("other DNS settings", unnamed, Vec::new()),
+        ("no IPv4", nothing(), no_ipv4),
     ];
-    let states = (tenko.into_iter().zip(first))
-        .flat_map(|(tenko, first)| [(false, tenko, first), (true, tenko, first)]);
-    for (partner_alone, (own, range), first) in states {
-        let state = format!("{place:?}, partner alone: {partner_alone}, own: {own}, {range:?}");
-        let lab = with_dns_server().await;
-        let has = |snapshot: &mut MirrorSnapshot| {
-            snapshot.dhcp.scopes[0].options = windows_dns();
-            let entry = loss(losses::POLICY, place.column());
-            snapshot.losses.entries.push(entry);
-        };
-        let partner = if partner_alone {
-            let (partner, _) = lab.partner(has).await;
-            lab.acknowledge(partner).await;
-            Some(partner)
-        } else {
-            lab.push(3, has).await;
-            lab.acknowledge(lab.mirror).await;
-            None
-        };
-        let check = async || match partner {
-            Some(partner) => lab.check_pair(partner).await,
-            None => lab.check().await,
-        };
-        // What Windows' policy gives; on Tenko's server level a person gave 108 as well, with
-        // which a client that supports it does without an IPv4 address.
-        let given = [(6, [192, 0, 2, 7])];
-        let mine = [given[0], (108, [0, 0, 7, 8])];
-        let (scope, options) = if own {
-            (Some(lab.scope), &given[..])
-        } else {
-            (None, &mine[..])
-        };
-        let policy = lab.printers(scope, range, options).await;
-        let item = if own {
-            "policy:printers"
-        } else {
-            "server:policy:printers"
-        };
-
-        let mut result = check().await;
-        let refused = partner_alone || first == Refused;
-        assert_eq!(result.is_err(), refused, "{state}: {result:?}");
-        if partner_alone {
-            // On the other one too, and the push of each.
-            by_hand(result, &[item]);
-            lab.push(3, has).await;
-            lab.acknowledge(lab.mirror).await;
-            result = check().await;
-            assert_eq!(result.is_err(), first == Refused, "{state}: {result:?}");
+    for (owner, item) in [
+        (Some(lab.scope), "policy:Printers"),
+        (None, "server:policy:Printers"),
+    ] {
+        for (what, action, options) in &cases {
+            let id = PolicyId::generate();
+            lab.set(OptionOwner::Policy(id), options.clone()).await;
+            lab.policy(id, owner, true, action).await;
+            by_hand(lab.check().await, &[item]);
+            lab.policy(id, owner, false, action).await;
+            let result = lab.check().await;
+            result.unwrap_or_else(|error| panic!("{item}, {what}, off: {error:?}"));
         }
-        if first == Refused {
-            by_hand(result, &[item]);
-            if own {
-                // Only the range is wrong: Windows' one, or none.
-                let action = PolicyAction {
-                    range: place.range(),
-                    ..PolicyAction::default()
-                };
-                let change = PolicyChange {
-                    action: Some(action),
-                    ..PolicyChange::default()
-                };
-                lab.change_policy(policy, change).await;
-            } else {
-                lab.printers(Some(lab.scope), place.range(), &given).await;
-                // The server's still counts here.
-                by_hand(check().await, &[item]);
-                let kept = lab.option_of(PRINTER, 6).await;
-                assert_eq!(kept, Some(vec![192, 0, 2, 7]), "{state}");
-                let change = PolicyChange {
-                    enabled: Some(false),
-                    ..PolicyChange::default()
-                };
-                lab.change_policy(policy, change).await;
-            }
-            result = check().await;
-        }
-        result.unwrap_or_else(|error| panic!("{state}: {error:?}"));
-
-        let mut lost = Vec::new();
-        for (client, server) in [(PRINTER, 7), (0x32, 5)] {
-            let found = lab.option_of(client, 6).await;
-            assert_eq!(found, Some(vec![192, 0, 2, server]), "{state}");
-            assert_eq!(lab.option_of(client, 108).await, None, "{state}");
-            let given = place.gives(client == PRINTER);
-            lost.extend(lab.withheld_from(client, given).await);
-        }
-        assert_eq!(lost.is_empty(), first != ByEye, "{state}: {lost:?}");
     }
 }
 
-/// Row 7: Windows has the policy on its server level, where none has a range: a range on
-/// Tenko's scope is refused.
+/// Row 7: no policy of Windows lets one of Tenko's pass, wherever Windows has it: the push does
+/// not say what it gives. On this scope, on Windows' server, on another scope, switched off, as
+/// an option that a policy sets, and on the partner alone.
 #[tokio::test]
-async fn the_act_keeps_a_policy_of_windows_server() {
-    use First::{Passes, Refused};
-    let first = [Refused, Refused, Passes, Refused, Refused];
-    the_act_keeps_a_policy(Place::Server, first).await;
+async fn no_policy_of_windows_lets_one_of_tenkos_pass() {
+    let lab = Lab::new().await;
+    let on = [
+        (Some(lab.scope), "policy:Printers"),
+        (None, "server:policy:Printers"),
+    ];
+    let mut off = loss(losses::POLICY, "192.0.2.0:Printers");
+    off.detail = "policy `Printers` on the scope (disabled, order 1)".to_owned();
+    let states = [
+        loss(losses::POLICY, "192.0.2.0:Printers"),
+        loss(losses::POLICY, "policy:Printers"),
+        loss(losses::POLICY, "198.51.100.0:Printers"),
+        off,
+        loss(losses::OPTION_POLICY, "192.0.2.0:6"),
+    ];
+    let nothing = PolicyAction::default();
+    let id = PolicyId::generate();
+    for (entry, sequence) in states.into_iter().zip(2..) {
+        lab.push(sequence, |snapshot| {
+            other_scope(snapshot);
+            snapshot.losses.entries.push(entry);
+        })
+        .await;
+        lab.acknowledge(lab.mirror).await;
+        for (owner, item) in on {
+            lab.policy(id, owner, true, &nothing).await;
+            by_hand(lab.check().await, &[item]);
+        }
+        lab.policy(id, None, false, &nothing).await;
+        lab.check().await.expect("Windows' policy, acknowledged");
+    }
+
+    lab.push(9, |_| {}).await;
+    let entry = loss(losses::POLICY, "192.0.2.0:Printers");
+    let (partner, _) = (lab.partner(|snapshot| snapshot.losses.entries.push(entry))).await;
+    lab.acknowledge(partner).await;
+    for (owner, item) in on {
+        lab.policy(id, owner, true, &nothing).await;
+        by_hand(lab.check_pair(partner).await, &[item]);
+    }
+    lab.policy(id, None, false, &nothing).await;
+    let result = lab.check_pair(partner).await;
+    result.expect("the partner's policy, acknowledged");
 }
 
-/// Row 7: Windows has the policy on this scope with a range, which Tenko's gets.
+/// Row 7: a policy of the scope and one of the server are two items, each with its own act.
 #[tokio::test]
-async fn the_act_keeps_a_policy_of_the_scope_with_its_range() {
-    use First::{Passes, Refused};
-    let first = [Refused, Refused, Passes, Passes, Refused];
-    the_act_keeps_a_policy(Place::Scope(&[(150, 160)]), first).await;
+async fn a_policy_of_each_level_is_refused_with_its_own_act() {
+    let lab = Lab::new().await;
+    let nothing = PolicyAction::default();
+    let (own, server) = (PolicyId::generate(), PolicyId::generate());
+    let acts = [
+        "a policy of Tenko's scope",
+        "a policy of Tenko's server level",
+    ];
+    let said = |detail: String| acts.map(|act| detail.contains(act));
+    lab.policy(own, Some(lab.scope), true, &nothing).await;
+    let detail = by_hand(lab.check().await, &["policy:Printers"]);
+    assert_eq!(said(detail), [true, false]);
+    lab.policy(server, None, true, &nothing).await;
+    let both = ["policy:Printers", "server:policy:Printers"];
+    assert_eq!(said(by_hand(lab.check().await, &both)), [true, true]);
+    lab.policy(own, Some(lab.scope), false, &nothing).await;
+    let detail = by_hand(lab.check().await, &["server:policy:Printers"]);
+    assert_eq!(said(detail), [false, true]);
 }
 
-/// Row 7: Windows has the policy on this scope with two ranges. Tenko's holds one, so it gets
-/// none: with one of them, the policy's clients would lose their addresses in the other.
+/// Row 7: the act for a policy of the scope, with the calls' own code: switched off, it passes
+/// and keeps its condition, its action and its options.
 #[tokio::test]
-async fn the_act_keeps_a_policy_of_two_ranges_without_any() {
-    use First::{ByEye, Passes, Refused};
-    let first = [Refused, Refused, Passes, ByEye, Refused];
-    the_act_keeps_a_policy(Place::Scope(&[(150, 160), (170, 180)]), first).await;
+async fn a_policy_switched_off_passes_and_keeps_its_settings() {
+    let lab = Lab::new().await;
+    let named = ("printers", Some(lab.scope), true);
+    let id = lab
+        .printers(named, Some(between(150, 160)), &[(6, [192, 0, 2, 7])])
+        .await;
+    let stored = async || {
+        let view = lab.view().await;
+        let policy = view.get_typed(&POLICIES, &id).expect("read");
+        let set = view.get_typed(&OPTION_SETS, &OptionOwner::Policy(id));
+        let (policy, _) = policy.expect("the policy");
+        let set = set.expect("read").expect("its options").0.values;
+        (policy.condition, policy.action, set)
+    };
+    let before = stored().await;
+    by_hand(lab.check().await, &["policy:printers"]);
+    lab.switch(id, false).await;
+    lab.check().await.expect("switched off");
+    assert_eq!(stored().await, before);
 }
 
-/// Row 7: Windows has the policy on this scope without a range, and Tenko's gets none.
+/// Row 7: the act for the policies of the server, with the calls' own code, while Tenko serves
+/// another network: it gets policies of its own, made off, with their options, and switched on
+/// in the server's order; then the server's go off. That network gives each client the same
+/// options and addresses all the way, and its own policies, which are on, refuse nothing here.
 #[tokio::test]
-async fn the_act_keeps_a_policy_of_the_scope_without_a_range() {
-    use First::{ByEye, Passes, Refused};
-    let first = [Refused, Refused, Passes, ByEye, Refused];
-    the_act_keeps_a_policy(Place::Scope(&[]), first).await;
+async fn the_act_for_a_server_policy_changes_nothing_in_another_network() {
+    // A name, a range and the options.
+    type Made = (
+        &'static str,
+        Option<AddressRange>,
+        &'static [(u16, [u8; 4])],
+    );
+    let lab = Lab::new().await;
+    let other = lab.another_network().await;
+    let at = |last| [198, 51, 100, last].into();
+    let range = Some(AddressRange {
+        first: at(150),
+        last: at(160),
+    });
+    // Both match the client: the first one's option 6 and the second one's 42 reach it.
+    let policies: [Made; 2] = [
+        ("printers", range, &[(6, [192, 0, 2, 7])]),
+        ("times", None, &[(6, [192, 0, 2, 8]), (42, [192, 0, 2, 9])]),
+    ];
+    let mut server = Vec::new();
+    for (name, range, options) in policies {
+        server.push(lab.printers((name, None, true), range, options).await);
+    }
+    let clients = [PRINTER, 0x32];
+    let given = async || {
+        [
+            lab.gives(other, clients[0]).await,
+            lab.gives(other, clients[1]).await,
+        ]
+    };
+    let before = given().await;
+    let [(options, leased), (_, others)] = &before;
+    let expected = [(6, vec![192, 0, 2, 7]), (42, vec![192, 0, 2, 9])];
+    assert_eq!((&options[..], leased.len()), (&expected[..], 11));
+    assert_eq!(others.len(), 100 - 11);
+
+    let items = ["server:policy:printers", "server:policy:times"];
+    by_hand(lab.check().await, &items);
+    for (name, range, options) in policies {
+        let own = (lab.printers((name, Some(other), false), range, options)).await;
+        assert_eq!(given().await, before, "{name}, off");
+        lab.switch(own, true).await;
+        assert_eq!(given().await, before, "{name}, on beside the server's");
+    }
+    by_hand(lab.check().await, &items);
+    for id in server {
+        lab.switch(id, false).await;
+        assert_eq!(given().await, before, "one of the server's off");
+    }
+    lab.check().await.expect("the other network's own policies");
+}
+
+/// Row 7: Windows' policy is the loss report's: refused while its entry is open, and passed
+/// once a person acknowledged it. No client then loses an address, also with a policy of
+/// Tenko's that waits, switched off, with a range.
+#[tokio::test]
+async fn windows_policies_pass_once_acknowledged_and_keep_no_address() {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        let entry = loss(losses::POLICY, "192.0.2.0:Printers");
+        snapshot.losses.entries.push(entry);
+    })
+    .await;
+    let waits = ("printers", Some(lab.scope), false);
+    lab.printers(waits, Some(between(150, 160)), &[]).await;
+    assert_eq!(refused(lab.check().await).0, codes::TAKEOVER_LOSSES);
+    lab.acknowledge(lab.mirror).await;
+    lab.check().await.expect("acknowledged");
+    // The pool without the scope's exclusion, .100 to .109.
+    let pool: Vec<Ipv4Addr> = (110..=199).map(|last| [192, 0, 2, last].into()).collect();
+    for client in [PRINTER, 0x32] {
+        assert_eq!(lab.gives(lab.scope, client).await.1, pool);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2739,49 +2505,4 @@ async fn a_vendor_value_that_reaches_a_client_is_refused_as_option_43() {
     define(def, None).await;
     lab.set(scope, vec![vendor()]).await;
     lab.check().await.expect("no client gets it");
-}
-
-/// Row 7: a policy that gives a vendor value gives its clients another option 43 than Windows
-/// does, unless it holds Windows' octets beside it.
-#[tokio::test]
-async fn a_policys_vendor_value_is_refused() {
-    let lab = Lab::new().await;
-    let space = OptionSpace::new("phones").expect("a vendor space");
-    let def = OptionDef {
-        id: OptionDefId::generate(),
-        space: space.clone(),
-        code: 1,
-        name: "mode".to_owned(),
-        kind: OptionKind::U8,
-        array: false,
-        vendor_class: Some("phones".to_owned()),
-        description: None,
-        created: lab.stamp(),
-        updated: lab.stamp(),
-    };
-    lab.write(|batch| {
-        batch
-            .put_typed(&OPTION_DEFS, &def.id, &def)
-            .expect("definition");
-    })
-    .await;
-    lab.push(2, |snapshot| {
-        snapshot.dhcp.scopes[0].options = vec![option(43, &["0x01", "0x01", "0x02"])];
-    })
-    .await;
-    let raw = OptionValue::v4(43, vec![1, 1, 2]);
-    lab.scope_set(vec![raw.clone()]).await;
-    let id = PolicyId::generate();
-    lab.policy(id, Some(lab.scope), true, &PolicyAction::default())
-        .await;
-    let vendor = OptionValue {
-        space,
-        code: 1,
-        data: HexBytes(vec![2]),
-    };
-    let policy = OptionOwner::Policy(id);
-    lab.set(policy, vec![vendor.clone()]).await;
-    by_hand(lab.check().await, &["policy:Printers"]);
-    lab.set(policy, vec![vendor, raw]).await;
-    lab.check().await.expect("Windows' octets beside it");
 }
