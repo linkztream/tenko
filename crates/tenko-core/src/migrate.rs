@@ -1057,9 +1057,11 @@ pub mod audit {
     /// the context.
     pub const TAKEOVER_NOTICE: AuditAction = AuditAction::from_static("migrate.takeover.notice");
     /// The silence step of a window: its commit, outcome success, naming the window's scopes,
-    /// with the person's `note` in the context when one was given (each scope's commit is
-    /// also audited as `dhcp.scope.takeover`); or its refusal of the evidence (`bound`,
-    /// `granted`), outcome failed, naming the mirror, with the `reason` in the context.
+    /// with the person's `note` in the context when one was given, and in `skipped_new` the
+    /// number and the first addresses of the leases it skipped that the adoption did not, when
+    /// there are any (each scope's commit is also audited as `dhcp.scope.takeover`); or its
+    /// refusal of the evidence (`bound`, `granted`), outcome failed, naming the mirror, with
+    /// the `reason` in the context.
     pub const TAKEOVER_SILENCE: AuditAction = AuditAction::from_static("migrate.takeover.silence");
     /// A rollback restored one chunk of a takeover job's before-images, with the items it
     /// left as found (`left`) in the context.

@@ -2460,7 +2460,7 @@ async fn a_new_skip_in_the_delta_is_refused() {
 /// Row 47b: IPAM holds an address that Windows' range has too, so Tenko leases it to nobody.
 /// When Windows gives a client that address after step 3, nobody changed anything and a
 /// refusal would mend nothing: the delta skips the lease and the window commits, the lease
-/// counted in the answer and named in the audit. The job's own row there still refuses, since
+/// counted in the answer and named in the audit, the commit's own too. The job's own row there still refuses, since
 /// the address was given away after step 3; so does an address reserved for another client.
 #[tokio::test]
 async fn a_client_windows_put_at_an_address_of_ipam_does_not_stop_the_commit() {
@@ -2513,6 +2513,38 @@ async fn a_client_windows_put_at_an_address_of_ipam_does_not_stop_the_commit() {
         assert_eq!((counts.leases_adopted, counts.leases_skipped), (0, 1));
         let rows = view.scan_typed(&LEASES, KeyRange::all(), 10, false);
         assert!(rows.expect("leases").is_empty(), "no row holds the address");
+        let named = format!("1: {}", addr(0, HOST));
+        assert_eq!(lab.skipped_new().await, [Some(named)]);
+    }
+}
+
+/// Row 47c: the commit's own audit record holds the number of the new skips and the first 20
+/// addresses, since the notice bounds the size of the commit; one that step 3 skipped is not
+/// new, and without a new one the record does not speak of any.
+#[tokio::test]
+async fn the_commits_own_audit_counts_the_new_skips_and_names_the_first() {
+    for new in [0, 21] {
+        let mut lab = Lab::prepare(Setup::default()).await;
+        let ends = secs(lab.clock.now(), 3_600);
+        // Outside the scope's pool.
+        lab.leases.push(lease(0, 200, 1, None, ends));
+        lab.serving().await;
+        lab.start(Odd::None).await;
+        let hosts = 201..=200 + new;
+        let after = hosts.clone().map(|host| lease(0, host, host, None, ends));
+        lab.leases.extend(after);
+        lab.serving().await;
+        lab.notice().await.expect("noticed");
+        lab.quiet().await;
+        lab.quiet().await;
+        lab.silence().await.expect("committed");
+        lab.assert_committed().await;
+        let first: Vec<String> = hosts
+            .take(20)
+            .map(|host| addr(0, host).to_string())
+            .collect();
+        let named = (new > 0).then(|| format!("{new}: {}", first.join(",")));
+        assert_eq!(lab.skipped_new().await, [named]);
     }
 }
 
@@ -2626,6 +2658,18 @@ impl Lab {
             .into_iter()
             .filter(|(_, record, _)| record.draft.action.as_str() == "migrate.takeover.adopt")
             .filter_map(|(_, record, _)| record.draft.details.context.get("skipped").cloned())
+            .collect()
+    }
+
+    /// What each commit of a window said of its new skips in its own audit record.
+    async fn skipped_new(&self) -> Vec<Option<String>> {
+        let view = self.view().await;
+        (view.scan_typed(&AUDIT, KeyRange::all(), usize::MAX, false))
+            .expect("audit")
+            .into_iter()
+            .map(|(_, record, _)| record.draft)
+            .filter(|draft| draft.action.as_str() == TAKEOVER_SILENCE.as_str())
+            .map(|draft| draft.details.context.get("skipped_new").cloned())
             .collect()
     }
 }

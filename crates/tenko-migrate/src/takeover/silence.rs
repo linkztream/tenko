@@ -810,7 +810,8 @@ impl Silence {
     /// again after the commit, it answers success and writes nothing. `note`, the person's
     /// word on the window (at most [`tenko_jobs::MAX_NOTE_BYTES`] bytes, as the notice
     /// counts it, and no hidden character), is the context `note` of the commit's success
-    /// audit `migrate.takeover.silence`.
+    /// audit `migrate.takeover.silence`. Its context `skipped_new` holds the number of the
+    /// leases that the delta skipped and step 3 did not, and the first 20 addresses.
     ///
     /// # Errors
     ///
@@ -980,6 +981,7 @@ impl Silence {
             .collect();
         let mut commits = Vec::new();
         let mut skips = Vec::new();
+        let mut skipped_new = Vec::new();
         for ((member, (prepared, checked, adopted)), deadline) in
             members.iter().zip(planned).zip(deadlines)
         {
@@ -987,15 +989,19 @@ impl Silence {
             let pass = (prepared.apply(None, (&fence, deadline)).await)
                 .map_err(|error| error.to_coded_error())?;
             // Windows gave a client an address that IPAM held all along: nobody changed anything,
-            // and a refusal would leave the network without a server and mend nothing. The counts
-            // and the chunk's audit hold the skip.
+            // and a refusal would leave the network without a server and mend nothing. The counts,
+            // the chunk's audit and the commit's hold the skip.
             let harmless = |item: &SkippedItem| {
                 item.code == codes::skip::OUTSIDE_POOL
                     && (item.item.parse()).is_ok_and(|address| !own.contains(&address))
             };
-            let new = (pass.skipped.iter())
-                .filter(|item| !adopted.skipped.contains(&item.item) && !harmless(item));
-            skips.extend(new.map(|item| format!("{}={}", item.item, item.code)));
+            for new in (pass.skipped.iter()).filter(|item| !adopted.skipped.contains(&item.item)) {
+                if harmless(new) {
+                    skipped_new.push(new.item.clone());
+                } else {
+                    skips.push(format!("{}={}", new.item, new.code));
+                }
+            }
             commits.push((member, checked, pass.counts));
         }
         if !skips.is_empty() {
@@ -1064,11 +1070,17 @@ impl Silence {
                 vec![ObjectRef::from(checked.scope)],
             ));
         }
-        let audit = AuditDraft::success(TAKEOVER_SILENCE, objects);
-        batch.audit(match note {
-            Some(note) => audit.with_context("note", note),
-            None => audit,
-        });
+        let mut audit = AuditDraft::success(TAKEOVER_SILENCE, objects);
+        if let Some(note) = note {
+            audit = audit.with_context("note", note);
+        }
+        if !skipped_new.is_empty() {
+            // The first ones only: the notice counted the commit's size with a fixed headroom.
+            let count = skipped_new.len();
+            let first = skipped_new[..count.min(SHOWN)].join(",");
+            audit = audit.with_context("skipped_new", format!("{count}: {first}"));
+        }
+        batch.audit(audit);
         (self.engine)
             .complete_final_manual_set(&items(&members), None, cx, batch.into())
             .await
