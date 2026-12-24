@@ -19114,6 +19114,7 @@ export interface components {
                 origin: components["schemas"]["Origin"];
                 /** @description The records. */
                 records: components["schemas"]["RecordData"][];
+                revision?: components["schemas"]["Revision"] | null;
                 /** @description The zone scope. */
                 scope: components["schemas"]["ScopeName"];
                 /**
@@ -21226,6 +21227,7 @@ export interface components {
         };
         /** @description One change of `POST /dns/zones/{id}/records/batch`. */
         RecordChange: {
+            expect_revision?: components["schemas"]["Revision"] | null;
             /** @description The owner name. */
             name: components["schemas"]["DnsName"];
             /** @description What to do. */
@@ -22364,6 +22366,7 @@ export interface components {
             origin: components["schemas"]["Origin"];
             /** @description The records. */
             records: components["schemas"]["RecordData"][];
+            revision?: components["schemas"]["Revision"] | null;
             /** @description The zone scope. */
             scope: components["schemas"]["ScopeName"];
             /**

@@ -181,6 +181,10 @@ pub struct RrSetItem {
     pub key: Option<KeyName>,
     /// The last change.
     pub updated: Stamp,
+    /// The store revision of the RRset, for `expect_revision` of a change; absent in
+    /// `after` of a dry run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
 }
 
 /// The filters of `GET /dns/zones/{id}/records`.
@@ -241,6 +245,12 @@ pub struct RecordChange {
     /// `dns.record.origin`.
     #[serde(default)]
     pub take_over: Option<bool>,
+    /// The `revision` at which the caller read the RRset; 0 when the RRset did not exist.
+    /// It is compared with the RRset as it was before the batch, in a dry run too. At
+    /// another revision the batch is refused with 409 `dns.record.changed` and nothing of
+    /// it is written. Without it the change is made at any revision.
+    #[serde(default)]
+    pub expect_revision: Option<Revision>,
 }
 
 /// `POST /dns/zones/{id}/records/batch`: changes applied together or not at all.

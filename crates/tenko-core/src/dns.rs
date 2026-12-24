@@ -147,6 +147,9 @@ pub mod codes {
     /// The writer may not replace the RRset of another origin (409, plan section 2.5).
     /// Params: `name`, `type`, `origin`.
     pub const RECORD_ORIGIN: &str = "dns.record.origin";
+    /// An RRset does not stand at the revision that its change expects (409): it was
+    /// changed, made or deleted since the caller read it. Params: `scope`, `name`, `type`.
+    pub const RECORD_CHANGED: &str = "dns.record.changed";
     /// A zone file does not parse or holds what the import refuses (422). Params: `line`,
     /// `reason`.
     pub const ZONE_FILE_INVALID: &str = "dns.zonefile.invalid";
@@ -298,13 +301,14 @@ pub mod codes {
     pub const ACL_RUN_LIST: &str = "dns.acl.run_list";
 
     /// Every code of the namespace, for the contracts document and its test.
-    pub const ALL: [&str; 54] = [
+    pub const ALL: [&str; 55] = [
         ZONE_NOT_FOUND,
         ZONE_EXISTS,
         ZONE_INVALID,
         RECORD_INVALID,
         RECORD_CONFLICT,
         RECORD_ORIGIN,
+        RECORD_CHANGED,
         ZONE_FILE_INVALID,
         VIEW_NOT_FOUND,
         VIEW_INVALID,

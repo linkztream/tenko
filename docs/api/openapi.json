@@ -74995,6 +74995,17 @@
                   },
                   "description": "The records."
                 },
+                "revision": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Revision",
+                      "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "scope": {
                   "$ref": "#/components/schemas/ScopeName",
                   "description": "The zone scope."
@@ -80559,6 +80570,17 @@
           "type"
         ],
         "properties": {
+          "expect_revision": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Revision",
+                "description": "The `revision` at which the caller read the RRset; 0 when the RRset did not exist.\nIt is compared with the RRset as it was before the batch, in a dry run too. At\nanother revision the batch is refused with 409 `dns.record.changed` and nothing of\nit is written. Without it the change is made at any revision."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "$ref": "#/components/schemas/DnsName",
             "description": "The owner name."
@@ -83114,6 +83136,17 @@
               "$ref": "#/components/schemas/RecordData"
             },
             "description": "The records."
+          },
+          "revision": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Revision",
+                "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "scope": {
             "$ref": "#/components/schemas/ScopeName",

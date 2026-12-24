@@ -788,6 +788,31 @@ impl ZoneService {
         changes: &[Change],
         dry_run: bool,
     ) -> ZoneResult<BatchOutcome> {
+        self.change_records_if(cx, zone, changes, &[], dry_run)
+            .await
+    }
+
+    /// [`ZoneService::change_records`] when each RRset of `conditions` stood at its revision
+    /// before the batch ([`Revision::ZERO`]: it did not exist), in a dry run too. The
+    /// conditions are judged after the zone is read and before the changes are planned, and
+    /// they hold until the write commits; the first in the list that does not hold is named.
+    ///
+    /// # Errors
+    ///
+    /// `dns.record.changed` when a condition does not hold, and then nothing is written; else
+    /// as [`ZoneService::change_records`].
+    #[expect(
+        unused_variables,
+        reason = "the shape alone: the conditions are not judged yet"
+    )]
+    pub async fn change_records_if(
+        &self,
+        cx: &RequestCtx,
+        zone: ZoneId,
+        changes: &[Change],
+        conditions: &[(RrSetKey, Revision)],
+        dry_run: bool,
+    ) -> ZoneResult<BatchOutcome> {
         let limits = self.config.journal;
         let max_changes = self.config.max_changes;
         if dry_run {

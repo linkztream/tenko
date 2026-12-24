@@ -53,6 +53,7 @@ pub(crate) fn rrset_item(rrset: &RrSet) -> Result<RrSetItem, ApiError> {
         origin: rrset.origin,
         key: rrset.key.clone(),
         updated: rrset.updated.clone(),
+        revision: None,
     })
 }
 
