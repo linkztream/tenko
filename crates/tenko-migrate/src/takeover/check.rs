@@ -573,7 +573,7 @@ fn act(item: &Unlike) -> String {
             "an address alone is a reservation Tenko does not serve to that client. Set the address active (PATCH /addresses/{id} with `status`); or, when its interface has another address in the scope, delete that one, its DNS name with it (DELETE /addresses/{id}); or, when a smaller network inside the scope holds the address, delete that network without `cascade`, which moves the address to the scope's (DELETE /prefixes/{id})"
         }
         Unlike::Option(_) => {
-            "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Where Windows gives the option, set Windows' value on Tenko's scope, or for a reservation on its interface (PUT /dhcp/option-sets/scope:{prefix} or host:{interface} with the whole set, since it replaces it; a code Tenko does not know first POST /dhcp/option-defs). When Tenko's definition has another type than Windows', take the value away, correct the definition (PATCH /dhcp/option-defs/{id}) and set the value again. One that Tenko alone gives, take away; from the server or a shared network, first set it on each other scope that needs it"
+            "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Where Windows gives the option, set Windows' value on Tenko's scope, or for a reservation on its interface (PUT /dhcp/option-sets/scope:{prefix} or host:{interface} with the whole set, since it replaces it; a code Tenko does not know first POST /dhcp/option-defs). When Tenko's definition has another type than Windows', take the value away, correct the definition (PATCH /dhcp/option-defs/{id}) and set the value again. Some values Tenko cannot hold: change or remove those in Windows, on both partners, then wait for the push. One that Tenko alone gives, take away; from the server or a shared network, first set it on each other scope that needs it"
         }
     };
     act.to_owned()
@@ -1045,9 +1045,10 @@ mod tests {
             Unlike::ServerId => (Run, &["cannot be cleared"]),
             Unlike::SharedNetwork => (Tenko, &["the nil UUID"]),
             Unlike::Option(_) => (
-                Tenko,
+                Either,
                 &[
                     "set Windows' value on Tenko's scope",
+                    "Some values Tenko cannot hold: change or remove those in Windows",
                     "correct the definition (PATCH /dhcp/option-defs/{id})",
                     "first set it on each other scope that needs it",
                 ],
