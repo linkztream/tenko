@@ -421,10 +421,14 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
         return Err(unready_item(&row.item, &decided(row), Way::Hand));
     }
     ready(diff)?;
-    // Without a scope nothing is served, and no address is named in `unlike`.
-    let served = |item: &String| {
-        diff.tenko_scope.is_some() && !diff.unlike.contains(&Unlike::Reservation(item.clone()))
+    let unserved = |item: &str| {
+        diff.unlike.iter().find_map(|unlike| match unlike {
+            Unlike::Reservation { ip, moved } if ip == item => Some(*moved),
+            _ => None,
+        })
     };
+    // Without a scope nothing is served, and no address is named in `unlike`.
+    let served = |item: &str| diff.tenko_scope.is_some() && unserved(item).is_none();
     let mut unwritten: Vec<&DiffRow> = (diff.rows.iter())
         .filter(|row| row.kind == DiffKind::Reservation)
         .filter(|row| match row.action {
@@ -438,7 +442,8 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     if unwritten.is_empty() {
         return Ok(());
     }
-    // No route lets a person set Windows' key on an interface; the prepare alone writes it.
+    // No route lets a person set Windows' key on an interface; the prepare alone writes it. One
+    // that Windows moved has it already.
     let scope = push.envelope.scope(&diff.scope);
     let keyed: BTreeSet<String> = (scope.iter().flat_map(|scope| &scope.reservations))
         .filter(|reservation| reservation.client.mac.is_none())
@@ -450,7 +455,8 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
         let items: Vec<&str> = rows.iter().map(|row| row.item.as_str()).collect();
         items.join(",")
     };
-    let (act, way) = if unwritten.iter().any(|row| keyed.contains(&row.item)) {
+    let new_key = |item: &String| keyed.contains(item) && unserved(item) != Some(true);
+    let (act, way) = if unwritten.iter().any(|row| new_key(&row.item)) {
         let act = "Windows keys one of them by something else than a MAC address, and only a prepare writes such a reservation";
         (act.to_owned(), Way::NewRun)
     } else {
@@ -562,7 +568,7 @@ fn act(item: &Unlike) -> &'static str {
         Unlike::PoolOption(_) => {
             "`pool:6` is option 6 of a pool, a level Windows does not have: empty the pool's whole set (PUT /dhcp/option-sets/pool:{range} with no `values`). A value Windows gives belongs on the scope"
         }
-        Unlike::Reservation(_) => {
+        Unlike::Reservation { .. } => {
             "an address alone is a reservation Tenko does not serve to that client. Set the address active (PATCH /addresses/{id} with `status`); or, when its interface has another address in the scope, delete that one, its DNS name with it (DELETE /addresses/{id}); or, when a smaller network inside the scope holds the address, delete that network without `cascade`, which moves the address to the scope's (DELETE /prefixes/{id})"
         }
         Unlike::Option(_) => {
@@ -1041,7 +1047,7 @@ mod tests {
                     "remove each scope that the script says Tenko keeps",
                 ],
             ),
-            Unlike::Reservation(_) => (Tenko, &["without `cascade`"]),
+            Unlike::Reservation { .. } => (Tenko, &["without `cascade`"]),
         }
     }
 
@@ -1067,7 +1073,10 @@ mod tests {
             Unlike::Restricted,
             Unlike::Filter(text("deny 00:00:5e:00:53:20")),
             Unlike::Active,
-            Unlike::Reservation(text("192.0.2.10")),
+            Unlike::Reservation {
+                ip: text("192.0.2.10"),
+                moved: false,
+            },
         ]
     }
 

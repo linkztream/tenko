@@ -101,8 +101,12 @@ pub(crate) enum Unlike {
     Filter(String),
     /// Active on no server of Windows.
     Active,
-    /// A reservation by its address, which Tenko does not serve to its client.
-    Reservation(String),
+    /// A reservation by its address, which Tenko does not serve to its client. `moved`: the
+    /// run's host holds the client's key, and the source gave it another address.
+    Reservation {
+        ip: String,
+        moved: bool,
+    },
 }
 
 impl std::fmt::Display for Unlike {
@@ -125,7 +129,9 @@ impl std::fmt::Display for Unlike {
             Self::Ddns => f.write_str("ddns"),
             Self::Restricted => f.write_str("restricted"),
             Self::Active => f.write_str("active"),
-            Self::Option(item) | Self::Filter(item) | Self::Reservation(item) => f.write_str(item),
+            Self::Option(item) | Self::Filter(item) | Self::Reservation { ip: item, .. } => {
+                f.write_str(item)
+            }
         }
     }
 }
@@ -940,7 +946,10 @@ pub(super) fn diff_with(
         let served =
             |held: &ReservationImage| !update || held.identity.first() == Some(&WINDOWS_KEY_TAG);
         if !held.is_some_and(served) {
-            unserved.push(Unlike::Reservation(item.clone()));
+            unserved.push(Unlike::Reservation {
+                ip: item.clone(),
+                moved: planned.moved,
+            });
         }
         let host = held.map_or(&[][..], |held| {
             let ReservationImage {
