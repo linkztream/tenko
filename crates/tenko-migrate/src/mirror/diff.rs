@@ -560,6 +560,16 @@ fn own_policy(snapshot: &Snapshot, scope: IpNet) -> bool {
         .any(|entry| entry_scope(entry, &scopes) == Some(scope))
 }
 
+/// Whether Tenko can lease an address of `range`: a policy with a range of none leaves the
+/// clients it matches without an address.
+fn leasable(range: &AddressRange, scope: &ScopeImage) -> bool {
+    let within = |at: Ipv4Addr| range.first <= at && range.last >= at;
+    (scope.pools.iter())
+        .flat_map(|pool| u32::from(pool.first)..=pool.last.into())
+        .map(Ipv4Addr::from)
+        .any(|at| within(at) && !scope.is_excluded(at))
+}
+
 /// The settings of Tenko's scope, pools and policies under which it would serve a client
 /// otherwise than the source, besides options, filters and DDNS. Every field of the
 /// image is judged here, beside this function, or named as one that says nothing:
@@ -583,7 +593,8 @@ fn settings(
         lease,
         shared_network,
         pools,
-        // The rows of the exclusions; IPAM's own addresses and ranges are in it too.
+        // The rows of the exclusions, and the range of a policy here; IPAM's own addresses
+        // and ranges are in it too.
         excluded: _,
         // `Answers`.
         options: _,
@@ -631,12 +642,8 @@ fn settings(
     }
     let carried = lost(snapshot, ir.cidr, &[losses::POLICY, losses::OPTION_POLICY]);
     let own = std::cell::LazyCell::new(|| own_policy(snapshot, ir.cidr));
-    // A range is kept from every client the policy does not match, and one that no pool holds
-    // an address of leaves those it matches without any.
-    let ranged = |range: &AddressRange| {
-        let held = |pool: &PoolImage| range.first <= pool.last && range.last >= pool.first;
-        pools.iter().any(held) && *own
-    };
+    // A range is kept from every client the policy does not match.
+    let ranged = |range: &AddressRange| *own && leasable(range, answers.levels.scope);
     let mask = network.netmask().octets();
     for policy in image.policies() {
         let PolicyAction {

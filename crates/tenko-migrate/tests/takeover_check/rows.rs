@@ -1413,7 +1413,7 @@ async fn only_the_scopes_own_policy_passes_with_a_policy_loss() {
 
 /// Row 7: a range of the scope's own policy keeps its addresses from every other client, and
 /// one outside the pools leaves the policy's clients without any. It passes only when the push
-/// says that Windows has a policy on this scope, and when a pool holds an address of the range;
+/// says that Windows has a policy on this scope, and when Tenko can lease an address of the range;
 /// otherwise the policy is refused until the range is taken away.
 #[tokio::test]
 async fn a_policys_range_passes_only_with_a_policy_of_this_scope() {
@@ -1424,7 +1424,9 @@ async fn a_policys_range_passes_only_with_a_policy_of_this_scope() {
         (150, 160, true),
         (20, 29, true),
         (90, 99, false),
-        (90, 100, true),
+        // The scope excludes .100 to .109.
+        (90, 109, false),
+        (90, 110, true),
         (199, 210, true),
         (200, 210, false),
         (10, 250, true),
