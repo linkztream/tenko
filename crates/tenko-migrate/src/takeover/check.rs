@@ -14,7 +14,7 @@
 //! | DDNS settings other than Windows' while Windows updates DNS for the scope, no `forward_zone` where it writes under a suffix of its own or gives the scope no option 15, or a `forward_zone` that is not the zone of its option 15 where it does not | the same (`ddns`) |
 //! | another range, exclusion or lease time than Windows'; a pool with classes or options | the same (`pool 192.0.2.50-192.0.2.60`, `exclusion ...`, `lease_secs`, `pool:lease_secs`, `pool:classes`, `pool:6`) |
 //! | a scope with classes, a server identifier, or a shared network Windows has no superscope for | the same (`classes`, `server_id`, `shared_network`) |
-//! | an enabled policy that serves a client otherwise; not one of the scope once Windows had policies there, but for a range where Windows had none on the scope itself or that holds no address Tenko can lease | the same (`policy:<name>`, `server:policy:<name>`) |
+//! | a policy of the scope, or of Tenko's server level, that is switched on, whatever it does and whether or not Windows has one: the push does not say what Windows' policies give | the same (`policy:<name>`, `server:policy:<name>`) |
 //! | a scope active on neither partner; a reservation Tenko does not serve to its client | the same (`active`, `192.0.2.10`) |
 //! | Tenko's scope missing, switched on, or authoritative | `dhcp.scope.not_found`, `migrate.takeover.scope_enabled`, `migrate.takeover.diff` (`authoritative`) |
 //! | a scope wider than [`MIN_PREFIX`] | `migrate.takeover.diff` (`prefix`) |
@@ -575,8 +575,11 @@ fn act(item: &Unlike) -> String {
         Unlike::Pool(_) | Unlike::Exclusion(_) => {
             "`pool` is an address range of the scope (PATCH /ranges/{id} with `first` and `last`, DELETE /ranges/{id} for one too many, POST /prefixes/{prefix}/ranges for one too few) and `exclusion` one it leaves out (POST /dhcp/scopes/{prefix}/exclusions, DELETE /dhcp/scopes/{prefix}/exclusions/{id}): make them Windows' ones"
         }
-        Unlike::Policy(_) | Unlike::ServerPolicy(_) => {
-            "`policy:<name>` is a policy of Tenko's scope and `server:policy:<name>` one of the server that serves clients otherwise than Windows does, or that Tenko cannot compare with a policy of Windows. Where one of the two Windows servers alone has it, first set it on the other one too, so that they are alike in Windows, on both partners, and wait for the push of each. One of the server counts on every scope: first give each scope that needs it a policy of its own with its options, this one too where Windows has such a policy for it (POST /dhcp/policies, then PUT /dhcp/option-sets/policy:{id} with the whole set), and make this one as Windows has it: its condition, its lease time, its options, whether it is on, and its place (`order`, lowest first: give every policy of the scope a number, those of Windows' server after those of its scope). Leave the `range` out of every policy of this scope, so that no client loses its address by it, and leave the policy on (PATCH /dhcp/policies/{id} with the whole `action`, since it replaces it). Set a range only where Windows' policies in force on this scope have one range together, and then that one. In force is a policy that is on, while `ActivatePolicies` is true for the scope and for the server. On a scope that Tenko alone serves, its own policy keeps the range of the server's when it lies there. Switch the one of the server off after that, and one of the scope only when Windows has none for it or has it off (PATCH /dhcp/policies/{id} with `enabled` false)"
+        Unlike::Policy(_) => {
+            "`policy:<name>` is a policy of Tenko's scope that is switched on. The push does not say what Windows' policies give, so Tenko cannot compare it with them, and none may count on a network while it is taken over. A policy that is off keeps its settings, and you can switch it on again after the commit. Switch it off (PATCH /dhcp/policies/{id} with `enabled` false)"
+        }
+        Unlike::ServerPolicy(_) => {
+            "`server:policy:<name>` is a policy of Tenko's server level that is switched on. It counts on every network, this one too, and Tenko cannot compare it with Windows. Other networks that Tenko serves lose it when it is off. For each one that needs it, first make a policy of that scope with the same condition, action and options, and leave it off until its options are there (POST /dhcp/policies with `scope` and `enabled` false, PUT /dhcp/option-sets/policy:{id} with the whole set, then PATCH /dhcp/policies/{id} with `enabled` true). Make several of them in the order they have now, each with its `range` only where that lies inside the network. Then switch the one of the server off (PATCH /dhcp/policies/{id} with `enabled` false)"
         }
         Unlike::PoolOption(_) => {
             "`pool:6` is option 6 of a pool, a level Windows does not have: empty the pool's whole set (PUT /dhcp/option-sets/pool:{range} with no `values`). A value Windows gives belongs on the scope"
@@ -605,7 +608,7 @@ fn also(item: &Unlike) -> Option<&'static str> {
 }
 
 /// [`reservations`], and nothing under which Tenko would answer or name a client otherwise
-/// than Windows does (`ScopeDiff::unlike`): the prepare writes no option and no filter, and
+/// than Windows does, or may (`ScopeDiff::unlike`): the prepare writes no option and no filter, and
 /// nobody else would tell that a person forgot one or set what Windows does not have. A
 /// missing scope has its own refusal. The notice runs it again per scope.
 pub(crate) fn agreed(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
@@ -1077,25 +1080,24 @@ mod tests {
                     "first set it on each other scope that needs it",
                 ],
             ),
-            Unlike::Policy(_) | Unlike::ServerPolicy(_) => (
-                Either,
+            Unlike::Policy(_) => (
+                Tenko,
                 &[
-                    "or that Tenko cannot compare with a policy of Windows",
-                    // To take it away there makes the two alike as well.
-                    "first set it on the other one too, so that they are alike in Windows, on both partners, and wait for the push of each",
-                    // Without its options, or without this scope, a client loses what the
-                    // policy gives it.
-                    "first give each scope that needs it a policy of its own with its options, this one too where Windows has such a policy for it",
+                    "The push does not say what Windows' policies give",
+                    "keeps its settings, and you can switch it on again after the commit",
+                    "with `enabled` false",
+                ],
+            ),
+            Unlike::ServerPolicy(_) => (
+                Tenko,
+                &[
+                    "Other networks that Tenko serves lose it when it is off",
+                    // Without its options the copy takes them from the network's clients.
+                    "leave it off until its options are there",
                     "PUT /dhcp/option-sets/policy:{id}",
-                    // An option or a range of Tenko's own can leave a client without an address.
-                    "make this one as Windows has it: its condition, its lease time, its options, whether it is on, and its place (`order`, lowest first: give every policy of the scope a number, those of Windows' server after those of its scope)",
-                    // Windows goes on to the next range when one is full, and Tenko does not,
-                    // so only a single range is alike on both.
-                    "Leave the `range` out of every policy of this scope, so that no client loses its address by it, and leave the policy on (PATCH /dhcp/policies/{id} with the whole `action`",
-                    "Set a range only where Windows' policies in force on this scope have one range together, and then that one",
-                    "while `ActivatePolicies` is true for the scope and for the server",
-                    "On a scope that Tenko alone serves, its own policy keeps the range of the server's when it lies there",
-                    "one of the scope only when Windows has none for it or has it off (PATCH /dhcp/policies/{id} with `enabled` false)",
+                    "in the order they have now",
+                    "with its `range` only where that lies inside the network",
+                    "Then switch the one of the server off (PATCH /dhcp/policies/{id} with `enabled` false)",
                 ],
             ),
             Unlike::Ddns => (
