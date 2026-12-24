@@ -182,7 +182,9 @@ pub struct RrSetItem {
     /// The last change.
     pub updated: Stamp,
     /// The store revision of the RRset, for `expect_revision` of a change; absent in
-    /// `after` of a dry run.
+    /// `after` of a dry run. A retry without `expect_revision` can get the one of the first
+    /// request's write in `after`: below the one in `before` it means that nothing was
+    /// written now, so read the RRset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
 }
@@ -248,7 +250,9 @@ pub struct RecordChange {
     /// The `revision` at which the caller read the RRset; 0 when the RRset did not exist.
     /// It is compared with the RRset as it was before the batch, in a dry run too. At
     /// another revision the batch is refused with 409 `dns.record.changed` and nothing of
-    /// it is written. Without it the change is made at any revision.
+    /// it is written. A retry gets the same refusal when the first request with its
+    /// `Idempotency-Key` made the change and the answer was lost, also when the RRset stands
+    /// at this revision again. Without it the change is made at any revision.
     #[serde(default)]
     pub expect_revision: Option<Revision>,
 }
@@ -297,7 +301,8 @@ pub struct RecordBatchResult {
     /// The serial after the write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<u32>,
-    /// The store revision of the write.
+    /// The store revision of the write; a retry without `expect_revision` can get the one of
+    /// the first request's write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
 }

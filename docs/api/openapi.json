@@ -18241,7 +18241,7 @@
             }
           },
           "409": {
-            "description": "RRsets conflict (`dns.record.conflict`), belong to another origin without `take_over` (`dns.record.origin`), or an RRset is not at the `expect_revision` of its change (`dns.record.changed`, parameters `scope`, `name` and `type` of the first such change in the request). For `dns.record.changed`: This request wrote nothing. An earlier request with the same `Idempotency-Key` can have made the change: read the RRset.",
+            "description": "RRsets conflict (`dns.record.conflict`), belong to another origin without `take_over` (`dns.record.origin`), or an RRset is not at the `expect_revision` of its change (`dns.record.changed`, parameters `scope`, `name` and `type` of the first such change in the request). For `dns.record.changed`: This request wrote nothing. An earlier request with the same `Idempotency-Key` can have made the change: read the RRset. When it did and each RRset stands at its revision again, the parameters are those of the first change with `expect_revision`.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -74999,7 +74999,7 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/Revision",
-                      "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run."
+                      "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run. A retry without `expect_revision` can get the one of the first\nrequest's write in `after`: below the one in `before` it means that nothing was\nwritten now, so read the RRset."
                     },
                     {
                       "type": "null"
@@ -80543,7 +80543,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Revision",
-                "description": "The store revision of the write."
+                "description": "The store revision of the write; a retry without `expect_revision` can get the one of\nthe first request's write."
               },
               {
                 "type": "null"
@@ -80574,7 +80574,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Revision",
-                "description": "The `revision` at which the caller read the RRset; 0 when the RRset did not exist.\nIt is compared with the RRset as it was before the batch, in a dry run too. At\nanother revision the batch is refused with 409 `dns.record.changed` and nothing of\nit is written. Without it the change is made at any revision."
+                "description": "The `revision` at which the caller read the RRset; 0 when the RRset did not exist.\nIt is compared with the RRset as it was before the batch, in a dry run too. At\nanother revision the batch is refused with 409 `dns.record.changed` and nothing of\nit is written. A retry gets the same refusal when the first request with its\n`Idempotency-Key` made the change and the answer was lost, also when the RRset stands\nat this revision again. Without it the change is made at any revision."
               },
               {
                 "type": "null"
@@ -83141,7 +83141,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Revision",
-                "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run."
+                "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run. A retry without `expect_revision` can get the one of the first\nrequest's write in `after`: below the one in `before` it means that nothing was\nwritten now, so read the RRset."
               },
               {
                 "type": "null"

@@ -208,6 +208,8 @@ pub struct Written {
     pub revision: Revision,
     /// The inline job; none for a name update of DHCP.
     pub job: Option<JobId>,
+    /// The job is an earlier one of the same idempotency key, and this batch was not written.
+    pub replayed: bool,
 }
 
 /// Commits `batch` as an inline job `dns.edit` through `jobs`.
@@ -229,13 +231,14 @@ pub(crate) async fn commit(
         targets: targets.clone(),
         mutations: u64::try_from(batch.mutations.len()).unwrap_or(u64::MAX),
     };
+    let own = HexBytes(to_cbor(&params)?.to_vec());
     let spec = JobSpec {
         kind: JobKind::from_static(EDIT_JOB),
         title: MessageKey::from_static(EDIT_TITLE),
         targets,
         steps: vec![StepSpec {
             kind: StepKind::from_static(WRITE_STEP),
-            params: HexBytes(to_cbor(&params)?.to_vec()),
+            params: own.clone(),
             timeout: None,
         }],
         timeout: Duration::from_secs(60),
@@ -260,6 +263,8 @@ pub(crate) async fn commit(
     Ok(Written {
         revision,
         job: Some(job.id),
+        // The nonce is this write's alone, so an earlier job of any kind has other parameters.
+        replayed: job.spec.steps.first().is_none_or(|step| step.params != own),
     })
 }
 

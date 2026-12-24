@@ -173,7 +173,7 @@ fn batch_result(outcome: &BatchOutcome) -> Result<RecordBatchResult, ApiError> {
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dns.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such zone (`dns.zone.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "RRsets conflict (`dns.record.conflict`), belong to another origin without `take_over` (`dns.record.origin`), or an RRset is not at the `expect_revision` of its change (`dns.record.changed`, parameters `scope`, `name` and `type` of the first such change in the request). For `dns.record.changed`: This request wrote nothing. An earlier request with the same `Idempotency-Key` can have made the change: read the RRset.", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "RRsets conflict (`dns.record.conflict`), belong to another origin without `take_over` (`dns.record.origin`), or an RRset is not at the `expect_revision` of its change (`dns.record.changed`, parameters `scope`, `name` and `type` of the first such change in the request). For `dns.record.changed`: This request wrote nothing. An earlier request with the same `Idempotency-Key` can have made the change: read the RRset. When it did and each RRset stands at its revision again, the parameters are those of the first change with `expect_revision`.", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub(super) async fn change_dns_records(

@@ -681,6 +681,7 @@ impl ZoneService {
                     .map(|committed| Written {
                         revision: committed.revision,
                         job: None,
+                        replayed: false,
                     })
                     .map_err(commit_error)
             };

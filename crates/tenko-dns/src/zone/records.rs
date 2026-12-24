@@ -141,6 +141,14 @@ fn invalid(name: &DnsName, rtype: Rtype, reason: &str) -> ZoneError {
     DnsError::record_invalid(name, rtype, reason).into()
 }
 
+/// The refusal of a batch by its condition on the RRset at `key`.
+fn changed(key: &RrSetKey, detail: String) -> ZoneError {
+    ZoneError::new(codes::RECORD_CHANGED, 409, detail)
+        .param("scope", key.scope.as_str())
+        .param("name", key.name.as_str())
+        .param("type", key.rtype.to_string())
+}
+
 /// Refuses when an RRset of `conditions` does not stand at its revision in `view`, and names
 /// the first one ([`Revision::ZERO`]: there is no such RRset).
 fn check_revisions(view: &dyn ReadView, conditions: &[(RrSetKey, Revision)]) -> ZoneResult<()> {
@@ -149,17 +157,13 @@ fn check_revisions(view: &dyn ReadView, conditions: &[(RrSetKey, Revision)]) -> 
             .get_typed(&RRSETS, key)?
             .map_or(Revision::ZERO, |(_, revision)| revision);
         if standing != *expected {
-            return Err(ZoneError::new(
-                codes::RECORD_CHANGED,
-                409,
+            return Err(changed(
+                key,
                 format!(
                     "{} {} in the scope {} is not at the revision that the change expects",
                     key.name, key.rtype, key.scope
                 ),
-            )
-            .param("scope", key.scope.as_str())
-            .param("name", key.name.as_str())
-            .param("type", key.rtype.to_string()));
+            ));
         }
     }
     Ok(())
@@ -833,8 +837,9 @@ impl ZoneService {
     ///
     /// # Errors
     ///
-    /// `dns.record.changed` when a condition does not hold, and then nothing is written; else
-    /// as [`ZoneService::change_records`].
+    /// `dns.record.changed` when a condition does not hold, or when the job engine answers with
+    /// an earlier job of the idempotency key of `cx` (it names the first condition), and then
+    /// nothing is written; else as [`ZoneService::change_records`].
     pub async fn change_records_if(
         &self,
         cx: &RequestCtx,
@@ -1026,6 +1031,19 @@ impl ZoneService {
                 })
             })
             .await?;
+        // The conditions held, but the job engine answered with the job of an earlier call.
+        if written.is_some_and(|written| written.replayed)
+            && let Some((key, _)) = conditions.first()
+        {
+            return Err(changed(
+                key,
+                format!(
+                    "an earlier request used this idempotency key, and this one wrote nothing: \
+                     read {} {} in the scope {}",
+                    key.name, key.rtype, key.scope
+                ),
+            ));
+        }
         let outcome = BatchOutcome {
             dry_run: false,
             diff,
