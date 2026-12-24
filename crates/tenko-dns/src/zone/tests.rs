@@ -4,10 +4,10 @@ use std::{fmt::Write as _, sync::Arc};
 
 use tenko_core::cluster::LEADER_EPOCH;
 use tenko_core::{
-    RequestCtx, SystemComponent,
+    RequestCtx, Revision, SystemComponent,
     dns::{
-        AclEntry, DnsName, Origin, Rdata, RecordData, RrSet, Rtype, ScopeName, SerialPolicy,
-        SoaDefaults, TextBytes, TsigAlgorithm, ZoneKind, codes, tables::RRSETS,
+        AclEntry, DnsName, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype, ScopeName,
+        SerialPolicy, SoaDefaults, TextBytes, TsigAlgorithm, ZoneKind, codes, tables::RRSETS,
     },
     ipam::Stamp,
     serde_util::HexBytes,
@@ -2727,4 +2727,501 @@ async fn a_flip_beside_an_ns_write_plans_again_and_both_commit() {
         3,
         "the delegation stands"
     );
+}
+
+// ----- record changes at a known revision ------------------------------------------------
+
+const WWW: &str = "www.example.test";
+
+/// The key of the A set at `owner` in `scope`.
+fn a_key(zone: tenko_core::dns::ZoneId, scope: &ScopeName, owner: &str) -> RrSetKey {
+    RrSetKey {
+        zone,
+        scope: scope.clone(),
+        name: name(owner),
+        rtype: Rtype::A,
+    }
+}
+
+/// The RRset at `key` and the revision it stands at, `ZERO` when there is none.
+async fn standing(store: &MemStore, key: &RrSetKey) -> (Option<RrSet>, Revision) {
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    match view.get_typed(&RRSETS, key).expect("read") {
+        Some((rrset, revision)) => (Some(rrset), revision),
+        None => (None, Revision::ZERO),
+    }
+}
+
+async fn revision_of(store: &MemStore, key: &RrSetKey) -> Revision {
+    standing(store, key).await.1
+}
+
+/// The addresses of the A set at `key`, sorted; empty when there is none.
+async fn addresses(store: &MemStore, key: &RrSetKey) -> Vec<String> {
+    let rrset = standing(store, key).await.0;
+    let mut addresses: Vec<String> = rrset
+        .iter()
+        .flat_map(|rrset| &rrset.rdata)
+        .map(|rdata| match rdata.decode(Rtype::A).expect("data") {
+            RecordData::A { address } => address.to_string(),
+            other => panic!("not an A record: {other:?}"),
+        })
+        .collect();
+    addresses.sort();
+    addresses
+}
+
+async fn store_revision(store: &MemStore) -> Revision {
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    view.revision()
+}
+
+/// A zone `example.test` with the scope `inside`, in which `www` A holds 192.0.2.80 and .81
+/// in the default scope, with the key of that set.
+async fn zone_with_www(service: &ZoneService) -> (tenko_core::dns::ZoneId, RrSetKey) {
+    let mut new = new_zone("example.test");
+    new.scopes = scopes(&["inside"]).scopes.expect("scopes");
+    let zone = service.create(&cx(), new).await.expect("create").zone.id;
+    set_www(service, zone, &["192.0.2.80", "192.0.2.81"]).await;
+    (zone, a_key(zone, &ScopeName::DEFAULT, WWW))
+}
+
+async fn set_www(service: &ZoneService, zone: tenko_core::dns::ZoneId, addresses: &[&str]) {
+    service
+        .change_records(&cx(), zone, &[a(WWW, addresses)], false)
+        .await
+        .expect("www");
+}
+
+/// The service that writes through `store`, whose reads and commits another may interleave.
+fn service_over(store: &Arc<Interloper>) -> Arc<ZoneService> {
+    ZoneService::with_direct_jobs(
+        Arc::clone(store) as Arc<dyn Store>,
+        None,
+        ZoneConfig::default(),
+    )
+}
+
+fn puts_an_rrset(batch: &WriteBatch) -> bool {
+    puts_into(batch, RRSETS.name())
+}
+
+/// 409 `dns.record.changed` with the scope, the name and the type of the A set at `key`.
+#[track_caller]
+fn assert_changed(error: &super::ZoneError, key: &RrSetKey) {
+    assert!(error.is(codes::RECORD_CHANGED), "{error:?}");
+    let coded = error.coded();
+    assert_eq!(coded.status, 409, "{error:?}");
+    let param = |of: &str| coded.params.get(of).cloned();
+    assert_eq!(
+        (param("scope"), param("name"), param("type")),
+        (
+            Some(key.scope.to_string()),
+            Some(key.name.to_string()),
+            Some("A".to_owned())
+        ),
+        "{error:?}"
+    );
+}
+
+/// At the right revision the change is made, and the RRset stands at the revision of the
+/// commit.
+#[tokio::test]
+async fn a_change_at_the_right_revision_is_made() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let at = revision_of(&store, &key).await;
+    let done = service
+        .change_records_if(
+            &cx(),
+            zone,
+            &[a(WWW, &["192.0.2.90"])],
+            &[(key.clone(), at)],
+            false,
+        )
+        .await
+        .expect("the right revision");
+    let written = done.written.expect("written").revision;
+    assert!(written > at, "{written} after {at}");
+    assert_eq!(revision_of(&store, &key).await, written);
+    assert_eq!(addresses(&store, &key).await, ["192.0.2.90"]);
+}
+
+/// An old revision beside a right change of another RRset: the whole batch is refused,
+/// the refusal names the RRset, and the store takes no commit.
+#[tokio::test]
+async fn an_old_revision_refuses_the_whole_batch() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let old = revision_of(&store, &key).await;
+    set_www(&service, zone, &["192.0.2.81", "192.0.2.95"]).await;
+    let other = a_key(zone, &ScopeName::DEFAULT, "mail.example.test");
+    let before = store_revision(&store).await;
+    let error = service
+        .change_records_if(
+            &cx(),
+            zone,
+            &[
+                a("mail.example.test", &["192.0.2.25"]),
+                a(WWW, &["192.0.2.90"]),
+            ],
+            &[(other.clone(), Revision::ZERO), (key.clone(), old)],
+            false,
+        )
+        .await
+        .expect_err("an old revision");
+    assert_changed(&error, &key);
+    assert_eq!(store_revision(&store).await, before, "no commit");
+    assert_eq!(addresses(&store, &key).await, ["192.0.2.81", "192.0.2.95"]);
+    assert_eq!(revision_of(&store, &other).await, Revision::ZERO);
+}
+
+/// Revision 0 says that the RRset does not exist: it is made where there is none, and
+/// refused where one stands.
+#[tokio::test]
+async fn revision_zero_is_an_rrset_that_does_not_exist() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let new = a_key(zone, &ScopeName::DEFAULT, "new.example.test");
+    service
+        .change_records_if(
+            &cx(),
+            zone,
+            &[a("new.example.test", &["192.0.2.85"])],
+            &[(new.clone(), Revision::ZERO)],
+            false,
+        )
+        .await
+        .expect("no RRset stands there");
+    assert_eq!(addresses(&store, &new).await, ["192.0.2.85"]);
+
+    let error = service
+        .change_records_if(
+            &cx(),
+            zone,
+            &[a(WWW, &["192.0.2.90"])],
+            &[(key.clone(), Revision::ZERO)],
+            false,
+        )
+        .await
+        .expect_err("an RRset stands there");
+    assert_changed(&error, &key);
+    assert_eq!(addresses(&store, &key).await, ["192.0.2.80", "192.0.2.81"]);
+}
+
+/// The revision of an RRset that is gone is refused; the RRset does not come back.
+#[tokio::test]
+async fn the_revision_of_a_deleted_rrset_is_refused() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let at = revision_of(&store, &key).await;
+    let delete = Change {
+        op: Op::Delete,
+        ..a(WWW, &[])
+    };
+    service
+        .change_records(&cx(), zone, &[delete], false)
+        .await
+        .expect("delete");
+    let add = Change {
+        op: Op::Add,
+        ..a(WWW, &["192.0.2.90"])
+    };
+    let error = service
+        .change_records_if(&cx(), zone, &[add], &[(key.clone(), at)], false)
+        .await
+        .expect_err("the RRset is gone");
+    assert_changed(&error, &key);
+    assert_eq!(revision_of(&store, &key).await, Revision::ZERO);
+}
+
+/// Two changes of one RRset are both judged against the RRset before the batch: both are
+/// made at its revision, and the revision that the batch itself would give is refused.
+#[tokio::test]
+async fn two_changes_of_one_rrset_are_judged_before_the_batch() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let change = |op: Op, address: &str| Change {
+        op,
+        ..a(WWW, &[address])
+    };
+    let at = revision_of(&store, &key).await;
+    let done = service
+        .change_records_if(
+            &cx(),
+            zone,
+            &[
+                change(Op::Add, "192.0.2.90"),
+                change(Op::Remove, "192.0.2.80"),
+            ],
+            &[(key.clone(), at), (key.clone(), at)],
+            false,
+        )
+        .await
+        .expect("both at the revision before the batch");
+    assert_eq!(addresses(&store, &key).await, ["192.0.2.81", "192.0.2.90"]);
+
+    let at = done.written.expect("written").revision;
+    let next = store_revision(&store).await.next();
+    let error = service
+        .change_records_if(
+            &cx(),
+            zone,
+            &[
+                change(Op::Add, "192.0.2.80"),
+                change(Op::Remove, "192.0.2.90"),
+            ],
+            &[(key.clone(), at), (key.clone(), next)],
+            false,
+        )
+        .await
+        .expect_err("the second at the revision after the batch");
+    assert_changed(&error, &key);
+    assert_eq!(addresses(&store, &key).await, ["192.0.2.81", "192.0.2.90"]);
+}
+
+/// The refusal names the first condition in the list that fails, not the first in the
+/// canonical order of the names; of one name and type in two scopes it names the scope.
+#[tokio::test]
+async fn the_refusal_names_the_first_condition_that_fails() {
+    let (service, store) = new_service();
+    let (zone, www) = zone_with_www(&service).await;
+    let alpha = a_key(zone, &ScopeName::DEFAULT, "alpha.example.test");
+    let old = Revision(1);
+    let error = service
+        .change_records_if(
+            &cx(),
+            zone,
+            &[
+                a(WWW, &["192.0.2.90"]),
+                a("alpha.example.test", &["192.0.2.91"]),
+            ],
+            &[(www.clone(), old), (alpha, old)],
+            false,
+        )
+        .await
+        .expect_err("two old revisions");
+    assert_changed(&error, &www);
+
+    let inside = a_key(zone, &scope("inside"), WWW);
+    let of_inside = |address: &str| Change {
+        scope: scope("inside"),
+        ..a(WWW, &[address])
+    };
+    service
+        .change_records(&cx(), zone, &[of_inside("192.0.2.80")], false)
+        .await
+        .expect("www inside");
+    let right = [
+        (www.clone(), revision_of(&store, &www).await),
+        (inside.clone(), revision_of(&store, &inside).await),
+    ];
+    for stale in 0..right.len() {
+        let mut conditions = right.clone();
+        conditions[stale].1 = old;
+        let error = service
+            .change_records_if(
+                &cx(),
+                zone,
+                &[a(WWW, &["192.0.2.90"]), of_inside("192.0.2.90")],
+                &conditions,
+                false,
+            )
+            .await
+            .expect_err("one scope at an old revision");
+        assert_changed(&error, &right[stale].0);
+    }
+}
+
+/// A dry run is judged too: at the right revision it gives the diff, at an old one the
+/// refusal that the write would give.
+#[tokio::test]
+async fn a_dry_run_is_refused_at_an_old_revision() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let old = revision_of(&store, &key).await;
+    set_www(&service, zone, &["192.0.2.81"]).await;
+    let at = revision_of(&store, &key).await;
+    let changes = [a(WWW, &["192.0.2.90"])];
+    let dry = service
+        .change_records_if(&cx(), zone, &changes, &[(key.clone(), at)], true)
+        .await
+        .expect("the right revision");
+    assert!(dry.dry_run && dry.written.is_none());
+    assert_eq!(dry.diff.len(), 1);
+
+    let error = service
+        .change_records_if(&cx(), zone, &changes, &[(key.clone(), old)], true)
+        .await
+        .expect_err("an old revision");
+    assert_changed(&error, &key);
+    assert_eq!(addresses(&store, &key).await, ["192.0.2.81"]);
+}
+
+/// A change that changes nothing is judged too: at the right revision it writes nothing
+/// and the RRset keeps its revision, at an old one it is refused.
+#[tokio::test]
+async fn a_change_that_changes_nothing_is_judged_too() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let old = revision_of(&store, &key).await;
+    set_www(&service, zone, &["192.0.2.81"]).await;
+    let at = revision_of(&store, &key).await;
+    let same = [a(WWW, &["192.0.2.81"])];
+    let done = service
+        .change_records_if(&cx(), zone, &same, &[(key.clone(), at)], false)
+        .await
+        .expect("the right revision");
+    assert!(done.written.is_none() && done.diff.is_empty(), "{done:?}");
+    assert_eq!(revision_of(&store, &key).await, at);
+
+    let error = service
+        .change_records_if(&cx(), zone, &same, &[(key.clone(), old)], false)
+        .await
+        .expect_err("an old revision");
+    assert_changed(&error, &key);
+    assert_eq!(revision_of(&store, &key).await, at);
+}
+
+/// The condition holds until the commit: another commit that writes the RRset between
+/// the plan and the write makes the batch plan again, and there it is refused.
+#[tokio::test]
+async fn a_commit_between_the_plan_and_the_write_is_refused() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let at = revision_of(&store, &key).await;
+    let write = change_later(&service, zone, a(WWW, &["192.0.2.95"]));
+    let interloper = Interloper::once(&store, puts_an_rrset, write);
+    let new = a_key(zone, &ScopeName::DEFAULT, "new.example.test");
+    let error = service_over(&interloper)
+        .change_records_if(
+            &cx(),
+            zone,
+            &[
+                a("new.example.test", &["192.0.2.85"]),
+                a(WWW, &["192.0.2.90"]),
+            ],
+            &[(key.clone(), at)],
+            false,
+        )
+        .await
+        .expect_err("another wrote the RRset first");
+    assert_changed(&error, &key);
+    assert_eq!(addresses(&store, &key).await, ["192.0.2.95"]);
+    assert_eq!(revision_of(&store, &new).await, Revision::ZERO);
+}
+
+/// The same where the conditioned change changes nothing in `default` and the real change is
+/// in another scope: no serial of `default` moves with the batch, so the promise rests on
+/// the RRset itself.
+#[tokio::test]
+async fn a_commit_between_is_refused_when_the_batch_writes_another_scope() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let at = revision_of(&store, &key).await;
+    let write = change_later(&service, zone, a(WWW, &["192.0.2.95"]));
+    let interloper = Interloper::once(&store, puts_an_rrset, write);
+    let inside = Change {
+        scope: scope("inside"),
+        ..a(WWW, &["192.0.2.90"])
+    };
+    let error = service_over(&interloper)
+        .change_records_if(
+            &cx(),
+            zone,
+            &[a(WWW, &["192.0.2.80", "192.0.2.81"]), inside],
+            &[(key.clone(), at)],
+            false,
+        )
+        .await
+        .expect_err("another wrote the RRset first");
+    assert_changed(&error, &key);
+    assert_eq!(addresses(&store, &key).await, ["192.0.2.95"]);
+    let inside = a_key(zone, &scope("inside"), WWW);
+    assert_eq!(revision_of(&store, &inside).await, Revision::ZERO);
+}
+
+/// The order of the refusals: the zone, then the revision, then what the plan refuses.
+#[tokio::test]
+async fn the_revision_is_judged_after_the_zone_and_before_the_plan() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let (www, old) = standing(&store, &key).await;
+    let kept = RrSet {
+        origin: Origin::Ipam,
+        ..www.expect("www")
+    };
+    let mut batch = WriteBatch::for_request(&cx());
+    batch.put_typed(&RRSETS, &key, &kept).expect("stage");
+    store.propose(batch).await.expect("ipam write");
+    let at = revision_of(&store, &key).await;
+    let change = [a(WWW, &["192.0.2.90"])];
+
+    let error = service
+        .change_records_if(&cx(), zone, &change, &[(key.clone(), at)], false)
+        .await
+        .expect_err("the origin");
+    assert!(error.is(codes::RECORD_ORIGIN), "{error:?}");
+
+    let nowhere = tenko_core::dns::ZoneId::generate();
+    let condition = (a_key(nowhere, &ScopeName::DEFAULT, WWW), at);
+    let error = service
+        .change_records_if(&cx(), nowhere, &change, &[condition], false)
+        .await
+        .expect_err("no such zone");
+    assert!(error.is(codes::ZONE_NOT_FOUND), "{error:?}");
+
+    let error = service
+        .change_records_if(&cx(), zone, &change, &[(key.clone(), old)], false)
+        .await
+        .expect_err("an old revision");
+    assert_changed(&error, &key);
+}
+
+/// Through the job engine, with one idempotency key: the call again is refused because
+/// of its own first write, and the RRset holds the change once. When another has taken the
+/// change out since, the call again is refused too, and the engine's replay does not report
+/// the first write as this one.
+#[tokio::test]
+async fn a_call_again_with_its_idempotency_key_is_refused() {
+    let store = Arc::new(MemStore::default());
+    let shared = Arc::clone(&store) as Arc<dyn Store>;
+    let staging = Arc::new(super::import::ImportStaging::default());
+    let mut jobs =
+        tenko_jobs::JobEngine::new(Arc::clone(&shared), tenko_jobs::EngineConfig::default());
+    for handler in super::step_handlers(&staging) {
+        jobs.register(handler);
+    }
+    let service = ZoneService::new(shared, Arc::new(jobs), None, staging, ZoneConfig::default());
+    let (zone, key) = zone_with_www(&service).await;
+    let at = revision_of(&store, &key).await;
+    let changes = [Change {
+        op: Op::Add,
+        ..a(WWW, &["192.0.2.90"])
+    }];
+    let conditions = [(key.clone(), at)];
+    let keyed = || {
+        let key = tenko_core::IdempotencyKey::new("one-key").expect("key");
+        cx().with_idempotency(key)
+    };
+    let done = service
+        .change_records_if(&keyed(), zone, &changes, &conditions, false)
+        .await
+        .expect("the first call");
+    let written = done.written.expect("written").revision;
+    let error = service
+        .change_records_if(&keyed(), zone, &changes, &conditions, false)
+        .await
+        .expect_err("the call again");
+    assert_changed(&error, &key);
+    let with_it = ["192.0.2.80", "192.0.2.81", "192.0.2.90"];
+    assert_eq!(addresses(&store, &key).await, with_it);
+    assert_eq!(revision_of(&store, &key).await, written);
+
+    set_www(&service, zone, &["192.0.2.80", "192.0.2.81"]).await;
+    let error = service
+        .change_records_if(&keyed(), zone, &changes, &conditions, false)
+        .await
+        .expect_err("the call again, after another took the change out");
+    assert_changed(&error, &key);
 }

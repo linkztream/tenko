@@ -654,3 +654,111 @@ async fn an_export_is_a_zone_file_that_imports_to_the_same_bytes() {
     .await
     .assert_problem(404, "dns.zone.not_found");
 }
+
+/// The revision of the A set at `name` in the list, null when the list has none.
+async fn listed(router: &Router, id: &str, name: &str) -> Value {
+    let reply = list(router, id, "").await;
+    let items = reply.body["items"].as_array().expect("items");
+    items
+        .iter()
+        .find(|item| item["name"] == name && item["type"] == "A")
+        .map_or(Value::Null, |item| item["revision"].clone())
+}
+
+/// `change` on the condition that its RRset stands at `revision`.
+fn expecting(mut change: Value, revision: &Value) -> Value {
+    change["expect_revision"] = revision.clone();
+    change
+}
+
+/// The list and a batch answer carry the revision of each RRset: `before` the one that
+/// the list had, `after` the one of the commit, which the list has next. A dry run has no
+/// revision to give in `after`.
+#[tokio::test]
+async fn the_list_and_a_batch_answer_carry_the_revision_of_each_rrset() {
+    let (router, ..) = app();
+    let id = populated(&router).await;
+    for item in list(&router, &id, "").await.body["items"]
+        .as_array()
+        .expect("items")
+    {
+        assert!(item["revision"].is_u64(), "{item}");
+    }
+    let (a, b) = ("a.example.test", "b.example.test");
+    let (was_a, was_b) = (listed(&router, &id, a).await, listed(&router, &id, b).await);
+    let changes = vec![
+        set_a(a, "192.0.2.11"),
+        json!({"op": "delete", "name": b, "type": "A"}),
+        set_a("new.example.test", "192.0.2.12"),
+    ];
+    let change_of = |reply: &Reply, name: &str| {
+        let changes = reply.body["changes"].as_array().expect("changes");
+        let found = changes.iter().find(|change| change["name"] == name);
+        found.expect("a change of the name").clone()
+    };
+
+    let dry = batch(&router, &id, changes.clone(), "?dry_run=true").await;
+    assert_eq!(dry.status, StatusCode::OK, "{}", dry.body);
+    let edited = change_of(&dry, a);
+    assert_eq!(edited["before"]["revision"], was_a, "{edited}");
+    for name in [a, "new.example.test"] {
+        let after = change_of(&dry, name)["after"].clone();
+        assert!(after.is_object(), "{after}");
+        assert!(after.get("revision").is_none(), "{after}");
+    }
+
+    let done = batch(&router, &id, changes, "").await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    let revision = &done.body["revision"];
+    assert!(revision.is_u64(), "{}", done.body);
+    let edited = change_of(&done, a);
+    assert_eq!(edited["before"]["revision"], was_a, "{edited}");
+    assert_eq!(&edited["after"]["revision"], revision, "{edited}");
+    let deleted = change_of(&done, b);
+    assert_eq!(deleted["before"]["revision"], was_b, "{deleted}");
+    assert!(deleted["after"].is_null(), "{deleted}");
+    let made = change_of(&done, "new.example.test");
+    assert!(made["before"].is_null(), "{made}");
+    assert_eq!(&made["after"]["revision"], revision, "{made}");
+    assert_eq!(&listed(&router, &id, a).await, revision);
+    assert_eq!(&listed(&router, &id, "new.example.test").await, revision);
+}
+
+/// `expect_revision` on the wire: the RRset's revision is accepted, an old one is refused
+/// with the RRset in the parameters, and 0 is an RRset that does not exist.
+#[tokio::test]
+async fn a_change_at_another_revision_is_refused() {
+    let (router, ..) = app();
+    let id = populated(&router).await;
+    let name = "a.example.test";
+    let set = batch(&router, &id, vec![set_a(name, "192.0.2.10")], "").await;
+    let old = set.body["revision"].clone();
+    assert!(old.is_u64(), "{}", set.body);
+    let right = expecting(set_a(name, "192.0.2.11"), &old);
+    let done = batch(&router, &id, vec![right], "").await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+
+    let new = "new.example.test";
+    let before = list(&router, &id, "").await;
+    for revision in [old, json!(0)] {
+        let changes = vec![
+            set_a(new, "192.0.2.12"),
+            expecting(set_a(name, "192.0.2.13"), &revision),
+        ];
+        let refused = batch(&router, &id, changes, "").await;
+        refused.assert_problem(409, "dns.record.changed");
+        assert_eq!(
+            refused.body["params"],
+            json!({"scope": "default", "name": name, "type": "A"})
+        );
+        assert_eq!(list(&router, &id, "").await.body, before.body);
+    }
+
+    let change = expecting(set_a(new, "192.0.2.12"), &json!(0));
+    let made = batch(&router, &id, vec![change], "").await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+    assert_eq!(
+        list(&router, &id, "?name=new").await.body["items"][0]["name"],
+        new
+    );
+}
