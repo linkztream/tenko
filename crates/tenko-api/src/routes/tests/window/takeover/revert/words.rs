@@ -2,7 +2,7 @@
 //! modules that submit and run the job, the restore's too, which the same request starts. Which
 //! act is safe depends on who answers the scopes, Tenko or Windows, and a refusal does not know
 //! it. So it says what stands in the way and ends with [`BY_HAND`], which sends the reader to
-//! the table of the takeover script's README, the one home of the acts.
+//! the way back by hand in the takeover script's README, the one home of the acts.
 //!
 //! The source is the list: a sentence the code gains, in a refusal or in the API's description,
 //! holds no act, and ends with the constant or fails until it stands in [`OTHERS`].
@@ -94,7 +94,7 @@ fn an_order_is_seen_wherever_it_stands() {
 }
 
 #[test]
-fn a_refused_revert_orders_no_act_and_sends_the_reader_to_the_table() {
+fn a_refused_revert_orders_no_act_and_sends_the_reader_to_the_readme() {
     let route = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/routes/migrate.rs"

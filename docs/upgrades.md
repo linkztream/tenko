@@ -444,7 +444,9 @@ mirrored sources and of the takeovers, `migrate.mirror.scope_active` included: t
 stops at the row it cannot decode, and the system status then leaves out all mirror
 findings. The way out is to upgrade again, or to end the window (commit or roll back) before
 any downgrade. A stuck takeover (the finding `migrate.takeover.both_silent`, case `stuck`)
-counts as an open window: revert it and let its restore job succeed before a downgrade.
+counts as an open window: finish the way back before a downgrade, as
+[the takeover script's README](../deploy/windows/takeover/README.md) says ("Going back by
+hand"). Its last step starts the restore job, which must have succeeded.
 **Do not downgrade while a restore job is open either.** A release from before the restore
 job has no handler for its step and does not count the job as a hold, so a person can change
 the scope and its zones while the takeover is half restored. Each restore batch is atomic,

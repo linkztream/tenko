@@ -99,7 +99,7 @@ const TITLE: &str = "jobs.title.migrate.takeover.revert";
 
 /// How every refusal of a revert or a restore ends, the route's own too, after what stands in
 /// the way. Which act is safe depends on who answers the scopes, Tenko or Windows, so no refusal
-/// names one: the README's table is their one home. Sent before Windows serves, a revert leaves
+/// names one: the README's section is their one home. Sent before Windows serves, a revert leaves
 /// the window's scopes without a server.
 pub const BY_HAND: &str = "The takeover script's README says what to do in each state (\"Going \
                            back by hand\"); the revert of a committed takeover is sent only when \

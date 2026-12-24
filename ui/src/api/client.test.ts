@@ -273,7 +273,7 @@ describe("problem details", () => {
     ];
     const refused = ([code, params]: (typeof refusals)[number]) => errorMessage(new ApiError({ status: 409, code, title: "Conflict", detail: "", params: { ...params } }));
     // Which act is safe depends on who answers the scopes, which no refusal knows: the acts stand
-    // in the README's table alone. Sent before Windows serves, a revert leaves the scopes without
+    // in the README's section alone. Sent before Windows serves, a revert leaves the scopes without
     // a server. Without its first letter, which is small after "For a revert:".
     const says = {
       en: 'he takeover script\'s README says what to do in each state ("Going back by hand"); the revert of a committed takeover is sent only when Windows serves every scope of its window.',
