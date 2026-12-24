@@ -416,7 +416,7 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     if diff.losses_open == 0
         && let Some(row) = decide(diff)
     {
-        return Err(unready_item(&row.item, decided(row), Way::Hand));
+        return Err(unready_item(&row.item, &decided(row), Way::Hand));
     }
     ready(diff)?;
     // Without a scope nothing is served, and no address is named in `unlike`.
@@ -454,7 +454,8 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     } else {
         let (changed, new): (Vec<&DiffRow>, Vec<&DiffRow>) =
             (shown.iter()).partition(|row| row.action == DiffAction::Update);
-        let acts = [(new, NEW), (changed, CHANGED)].into_iter();
+        let new_act = format!("their rows in the scope's diff hold the client's key; {RESERVE}");
+        let acts = [(new, &*new_act), (changed, CHANGED)].into_iter();
         let acts = acts.filter(|(rows, _)| !rows.is_empty());
         let acts: Vec<String> = acts
             .map(|(rows, act)| format!("{}: {act}", items(&rows)))
@@ -471,8 +472,8 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
 
 /// What settles a row of the diff that a person decides, on the side that is wrong: only the
 /// rows of the partners and of an option for a class are Windows'.
-fn decided(row: &DiffRow) -> &'static str {
-    match row.kind {
+fn decided(row: &DiffRow) -> String {
+    let act = match row.kind {
         DiffKind::Partner => {
             "the two servers differ there: make them alike in Windows, on both partners, then wait for the push of each. A replication of the scope overwrites the other server's settings"
         }
@@ -489,7 +490,9 @@ fn decided(row: &DiffRow) -> &'static str {
             "Tenko's allow list lets a client in that Windows does not serve: delete it in Tenko (DELETE /dhcp/filters/{id}). Tenko has one list for all its scopes: when another restricted scope needs the entry, add it to the allow list in Windows, on both partners, instead, and wait for the push; the client is then served here too"
         }
         DiffKind::Reservation => {
-            "the reason of its row in the scope's diff says what stands in the way: an object of IPAM is set right in Tenko; the key or the description of the reservation itself in Windows, on both partners, then wait for the push"
+            return format!(
+                "the reason of its row in the scope's diff says what stands in the way: an object of IPAM is set right in Tenko; the key or the description of the reservation itself in Windows, on both partners, then wait for the push. When more than one interface holds the client's identity, delete the other interface or take the key (its MAC address or client identifier) from it; to remove its address is not enough. Where the reason leaves the rest to the prepare, {RESERVE}, since this run prepares nothing more; for a client with another key than a MAC address only a new run does it"
+            );
         }
         // The diff leaves none of these to a person.
         DiffKind::Prefix
@@ -497,11 +500,12 @@ fn decided(row: &DiffRow) -> &'static str {
         | DiffKind::Exclusion
         | DiffKind::LeaseTime
         | DiffKind::Ddns => "make the two sides of its row in the scope's diff alike",
-    }
+    };
+    act.to_owned()
 }
 
-/// What writes a reservation by hand that Tenko does not have.
-const NEW: &str = "their rows in the scope's diff hold the client's key; make a host with this MAC address and reserve the address for it (POST /hosts with `mode` reserved, then POST /addresses on its interface)";
+/// What writes a reservation by hand.
+const RESERVE: &str = "make a host with this MAC address and reserve the address for it (POST /hosts with `mode` reserved, then POST /addresses on its interface)";
 
 /// What settles a reservation by hand whose client or address Windows changed after the
 /// prepare. IPAM refuses to delete a host that still holds an address.
@@ -560,7 +564,7 @@ fn act(item: &Unlike) -> &'static str {
             "an address alone is a reservation Tenko does not serve to that client. Set the address active (PATCH /addresses/{id} with `status`); or, when its interface has another address in the scope, delete that one, its DNS name with it (DELETE /addresses/{id}); or, when a smaller network inside the scope holds the address, delete that network without `cascade`, which moves the address to the scope's (DELETE /prefixes/{id})"
         }
         Unlike::Option(_) => {
-            "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Where Windows gives the option, set Windows' value on Tenko's scope, or for a reservation on its interface (PUT /dhcp/option-sets/scope:{prefix} or host:{interface} with the whole set, since it replaces it; a code Tenko does not know first POST /dhcp/option-defs). One that Tenko alone gives, take away; from the server or a shared network, first set it on each other scope that needs it"
+            "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Where Windows gives the option, set Windows' value on Tenko's scope, or for a reservation on its interface (PUT /dhcp/option-sets/scope:{prefix} or host:{interface} with the whole set, since it replaces it; a code Tenko does not know first POST /dhcp/option-defs). When Tenko's definition has another type than Windows', take the value away, correct the definition (PATCH /dhcp/option-defs/{id}) and set the value again. One that Tenko alone gives, take away; from the server or a shared network, first set it on each other scope that needs it"
         }
     }
 }
@@ -959,29 +963,52 @@ mod tests {
         }
     }
 
-    /// The side the act of an item names, and a phrase of it. A new kind of item does not build
+    /// The phrases of an act that hold what a person must not miss: how it is done, and what
+    /// protects another network.
+    type Phrases = &'static [&'static str];
+
+    /// The side the act of an item names, and phrases of it. A new kind of item does not build
     /// without a row; its sample goes into [`items`].
-    const fn row(item: &Unlike) -> (Side, &'static str) {
+    const fn row(item: &Unlike) -> (Side, Phrases) {
         use Side::{Run, Tenko, Windows};
         match item {
-            Unlike::Family => (Run, "takes no DHCPv6 scope"),
-            Unlike::Prefix => (Windows, "move the scope to another DHCP server"),
-            Unlike::Authoritative => (Tenko, "`authoritative` false"),
-            Unlike::Pool(_) | Unlike::Exclusion(_) => (Tenko, "PATCH /ranges/{id}"),
-            Unlike::LeaseSecs => (Tenko, "the default, the minimum and the maximum"),
-            Unlike::PoolLeaseSecs => (Tenko, "PUT /dhcp/pools/{range} with `lease` alone"),
-            Unlike::PoolClasses => (Tenko, "with the pool's `lease` as it is"),
-            Unlike::PoolOption(_) => (Tenko, "A value Windows gives belongs on the scope"),
-            Unlike::Classes => (Tenko, "with `classes` empty"),
-            Unlike::ServerId => (Run, "cannot be cleared"),
-            Unlike::SharedNetwork => (Tenko, "the nil UUID"),
-            Unlike::Option(_) => (Tenko, "set Windows' value on Tenko's scope"),
-            Unlike::Policy(_) | Unlike::ServerPolicy(_) => (Tenko, "with `enabled` false"),
-            Unlike::Ddns => (Tenko, "keep `forward_zone` and `ttl`"),
-            Unlike::Restricted => (Tenko, "set it on Tenko's scope"),
-            Unlike::Filter(_) => (Tenko, "one list for all its scopes"),
-            Unlike::Active => (Windows, "When it is retired, delete it"),
-            Unlike::Reservation(_) => (Tenko, "without `cascade`"),
+            Unlike::Family => (Run, &["takes no DHCPv6 scope"]),
+            Unlike::Prefix => (Windows, &["move the scope to another DHCP server"]),
+            Unlike::Authoritative => (Tenko, &["`authoritative` false"]),
+            Unlike::Pool(_) | Unlike::Exclusion(_) => (Tenko, &["PATCH /ranges/{id}"]),
+            Unlike::LeaseSecs => (Tenko, &["the default, the minimum and the maximum"]),
+            Unlike::PoolLeaseSecs => (Tenko, &["PUT /dhcp/pools/{range} with `lease` alone"]),
+            Unlike::PoolClasses => (Tenko, &["with the pool's `lease` as it is"]),
+            Unlike::PoolOption(_) => (Tenko, &["A value Windows gives belongs on the scope"]),
+            Unlike::Classes => (Tenko, &["with `classes` empty"]),
+            Unlike::ServerId => (Run, &["cannot be cleared"]),
+            Unlike::SharedNetwork => (Tenko, &["the nil UUID"]),
+            Unlike::Option(_) => (
+                Tenko,
+                &[
+                    "set Windows' value on Tenko's scope",
+                    "correct the definition (PATCH /dhcp/option-defs/{id})",
+                    "first set it on each other scope that needs it",
+                ],
+            ),
+            Unlike::Policy(_) | Unlike::ServerPolicy(_) => (
+                Tenko,
+                &[
+                    "first give each other scope that needs it a policy of its own",
+                    "with `enabled` false",
+                ],
+            ),
+            Unlike::Ddns => (Tenko, &["keep `forward_zone` and `ttl`"]),
+            Unlike::Restricted => (Tenko, &["set it on Tenko's scope"]),
+            Unlike::Filter(_) => (Tenko, &["one list for all its scopes"]),
+            Unlike::Active => (
+                Windows,
+                &[
+                    "activate it in Windows, which then gives addresses there",
+                    "When it is retired, delete it",
+                ],
+            ),
+            Unlike::Reservation(_) => (Tenko, &["without `cascade`"]),
         }
     }
 
@@ -1011,13 +1038,13 @@ mod tests {
         ]
     }
 
-    /// An act of a refusal: what it is for, its text, the side it names and a phrase of it.
-    type Act = (String, String, Side, &'static str);
+    /// An act of a refusal: what it is for, its text, the side it names and phrases of it.
+    type Act = (String, String, Side, Phrases);
 
     /// The acts of the rows a person decides, and of the reservations the prepare left.
     fn decisions() -> Vec<Act> {
         use Side::{Either, Tenko, Windows};
-        let decide = |kind, item: &str, tenko: Option<&str>, side, phrase| {
+        let decide = |kind, item: &str, tenko: Option<&str>, side, phrases| {
             let row = DiffRow {
                 kind,
                 item: item.to_owned(),
@@ -1027,22 +1054,40 @@ mod tests {
                 action: DiffAction::Decide,
                 reason: None,
             };
-            let text = decided(&row).to_owned();
-            (format!("decide {item}"), text, side, phrase)
+            let text = decided(&row);
+            (format!("decide {item}"), text, side, phrases)
         };
         let (option, entry) = (DiffKind::Option, "allow 00:00:5e:00:53:20");
-        let scopes = "each other scope that needs Tenko's value";
-        let ipam = "an object of IPAM is set right in Tenko";
-        let host = "make a host with this MAC address and reserve the address for it";
-        let address = "create the address on that host's interface";
+        let scopes: Phrases = &["each other scope that needs Tenko's value"];
+        // One that leaves the writing to the prepare is a person's in a run with a window.
+        let ipam: Phrases = &[
+            "an object of IPAM is set right in Tenko",
+            "delete the other interface or take the key",
+            "this run prepares nothing more",
+            "make a host with this MAC address and reserve the address for it",
+        ];
+        let host: Phrases = &["make a host with this MAC address and reserve the address for it"];
+        let address: Phrases = &["create the address on that host's interface"];
+        let alike: Phrases = &["make them alike", "overwrites the other server's settings"];
+        let class: Phrases = &["after the takeover"];
+        let define: Phrases = &["POST /dhcp/option-defs"];
+        let allow: Phrases = &[
+            "delete it in",
+            "when another restricted scope needs the entry",
+        ];
         vec![
-            decide(DiffKind::Partner, "ddns", None, Windows, "make them alike"),
-            decide(option, "server:43@a", None, Windows, "after the takeover"),
+            decide(DiffKind::Partner, "ddns", None, Windows, alike),
+            decide(option, "server:43@a", None, Windows, class),
             decide(option, "server:6", Some("192.0.2.7"), Tenko, scopes),
-            decide(option, "scope:224", None, Tenko, "POST /dhcp/option-defs"),
-            decide(DiffKind::Filter, entry, Some(entry), Either, "delete it in"),
+            decide(option, "scope:224", None, Tenko, define),
+            decide(DiffKind::Filter, entry, Some(entry), Either, allow),
             decide(DiffKind::Reservation, "192.0.2.10", None, Either, ipam),
-            ("a new reservation".to_owned(), NEW.to_owned(), Tenko, host),
+            (
+                "a new reservation".to_owned(),
+                RESERVE.to_owned(),
+                Tenko,
+                host,
+            ),
             (
                 "a changed reservation".to_owned(),
                 CHANGED.to_owned(),
@@ -1065,13 +1110,13 @@ mod tests {
             Closed::not_primary(plan, zone, false, Names::Forward).act
         };
         let held = |zone: &DnsName, side| Closed::not_primary(&plan, zone, true, side).act;
-        let by_run = "never make it by hand";
-        let rows = [
+        let by_run: Phrases = &["never make it by hand"];
+        let rows: [(&str, String, Side, Phrases); 7] = [
             (
                 "a zone of the plan, flipped back",
                 held(&plan.domain, Names::Forward),
                 Tenko,
-                "when that window has run",
+                &["when that window has run"],
             ),
             (
                 "a zone of the plan that is gone",
@@ -1089,28 +1134,28 @@ mod tests {
                 "another forward zone",
                 gone(&plan, &other),
                 Either,
-                "also when Windows has no zone of that name",
+                &["also when Windows has no zone of that name"],
             ),
             (
                 "another reverse zone",
                 held(&reverse, Names::Reverse),
                 Either,
-                "make a primary reverse zone of that network",
+                &["make a primary reverse zone of that network"],
             ),
             (
                 "the run's domain, primary by another hand",
                 Closed::not_flipped().act,
                 Tenko,
-                "before the new run",
+                &["before the new run"],
             ),
             (
                 "a zone closed to DHCP updates",
                 Closed::no_dhcp_updates().act,
                 Tenko,
-                "send its whole `update` back with `dhcp` true",
+                &["send its whole `update` back with `dhcp` true"],
             ),
         ];
-        rows.map(|(what, text, side, phrase)| (what.to_owned(), text, side, phrase))
+        rows.map(|(what, text, side, phrases)| (what.to_owned(), text, side, phrases))
             .into()
     }
 
@@ -1120,18 +1165,18 @@ mod tests {
     #[test]
     fn each_act_names_its_side_and_can_be_done() {
         let items = items().into_iter().map(|item| {
-            let (side, phrase) = row(&item);
-            (item.to_string(), act(&item).to_owned(), side, phrase)
+            let (side, phrases) = row(&item);
+            (item.to_string(), act(&item).to_owned(), side, phrases)
         });
         let mut wrong = Vec::new();
-        for (what, text, side, phrase) in items.chain(decisions()).chain(zones()) {
+        for (what, text, side, phrases) in items.chain(decisions()).chain(zones()) {
             if Side::of(&text) != side {
                 wrong.push(format!(
                     "{what}: {:?}, not {side:?}: {text}",
                     Side::of(&text)
                 ));
             }
-            if !text.contains(phrase) {
+            for phrase in phrases.iter().filter(|phrase| !text.contains(**phrase)) {
                 wrong.push(format!("{what}: no \"{phrase}\": {text}"));
             }
             let replaced = [
@@ -1155,6 +1200,21 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The acts have one home, the text of the refusal: the guide says what each item means
+    /// and when a refusal is settled, and names no call that settles one.
+    #[test]
+    fn the_guide_names_no_act_for_a_refusal() {
+        let guide = include_str!("../../../../docs/MIGRATION.md");
+        let from = guide.find("**What Tenko must serve as Windows does.**");
+        let to = guide.find("**Check these by eye.**");
+        let part = &guide[from.expect("the refusals")..to.expect("the person's list")];
+        let calls = ["`PATCH ", "`PUT ", "`POST ", "`DELETE "];
+        let named: Vec<&str> = (part.lines())
+            .filter(|line| calls.iter().any(|call| line.contains(call)))
+            .collect();
+        assert!(named.is_empty(), "{}", named.join("\n"));
     }
 
     /// A scope wider than a /16 is refused, a /16 is taken (an address of RFC 5737 with a
