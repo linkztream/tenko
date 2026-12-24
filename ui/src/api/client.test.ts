@@ -351,6 +351,19 @@ describe("problem details", () => {
     }
   });
 
+  it("has its own words in both languages for a record that cannot be read", async () => {
+    const say = () => errorMessage(new ApiError({ status: 500, code: "sys.store.codec", title: "Internal Server Error", detail: "" }));
+    const others = () => ["sys.store.storage", "sys.internal", "sys.unheard_of"].map((code) => errorMessage(new ApiError({ status: 500, code, title: "Internal Server Error", detail: "" })));
+    const english = say();
+    expect(others()).not.toContain(english);
+    try {
+      await setLocale("sv");
+      expect([english, ...others()]).not.toContain(say());
+    } finally {
+      await setLocale("en");
+    }
+  });
+
   it("tells the session store about a missing session, not about a failed sign-in", async () => {
     const handler = vi.fn();
     setUnauthorizedHandler(handler);

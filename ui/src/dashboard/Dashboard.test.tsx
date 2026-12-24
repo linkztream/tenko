@@ -379,6 +379,7 @@ describe("what cannot be read is shown as unknown", () => {
     ["503 without the index", problem(503, "findings.unavailable"), NOT_GIVEN],
     ["503 of a stopped store", STOPPED, FAILED],
     ["503 at the session check", problem(503, "auth.unavailable"), FAILED],
+    ["503 before the first load of the index", problem(503, "sys.not_ready"), FAILED],
     ["503 without a body", bare(503), FAILED],
     ["500", BROKEN, FAILED],
     // Without Tenko's own code it is no refusal: a proxy says it in Tenko's place.

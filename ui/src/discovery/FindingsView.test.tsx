@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { api } from "../api/client";
 import type { ApiEvent, ConnectionState, EventStream, Topic } from "../api/events";
 import type { components } from "../api/generated/schema";
+import { setMockHealthFindings } from "../api/mock/findings-store";
 import { HOST_IDS, IPAM_IDS } from "../api/mock/ipam/api";
 import { server } from "../api/mock/node";
 import { RECONCILE_IDS } from "../api/mock/reconcile-store";
@@ -143,6 +144,29 @@ describe("the findings list", () => {
     expect(kindHeader?.textContent).toBe("Kind · Conflict");
     fireEvent.click(screen.getByTestId("filter-severity-review"));
     await waitFor(() => expect(view.location()).toContain("severity=review"));
+  });
+
+  it("keeps the finding that says that something could not be read under a kind chip, and no other health condition", async () => {
+    setMockViewFindings(true);
+    setMockHealthFindings([
+      { code: "sys.store.codec", severity: "act", area: "nodes", summary: "not everything could be read" },
+      { code: "node.disk.low", severity: "act", area: "nodes", summary: "The disk is low" },
+    ]);
+    const view = renderList();
+    const ids = () => findingRows().map((r) => r.dataset.id);
+    const ofKind = (kind: string) => findingRows().filter((r) => r.querySelector(`[data-kind="${kind}"]`));
+    await waitFor(() => expect(ofKind("health")).toHaveLength(2));
+    const marker = ofKind("health").find((r) => !r.textContent?.includes("The disk is low"))?.dataset.id;
+    const conflicts = ofKind("conflict").map((r) => r.dataset.id);
+    expect(conflicts).toHaveLength(3);
+    fireEvent.click(screen.getByTestId("filter-kind-conflict"));
+    await waitFor(() => expect(view.location()).toContain("kind=conflict"));
+    // The rows of the other kinds go; only then is a missing marker one that did not stay.
+    await waitFor(() => {
+      expect(ids()).toEqual(expect.arrayContaining(conflicts));
+      expect(ids().some((id) => id?.startsWith("job:"))).toBe(false);
+    });
+    expect(ids().filter((id) => !conflicts.includes(id))).toEqual([marker]);
   });
 
   it("takes the severity of the status bar's links from the URL", async () => {
