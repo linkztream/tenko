@@ -601,7 +601,7 @@ Describe 'The restore list and the page' {
         (($lines -join ' ') -replace '\s+', ' ') | Should -Match 'ONLY with its network disconnected'
     }
 
-    It 'puts in B1 the restart of the service that a broken-off or an earlier stop needs before the proof by the port (<restart>)' -ForEach @(
+    It 'puts in B1 the restart of the service that a broken-off or an earlier stop needs before the proof by the port, and the power-off when the stop is never proven (<restart>)' -ForEach @(
         @{ restart = 'sudo systemctl restart tenko'; proof = 'sport = :67' }
         @{ restart = 'Restart-Service tenko'; proof = 'LocalPort 67' }
     ) {
@@ -610,7 +610,11 @@ Describe 'The restore list and the page' {
         $page = @(Get-PageLine) -join "`n"
         $again = $page.IndexOf('until it says "already stopped"')
         $again | Should -BeGreaterThan $page.IndexOf('dhcp shutdown')
-        $page.IndexOf($restart) | Should -BeGreaterThan $again
+        # A stop that no answer proves may not be written: the next start then serves beside Windows.
+        $never = $page.IndexOf('a stopped service is no proof')
+        $never | Should -BeGreaterThan $again
+        $page.IndexOf('power the node off') | Should -BeGreaterThan $never
+        $page.IndexOf($restart) | Should -BeGreaterThan $page.IndexOf('power the node off')
         $page.IndexOf($proof) | Should -BeGreaterThan $page.IndexOf($restart)
     }
 

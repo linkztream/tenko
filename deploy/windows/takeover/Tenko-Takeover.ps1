@@ -4273,14 +4273,15 @@ function Get-TkWindowPage {
     foreach ($line in @(Format-TkPageCommand "Linux, on $nodeHost as root" 'sudo /usr/local/sbin/tenko dhcp shutdown')) { $lines.Add($line.Substring(2)) }
     $lines.Add('   Windows PowerShell as administrator: & "C:\Program Files\Tenko\tenko.exe" dhcp shutdown')
     # A start older than the stop opens port 67 late: a stop broken off or standing already needs the restart.
+    # A call that fails can leave no stop behind: only "already stopped" proves that the next start reads one.
     $lines.Add('   It worked if it ends with "the service restarted" or "applies at its next start".')
-    $lines.Add('   Else (over a minute: Ctrl+C) run it again until it says "already stopped". Then repeat')
-    $lines.Add('   sudo systemctl restart tenko (Windows: Restart-Service tenko) until it shows no error.')
-    $lines.Add("   If never, stop the service. Proof, only then: ss -Hulpn 'sport = :67' prints nothing.")
+    $lines.Add('   Else (over a minute: Ctrl+C) run it again until it says "already stopped". If it never')
+    $lines.Add('   does, a start can serve, a stopped service is no proof: power the node off, as below.')
+    $lines.Add('   If it does: sudo systemctl restart tenko (Windows: Restart-Service tenko) until no')
+    $lines.Add("   error, else stop the service. Proof, only then: ss -Hulpn 'sport = :67' prints nothing.")
     $lines.Add('   Windows: Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue prints nothing.')
     $lines.Add('   No login or no proof, no B2: power the node off and disconnect its network.')
-    $lines.Add('B2 Windows on. PowerShell as administrator, on each server named below. B2 uses each')
-    $lines.Add("   server's own address, not the network addresses above.")
+    $lines.Add("B2 Windows on. PowerShell as administrator on each server. -IPAddress is the server's own.")
     $lines.Add('   Only where Get-Service DHCPServer shows Stopped:')
     foreach ($server in $servers) { foreach ($line in @(Format-TkPageCommand $label[$server.name] "Add-DhcpServerInDC -DnsName $($server.name) -IPAddress $($server.address)")) { $lines.Add($line) } }
     $lines.Add('     (Add-DhcpServerInDC needs an Enterprise Admin.)')

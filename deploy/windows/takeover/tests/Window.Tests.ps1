@@ -194,13 +194,15 @@ Describe 'The page of the DHCP window' {
         $b2 | Should -BeGreaterThan $proof
     }
 
-    It 'takes a stop that was broken off or stood already for the stop only after a restart of the service, on both platforms' {
+    It 'takes a stop that was broken off or stood already for the stop only after a restart of the service, and a stopped service for a proof only after "already stopped", on both platforms' {
         $text = (@(Get-TkWindowPage -State (Get-PageState) -Stamp '20261216T220512Z') -join ' ') -replace '\s+', ' '
         $b1 = $text.Substring($text.IndexOf('B1 Stop'), $text.IndexOf('B2 Windows') - $text.IndexOf('B1 Stop'))
-        # The order is what makes it safe: a start older than the stop opens port 67 after a look at it.
+        # The order is what makes it safe: a start older than the stop opens port 67 after a look at it,
+        # and a stop that could not be written leaves port 67 closed only until the service starts again.
         $at = -1
         foreach ($part in @('sudo /usr/local/sbin/tenko dhcp shutdown', 'tenko.exe" dhcp shutdown', '"the service restarted" or "applies at its next start"', 'Ctrl+C', 'run it again until it says "already stopped"',
-                'sudo systemctl restart tenko', 'Restart-Service tenko', 'until it shows no error', 'stop the service', "only then: ss -Hulpn 'sport = :67' prints nothing", 'Get-NetUDPEndpoint -LocalPort 67', 'power the node off')) {
+                'If it never does', 'a stopped service is no proof', 'power the node off', 'If it does: sudo systemctl restart tenko', 'Restart-Service tenko', 'until no error', 'else stop the service',
+                "only then: ss -Hulpn 'sport = :67' prints nothing", 'Get-NetUDPEndpoint -LocalPort 67', 'No login or no proof, no B2: power the node off')) {
             $next = $b1.IndexOf($part, $at + 1, [System.StringComparison]::Ordinal)
             $next | Should -BeGreaterThan $at -Because "B1 says '$part', in this order"
             $at = $next

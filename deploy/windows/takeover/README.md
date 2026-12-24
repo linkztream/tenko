@@ -351,13 +351,13 @@ B1 Stop Tenko's DHCP, for EVERY network on <node>. Call first. No answer: go on
    Linux, on <node's host name> as root: sudo /usr/local/sbin/tenko dhcp shutdown
    Windows PowerShell as administrator: & "C:\Program Files\Tenko\tenko.exe" dhcp shutdown
    It worked if it ends with "the service restarted" or "applies at its next start".
-   Else (over a minute: Ctrl+C) run it again until it says "already stopped". Then repeat
-   sudo systemctl restart tenko (Windows: Restart-Service tenko) until it shows no error.
-   If never, stop the service. Proof, only then: ss -Hulpn 'sport = :67' prints nothing.
+   Else (over a minute: Ctrl+C) run it again until it says "already stopped". If it never
+   does, a start can serve, a stopped service is no proof: power the node off, as below.
+   If it does: sudo systemctl restart tenko (Windows: Restart-Service tenko) until no
+   error, else stop the service. Proof, only then: ss -Hulpn 'sport = :67' prints nothing.
    Windows: Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue prints nothing.
    No login or no proof, no B2: power the node off and disconnect its network.
-B2 Windows on. PowerShell as administrator, on each server named below. B2 uses each
-   server's own address, not the network addresses above.
+B2 Windows on. PowerShell as administrator on each server. -IPAddress is the server's own.
    Only where Get-Service DHCPServer shows Stopped:
      <SERVER>: Add-DhcpServerInDC -DnsName <server> -IPAddress <server's address>
      (Add-DhcpServerInDC needs an Enterprise Admin.)
@@ -457,9 +457,11 @@ stop stays over restarts.
 
 - It worked if it ends with `the service restarted` or `applies at its next start`.
 - Anything else (`already stopped`, an error, a call broken off, over a minute of waiting, then
-  Ctrl+C): a start older than the stop can still open the port later. Run it again until it says
-  `already stopped`, then `sudo systemctl restart tenko` (`Restart-Service tenko`) until that
-  ends without an error; Windows refuses it while the service starts. If it never does,
+  Ctrl+C): run it again until it says `already stopped`. If it never does, the next start can
+  serve again, and a stopped service is no proof: go to the last point.
+- After `already stopped`, a start older than the stop can still open the port later. Run
+  `sudo systemctl restart tenko` (`Restart-Service tenko`) until that ends without an error;
+  Windows refuses it while the service starts. If the restart never does,
   `sudo systemctl stop tenko` (`Stop-Service tenko`) must.
 - Only then look at port 67: `sudo ss -Hulpn 'sport = :67'` prints nothing
   (`Get-NetUDPEndpoint -LocalPort 67` finds nothing).
