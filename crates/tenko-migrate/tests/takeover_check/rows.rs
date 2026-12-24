@@ -686,6 +686,18 @@ async fn the_mask_and_the_managed_codes_need_no_value_of_tenkos() {
     lab.check().await.expect("a managed code");
 }
 
+/// Row 5: the DNS servers are compared like any other option: a scope that names Tenko before
+/// Windows' own server is refused until the takeover is done.
+#[tokio::test]
+async fn a_dns_server_of_tenkos_own_waits_for_the_end_of_the_takeover() {
+    let lab = with_dns_server().await;
+    let first = vec![192, 0, 2, 2, 192, 0, 2, 5];
+    lab.scope_set(vec![OptionValue::v4(6, first)]).await;
+    by_hand(lab.check().await, &["scope:6"]);
+    lab.scope_set(tenko(&[(6, 5)])).await;
+    lab.check().await.expect("as Windows gives them");
+}
+
 /// Rows 5 and 6: a reservation with an option of its own on either side is compared for its
 /// client: another value than the scope's, and a code only Tenko gives it.
 #[tokio::test]
