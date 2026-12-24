@@ -829,6 +829,68 @@ async fn another_value_on_tenkos_server_is_settled_in_tenko() {
     lab.check().await.expect("a person set it on the scope");
 }
 
+/// Row 5a: a value Tenko cannot read, given by Tenko's server or a shared network, is nobody's
+/// answer for this scope: refused as the scope's item, or the reservation's, whichever level
+/// Windows gives it on, until the scope or the reservation holds it. Windows writes a number
+/// of eight octets as one decimal, whose definition travels as bytes.
+#[tokio::test]
+async fn an_unreadable_value_from_above_the_scope_is_refused_as_the_scopes() {
+    let lab = Lab::new().await;
+    let person = lab.admin.principal.clone();
+    let eth0 = lab
+        .host_at(person, AssignmentMode::Reserved, (1, None), 10)
+        .await;
+    lab.define(OptionDefId::generate(), 229, OptionKind::Binary)
+        .await;
+    let network = lab.shared_network().await;
+    lab.put_scope(|scope| scope.shared_network = Some(network))
+        .await;
+    let value = || vec![OptionValue::v4(229, vec![0, 0, 0, 1, 0, 0, 0, 2])];
+    let (server, shared) = (OptionOwner::Server, OptionOwner::SharedNetwork(network));
+    let given = |on: &str| {
+        let on = on.to_owned();
+        move |snapshot: &mut MirrorSnapshot| {
+            reserving(&[(10, 1)])(snapshot);
+            let superscope = loss(losses::SUPERSCOPE, "superscope:Campus");
+            snapshot.losses.entries.push(superscope);
+            let dhcp = &mut snapshot.dhcp;
+            dhcp.option_defs.push(windows_def(229, OptionKind::Binary));
+            let options = match on.as_str() {
+                SERVER => &mut dhcp.server_options,
+                "scope" => &mut dhcp.scopes[0].options,
+                _ => &mut dhcp.scopes[0].reservations[0].options,
+            };
+            options.push(option(229, &["4294967298"]));
+        }
+    };
+    let (scope, host) = (OptionOwner::Scope(lab.scope), OptionOwner::Host(eth0));
+    let cases = [
+        ("scope", server, scope, "scope:229"),
+        ("scope", shared, scope, "scope:229"),
+        // On both servers it is a row a person decides, as another value there is.
+        (SERVER, server, scope, "server:229"),
+        (SERVER, shared, scope, "scope:229"),
+        ("reservation", server, host, "192.0.2.10:229"),
+        ("reservation", shared, host, "192.0.2.10:229"),
+    ];
+    for ((on, from, right, item), sequence) in cases.into_iter().zip(2..) {
+        lab.push(sequence, given(on)).await;
+        lab.acknowledge(lab.mirror).await;
+        lab.set(from, value()).await;
+        let error = lab.check().await.expect_err(item);
+        assert_eq!(verdict(Err(error)), Some(differs(item)), "{on}, {from:?}");
+        lab.set(right, value()).await;
+        if item == "server:229" {
+            lab.set(from, Vec::new()).await;
+        }
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("{on}, {from:?}: {error:?}"));
+        for owner in [from, right] {
+            lab.set(owner, Vec::new()).await;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Row 7: the policies.
 
