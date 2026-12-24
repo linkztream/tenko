@@ -19,7 +19,7 @@ use std::net::Ipv4Addr;
 use tenko_core::ir::dhcp::{IrRange, IrScope};
 
 use super::{
-    rows::{BY_HAND, NEW_RUN, OTHER},
+    rows::{BY_HAND, NEW_RUN, OTHER, STAYS},
     *,
 };
 
@@ -188,9 +188,10 @@ async fn the_runs_domain_gone_needs_a_new_run() {
 /// Row 11: no controller held the run's domain when the run began, so its plan leaves the
 /// zone out and no new run would take it either: never a new run, but by hand no names on
 /// either side. A zone Tenko holds under that name, whatever its kind, refuses the scope with
-/// the updates off too, until it is deleted.
+/// the updates off too, and the network stays in Windows: Tenko cannot see who else uses the
+/// zone, so no text tells a person to delete it. Without the zone the scope passes.
 #[tokio::test]
-async fn the_runs_domain_outside_the_plan_is_settled_by_hand() {
+async fn no_run_takes_the_runs_domain_outside_the_plan() {
     for held in [
         None,
         Some(ZoneKind::Secondary),
@@ -218,7 +219,9 @@ async fn the_runs_domain_outside_the_plan_is_settled_by_hand() {
             let result = lab.check_with(&run, &plan, None).await;
             let detail = zone_refused(result, FORWARD, reason);
             assert!(detail.contains("no run takes it"), "{held:?}: {detail}");
-            assert!(detail.ends_with(BY_HAND), "{held:?} {updates}: {detail}");
+            let ending = if held.is_some() { STAYS } else { BY_HAND };
+            assert!(detail.ends_with(ending), "{held:?} {updates}: {detail}");
+            assert!(!detail.contains("DELETE /dns/"), "{held:?}: {detail}");
         };
         lab.push(2, naming(Some(FORWARD), true)).await;
         lab.put_scope(unnamed).await;
@@ -623,7 +626,7 @@ async fn a_scope_without_updates_keeps_the_refusals_of_the_runs_zone() {
     lab.change_zone(FORWARD, |zone| zone.created.by = person)
         .await;
     let detail = zone_refused(lab.check().await, FORWARD, "not_flipped");
-    assert!(detail.ends_with(NEW_RUN), "{detail}");
+    assert!(detail.ends_with(STAYS), "{detail}");
     lab.put_zone(forward.clone()).await;
 
     for (apex, zone) in [(FORWARD, forward), (REVERSE, reverse)] {
