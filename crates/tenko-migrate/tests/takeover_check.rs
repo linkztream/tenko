@@ -15,7 +15,7 @@ use tenko_core::{
     NodeId, PrefixId, Principal, RequestCtx, Revision, SessionId, TenantId, Timestamp, UserId,
     VrfId,
     dhcp::{
-        DdnsPolicy, DhcpSettings, Filter, FilterId, FilterKind, LeaseTimes, MacPattern, OptionKind,
+        DdnsPolicy, DhcpSettings, Filter, FilterId, FilterKind, MacPattern, OptionKind,
         OptionOwner, OptionSet, OptionValue, Scope, SharedNetworkId, TrustedRelay,
         tables::{FILTERS, OPTION_SETS, SCOPES, SETTINGS},
     },
@@ -30,7 +30,7 @@ use tenko_core::{
         Status,
     },
     ir::{
-        LossEntry, MirrorSnapshot, SourceKindLabel, SourceLocation,
+        MirrorSnapshot, SourceKindLabel, SourceLocation,
         dhcp::{IrBinding, IrClientId, IrFilter, IrOption, IrOptionDef, IrReservation},
     },
     migrate::{
@@ -55,18 +55,33 @@ use tenko_migrate::{
 };
 use tenko_store::{KeyRange, ReadConsistency, ReadViewExt, Store, WriteBatch};
 
-const SCOPE: &str = "192.0.2.0/24";
-const FIXTURE: &str = include_str!("../../tenko-core/tests/fixtures/mirror/snapshot.json");
+mod prepared;
 
-fn fixture() -> MirrorSnapshot {
-    body::decode(FIXTURE.as_bytes(), false).expect("the fixture")
-}
+const SCOPE: &str = "192.0.2.0/24";
+/// The run's own zone.
+const FORWARD: &str = "corp.example.test";
+/// The reverse zone of the scope, in the reference plan.
+const REVERSE: &str = "2.0.192.in-addr.arpa";
+const FIXTURE: &str = include_str!("../../tenko-core/tests/fixtures/mirror/snapshot.json");
 
 fn name(text: &str) -> DnsName {
     DnsName::new(text).expect("a name")
 }
 
-mod as_prepared;
+/// The fixture, its scope bare and without losses so that its diff asks no decision.
+fn bare() -> MirrorSnapshot {
+    let mut snapshot = body::decode(FIXTURE.as_bytes(), false).expect("the fixture");
+    let dhcp = &mut snapshot.dhcp;
+    dhcp.server_options.clear();
+    dhcp.policies.clear();
+    dhcp.filters.clear();
+    dhcp.failover.clear();
+    dhcp.classes.clear();
+    dhcp.scopes[0].options.clear();
+    dhcp.scopes[0].reservations.clear();
+    snapshot.losses.entries.clear();
+    snapshot
+}
 
 struct Lab {
     env: TestEnv,
@@ -79,8 +94,8 @@ struct Lab {
 }
 
 impl Lab {
-    /// A mirror with one push, Tenko's scope switched off, the run's forward zone and the
-    /// reverse zone of the scope.
+    /// A mirror with one push, the run's forward zone, the reverse zone of the scope, and
+    /// Tenko's scope switched off as the prepare writes it.
     async fn new() -> Self {
         let (env, session) = TestEnv::installed(Profile::Home).await;
         let admin = env.session_ctx(&session).await.expect("a session");
@@ -105,8 +120,9 @@ impl Lab {
         };
         lab.put_prefix().await;
         lab.push(1, |_| {}).await;
-        lab.put_zone(lab.zone("corp.example.test", true)).await;
-        lab.put_zone(lab.zone("2.0.192.in-addr.arpa", true)).await;
+        lab.put_zone(lab.zone(FORWARD, true)).await;
+        lab.put_zone(lab.zone(REVERSE, true)).await;
+        lab.put_ranges().await;
         lab.put_scope(|_| {}).await;
         lab
     }
@@ -182,21 +198,11 @@ impl Lab {
             batch
                 .put_typed(&PREFIX_CIDRS, &index, &prefix.id)
                 .expect("index");
-            let windows = &fixture().dhcp.scopes[0];
-            let stamp = &prefix.meta.created;
-            as_prepared::stage(
-                batch,
-                prefix.id,
-                &windows.ranges,
-                &windows.exclusions,
-                stamp,
-            );
         })
         .await;
     }
 
-    /// A push of the fixture read now, its scope bare and without losses so that its diff
-    /// asks no decision, with no binding on, changed by `change`.
+    /// A push of the bare fixture read now, with no binding on, changed by `change`.
     async fn push(&self, sequence: u64, change: impl FnOnce(&mut MirrorSnapshot)) {
         self.push_as(self.mirror, &self.pusher, sequence, change)
             .await;
@@ -209,16 +215,7 @@ impl Lab {
         sequence: u64,
         change: impl FnOnce(&mut MirrorSnapshot),
     ) {
-        let mut snapshot = fixture();
-        let dhcp = &mut snapshot.dhcp;
-        dhcp.server_options.clear();
-        dhcp.policies.clear();
-        dhcp.filters.clear();
-        dhcp.failover.clear();
-        dhcp.classes.clear();
-        dhcp.scopes[0].options.clear();
-        dhcp.scopes[0].reservations.clear();
-        snapshot.losses.entries.clear();
+        let mut snapshot = bare();
         snapshot.sequence = sequence;
         snapshot.taken_at = self.env.now();
         snapshot.dhcp.bindings = Some(vec![IrBinding {
@@ -287,33 +284,23 @@ impl Lab {
         id
     }
 
+    /// The fixture's range and exclusion in Tenko's network.
+    async fn put_ranges(&self) {
+        let stamp = Stamp::new(self.env.now(), self.principal());
+        self.write(|batch| {
+            prepared::stage_ranges(batch, self.scope, &bare().dhcp.scopes[0], &stamp);
+        })
+        .await;
+    }
+
+    /// Tenko's scope as the prepare writes the fixture's, with the run's zone, when there is
+    /// one, as its forward zone, changed by `change`.
     async fn put_scope(&self, change: impl FnOnce(&mut Scope)) {
         let stamp = Stamp::new(self.env.now(), self.principal());
-        let windows = fixture().dhcp.scopes.remove(0);
-        let zones = self.zones().await.into_iter();
-        let forward = zones
-            .into_iter()
-            .find(|(_, zone, _)| zone.name == name("corp.example.test"));
-        let mut scope = Scope {
-            prefix: self.scope,
-            enabled: false,
-            lease: windows.lease_secs.map(LeaseTimes::fixed),
-            authoritative: Some(false),
-            server_id: None,
-            // As the prepare writes it: the fixture's Windows scope updates DNS.
-            ddns: DdnsPolicy {
-                enabled: true,
-                forward_zone: forward.map(|(id, ..)| id),
-                ..DdnsPolicy::default()
-            },
-            shared_network: None,
-            restricted: false,
-            classes: Vec::new(),
-            description: None,
-            v6: None,
-            created: stamp.clone(),
-            updated: stamp,
-        };
+        let zones = self.zones().await;
+        let forward = zones.iter().find(|(_, zone, _)| zone.name == name(FORWARD));
+        let forward = forward.map(|(id, ..)| *id);
+        let mut scope = prepared::scope(self.scope, &bare().dhcp.scopes[0], forward, &stamp);
         change(&mut scope);
         let prefix = self.scope;
         self.write(|batch| {
@@ -516,14 +503,12 @@ async fn an_rfc_2317_block_zone_answers_and_a_signed_one_is_refused() {
         batch.delete_typed(&ZONES, &parent);
     })
     .await;
+    // The plan takes that zone over; the parent zone stays Windows'.
+    let mut plan = plan();
+    plan.zones = vec![name(FORWARD), name("0/26.2.0.192.in-addr.arpa")];
+    let run = lab.run().await;
     let mut block = lab.zone("0/26.2.0.192.in-addr.arpa", false);
     let id = lab.put_zone(block.clone()).await;
-    // Windows has the block zone, not the parent, so the plan names the block zone.
-    let mut plan = plan();
-    plan.zones
-        .retain(|zone| *zone != name("2.0.192.in-addr.arpa"));
-    plan.zones.push(block.name.clone());
-    let run = lab.run().await;
     let checked = lab.check_with(&run, &plan, None).await.expect("ready");
     assert_eq!(checked.reverse.keys().copied().collect::<Vec<_>>(), [id]);
 
@@ -1166,9 +1151,9 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
     assert_eq!(refused_at(lab.check().await), diff("scope:6"));
 }
 
-/// The refusal of unwritten reservations says to write them by hand and to start the window
-/// again (a run with a window prepares nothing), and names the count and at most the first 20
-/// addresses.
+/// The refusal of unwritten reservations says how a person writes them (never to change
+/// Windows, and never to prepare again, which a run with a window does not), and names the
+/// count and at most the first 20 addresses.
 #[tokio::test]
 async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
     let lab = Lab::new().await;
@@ -1192,13 +1177,13 @@ async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
     assert_eq!(error.code, codes::TAKEOVER_DIFF);
     assert_eq!(error.params["count"], "22");
     assert_eq!(error.params["item"], first.join(","));
-    assert_eq!(
-        error.detail,
-        format!(
-            "22 reservations of the scope are not in Tenko ({}): their rows in the scope's diff hold the client's key; make a host with this MAC address and reserve the address for it. The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page, then run the script again.",
-            first.join(",")
-        )
-    );
+    let detail = &error.detail;
+    let act = "make a host with this MAC address and reserve the address for it";
+    assert!(detail.contains(act), "{detail}");
+    assert!(detail.contains("192.0.2.29"), "the twentieth: {detail}");
+    assert!(!detail.contains("192.0.2.30"), "no more: {detail}");
+    assert!(!detail.contains("prepare the scope again"), "{detail}");
+    assert!(detail.ends_with(rows::BY_HAND), "{detail}");
 }
 
 /// A person's reserved row of a six-octet key by client identifier blocks step 1 until the
@@ -1271,8 +1256,11 @@ async fn step_1_refuses_an_older_raw_row_a_person_changed() {
 #[path = "takeover_check/answer_set.rs"]
 mod answer_set;
 
-#[path = "takeover_check/served.rs"]
-mod served;
+#[path = "takeover_check/rows.rs"]
+mod rows;
+
+#[path = "takeover_check/zones.rs"]
+mod zones;
 
 // ---------------------------------------------------------------------------------------
 // The rows under which Tenko would answer or name a client otherwise than Windows did.
@@ -1437,21 +1425,19 @@ async fn an_option_tenko_would_give_otherwise_is_refused_by_its_rows() {
         assert_eq!(verdict(lab.check().await), refused.map(differs), "{case}");
     }
 
-    // A client of the scope gets its shared network's options too: Windows' superscope.
+    // A client of the scope gets its shared network's options too. The network itself passes,
+    // since the source has a superscope.
     let lab = Lab::new().await;
     lab.push(2, |snapshot| {
         snapshot.dhcp.scopes[0].options = windows(&[(6, 5)]);
-        snapshot.losses.entries.push(LossEntry {
-            location: SourceLocation::default(),
-            code: losses::SUPERSCOPE.into(),
-            detail: "a superscope".to_owned(),
-        });
+        let superscope = rows::loss(losses::SUPERSCOPE, "superscope:Campus");
+        snapshot.losses.entries.push(superscope);
     })
     .await;
+    lab.acknowledge(lab.mirror).await;
     let network = SharedNetworkId::generate();
     lab.put_scope(|scope| scope.shared_network = Some(network))
         .await;
-    lab.acknowledge(2).await;
     assert_eq!(verdict(lab.check().await), Some(differs("scope:6")));
     lab.set(OptionOwner::SharedNetwork(network), tenko(&[(6, 5)]))
         .await;
@@ -1639,8 +1625,6 @@ async fn a_scope_tenko_lacks_is_refused_as_missing() {
 /// answers its PTRs, which must be a primary zone.
 #[tokio::test]
 async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
-    const FORWARD: &str = "corp.example.test";
-    const REVERSE: &str = "2.0.192.in-addr.arpa";
     let zone = |result: Result<Checked, CodedError>| {
         let error = result.err()?;
         assert_eq!(error.code, codes::TAKEOVER_ZONE, "{}", error.detail);
@@ -1654,8 +1638,9 @@ async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
     .await;
     let domain = OptionValue::v4(15, FORWARD.as_bytes().to_vec());
     lab.set(OptionOwner::Scope(lab.scope), vec![domain]).await;
-    let by_domain = |scope: &mut Scope| scope.ddns.forward_zone = None;
-    lab.put_scope(by_domain).await;
+    // The option chooses the zone: the scope names none.
+    let none = |scope: &mut Scope| scope.ddns.forward_zone = None;
+    lab.put_scope(none).await;
     assert_eq!(
         zone(lab.check().await),
         None,
@@ -1691,7 +1676,7 @@ async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
         zone(lab.check().await),
         refuses("other.example.test", "no_dhcp_updates")
     );
-    lab.put_scope(by_domain).await;
+    lab.put_scope(none).await;
 
     lab.change_zone(REVERSE, |zone| zone.kind = ZoneKind::Secondary)
         .await;
@@ -1708,12 +1693,16 @@ async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
                 .expect("the fixture's"));
         })
         .await;
-        lab.put_scope(|scope| off(&mut scope.ddns)).await;
+        lab.put_scope(|scope| {
+            none(scope);
+            off(&mut scope.ddns);
+        })
+        .await;
         assert_eq!(zone(lab.check().await), None);
     }
 }
 
-/// The refusal names each row, at most twenty, and says where a person sets them.
+/// The refusal names each row, at most twenty, and ends with what the person does next.
 #[tokio::test]
 async fn the_refusal_of_a_difference_names_its_rows_and_what_to_do() {
     let lab = Lab::new().await;
@@ -1726,9 +1715,5 @@ async fn the_refusal_of_a_difference_names_its_rows_and_what_to_do() {
     assert_eq!(error.params["item"], first.join(","));
     assert_eq!(error.params["count"], "22");
     assert!(error.detail.contains(&first.join(", ")), "{}", error.detail);
-    assert!(
-        error.detail.contains("Set each in Tenko"),
-        "{}",
-        error.detail
-    );
+    assert!(error.detail.ends_with(rows::BY_HAND), "{}", error.detail);
 }
