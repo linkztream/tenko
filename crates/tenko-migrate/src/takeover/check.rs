@@ -625,7 +625,7 @@ pub(crate) fn agreed(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorErro
         .collect();
     let way = items.iter().map(way).max();
     let what = format!(
-        "Tenko would not serve {} as Windows does, {count} settings: {}. {}",
+        "Tenko would not serve {} as Windows does, or cannot tell whether it would, {count} settings: {}. {}",
         diff.scope,
         shown.join(", "),
         acts.into_iter().collect::<Vec<_>>().join("; ")

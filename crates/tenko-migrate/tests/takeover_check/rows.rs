@@ -1230,8 +1230,8 @@ async fn with_dns_server() -> Lab {
 }
 
 /// Row 7: a policy that is on is refused whatever it does, also when it does nothing or gives
-/// what Windows gives, the scope's own and the server's by an item of its level. Switched off
-/// it passes with the same content.
+/// what Windows gives, the scope's own and the server's by an item of its level, and the text
+/// says that Tenko may not know the difference. Switched off it passes with the same content.
 #[tokio::test]
 async fn a_policy_that_is_on_is_refused_whatever_it_does() {
     let lab = with_dns_server().await;
@@ -1272,7 +1272,11 @@ async fn a_policy_that_is_on_is_refused_whatever_it_does() {
             let id = PolicyId::generate();
             lab.set(OptionOwner::Policy(id), options.clone()).await;
             lab.policy(id, owner, true, action).await;
-            by_hand(lab.check().await, &[item]);
+            let detail = by_hand(lab.check().await, &[item]);
+            assert!(
+                detail.contains("or cannot tell whether it would"),
+                "{detail}"
+            );
             lab.policy(id, owner, false, action).await;
             let result = lab.check().await;
             result.unwrap_or_else(|error| panic!("{item}, {what}, off: {error:?}"));
