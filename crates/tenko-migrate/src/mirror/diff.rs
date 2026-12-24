@@ -50,6 +50,7 @@ use tenko_core::{
 };
 use tenko_dhcp::{
     adopt::holds_key,
+    class::vendor::is_raw_43,
     config::{image, load, options::describe},
     ddns::domain_name,
     feed::DhcpData,
@@ -272,6 +273,15 @@ struct Kinds<'a> {
 }
 
 impl Kinds<'_> {
+    /// Whether `value` is one of a vendor space that the clients of a vendor class get, in
+    /// option 43: its definition names the class.
+    fn to_class(&self, value: &OptionValue) -> bool {
+        value.space.is_vendor()
+            && (self.tenko.iter()).any(|def| {
+                (&def.space, def.code) == (&value.space, value.code) && def.vendor_class.is_some()
+            })
+    }
+
     /// The one comparison of an option: the source's text of `code` with the octets Tenko
     /// stores, names without case, a text with or without the zero Windows closes it with.
     fn compare(&self, code: u16, source: &[String], ours: &[u8]) -> Alike {
@@ -379,14 +389,16 @@ fn options(
     }
 }
 
-/// The code of a value as a client gets it: a value of a vendor space travels in option 43.
-/// None for DHCPv6, which no client of the scope gets.
+/// The code of a value that every client of its level gets; none for one of a vendor space, or
+/// of DHCPv6.
 fn code_of(value: &OptionValue) -> Option<u16> {
-    if value.space.is_vendor() {
-        Some(43)
-    } else {
-        value.space.is_dhcp4().then_some(value.code)
-    }
+    value.space.is_dhcp4().then_some(value.code)
+}
+
+/// Whether `set` holds a raw option 43, which wins over the vendor values of its own level and
+/// of every one above it.
+fn holds_raw(set: &[OptionValue]) -> bool {
+    set.iter().any(|value| is_raw_43(&value.space, value.code))
 }
 
 /// The codes that change where a client's packets go. Tenko's own server options stay (plan
@@ -433,9 +445,25 @@ impl<'a> Answers<'a> {
         level.map(|(level, _)| level.as_str())
     }
 
-    /// The level that settles `code` whatever rows it has: this client's own, for a value that
+    /// The level of Tenko's whose value of a vendor space reaches the clients of its class, by
+    /// the engine's rule (`tenko_dhcp::class::vendor`): no raw option 43 stands at that level
+    /// or a more specific one.
+    fn vendor(&self) -> Option<&str> {
+        (self.sets.iter())
+            .take_while(|(_, set)| !holds_raw(set))
+            .find(|(_, set)| set.iter().any(|value| self.kinds.to_class(value)))
+            .map(|(level, _)| level.as_str())
+    }
+
+    /// The level that settles `code` whatever rows it has: that of a vendor value, which some
+    /// clients get as 43 and Windows gives nobody; or this client's own, for a value that
     /// cannot be read and that Tenko's server or shared network gives.
     fn settled_at(&self, code: u16) -> Option<&str> {
+        if code == 43
+            && let Some(level) = self.vendor()
+        {
+            return Some(level);
+        }
         let above = matches!(self.holder(&[code]), Some("server" | "shared_network"));
         let ours = self.levels.lookup(u8::try_from(code).ok()?)?;
         let (own, source) = self.given(code).filter(|_| above)?;
@@ -453,15 +481,14 @@ impl<'a> Answers<'a> {
         let ours = u8::try_from(code)
             .ok()
             .and_then(|code| self.levels.lookup(code));
-        let vendor = code == 43 && ours.is_none() && self.holder(&[code]).is_some();
         match (self.given(code), ours) {
             (Some((own, source)), Some(ours)) => self.kinds.compare(own, source, ours) == Alike::No,
             (Some((_, source)), None) if code == 1 => {
                 self.kinds.compare(1, source, &mask) == Alike::No
             }
             (None, Some(ours)) if code == 1 => ours != mask,
-            (Some(_), None) => !vendor,
-            (None, ours) => ours.is_some() || vendor,
+            (Some(_), None) => true,
+            (None, ours) => ours.is_some(),
         }
     }
 
@@ -561,7 +588,10 @@ fn settings(
         if !classes.is_empty() {
             out.push(Unlike::PoolClasses);
         }
-        out.extend((options.iter()).filter_map(code_of).map(Unlike::PoolOption));
+        out.extend((options.iter()).filter_map(|value| {
+            let vendor = value.space.is_vendor().then_some(43);
+            code_of(value).or(vendor).map(Unlike::PoolOption)
+        }));
     }
     if !classes.is_empty() {
         out.push(Unlike::Classes);
@@ -586,12 +616,13 @@ fn settings(
             continue;
         }
         let set = data.option_sets.get(&OptionOwner::Policy(policy.id));
+        let set = set.map_or(&[][..], |set| &set.values[..]);
+        let raw = holds_raw(set);
         let other = |value: &OptionValue| {
             let Some(code) = code_of(value) else {
-                return false;
+                return !raw && answers.kinds.to_class(value);
             };
             match answers.given(code) {
-                Some(_) if value.space.is_vendor() => false,
                 Some((own, source)) => {
                     answers.kinds.compare(own, source, &value.data.0) == Alike::No
                 }
@@ -603,7 +634,7 @@ fn settings(
             || (lease.as_ref().zip(ir.lease_secs))
                 .is_some_and(|(lease, secs)| grants(lease) != [secs; 3])
             || names.as_ref().is_some_and(|names| names != ddns)
-            || set.is_some_and(|set| set.values.iter().any(other))
+            || set.iter().any(other)
         {
             let name = policy.name.clone();
             out.push(match policy.scope {
@@ -953,6 +984,7 @@ pub(super) fn diff_with(
             .chain(scope_set.iter().filter_map(code_of))
             .chain(ROUTES)
             .chain(domain)
+            .chain(answers.vendor().map(|_| 43))
             .chain([1]);
         unlike = answers.unlike(&rows, codes.collect::<BTreeSet<_>>());
         answers
@@ -1015,6 +1047,9 @@ pub(super) fn diff_with(
                 .filter(|code| answers.source.contains_key(code))
                 .chain(host.iter().filter_map(code_of))
                 .collect();
+            if host.iter().any(|value| kinds.to_class(value)) {
+                codes.insert(43);
+            }
             if codes.contains(&121) {
                 codes.insert(249);
             }

@@ -2006,17 +2006,115 @@ async fn a_catalog_option_is_compared_by_its_octets() {
     }
 }
 
-/// A value of a vendor space of Tenko's travels in option 43, and its octets cannot be read
-/// from Windows' text: Windows' option 43 is refused while Tenko gives none, and passes once a
-/// person set one. Where Windows gives no option 43, the value is one only Tenko gives.
+/// Row 5b: a value of a vendor space reaches the clients of its class in option 43, instead of
+/// Windows' 43 or where Windows gives none. It is refused as 43 of its level, unless a raw 43
+/// at that level or a more specific one wins over it; so Windows' octets there are an act.
 #[tokio::test]
-async fn a_vendor_value_of_tenkos_counts_as_option_43() {
+async fn a_vendor_value_that_reaches_a_client_is_refused_as_option_43() {
     let lab = Lab::new().await;
-    lab.push(2, |snapshot| {
-        snapshot.dhcp.scopes[0].options = vec![option(43, &["0x01", "0x01", "0x02"])];
-    })
-    .await;
+    let person = lab.admin.principal.clone();
+    let eth0 = lab
+        .host_at(person, AssignmentMode::Reserved, (1, None), 10)
+        .await;
+    let network = lab.shared_network().await;
+    lab.put_scope(|scope| scope.shared_network = Some(network))
+        .await;
+    let space = OptionSpace::new("phones").expect("a vendor space");
+    let define = async |id, vendor_class: Option<&str>| {
+        let def = OptionDef {
+            id,
+            space: space.clone(),
+            code: 1,
+            name: "mode".to_owned(),
+            kind: OptionKind::U8,
+            array: false,
+            vendor_class: vendor_class.map(str::to_owned),
+            description: None,
+            created: lab.stamp(),
+            updated: lab.stamp(),
+        };
+        lab.write(|batch| {
+            batch
+                .put_typed(&OPTION_DEFS, &def.id, &def)
+                .expect("definition");
+        })
+        .await;
+    };
+    let def = OptionDefId::generate();
+    define(def, Some("phones")).await;
+    let vendor = || OptionValue {
+        space: space.clone(),
+        code: 1,
+        data: HexBytes(vec![2]),
+    };
+    let raw = || OptionValue::v4(43, vec![1, 1, 2]);
+    let push = async |sequence, given: bool| {
+        lab.push(sequence, |snapshot| {
+            reserving(&[(10, 1)])(snapshot);
+            let superscope = loss(losses::SUPERSCOPE, "superscope:Campus");
+            snapshot.losses.entries.push(superscope);
+            if given {
+                let raw = option(43, &["0x01", "0x01", "0x02"]);
+                snapshot.dhcp.scopes[0].options.push(raw);
+            }
+        })
+        .await;
+        lab.acknowledge(lab.mirror).await;
+    };
+    let host = OptionOwner::Host(eth0);
+    let scope = OptionOwner::Scope(lab.scope);
+    let shared = OptionOwner::SharedNetwork(network);
+    let server = OptionOwner::Server;
+    let levels = [
+        (host, "192.0.2.10:43"),
+        (scope, "scope:43"),
+        (shared, "shared_network:43"),
+        (server, "server:43"),
+    ];
+
+    push(2, false).await;
+    for (owner, item) in levels {
+        lab.set(owner, vec![vendor()]).await;
+        let detail = by_hand(lab.check().await, &[item]);
+        assert!(detail.contains("take that value away"), "{detail}");
+        lab.set(owner, Vec::new()).await;
+        lab.check().await.expect("taken away");
+    }
+
+    push(3, true).await;
     by_hand(lab.check().await, &["scope:43"]);
+    for (owner, item) in levels {
+        // Windows' octets on the server lose to a vendor value of a more specific level.
+        if owner != server {
+            lab.set(server, vec![raw()]).await;
+        }
+        lab.set(owner, vec![vendor()]).await;
+        by_hand(lab.check().await, &[item]);
+        // At the vendor value's own level Windows' octets win.
+        lab.set(owner, vec![vendor(), raw()]).await;
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("{item}: {error:?}"));
+        lab.set(owner, Vec::new()).await;
+        lab.set(server, Vec::new()).await;
+    }
+    // From the scope they win over a vendor value of the server.
+    lab.set(server, vec![vendor()]).await;
+    lab.set(scope, vec![raw()]).await;
+    lab.check().await.expect("Windows' octets on the scope");
+
+    // A definition that names no class sends nothing.
+    push(4, false).await;
+    lab.set(server, Vec::new()).await;
+    define(def, None).await;
+    lab.set(scope, vec![vendor()]).await;
+    lab.check().await.expect("no client gets it");
+}
+
+/// Row 7: a policy that gives a vendor value gives its clients another option 43 than Windows
+/// does, unless it holds Windows' octets beside it.
+#[tokio::test]
+async fn a_policys_vendor_value_is_refused() {
+    let lab = Lab::new().await;
     let space = OptionSpace::new("phones").expect("a vendor space");
     let def = OptionDef {
         id: OptionDefId::generate(),
@@ -2036,13 +2134,23 @@ async fn a_vendor_value_of_tenkos_counts_as_option_43() {
             .expect("definition");
     })
     .await;
-    lab.scope_set(vec![OptionValue {
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = vec![option(43, &["0x01", "0x01", "0x02"])];
+    })
+    .await;
+    let raw = OptionValue::v4(43, vec![1, 1, 2]);
+    lab.scope_set(vec![raw.clone()]).await;
+    let id = PolicyId::generate();
+    lab.policy(id, Some(lab.scope), true, &PolicyAction::default())
+        .await;
+    let vendor = OptionValue {
         space,
         code: 1,
         data: HexBytes(vec![2]),
-    }])
-    .await;
-    lab.check().await.expect("a person set it");
-    lab.push(3, |_| {}).await;
-    by_hand(lab.check().await, &["scope:43"]);
+    };
+    let policy = OptionOwner::Policy(id);
+    lab.set(policy, vec![vendor.clone()]).await;
+    by_hand(lab.check().await, &["policy:Printers"]);
+    lab.set(policy, vec![vendor, raw]).await;
+    lab.check().await.expect("Windows' octets beside it");
 }

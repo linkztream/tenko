@@ -582,6 +582,9 @@ fn also(item: &Unlike) -> Option<&'static str> {
         Unlike::Option(item) if item.ends_with(":249") => Some(
             "`249`: where Windows has no 249 of its own it answers that code with the routes of its option 121. Set 249 beside 121, where the client gets 121 in Tenko, with the same octets as 121 (PUT /dhcp/option-sets/scope:{prefix} or host:{interface} with the whole set)",
         ),
+        Unlike::Option(item) if item.ends_with(":43") => Some(
+            "`43` is also what a value of a vendor space of Tenko's reaches the clients of its class in. Windows gives them none: take that value away at the level the item names (PUT /dhcp/option-sets/{owner} with the rest of the whole set). Where Windows gives 43 itself, its octets as `43` at that level or a more specific one win over it",
+        ),
         _ => None,
     }
 }
@@ -1248,8 +1251,15 @@ mod tests {
             let (side, phrases) = row(&item);
             (item.to_string(), act(&item).to_owned(), side, phrases)
         });
+        // What an option's own code adds to its act.
+        let routes: Phrases = &["with the same octets as 121"];
+        let vendor: Phrases = &["take that value away", "or a more specific one win over it"];
+        let codes = [("scope:249", routes), ("server:43", vendor)].map(|(item, phrases)| {
+            let text = also(&Unlike::Option(item.to_owned())).expect("an act of its own");
+            (item.to_owned(), text.to_owned(), Side::Tenko, phrases)
+        });
         let mut wrong = Vec::new();
-        for (what, text, side, phrases) in items.chain(decisions()).chain(zones()) {
+        for (what, text, side, phrases) in (items.chain(codes).chain(decisions())).chain(zones()) {
             if Side::of(&text) != side {
                 wrong.push(format!(
                     "{what}: {:?}, not {side:?}: {text}",
