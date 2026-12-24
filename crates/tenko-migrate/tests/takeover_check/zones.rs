@@ -185,6 +185,62 @@ async fn the_runs_domain_gone_needs_a_new_run() {
     lab.check().await.expect("the run's zone");
 }
 
+/// Row 11: no controller held the run's domain when the run began, so its plan leaves the
+/// zone out and no new run would take it either: never a new run, but by hand no names on
+/// either side. A zone Tenko holds under that name, whatever its kind, refuses the scope with
+/// the updates off too, until it is deleted.
+#[tokio::test]
+async fn the_runs_domain_outside_the_plan_is_settled_by_hand() {
+    for held in [
+        None,
+        Some(ZoneKind::Secondary),
+        Some(ZoneKind::Forward),
+        Some(ZoneKind::Stub),
+        Some(ZoneKind::Primary),
+    ] {
+        let lab = Lab::new().await;
+        let mut plan = plan();
+        plan.zones.retain(|zone| *zone != name(FORWARD));
+        lab.delete_zone(FORWARD).await;
+        if let Some(kind) = held {
+            let mut zone = lab.zone(FORWARD, false);
+            zone.kind = kind;
+            lab.put_zone(zone).await;
+        }
+        let reason = if held == Some(ZoneKind::Primary) {
+            "not_flipped"
+        } else {
+            "not_primary"
+        };
+        lab.domain(Some(FORWARD)).await;
+        let refused = async |updates: bool| {
+            let run = lab.run().await;
+            let result = lab.check_with(&run, &plan, None).await;
+            let detail = zone_refused(result, FORWARD, reason);
+            assert!(detail.contains("no run takes it"), "{held:?}: {detail}");
+            assert!(detail.ends_with(BY_HAND), "{held:?} {updates}: {detail}");
+        };
+        lab.push(2, naming(Some(FORWARD), true)).await;
+        lab.put_scope(unnamed).await;
+        refused(true).await;
+
+        lab.push(3, naming(Some(FORWARD), false)).await;
+        lab.put_scope(|scope| {
+            unnamed(scope);
+            off(scope);
+        })
+        .await;
+        if held.is_some() {
+            refused(false).await;
+            lab.delete_zone(FORWARD).await;
+        }
+        let run = lab.run().await;
+        let checked = lab.check_with(&run, &plan, None).await;
+        let checked = checked.unwrap_or_else(|error| panic!("{held:?}: {error:?}"));
+        assert_eq!(checked.forward, None);
+    }
+}
+
 /// Row 11: an option 15 that is no domain name counts as set, though no zone can have its
 /// name: refused for the run's domain with the value in the text, until both sides have a
 /// domain name. A forward zone that stands makes it no matter.

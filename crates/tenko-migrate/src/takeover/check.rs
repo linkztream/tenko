@@ -342,7 +342,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
             let closed = if zone.kind != ZoneKind::Primary {
                 Some(Closed::not_primary(plan, &zone.name, true, Names::Forward))
             } else if zone.created.by.delegation() != Some(run.id) {
-                Some(Closed::not_flipped())
+                Some(Closed::not_flipped(plan))
             } else {
                 None
             };
@@ -613,13 +613,34 @@ struct Closed {
 }
 
 impl Closed {
-    /// `zone`, the run's domain and primary, was not made so by the run.
-    fn not_flipped() -> Self {
+    /// The run's domain, primary, was not made so by the run.
+    fn not_flipped(plan: &TakeoverPlan) -> Self {
+        let state = "is primary, and the run did not make it so";
+        let (act, way) = if plan.zones.contains(&plan.domain) {
+            let act = "A run takes no zone that Tenko already holds: after the -Reverse and before the new run, when Windows' DNS servers hold the zone as their own, delete it in Tenko, its records with it (DELETE /dns/zones/{id})";
+            (act.to_owned(), Way::NewRun)
+        } else {
+            Self::unplanned(true)
+        };
         Self {
             reason: "not_flipped",
-            act: "is primary, and the run did not make it so. A run takes no zone that Tenko already holds: after the -Reverse and before the new run, when Windows' DNS servers hold the zone as their own, delete it in Tenko, its records with it (DELETE /dns/zones/{id})".to_owned(),
-            way: Way::NewRun,
+            act: format!("{state}. {act}"),
+            way,
         }
+    }
+
+    /// What gets past a refusal for the run's domain when its plan leaves the zone out: no
+    /// run takes it, and step 1 refuses one that Tenko holds (`held`) whatever the names are.
+    fn unplanned(held: bool) -> (String, Way) {
+        let why = "No domain controller held this zone when the run began, so no run takes it, not a new one either";
+        let act = if held {
+            format!(
+                "{why}, and a takeover goes on only with a domain zone that its run made primary, or without one. Where other DNS servers answer the zone, delete it in Tenko (DELETE /dns/zones/{{id}}), which then answers none of its names until you make it again after the takeover, and {UPDATES_OFF}. Where only Tenko answers it, this version does not take the network over: leave it in Windows"
+            )
+        } else {
+            format!("{why}: {UPDATES_OFF}")
+        };
+        (act, Way::Hand)
     }
 
     /// `zone` for the names of `side` is no primary zone of Tenko's, or (not `held`) no zone
@@ -634,9 +655,11 @@ impl Closed {
         let (act, way) = if planned && held {
             let act = "the script's DNS window makes it primary; when that window has run and the zone was flipped back since, transfer it (POST /dns/zones/{id}/transfer) and flip it to primary again (POST /dns/zones/{id}/flip)";
             (act.to_owned(), Way::Hand)
-        } else if planned || *zone == plan.domain {
+        } else if planned {
             let act = "only a run makes it Tenko's: start a new run that takes it, and never make it by hand";
             (act.to_owned(), Way::NewRun)
+        } else if *zone == plan.domain {
+            Self::unplanned(held)
         } else if side == Names::Reverse {
             let act = "switch the reverse names off in Windows, on both partners, wait for the push, then in Tenko (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, `reverse` false): no reverse names are then written for its clients. Or, when this zone is wider than the scope's network, make a primary reverse zone of that network in Tenko that takes DHCP updates (POST /dns/zones): Tenko then answers every name in it itself";
             (act.to_owned(), Way::Hand)
@@ -1111,7 +1134,14 @@ mod tests {
         };
         let held = |zone: &DnsName, side| Closed::not_primary(&plan, zone, true, side).act;
         let by_run: Phrases = &["never make it by hand"];
-        let rows: [(&str, String, Side, Phrases); 7] = [
+        // No new run would take it: the act is neither side's names, by hand.
+        let by_hand: Phrases = &["no run takes it", "no names are then written"];
+        let deleted: Phrases = &[
+            "no run takes it",
+            "answers none of its names",
+            "`enabled` false",
+        ];
+        let rows: [(&str, String, Side, Phrases); 9] = [
             (
                 "a zone of the plan, flipped back",
                 held(&plan.domain, Names::Forward),
@@ -1127,8 +1157,20 @@ mod tests {
             (
                 "the run's domain outside the plan",
                 gone(&unplanned, &plan.domain),
-                Run,
-                by_run,
+                Either,
+                by_hand,
+            ),
+            (
+                "the run's domain outside the plan, a copy",
+                Closed::not_primary(&unplanned, &plan.domain, true, Names::Forward).act,
+                Either,
+                deleted,
+            ),
+            (
+                "the run's domain outside the plan, primary",
+                Closed::not_flipped(&unplanned).act,
+                Either,
+                deleted,
             ),
             (
                 "another forward zone",
@@ -1144,7 +1186,7 @@ mod tests {
             ),
             (
                 "the run's domain, primary by another hand",
-                Closed::not_flipped().act,
+                Closed::not_flipped(&plan).act,
                 Tenko,
                 &["before the new run"],
             ),
