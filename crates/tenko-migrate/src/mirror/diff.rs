@@ -33,9 +33,9 @@ use ipnet::IpNet;
 use tenko_core::{
     MirrorId, PrefixId,
     dhcp::{
-        DhcpSettings, Filter, FilterKind, LeaseTimes, MacPattern, OptionData, OptionDef,
-        OptionKind, OptionOwner, OptionSpace, OptionValue, PolicyAction, SERVER_MANAGED_V4,
-        catalog_v4, kind_of,
+        AddressRange, DhcpSettings, Filter, FilterKind, LeaseTimes, MacPattern, OptionData,
+        OptionDef, OptionKind, OptionOwner, OptionSpace, OptionValue, PolicyAction,
+        SERVER_MANAGED_V4, catalog_v4, kind_of,
         lease::WINDOWS_KEY_TAG,
         tables::{FILTERS, OPTION_SETS, SCOPES},
     },
@@ -551,6 +551,15 @@ fn lost(snapshot: &Snapshot, scope: IpNet, codes: &[&str]) -> bool {
         .any(|entry| entry_scope(entry, &scopes).is_none_or(|of| of == scope))
 }
 
+/// Whether the source has a policy on `scope` itself. Only such a one can have a range there,
+/// not one of its server.
+fn own_policy(snapshot: &Snapshot, scope: IpNet) -> bool {
+    let scopes = mirrored(&snapshot.envelope);
+    (snapshot.envelope.losses.entries.iter())
+        .filter(|entry| entry.code == losses::POLICY)
+        .any(|entry| entry_scope(entry, &scopes) == Some(scope))
+}
+
 /// The settings of Tenko's scope, pools and policies under which it would serve a client
 /// otherwise than the source, besides options, filters and DDNS. Every field of the
 /// image is judged here, beside this function, or named as one that says nothing:
@@ -621,6 +630,13 @@ fn settings(
         out.push(Unlike::SharedNetwork);
     }
     let carried = lost(snapshot, ir.cidr, &[losses::POLICY, losses::OPTION_POLICY]);
+    let own = std::cell::LazyCell::new(|| own_policy(snapshot, ir.cidr));
+    // A range is kept from every client the policy does not match, and one that no pool holds
+    // an address of leaves those it matches without any.
+    let ranged = |range: &AddressRange| {
+        let held = |pool: &PoolImage| range.first <= pool.last && range.last >= pool.first;
+        pools.iter().any(held) && *own
+    };
     let mask = network.netmask().octets();
     for policy in image.policies() {
         let PolicyAction {
@@ -628,7 +644,7 @@ fn settings(
             lease,
             ddns: names,
         } = &policy.action;
-        if policy.scope.is_some() && carried {
+        if policy.scope.is_some() && carried && range.as_ref().is_none_or(ranged) {
             continue;
         }
         let set = data.option_sets.get(&OptionOwner::Policy(policy.id));
