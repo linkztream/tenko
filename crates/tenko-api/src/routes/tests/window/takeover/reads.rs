@@ -10,7 +10,10 @@
 
 use std::{
     net::Ipv4Addr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use tenko_core::{
@@ -612,11 +615,15 @@ async fn a_person_reads_one_takeover_row() {
 // ---------------------------------------------------------------------------------------
 // The leases of a reverted row.
 
-/// A whole second, a day from now: the end of an active lease, as the API writes it.
+/// A whole second, a day from the first call: the end of an active lease, as the API writes
+/// it. The same at every call, so that a second that passes between two calls changes nothing.
 fn tomorrow() -> Timestamp {
-    let second = 1_000_000_000;
-    let now = Timestamp::now().unix_nanos() / second * second;
-    Timestamp::from_unix_nanos(now + 86_400 * second).expect("a time")
+    static TOMORROW: LazyLock<Timestamp> = LazyLock::new(|| {
+        let second = 1_000_000_000;
+        let now = Timestamp::now().unix_nanos() / second * second;
+        Timestamp::from_unix_nanos(now + 86_400 * second).expect("a time")
+    });
+    *TOMORROW
 }
 
 /// The VRF of the plan scope `k`'s prefix.
