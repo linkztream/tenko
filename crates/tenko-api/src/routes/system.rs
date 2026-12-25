@@ -957,6 +957,7 @@ async fn system_status(
         .extend(super::migrate::warnings(mirrors.map(|Extension(m)| m)).await);
     if let Some(Extension(findings)) = findings {
         findings.set_health(&status.warnings, ctx.now);
+        findings.add_unread(&mut status.warnings);
     }
     Ok(Json(status))
 }
