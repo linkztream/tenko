@@ -354,6 +354,9 @@
       <unit id="dns.rrset.field.data_help">
         <segment><source>One record per line, for example {example}. A name without a dot is relative to the zone.</source></segment>
       </unit>
+      <unit id="dns.rrset.field.ds_help">
+        <segment><source>One record per line, for example {example}. A DS goes in the parent zone, at the name of the child zone.</source></segment>
+      </unit>
       <unit id="dns.rrset.edit_ttl">
         <segment><source>TTL of {name} {type}</source></segment>
       </unit>
@@ -368,6 +371,16 @@
       </unit>
       <unit id="dns.rrset.failed">
         <segment><source>The change was not made</source></segment>
+      </unit>
+      <unit id="dns.rrset.unknown">
+        <segment><source>It is not known whether the change was made</source></segment>
+      </unit>
+      <unit id="dns.rrset.unchanged">
+        <segment><source>Nothing was written: the zone already had this change.</source></segment>
+      </unit>
+      <unit id="dns.rrset.unchanged_unanswered">
+        <notes><note category="description">Told when a change of a DNS record asked for what the zone has. An earlier change of the same records got no answer, and the server can still make it.</note></notes>
+        <segment><source>Nothing was written. An earlier change of this RRset got no answer and can still be made. Look at the list again.</source></segment>
       </unit>
       <unit id="dns.rrset.delete_title">
         <segment><source>Delete {name} {type}?</source></segment>
@@ -411,6 +424,9 @@
       <unit id="dns.check.caa">
         <segment><source>Give flags, a tag and a quoted value, for example 0 issue "ca.example.test".</source></segment>
       </unit>
+      <unit id="dns.check.ds">
+        <segment><source>A DS record is four fields: key tag, algorithm, digest type and the whole digest in hexadecimal, without the name and IN DS.</source></segment>
+      </unit>
       <unit id="dns.check.txt">
         <segment><source>Give text, or strings in double quotes.</source></segment>
       </unit>
@@ -452,8 +468,20 @@
       <unit id="dns.batch.diff_title">
         <segment><source>Review the changes</source></segment>
       </unit>
+      <unit id="dns.batch.checking">
+        <notes><note category="description">In the review of a batch, while its dry run is on its way.</note></notes>
+        <segment><source>Checking the changes against the zone…</source></segment>
+      </unit>
+      <unit id="dns.batch.check_failed">
+        <notes><note category="description">In the review of a batch, when its dry run failed; the error stands below.</note></notes>
+        <segment><source>The changes could not be checked.</source></segment>
+      </unit>
+      <unit id="dns.batch.applying">
+        <notes><note category="description">In the review of a batch, after Apply was pressed and before the server has answered.</note></notes>
+        <segment><source>Applying the changes…</source></segment>
+      </unit>
       <unit id="dns.batch.diff_summary">
-        <segment><source>{count, plural, one {A dry run found # RRset that changes. Nothing is saved until you apply.} other {A dry run found # RRsets that change. Nothing is saved until you apply.}}</source></segment>
+        <segment><source>{count, plural, =0 {A dry run found nothing to change.} one {A dry run found # RRset that changes. Nothing is saved until you apply.} other {A dry run found # RRsets that change. Nothing is saved until you apply.}}</source></segment>
       </unit>
       <unit id="dns.batch.col.change">
         <segment><source>Change</source></segment>
@@ -477,7 +505,21 @@
         <segment><source>Back</source></segment>
       </unit>
       <unit id="dns.batch.apply">
-        <segment><source>{count, plural, one {Apply # change} other {Apply # changes}}</source></segment>
+        <segment><source>{count, plural, =0 {Apply} one {Apply # change} other {Apply # changes}}</source></segment>
+      </unit>
+      <unit id="dns.batch.differs_title">
+        <segment><source>Applied, but not as reviewed</source></segment>
+      </unit>
+      <unit id="dns.batch.differs">
+        <notes><note category="description">After Apply, when the server wrote something else than the dry run had shown.</note></notes>
+        <segment><source>The zone was changed after your review, so the result is not the one you reviewed. {count, plural, =0 {Nothing was written.} one {This RRset was changed:} other {These # RRsets were changed:}}</source></segment>
+      </unit>
+      <unit id="dns.batch.nothing_title">
+        <segment><source>Nothing was written now</source></segment>
+      </unit>
+      <unit id="dns.batch.nothing">
+        <notes><note category="description">After a second Apply in one review, when the outcome of the first is not known and the server wrote nothing.</note></notes>
+        <segment><source>This Apply wrote nothing. It is not known whether an earlier one made your changes: look at the list.</source></segment>
       </unit>
       <unit id="dns.batch.applied">
         <segment><source>{count, plural, one {# RRset changed} other {# RRsets changed}}, serial {serial}</source></segment>
@@ -1097,6 +1139,18 @@
       </unit>
       <unit id="errors.dns.record.origin">
         <segment><source>{name} {type} is kept by another writer. Take it over first to change it here.</source></segment>
+      </unit>
+      <unit id="errors.dns.record.changed">
+        <notes><note category="description">The server refused a change of an RRset that has changed since the page read it. The title of the message says whether the change was made.</note></notes>
+        <segment><source>The RRset has changed since the list was read. Look at the list, then try again.</source></segment>
+      </unit>
+      <unit id="errors.dns.record.changed.field">
+        <notes><note category="description">As errors.dns.record.changed, for a value that was typed into a cell of the list. The field can still be open; until it is closed the list shows the old rows.</note></notes>
+        <segment><source>The RRset has changed since the list was read. Press Esc if the field is still open. Look at the list, then make the change again.</source></segment>
+      </unit>
+      <unit id="errors.dns.record.exists">
+        <notes><note category="description">An edit whose typed value is another record of the same RRset. The UI refuses it itself.</note></notes>
+        <segment><source>The RRset holds this record already, in the list or by your last change. The change was not made.</source></segment>
       </unit>
       <unit id="errors.dns.zonefile.invalid">
         <segment><source>The zone file does not parse.</source></segment>

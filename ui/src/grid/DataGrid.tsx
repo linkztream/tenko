@@ -17,6 +17,9 @@
 //   height. More pages load as the end comes into view.
 // - Loading never flashes: the loading row appears only after 300 ms, and a reload keeps the
 //   rows it replaces until the new ones arrive.
+// - Rows that arrive while an editor is open, or right after a press on a row, wait: the rows a
+//   person works on stay. The footer says so. An editor that saves stays until its answer, and
+//   the keys work on in the grid; they can open the next one meanwhile.
 // - Columns are resized on the handle at the trailing edge of their header (ColumnResize.tsx):
 //   drag, double-click to fit, or Tab from the grid to the handle of the focused column and
 //   the arrow keys. The widths are kept per list and user (widths.ts); the column menu of the
@@ -26,6 +29,7 @@
 // - A column with a majority rule says the value every row shares once in its header and leaves
 //   its cells empty (majority.ts).
 import {
+  createComputed,
   createEffect,
   createMemo,
   createSignal,
@@ -67,10 +71,12 @@ const LOAD_AHEAD = 20;
 /** Widths of the selection and actions columns (grid.css, `col.c-check` and `col.c-acts`). */
 const CHECK_WIDTH = 34;
 const ACTIONS_WIDTH = 40;
+/** How long the rows stay after a press on one: the time to the click of a double-click. */
+const PRESS_MS = 500;
 
 export interface EditorProps<T> {
   row: T;
-  /** Ends editing; the grid takes the focus back. */
+  /** Ends editing; the grid takes the focus back when the editor had it. */
   close: () => void;
 }
 
@@ -128,6 +134,11 @@ export interface DataGridProps<T> {
   onOpenPage?: (row: T) => void;
   /** Inline editors by column id. */
   editors?: Readonly<Record<string, CellEditor<T>>>;
+  /**
+   * For a list whose row ids change with an edit: the rows that own writes changed, id before to id
+   * after. The cursor goes along with its row, once, when the new row is drawn.
+   */
+  became?: ReadonlyMap<string, string>;
   rowActions?: readonly RowAction<T>[];
   flashed?: (id: string) => boolean;
   /** Enables dragging rows: the objects a drag of these rows carries, or null to refuse. */
@@ -177,12 +188,17 @@ export function DataGrid<T>(props: DataGridProps<T>) {
   let wrap!: HTMLDivElement;
   let table!: HTMLTableElement;
 
+  /** The open editors: one that the person types in, and those that wait for the answer to their save. */
+  const [editing, setEditing] = createSignal<readonly { id: string; col: string }[]>([]);
+  /** A press on a row is on its way to the click, or the double-click, that it begins. */
+  const [pressed, setPressed] = createSignal(false);
+  /** The rows drawn: the newest, or those that an editor or a press began on. */
+  const rows = createMemo<readonly T[]>((held) => (editing().length > 0 || pressed() ? held : props.rows), untrack(() => props.rows));
+
   // The column state and the selection are fixed for the life of the grid.
   const columnState = untrack(() => props.columnState ?? createColumnState(props.id, () => props.columns));
   const selectableRow = (row: T) => !props.noSelection && (props.selectable?.(row) ?? true);
-  const selection = untrack(
-    () => props.selection ?? createGridSelection(() => props.rows, (r) => props.rowId(r), selectableRow),
-  );
+  const selection = untrack(() => props.selection ?? createGridSelection(rows, (r) => props.rowId(r), selectableRow));
   const hasCheck = () => !props.noSelection;
   const hasActions = () => (props.rowActions?.length ?? 0) > 0;
   const cols = () => columnState.visible();
@@ -203,53 +219,72 @@ export function DataGrid<T>(props: DataGridProps<T>) {
   const [focus, setFocus] = createSignal<CellFocus>({ row: 0, col: hasCheck() ? 1 : 0 });
   const [focusedId, setFocusedId] = createSignal<string | null>(null);
   const [active, setActive] = createSignal(false);
-  const [editing, setEditing] = createSignal<{ id: string; col: string } | null>(null);
   const [menu, setMenu] = createSignal<{ row: T; anchor: HTMLElement } | null>(null);
   // eslint-disable-next-line solid/reactivity -- delayed() reads it inside an effect
   const slowLoading = delayed(() => !!props.loading);
 
-  const ids = createMemo(() => props.rows.map((r) => props.rowId(r)));
+  const ids = createMemo(() => rows().map((r) => props.rowId(r)));
   /** The value a column says once in its header, by column id (majority.ts). */
   const majorities = createMemo(() => {
     const columns = cols();
     if (!columns.some((c) => c.majority)) return new Map<string, string>();
-    return columnMajorities(columns, props.majorityRows ?? props.rows);
+    return columnMajorities(columns, props.majorityRows ?? rows());
   });
   const isToggle = (row: T | undefined): row is T => row !== undefined && props.expanded?.(row) !== undefined;
   const index = createMemo(() => new Map(ids().map((id, i) => [id, i])));
 
-  const window = createMemo(() =>
-    visibleWindow(
-      scrollTop(),
-      Math.max(0, viewport() - HEADER_HEIGHT),
-      rowHeight(),
-      props.rows.length,
-      10,
-    ),
+  const window = createMemo<{ start: number; end: number }>(
+    (last) => {
+      const now = visibleWindow(scrollTop(), Math.max(0, viewport() - HEADER_HEIGHT), rowHeight(), rows().length, 10);
+      // Under an editor it only grows: a field that leaves the document loses its text and the focus.
+      return editing().length > 0 ? { start: Math.min(last.start, now.start), end: Math.max(last.end, now.end) } : now;
+    },
+    { start: 0, end: 0 },
   );
-  const windowRows = createMemo(() => {
-    const { start, end } = window();
-    return props.rows.slice(start, end).map((row, k) => ({ row, index: start + k }));
-  });
+  /** Made once for the rows, so that a scroll keeps the elements of the rows that stay in view. */
+  const entries = createMemo(() => rows().map((row, index) => ({ row, index })));
 
   /** The person moved the focus to the header row (it stays there when rows change). */
   let headerChosen = false;
+  /** The row that the person chose, while it is not drawn: a filter that hides it is no deletion. */
+  let chosen: string | null = null;
+  /** What own writes made of rows (`became`), until the new row is drawn. */
+  const moved = new Map<string, string>();
 
-  // Keep the focus on the same row when the rows change underneath it.
+  createEffect(() => props.became?.forEach((id, before) => moved.set(before, id)));
+
+  // Keep the focus on the same row when the rows change underneath it, or on what a write made of it. While that row
+  // is not drawn the focus stands on the one with its number, and goes back unless the person moves it.
   createEffect(
     on(ids, (list) => {
       const id = focusedId();
       const f = focus();
-      if (id !== null) {
-        const i = index().get(id);
-        if (i !== undefined) {
-          if (i !== f.row) setFocus({ ...f, row: i });
-          return;
-        }
-      }
-      if (f.row >= list.length) setFocus({ ...f, row: Math.max(-1, list.length - 1) });
+      const madeOf = (of: string | null) => index().get(moved.get(of ?? "") ?? "");
+      const typed = madeOf(id);
+      const same = index().get(id ?? "");
+      const back = madeOf(chosen) ?? index().get(chosen ?? "");
+      for (const [before, now] of moved) if (index().has(now)) moved.delete(before);
+      // The list goes along only when the cursor was in view: the person can have scrolled it since the save began.
+      if (typed !== undefined && toShow(f.row, scrollTop()) === scrollTop()) return setFocusTo({ ...f, row: typed });
+      if (back !== undefined) chosen = null;
+      else if (typed === undefined && same === undefined) chosen ??= id;
       // The header got the focus only because the list was empty: the first row takes it back.
-      else if (f.row < 0 && !headerChosen && list.length > 0) setFocus({ ...f, row: 0 });
+      const row = back ?? typed ?? same ?? (f.row < 0 && !headerChosen ? Math.min(0, list.length - 1) : Math.min(f.row, list.length - 1));
+      if (row !== f.row) setFocus({ ...f, row });
+      if (id !== null || active()) setFocusedId(list[row] ?? null);
+    }),
+  );
+
+  /** Gives the table the focus that a field or a button left on the body when a redraw took it away: no key works there. */
+  const recoverFocus = () => {
+    if (document.activeElement === document.body) table.focus({ preventScroll: true });
+  };
+  // New rows, a scroll and an editor all make a new window, and this runs before the elements change. The focus is
+  // looked at again after the redraw, when the cursor has its row. In the blur of a click the focus is on the body
+  // already, on its way to where the person clicked, and stays there.
+  createComputed(
+    on(window, () => {
+      if (document.activeElement?.closest("table") === table) queueMicrotask(recoverFocus);
     }),
   );
 
@@ -264,7 +299,7 @@ export function DataGrid<T>(props: DataGridProps<T>) {
   createEffect(() => {
     if (props.statusBar === false) return;
     const n = selection.count();
-    setSelectionStatus(n > 0 ? { selected: n, total: props.rows.length } : null);
+    setSelectionStatus(n > 0 ? { selected: n, total: rows().length } : null);
   });
   onCleanup(() => {
     if (props.statusBar !== false) setSelectionStatus(null);
@@ -299,13 +334,15 @@ export function DataGrid<T>(props: DataGridProps<T>) {
   // Rows are measured in "row coordinates": row i starts at i * rowHeight, which is
   // HEADER_HEIGHT further down in the scroll container. The rows visible under the sticky
   // header are those between scrollTop and scrollTop + viewport - HEADER_HEIGHT.
+  const toShow = (row: number, from: number) => scrollToShow(row, from, Math.max(rowHeight(), viewport() - HEADER_HEIGHT), rowHeight());
   const setFocusTo = (next: CellFocus) => {
     headerChosen = next.row < 0;
+    chosen = null;
     setFocus(next);
     setFocusedId(next.row >= 0 ? (ids()[next.row] ?? null) : null);
     if (next.row < 0) return;
     const current = wrap.scrollTop;
-    const target = scrollToShow(next.row, current, Math.max(rowHeight(), viewport() - HEADER_HEIGHT), rowHeight());
+    const target = toShow(next.row, current);
     if (target !== current) {
       wrap.scrollTop = target;
       setScrollTop(target);
@@ -325,16 +362,22 @@ export function DataGrid<T>(props: DataGridProps<T>) {
     props.onSort(nextSort(props.sort, column.sort));
   };
 
+  const isEditing = (row: T, column: Column<T>) => editing().some((e) => e.col === column.id && e.id === props.rowId(row));
   const startEdit = (row: T, column: Column<T>): boolean => {
-    const editor = props.editors?.[column.id];
-    if (!editor || !(column.editable?.(row) ?? true)) return false;
-    setEditing({ id: props.rowId(row), col: column.id });
+    if (!props.editors?.[column.id] || !(column.editable?.(row) ?? true)) return false;
+    const i = index().get(props.rowId(row)) ?? -1;
+    const col = cols().indexOf(column) + (hasCheck() ? 1 : 0);
+    if (isEditing(row, column)) {
+      document.getElementById(cellId(i, col))?.querySelector("input")?.focus();
+      return true;
+    }
+    setFocusTo({ row: i, col });
+    setEditing([...editing(), { id: props.rowId(row), col: column.id }]);
+    // The press led here; from now on the editor holds the rows.
+    setPressed(false);
     return true;
   };
-  const stopEdit = () => {
-    setEditing(null);
-    queueMicrotask(() => table.focus());
-  };
+  const stopEdit = (row: T, column: Column<T>) => setEditing(editing().filter((e) => e.col !== column.id || e.id !== props.rowId(row)));
 
   const openMenu = (row: T, anchor?: HTMLElement) => {
     if (!hasActions()) return;
@@ -347,10 +390,10 @@ export function DataGrid<T>(props: DataGridProps<T>) {
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (editing() || (e.target !== table && isTyping(e))) return;
+    // An editor passes on only the keys that are for the grid.
+    if (e.target !== table && isTyping(e) && !(e.target as HTMLElement).closest("td.editing")) return;
     const f = focus();
-    const rows = props.rows;
-    const row = f.row >= 0 ? rows[f.row] : undefined;
+    const row = rows()[f.row];
     const ctrl = e.ctrlKey || e.metaKey;
 
     // In a right-to-left layout the arrows move along the reading order (focus.ts).
@@ -359,9 +402,10 @@ export function DataGrid<T>(props: DataGridProps<T>) {
       if ((key === "j" || key === "k") && e.shiftKey) return;
       e.preventDefault();
       const page = Math.max(1, Math.floor((viewport() - HEADER_HEIGHT) / rowHeight()) - 1);
-      const next = moveFocus(f, key, { rows: rows.length, cols: colCount(), page }, ctrl);
+      const next = moveFocus(f, key, { rows: rows().length, cols: colCount(), page }, ctrl);
       setFocusTo(next);
-      const target = next.row >= 0 ? rows[next.row] : undefined;
+      table.focus({ preventScroll: true });
+      const target = rows()[next.row];
       if (e.shiftKey && target && (e.key === "ArrowDown" || e.key === "ArrowUp") && selectableRow(target)) {
         selection.extendTo(props.rowId(target));
       }
@@ -426,11 +470,26 @@ export function DataGrid<T>(props: DataGridProps<T>) {
     }
   };
 
+  let pressTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(pressTimer));
+  const onRowMouseDown = (e: MouseEvent) => {
+    const target = e.target as HTMLElement;
+    if (target.closest("td.editing")) {
+      // A press beside the field would take the focus from it; one in the field places the caret.
+      if (!target.closest("input")) e.preventDefault();
+    } else if (props.editors) {
+      setPressed(true);
+      clearTimeout(pressTimer);
+      pressTimer = setTimeout(() => setPressed(false), PRESS_MS);
+    }
+  };
+
   const onRowClick = (e: MouseEvent, row: T, i: number) => {
     const target = e.target as HTMLElement;
     const cell = target.closest("td");
-    const col = cell ? Number(cell.dataset.c ?? 0) : 0;
-    setFocusTo({ row: i, col });
+    // A click in an editor is the editor's; one in no cell ends a drag, out of its field for example.
+    if (!cell || cell.classList.contains("editing")) return;
+    setFocusTo({ row: i, col: Number(cell.dataset.c ?? 0) });
     table.focus({ preventScroll: true });
     if (target.closest("a, button, input, select, textarea")) return;
     if (isToggle(row)) {
@@ -456,10 +515,7 @@ export function DataGrid<T>(props: DataGridProps<T>) {
       return;
     }
     const id = props.rowId(row);
-    const rows = selection.has(id)
-      ? props.rows.filter((r) => selection.has(props.rowId(r)))
-      : [row];
-    const items = props.dragItems(rows);
+    const items = props.dragItems(selection.has(id) ? rows().filter((r) => selection.has(props.rowId(r))) : [row]);
     if (!items || items.length === 0) {
       e.preventDefault();
       return;
@@ -503,10 +559,6 @@ export function DataGrid<T>(props: DataGridProps<T>) {
   };
 
   const isFocus = (row: number, col: number) => active() && focus().row === row && focus().col === col;
-  const isEditing = (row: T, column: Column<T>) => {
-    const e = editing();
-    return !!e && e.col === column.id && e.id === props.rowId(row);
-  };
 
   return (
     <div class="grid-shell" data-testid={`grid-${props.id}`}>
@@ -522,7 +574,7 @@ export function DataGrid<T>(props: DataGridProps<T>) {
           role="grid"
           id={props.id}
           aria-label={props.label}
-          aria-rowcount={props.hasMore ? -1 : props.rows.length + 1}
+          aria-rowcount={props.hasMore ? -1 : rows().length + 1}
           aria-colcount={colCount()}
           aria-multiselectable={props.noSelection ? undefined : "true"}
           aria-busy={props.loading ? "true" : undefined}
@@ -530,7 +582,10 @@ export function DataGrid<T>(props: DataGridProps<T>) {
           style={resizer.tableWidth() ? { width: resizer.tableWidth() } : undefined}
           tabIndex={0}
           onKeyDown={onKeyDown}
-          onFocus={() => setActive(true)}
+          onFocus={() => {
+            setActive(true);
+            setFocusedId(ids()[focus().row] ?? null);
+          }}
           onBlur={(e) => {
             if (!table.contains(e.relatedTarget as Node | null)) setActive(false);
           }}
@@ -633,7 +688,7 @@ export function DataGrid<T>(props: DataGridProps<T>) {
                 <td colSpan={span()} style={{ height: `${window().start * rowHeight()}px` }} />
               </tr>
             </Show>
-            <For each={windowRows()}>
+            <For each={entries().slice(window().start, window().end)}>
               {(entry) => {
                 const row = entry.row;
                 const i = entry.index;
@@ -651,6 +706,7 @@ export function DataGrid<T>(props: DataGridProps<T>) {
                     class={props.rowClass?.(row)}
                     classList={{ flash: props.flashed?.(id) ?? false }}
                     draggable={!!props.dragItems && selectable && (props.draggable?.(row) ?? true)}
+                    onMouseDown={onRowMouseDown}
                     onClick={(e) => onRowClick(e, row, i)}
                     onDblClick={(e) => {
                       if ((e.target as HTMLElement).closest("a, button, input, select")) return;
@@ -706,7 +762,7 @@ export function DataGrid<T>(props: DataGridProps<T>) {
                                 }}
                               >
                                 <Show when={isEditing(row, c)} fallback={majorities().has(c.id) ? null : c.render(row)}>
-                                  {props.editors?.[c.id]?.({ row, close: stopEdit })}
+                                  {props.editors?.[c.id]?.({ row, close: () => stopEdit(row, c) })}
                                 </Show>
                               </td>
                             );
@@ -737,21 +793,21 @@ export function DataGrid<T>(props: DataGridProps<T>) {
                 );
               }}
             </For>
-            <Show when={window().end < props.rows.length}>
+            <Show when={window().end < rows().length}>
               <tr class="spacer" aria-hidden="true">
-                <td colSpan={span()} style={{ height: `${(props.rows.length - window().end) * rowHeight()}px` }} />
+                <td colSpan={span()} style={{ height: `${(rows().length - window().end) * rowHeight()}px` }} />
               </tr>
             </Show>
-            <Show when={props.loading && slowLoading() && (props.initial || props.rows.length === 0 || props.hasMore)}>
+            <Show when={props.loading && slowLoading() && (props.initial || rows().length === 0 || props.hasMore)}>
               <tr class="loading-row">
                 <td colSpan={span()} role="gridcell">
-                  <span role="status">{props.rows.length ? t("grid.loading_more") : t("grid.loading")}</span>
+                  <span role="status">{rows().length ? t("grid.loading_more") : t("grid.loading")}</span>
                 </td>
               </tr>
             </Show>
           </tbody>
         </table>
-        <Show when={!props.initial && !props.loading && !props.error && props.rows.length === 0}>
+        <Show when={!props.initial && !props.loading && !props.error && rows().length === 0}>
           <div class="grid-empty" data-testid="grid-empty">
             {props.empty ?? (
               <div class="empty">
@@ -760,20 +816,28 @@ export function DataGrid<T>(props: DataGridProps<T>) {
             )}
           </div>
         </Show>
-        <Show when={props.error}>
-          <div class="grid-error">
-            <ErrorNotice error={props.error} />
-            <Show when={props.onRetry}>
-              <button type="button" class="btn" onClick={() => props.onRetry?.()}>
-                {t("common.action.retry")}
-              </button>
-            </Show>
-          </div>
-        </Show>
       </div>
+      {/* Outside the scroller: below the last row of a long list nobody sees it. */}
+      <Show when={props.error}>
+        <div class="grid-error">
+          <ErrorNotice error={props.error} />
+          <Show when={props.onRetry}>
+            <button
+              type="button"
+              class="btn"
+              onClick={() => {
+                props.onRetry?.();
+                table.focus({ preventScroll: true });
+              }}
+            >
+              {t("common.action.retry")}
+            </button>
+          </Show>
+        </div>
+      </Show>
       <div class="grid-foot" data-testid="grid-foot">
         <span title={props.count?.title} data-testid="grid-count">
-          <Show when={props.count} fallback={<><Si value={props.rows.length} /> {t("grid.rows", { count: props.rows.length })}</>}>
+          <Show when={props.count} fallback={<><Si value={rows().length} /> {t("grid.rows", { count: rows().length })}</>}>
             {(count) => (
               <>
                 <Si value={count().value} /> {count().noun}
@@ -787,6 +851,9 @@ export function DataGrid<T>(props: DataGridProps<T>) {
         <Show when={selection.count() > 0}>
           <span>{t("grid.selected", { count: selection.count() })}</span>
         </Show>
+        <Show when={editing().length > 0 && rows() !== props.rows}>
+          <span>{t("grid.newer")}</span>
+        </Show>
         {props.footer}
         <Show when={widths.custom() && !widths.menu()}>
           <button type="button" class="btn sm ghost grid-reset-widths" data-testid="grid-reset-widths" onClick={() => widths.reset()}>
@@ -797,19 +864,20 @@ export function DataGrid<T>(props: DataGridProps<T>) {
       <Show when={menu()}>
         {(m) => {
           const { row, anchor } = m();
+          // Made once: items that are drawn again take the focus from the open menu.
+          const items = (props.rowActions ?? [])
+            .filter((a) => !a.hidden?.(row))
+            .map((a) => ({ id: a.id, label: a.label(), danger: a.danger, disabled: a.disabled?.(row) ?? false, run: () => a.run(row) }));
           return (
             <Menu
               anchor={anchor}
               label={t("grid.row_actions", { row: label(row) })}
               testid="row-menu"
-              onClose={() => setMenu(null)}
-              items={(props.rowActions ?? []).filter((a) => !a.hidden?.(row)).map((a) => ({
-                id: a.id,
-                label: a.label(),
-                danger: a.danger,
-                disabled: a.disabled?.(row) ?? false,
-                run: () => a.run(row),
-              }))}
+              onClose={() => {
+                setMenu(null);
+                recoverFocus();
+              }}
+              items={items}
             />
           );
         }}

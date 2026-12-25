@@ -1,6 +1,6 @@
 // The dialogs of a scope: create one for an IPAM network that has none (IPv4 or, WP9.4, IPv6), and
 // delete one (the prefix and its ranges stay in IPAM).
-import { createMemo, createResource, createSignal, For, Show } from "solid-js";
+import { createMemo, createResource, createSignal, For, Show, untrack } from "solid-js";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { ErrorNotice } from "../components/Notice";
 import { toast } from "../components/toast";
@@ -199,11 +199,13 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
 }
 
 export function DeleteScopeDialog(props: { scope: Scope; onClose: () => void; onDone: () => void }) {
+  // The scope the question was asked about: the page may drop it before the answer to the delete arrives.
+  const scope = untrack(() => props.scope);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<unknown>();
   return (
     <ConfirmDialog
-      title={t("dhcp.scope.delete_title", { network: props.scope.cidr })}
+      title={t("dhcp.scope.delete_title", { network: scope.cidr })}
       testid="dialog-scope-delete"
       danger
       busy={busy()}
@@ -213,9 +215,9 @@ export function DeleteScopeDialog(props: { scope: Scope; onClose: () => void; on
       onConfirm={() => {
         setBusy(true);
         setError(undefined);
-        deleteScope(props.scope)
+        deleteScope(scope)
           .then(() => {
-            toast({ kind: "ok", title: t("dhcp.scope.deleted", { network: props.scope.cidr }) });
+            toast({ kind: "ok", title: t("dhcp.scope.deleted", { network: scope.cidr }) });
             props.onDone();
           })
           .catch(setError)
@@ -223,7 +225,7 @@ export function DeleteScopeDialog(props: { scope: Scope; onClose: () => void; on
       }}
       body={
         <>
-          <p>{t("dhcp.scope.delete_body", { network: props.scope.cidr })}</p>
+          <p>{t("dhcp.scope.delete_body", { network: scope.cidr })}</p>
           <ErrorNotice error={error()} />
         </>
       }

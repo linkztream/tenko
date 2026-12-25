@@ -45,6 +45,8 @@ export function PrefixForm(props: {
 }) {
   // The form works on the prefix the person opened it with: its revision is what the edit is checked against.
   const original = untrack(() => props.prefix);
+  // A new prefix goes into the VRF the form was opened in: the plan was previewed there.
+  const vrf = untrack(() => props.vrf);
   const [cidr, setCidr] = createSignal(original?.cidr ?? networkHint(untrack(() => props.parentCidr)));
   const [cidrTouched, setCidrTouched] = createSignal(false);
   const [description, setDescription] = createSignal(original?.meta.description ?? "");
@@ -141,7 +143,7 @@ export function PrefixForm(props: {
     const a = alarm();
     return {
       cidr: net.ok ? formatCidr(net.cidr) : cidr().trim(),
-      vrf: props.vrf.id,
+      vrf: vrf.id,
       status: status(),
       alloc: alloc(),
       ...(role() !== "" ? { role: role() as PrefixRole } : {}),

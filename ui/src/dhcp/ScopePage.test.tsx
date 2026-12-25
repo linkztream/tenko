@@ -180,6 +180,29 @@ describe("the settings tab", () => {
     await waitFor(() => expect(dhcpState().scopes.map((s) => s.prefix)).toEqual([DHCP_IDS.lanV6, DHCP_IDS.pdV6]));
     await waitFor(() => expect(view.location()).toBe("/dhcp"));
   });
+
+  it("says that the scope is deleted and leaves, also when the page saw it go before the answer came", async () => {
+    const announce = dhcpChanges();
+    const view = open();
+    await loaded();
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    server.use(
+      http.delete("/api/v1/dhcp/scopes/:prefix", async () => {
+        dhcpState().scopes.splice(0);
+        await held;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    fireEvent.click(screen.getByTestId("dhcp-scope-delete"));
+    fireEvent.click(within(await screen.findByTestId("dialog-scope-delete")).getByTestId("confirm-ok"));
+    await waitFor(() => expect(dhcpState().scopes).toEqual([]));
+    announce();
+    await waitFor(() => expect(screen.queryByTestId("scope-name")).toBeNull());
+    answer();
+    expect(await screen.findByText("Scope for 192.0.2.0/24 deleted")).toBeTruthy();
+    await waitFor(() => expect(view.location()).toBe("/dhcp"));
+  });
 });
 
 describe("the pools tab", () => {

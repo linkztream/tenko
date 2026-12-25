@@ -3156,13 +3156,18 @@ export type MessageKey =
   | "dns.batch.add_to"
   | "dns.batch.applied"
   | "dns.batch.apply"
+  | "dns.batch.applying"
   | "dns.batch.back"
+  | "dns.batch.check_failed"
+  | "dns.batch.checking"
   | "dns.batch.col.after"
   | "dns.batch.col.before"
   | "dns.batch.col.change"
   | "dns.batch.count"
   | "dns.batch.diff_summary"
   | "dns.batch.diff_title"
+  | "dns.batch.differs"
+  | "dns.batch.differs_title"
   | "dns.batch.discard"
   | "dns.batch.drop"
   | "dns.batch.hint"
@@ -3171,6 +3176,8 @@ export type MessageKey =
   | "dns.batch.kind.delete"
   | "dns.batch.list_label"
   | "dns.batch.mode"
+  | "dns.batch.nothing"
+  | "dns.batch.nothing_title"
   | "dns.batch.pending_tag"
   | "dns.batch.review"
   | "dns.blocking.allow"
@@ -3306,6 +3313,7 @@ export type MessageKey =
   | "dns.cache.ttl_s"
   | "dns.cache.view_default"
   | "dns.check.caa"
+  | "dns.check.ds"
   | "dns.check.empty"
   | "dns.check.ipv4"
   | "dns.check.ipv6"
@@ -4145,11 +4153,15 @@ export type MessageKey =
   | "dns.rrset.failed"
   | "dns.rrset.field.data"
   | "dns.rrset.field.data_help"
+  | "dns.rrset.field.ds_help"
   | "dns.rrset.field.name"
   | "dns.rrset.field.name_help"
   | "dns.rrset.field.ttl"
   | "dns.rrset.field.type"
   | "dns.rrset.saved"
+  | "dns.rrset.unchanged"
+  | "dns.rrset.unchanged_unanswered"
+  | "dns.rrset.unknown"
   | "dns.sec.bogus"
   | "dns.sec.indeterminate"
   | "dns.sec.insecure"
@@ -4681,7 +4693,10 @@ export type MessageKey =
   | "errors.dns.owner.not_found"
   | "errors.dns.owner.off"
   | "errors.dns.owner.protected"
+  | "errors.dns.record.changed"
+  | "errors.dns.record.changed.field"
   | "errors.dns.record.conflict"
+  | "errors.dns.record.exists"
   | "errors.dns.record.invalid"
   | "errors.dns.record.origin"
   | "errors.dns.recursion.disabled"
@@ -4976,10 +4991,13 @@ export type MessageKey =
   | "grid.loading_more"
   | "grid.majority"
   | "grid.more"
+  | "grid.newer"
+  | "grid.not_saved"
   | "grid.resize.handle"
   | "grid.resize.reset"
   | "grid.row_actions"
   | "grid.rows"
+  | "grid.save_unknown"
   | "grid.saving"
   | "grid.select_all"
   | "grid.select_row"
@@ -5478,13 +5496,16 @@ export type MessageKey =
   | "ipam.action.restore"
   | "ipam.action.unlock"
   | "ipam.action.update"
+  | "ipam.address.already_named"
   | "ipam.address.claimed"
   | "ipam.address.dormant"
+  | "ipam.address.edit_dns_name"
   | "ipam.address.facts"
   | "ipam.address.in_several"
   | "ipam.address.interface"
   | "ipam.address.not_found"
   | "ipam.address.renamed"
+  | "ipam.address.unanswered"
   | "ipam.address.unassigned"
   | "ipam.addresses.claim"
   | "ipam.addresses.count"
@@ -5504,6 +5525,7 @@ export type MessageKey =
   | "ipam.adoption.error.sightings"
   | "ipam.adoption.error.vendor_length"
   | "ipam.adoption.error.vendors_count"
+  | "ipam.adoption.failed"
   | "ipam.adoption.host_mode"
   | "ipam.adoption.host_mode_help"
   | "ipam.adoption.host_mode_on"
@@ -5529,6 +5551,7 @@ export type MessageKey =
   | "ipam.adoption.source_own"
   | "ipam.adoption.stale"
   | "ipam.adoption.title"
+  | "ipam.adoption.unknown"
   | "ipam.adoption.updated_by"
   | "ipam.adoption.vendors"
   | "ipam.adoption.vendors_help"
@@ -5843,6 +5866,7 @@ export type MessageKey =
   | "ipam.prefix.fact.scope"
   | "ipam.prefix.in_several"
   | "ipam.prefix.no_children"
+  | "ipam.prefix.no_vrf"
   | "ipam.prefix.not_found"
   | "ipam.prefix.ranges_grid"
   | "ipam.prefix.tab.addresses"
@@ -9422,6 +9446,7 @@ export interface MessageArgs {
   "dns.batch.apply": { count: number };
   "dns.batch.count": { changes: string | number; count: number };
   "dns.batch.diff_summary": { count: number };
+  "dns.batch.differs": { count: number };
   "dns.batch.drop": { name: string | number; type: string | number };
   "dns.blocking.allow.added": { list: string | number };
   "dns.blocking.allow_label": { name: string | number };
@@ -9557,6 +9582,7 @@ export interface MessageArgs {
   "dns.rrset.edit_data": { name: string | number; type: string | number };
   "dns.rrset.edit_ttl": { name: string | number; type: string | number };
   "dns.rrset.field.data_help": { example: string | number };
+  "dns.rrset.field.ds_help": { example: string | number };
   "dns.rrset.field.name_help": { zone: string | number };
   "dns.rrset.saved": { count: number; serial: string | number };
   "dns.settings.saved": { name: string | number };
@@ -9723,9 +9749,11 @@ export interface MessageArgs {
   "grid.group.collapse": { count: string | number; group: string | number };
   "grid.group.expand": { count: string | number; group: string | number };
   "grid.majority": { value: string | number };
+  "grid.not_saved": { label: string | number };
   "grid.resize.handle": { column: string | number };
   "grid.row_actions": { row: string | number };
   "grid.rows": { count: number };
+  "grid.save_unknown": { label: string | number };
   "grid.select_row": { row: string | number };
   "grid.selected": { count: number };
   "guardrails.error.invalid": { field: string | number };
@@ -9822,8 +9850,10 @@ export interface MessageArgs {
   "ipam.action.restore": { count: number };
   "ipam.action.unlock": { count: number };
   "ipam.action.update": { count: number };
+  "ipam.address.already_named": { ip: string | number; name: string | number };
   "ipam.address.claimed": { ip: string | number };
   "ipam.address.dormant": { name: string | number };
+  "ipam.address.edit_dns_name": { ip: string | number };
   "ipam.address.in_several": { ip: string | number };
   "ipam.address.not_found": { ip: string | number };
   "ipam.address.renamed": { ip: string | number; name: string | number };
@@ -9834,9 +9864,11 @@ export interface MessageArgs {
   "ipam.adoption.cleared": { prefix: string | number };
   "ipam.adoption.error.sightings": { max: string | number };
   "ipam.adoption.error.vendors_count": { max: string | number };
+  "ipam.adoption.failed": { prefix: string | number };
   "ipam.adoption.host_mode_on": { mode: string | number };
   "ipam.adoption.saved": { prefix: string | number };
   "ipam.adoption.sightings_on": { count: string | number };
+  "ipam.adoption.unknown": { prefix: string | number };
   "ipam.adoption.vendors_on": { vendors: string | number };
   "ipam.allocation.text": { count: number; covered: string | number; size: string | number };
   "ipam.cfdef.delete_title": { key: string | number };
@@ -9935,6 +9967,7 @@ export interface MessageArgs {
   "ipam.prefix.fact.in": { cidr: string | number };
   "ipam.prefix.fact.scope": { tenant: string | number; vrf: string | number };
   "ipam.prefix.in_several": { cidr: string | number };
+  "ipam.prefix.no_vrf": { cidr: string | number };
   "ipam.prefix.not_found": { cidr: string | number };
   "ipam.prefix.ranges_grid": { cidr: string | number };
   "ipam.prefix.usage": { capacity: string | number; used: string | number };
@@ -13705,13 +13738,18 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.batch.add_to",
   "dns.batch.applied",
   "dns.batch.apply",
+  "dns.batch.applying",
   "dns.batch.back",
+  "dns.batch.check_failed",
+  "dns.batch.checking",
   "dns.batch.col.after",
   "dns.batch.col.before",
   "dns.batch.col.change",
   "dns.batch.count",
   "dns.batch.diff_summary",
   "dns.batch.diff_title",
+  "dns.batch.differs",
+  "dns.batch.differs_title",
   "dns.batch.discard",
   "dns.batch.drop",
   "dns.batch.hint",
@@ -13720,6 +13758,8 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.batch.kind.delete",
   "dns.batch.list_label",
   "dns.batch.mode",
+  "dns.batch.nothing",
+  "dns.batch.nothing_title",
   "dns.batch.pending_tag",
   "dns.batch.review",
   "dns.blocking.allow",
@@ -13855,6 +13895,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.cache.ttl_s",
   "dns.cache.view_default",
   "dns.check.caa",
+  "dns.check.ds",
   "dns.check.empty",
   "dns.check.ipv4",
   "dns.check.ipv6",
@@ -14694,11 +14735,15 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.rrset.failed",
   "dns.rrset.field.data",
   "dns.rrset.field.data_help",
+  "dns.rrset.field.ds_help",
   "dns.rrset.field.name",
   "dns.rrset.field.name_help",
   "dns.rrset.field.ttl",
   "dns.rrset.field.type",
   "dns.rrset.saved",
+  "dns.rrset.unchanged",
+  "dns.rrset.unchanged_unanswered",
+  "dns.rrset.unknown",
   "dns.sec.bogus",
   "dns.sec.indeterminate",
   "dns.sec.insecure",
@@ -15230,7 +15275,10 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dns.owner.not_found",
   "errors.dns.owner.off",
   "errors.dns.owner.protected",
+  "errors.dns.record.changed",
+  "errors.dns.record.changed.field",
   "errors.dns.record.conflict",
+  "errors.dns.record.exists",
   "errors.dns.record.invalid",
   "errors.dns.record.origin",
   "errors.dns.recursion.disabled",
@@ -15525,10 +15573,13 @@ export const messageKeys: readonly MessageKey[] = [
   "grid.loading_more",
   "grid.majority",
   "grid.more",
+  "grid.newer",
+  "grid.not_saved",
   "grid.resize.handle",
   "grid.resize.reset",
   "grid.row_actions",
   "grid.rows",
+  "grid.save_unknown",
   "grid.saving",
   "grid.select_all",
   "grid.select_row",
@@ -16027,13 +16078,16 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.action.restore",
   "ipam.action.unlock",
   "ipam.action.update",
+  "ipam.address.already_named",
   "ipam.address.claimed",
   "ipam.address.dormant",
+  "ipam.address.edit_dns_name",
   "ipam.address.facts",
   "ipam.address.in_several",
   "ipam.address.interface",
   "ipam.address.not_found",
   "ipam.address.renamed",
+  "ipam.address.unanswered",
   "ipam.address.unassigned",
   "ipam.addresses.claim",
   "ipam.addresses.count",
@@ -16053,6 +16107,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.adoption.error.sightings",
   "ipam.adoption.error.vendor_length",
   "ipam.adoption.error.vendors_count",
+  "ipam.adoption.failed",
   "ipam.adoption.host_mode",
   "ipam.adoption.host_mode_help",
   "ipam.adoption.host_mode_on",
@@ -16078,6 +16133,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.adoption.source_own",
   "ipam.adoption.stale",
   "ipam.adoption.title",
+  "ipam.adoption.unknown",
   "ipam.adoption.updated_by",
   "ipam.adoption.vendors",
   "ipam.adoption.vendors_help",
@@ -16392,6 +16448,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.prefix.fact.scope",
   "ipam.prefix.in_several",
   "ipam.prefix.no_children",
+  "ipam.prefix.no_vrf",
   "ipam.prefix.not_found",
   "ipam.prefix.ranges_grid",
   "ipam.prefix.tab.addresses",

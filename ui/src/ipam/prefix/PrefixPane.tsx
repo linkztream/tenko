@@ -8,18 +8,21 @@
 // menu reserves an address in DHCP.
 import { useNavigate } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, lazy, Match, on, onCleanup, onMount, Show, Switch, untrack } from "solid-js";
-import { api } from "../../api/client";
+import { api, outcomeUnknown, withOutcomeUnknown } from "../../api/client";
 import type { components } from "../../api/generated/schema";
 import { createLiveQuery } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
+import { ApiError, isApiError } from "../../api/problem";
 import type { Address, AddressRow, Prefix, Range, Site, TreeNode, TreeResponse, Vrf } from "../../api/types";
 import type { MapFinding } from "../../components/addressMapCells";
 import { PageHeader } from "../../components/PageHeader";
 import { paths } from "../../app/paths";
 import { may } from "../../auth/gate";
+import { session } from "../../auth/session";
 import { Addr } from "../../components/Addr";
 import { Icon } from "../../components/Icon";
 import { Kbd } from "../../components/Kbd";
+import { toast } from "../../components/toast";
 import { ActionBar, ActionButton } from "../../grid/ActionBar";
 import { Count, DeletedTag, StatusBadge, Tags } from "../../grid/cells";
 import { createGridSelection, DataGrid } from "../../grid/DataGrid";
@@ -32,6 +35,7 @@ import type { RowAction } from "../../grid/types";
 import { createScopeIndex, mayReserve } from "../../dhcp/reservations/gate";
 import { formatDuration, t, tDynamic, tx, withPacks } from "../../i18n";
 import { isTyping } from "../../shell/keyboard";
+import { normalizeDnsName } from "../address/AddressForm";
 import { addressColumns, addressRowId, addressRowKey, rowAddress, type PrefixRow } from "../address/columns";
 import { addressesCsv } from "../address/csv";
 import { DeleteDialog } from "../DeleteDialog";
@@ -46,6 +50,7 @@ import { NextFreeAddressDialog, NextFreePrefixDialog } from "./NextFreeDialogs";
 import { PrefixForm } from "./PrefixForm";
 import { delegationWords } from "./delegation";
 import { RangeForm } from "./RangeForm";
+import { dropPassed, inTurn, sentFor } from "./sentNames";
 import { VlanChip } from "../vlan/VlanChip";
 import type { VlanStyle } from "../vlan/palette";
 import { saveTextFile } from "../../hosts/handoff";
@@ -174,14 +179,53 @@ export function PrefixPane(props: PrefixPaneProps) {
       .filter((a): a is Address => !!a)
       .map((a) => ({ kind: "address", id: a.id, label: a.dns_name ?? a.ip, ip: a.ip }));
 
-  const saveDns = async (address: Address, value: string) => {
-    const result = await api.patch("/api/v1/addresses/{id}", {
-      path: { id: address.id },
-      body: { dns_name: value === "" ? null : value },
-      ifMatch: address.meta.revision,
+  const addressRows = () => source.rows().map(rowAddress).filter((a): a is AddressRow => !!a);
+  createEffect(() => dropPassed(addressRows()));
+  /** What an edit stands on: an address as the field opened with it, or as an own earlier edit left it, and what was sent for that. */
+  const standOn = (at: Address) => ({ at, sent: sentFor(at) });
+  type Stand = ReturnType<typeof standOn>;
+  const alreadyNamed = ({ at, sent }: Stand, name: string) =>
+    toast({
+      kind: "info",
+      title: t("ipam.address.already_named", { ip: at.ip, name: name || "–" }),
+      body: [...sent].some(([other, canBeMade]) => canBeMade && other !== name) ? t("ipam.address.unanswered") : undefined,
     });
-    writeToast(t("ipam.address.renamed", { ip: address.ip, name: value || "–" }), result);
-    source.reload();
+
+  const person = untrack(() => session()?.user.id);
+  const saveDns = async (stand: Stand, value: string): Promise<void> => {
+    const { at, sent } = stand;
+    const name = normalizeDnsName(value) ?? value;
+    const asItWas = name === (at.dns_name ?? "");
+    // The page may trust the name that it shows only when nothing was sent for it: else the server tells.
+    if (asItWas && sent.size === 0) return;
+    // An edit that waited for another is not one of the person who signed in since.
+    if (person !== session()?.user.id) throw new ApiError({ status: 401, code: "auth.unauthenticated", title: "", detail: "" });
+    const before = sent.get(name);
+    sent.set(name, true);
+    try {
+      const result = await api.patch("/api/v1/addresses/{id}", {
+        path: { id: at.id },
+        body: { dns_name: value === "" ? null : value },
+        ifMatch: at.meta.revision,
+      });
+      if (asItWas) alreadyNamed(stand, name);
+      else writeToast(t("ipam.address.renamed", { ip: at.ip, name: value || "–" }), result);
+    } catch (err) {
+      const canBeMade = before || outcomeUnknown(err);
+      // A refusal for another reason than the revision made nothing and tells nothing: the memory is as it was before.
+      if (canBeMade || before === false || isApiError(err, "ipam.revision_mismatch")) sent.set(name, canBeMade);
+      else sent.delete(name);
+      const read = source.reread();
+      if (!isApiError(err) || !(canBeMade || err.is("ipam.revision_mismatch"))) throw err;
+      // This request or an earlier one for the same name can have been made: the list tells.
+      await read;
+      const now = source.error() ? undefined : addressRows().find((a) => a.id === at.id);
+      if (now && (now.dns_name ?? "") === name) return void alreadyNamed(standOn(now), name);
+      // An earlier edit of the person changed the address: what was typed now takes the place of its name.
+      if (now && now.meta.revision !== at.meta.revision && err.is("ipam.revision_mismatch") && sent.get(now.dns_name ?? "")) return saveDns(Object.assign(stand, standOn(now)), value);
+      throw !now || (canBeMade && now.meta.revision === at.meta.revision) ? withOutcomeUnknown(err) : err;
+    }
+    await source.reread();
   };
 
   const scopes = createScopeIndex();
@@ -529,13 +573,15 @@ export function PrefixPane(props: PrefixPaneProps) {
               dragLabel={(items) => t("ipam.move.dragging", { count: items.length })}
               editors={{
                 dns_name: (p) => {
-                  const a = rowAddress(p.row) as Address;
+                  // The list can have the answer to an own save that the grid does not draw yet, behind another editor.
+                  const a = untrack(() => rowAddress(source.rows().find((r) => addressRowId(r) === addressRowId(p.row)) ?? p.row)) as Address;
+                  const stand = standOn(a);
                   return (
                     <TextEditor
                       value={a.dns_name ?? ""}
-                      label={t("ipam.col.dns_name")}
+                      label={t("ipam.address.edit_dns_name", { ip: a.ip })}
                       hint={t("ipam.addresses.dns_hint")}
-                      commit={(v) => saveDns(a, v)}
+                      commit={(v) => inTurn(a.id, () => saveDns(stand, v))}
                       close={p.close}
                     />
                   );

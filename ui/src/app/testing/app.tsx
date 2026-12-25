@@ -21,7 +21,7 @@ export interface RenderAppOptions {
 
 /**
  * The whole application at `url`, after the mock database and the session were reset and the
- * session loaded. Returns the testing-library result and the current location.
+ * session loaded. Returns the testing-library result, the history and the current location.
  */
 export async function renderApp(url: string, options: RenderAppOptions = {}) {
   resetMockDb(options.scenario ?? "signed-in");
@@ -40,5 +40,5 @@ export async function renderApp(url: string, options: RenderAppOptions = {}) {
     </MemoryRouter>
   ));
   await loadSession();
-  return { ...result, location: () => history.get() };
+  return { ...result, history, location: () => history.get() };
 }

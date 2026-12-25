@@ -2,15 +2,15 @@
 // suffix, reverse names of addresses, the presentation form of record data and its parsing
 // for the editors, and the local checks a form makes before the server decides. No DOM, no
 // i18n: errors are short codes that the views translate (`dns.check.<code>`).
-import { parseCidr, parseIp } from "../ipam/ip";
+import { normalizeIp, parseCidr, parseIp } from "../ipam/ip";
 import { svcbText } from "./svcb";
-import type { AclEntry, Origin, RecordData, RrSet, Zone, ZoneKind } from "./types";
+import type { AclEntry, Origin, RecordData, RecordDiff, RrSet, Zone, ZoneKind } from "./types";
 
 /** The largest TTL (RFC 2181: 2^31 - 1 seconds). */
 export const MAX_TTL = 2_147_483_647;
 
 /** The types the record editors write; others are shown and deleted but not edited as text. */
-export const EDITABLE_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT", "CAA", "DNAME"] as const;
+export const EDITABLE_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT", "CAA", "DNAME", "DS"] as const;
 export type EditableType = (typeof EDITABLE_TYPES)[number];
 
 export function isEditableType(type: string): type is EditableType {
@@ -29,6 +29,7 @@ export type CheckCode =
   | "srv"
   | "mx"
   | "caa"
+  | "ds"
   | "txt"
   | "empty"
   | "type";
@@ -79,6 +80,11 @@ export function targetName(typed: string, zone: string): string {
   if (raw === "@") return zone;
   if (raw.endsWith(".") || raw.includes(".")) return canonical(raw);
   return zone === "." ? raw : `${raw}.${zone}`;
+}
+
+/** A name as `targetName` reads it back: a dot ends a single label, which is else relative to the zone. */
+export function absoluteName(name: string): string {
+  return name.includes(".") ? name : `${name}.`;
 }
 
 /** The owner relative to its zone: `@` for the apex. */
@@ -161,6 +167,14 @@ export function recordText(r: RecordData): string {
   }
 }
 
+/** The data of a record as an editor opens with it: `parseRecord` reads the same record from it. */
+export function editText(r: RecordData): string {
+  if ("target" in r) return recordText({ ...r, target: absoluteName(r.target) });
+  if ("exchange" in r) return recordText({ ...r, exchange: absoluteName(r.exchange) });
+  if ("host" in r) return recordText({ ...r, host: absoluteName(r.host) });
+  return recordText(r);
+}
+
 /** The quoted strings of TXT data; text without quotes is one string. */
 function parseStrings(text: string): string[] | null {
   const t = text.trim();
@@ -199,6 +213,9 @@ function uint(text: string | undefined, max: number): number | null {
   return n <= max ? n : null;
 }
 
+/** The octets of a whole DS digest by digest type: SHA-1, SHA-256, SHA-384. */
+const DS_OCTETS: Record<number, number> = { 1: 20, 2: 32, 4: 48 };
+
 export type Parsed = { ok: true; data: RecordData } | { ok: false; code: CheckCode };
 
 const bad = (code: CheckCode): Parsed => ({ ok: false, code });
@@ -209,8 +226,11 @@ function target(typed: string | undefined, zone: string): string | null {
   return validName(name) ? name : null;
 }
 
-/** Parses the data of one record of `type` from its zone file form. */
-export function parseRecord(type: string, text: string, zone: string): Parsed {
+/**
+ * Parses the data of one record of `type` from its zone file form. `from` is the record that the
+ * text was before the person changed it: a CAA tag, which is read in lower case, keeps its case there.
+ */
+export function parseRecord(type: string, text: string, zone: string, from?: RecordData): Parsed {
   const t = text.trim();
   if (t === "") return bad("empty");
   const parts = t.split(/\s+/);
@@ -251,11 +271,20 @@ export function parseRecord(type: string, text: string, zone: string): Parsed {
     }
     case "CAA": {
       const flags = uint(parts[0], 255);
-      const tag = parts[1];
-      const value = parseStrings(t.split(/\s+/).slice(2).join(" "));
-      return flags !== null && tag && /^[a-z0-9]+$/i.test(tag) && value?.length === 1
-        ? { ok: true, data: { type: "CAA", flags, tag: tag.toLowerCase(), value: value[0] ?? "" } }
+      const tag = parts[1]?.toLowerCase();
+      const value = parseStrings(t.replace(/^\S+\s+\S+/, ""));
+      return flags !== null && tag && /^[a-z0-9]+$/.test(tag) && value?.length === 1
+        ? { ok: true, data: { type: "CAA", flags, tag: from?.type === "CAA" && from.tag.toLowerCase() === tag ? from.tag : tag, value: value[0] ?? "" } }
         : bad("caa");
+    }
+    case "DS": {
+      const [tag, algorithm, digestType] = [uint(parts[0], 65535), uint(parts[1], 255), uint(parts[2], 255)];
+      const digest = parts.slice(3).join("").toLowerCase();
+      if (tag === null || algorithm === null || digestType === null || !/^([0-9a-f]{2})+$/.test(digest)) return bad("ds");
+      // The server stores a cut digest, and the child zone would then fail at every validating resolver.
+      const octets = DS_OCTETS[digestType];
+      if (octets !== undefined && digest.length !== 2 * octets) return bad("ds");
+      return { ok: true, data: { type: "DS", key_tag: tag, algorithm, digest_type: digestType, digest } };
     }
     default:
       return bad("type");
@@ -285,9 +314,31 @@ export function parseTtl(text: string): number | null {
   return uint(text.trim(), MAX_TTL);
 }
 
-/** Whether two record data are the same record. */
+/** The octets of a text as the server reads it: `\DDD` is one octet, a backslash stands before a character. */
+export function octets(text: string): number[] {
+  return [...text.matchAll(/\\(\d{3})|\\?([^\\]+|\\)/gu)].flatMap(([, number, chars]) => (number ? [Number(number)] : [...new TextEncoder().encode(chars)]));
+}
+
+/** The strings the server makes of one: at most 255 octets each, no character divided (DNS-24). */
+export function cutString(bytes: number[]): number[][] {
+  if (bytes.length <= 255) return [bytes];
+  let end = 255;
+  while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+  end ||= 255;
+  return [bytes.slice(0, end), ...cutString(bytes.slice(end))];
+}
+
+/** One form for all spellings of a record, as the server compares records by their wire form. */
+function wireForm(r: RecordData): unknown {
+  if (r.type === "AAAA") return { ...r, address: normalizeIp(r.address) };
+  if (r.type === "TXT") return { ...r, strings: r.strings.flatMap((s) => cutString(octets(s))) };
+  if (r.type === "CAA") return { ...r, value: octets(r.value) };
+  return r;
+}
+
+/** Whether two record data are the same record, whatever their spelling. */
 export function sameRecord(a: RecordData, b: RecordData): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return JSON.stringify(wireForm(a)) === JSON.stringify(wireForm(b));
 }
 
 // ---------------------------------------------------------------------------------
@@ -296,6 +347,11 @@ export function sameRecord(a: RecordData, b: RecordData): boolean {
 /** The identity of an RRset in a zone: scope, owner and type. */
 export function rrsetKey(r: Pick<RrSet, "scope" | "name" | "type">): string {
   return `${r.scope}/${r.name}/${r.type}`;
+}
+
+/** The identity of a record in a zone, whatever its spelling: an RRset holds no record twice. */
+export function recordId(rrset: Pick<RrSet, "scope" | "name" | "type">, record: RecordData): string {
+  return `${rrsetKey(rrset)}#${JSON.stringify(wireForm(record))}`;
 }
 
 /** One record of an RRset as a grid row; `first` marks the row that carries the RRset's columns. */
@@ -307,15 +363,22 @@ export interface RecordRow {
   first: boolean;
 }
 
-/** The records of the RRsets as rows, RRset after RRset (an empty RRset gives no row). */
-export function recordRows(rrsets: readonly RrSet[]): RecordRow[] {
-  const rows: RecordRow[] = [];
-  for (const rrset of rrsets) {
-    rrset.records.forEach((record, index) => {
-      rows.push({ id: `${rrsetKey(rrset)}#${index}`, rrset, index, record, first: index === 0 });
-    });
-  }
-  return rows;
+/**
+ * The records of the RRsets as rows, RRset after RRset (an empty RRset gives no row). A record keeps
+ * the place it had in the rows before, one that an own write typed takes that of its old one (`became`,
+ * id before to id after), and records new to the page come last: the server puts every added one there.
+ */
+export function recordRows(rrsets: readonly RrSet[], before: readonly RecordRow[] = [], became: ReadonlyMap<string, string> = new Map()): RecordRow[] {
+  const was = new Map(before.map((row, i) => [row.id, i]));
+  const typed = [...became].flatMap(([old, now]): [string, number][] => (was.has(old) ? [[now, was.get(old) as number]] : []));
+  const places = new Map([...was, ...typed]);
+  const place = (row: { id: string }): number => places.get(row.id) ?? before.length;
+  return rrsets.flatMap((rrset) =>
+    rrset.records
+      .map((record) => ({ id: recordId(rrset, record), rrset, record }))
+      .sort((a, b) => place(a) - place(b))
+      .map((row, index) => ({ ...row, index, first: index === 0 })),
+  );
 }
 
 /** Whether the person may change an RRset without taking it over: only manual ones. */
@@ -346,6 +409,13 @@ export function diffKind(diff: { before?: unknown; after?: unknown }): "add" | "
   if (!diff.before) return "add";
   if (!diff.after) return "delete";
   return "change";
+}
+
+/** Whether two answers of a batch say the same of every RRset: its TTL, origin and records, in any order. */
+export function sameDiffs(a: readonly RecordDiff[], b: readonly RecordDiff[]): boolean {
+  const form = (set: RrSet | null | undefined) => set && [set.ttl, set.origin, set.records.map((r) => recordId(set, r)).sort()];
+  const forms = (diffs: readonly RecordDiff[]) => JSON.stringify(diffs.map((d) => JSON.stringify([rrsetKey(d), form(d.before), form(d.after)])).sort());
+  return forms(a) === forms(b);
 }
 
 /** Splits a list typed with commas, spaces or new lines. */

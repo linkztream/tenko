@@ -3,13 +3,15 @@
 // sorted by the server through the query the view passes. The first page loads when the
 // query changes; later pages load as the grid scrolls towards the end (`loadMore`).
 //
-// Live updates: the source subscribes to SSE topics. A relevant event newer than the rows
-// reloads the pages already shown (so a scrolled list keeps its length) and marks the rows
-// whose content changed, which the grid flashes once. A `reset` reloads from the start.
+// Live updates: the source subscribes to SSE topics. A relevant event newer than the rows, or a
+// `reset`, reads the rows already loaded again (so a scrolled list keeps its length) and marks
+// those whose content changed, which the grid flashes once. An event that comes while the rows or
+// the next page are read does not end that read, but has one more after it: a reader is not held back by events.
 import { batch, createEffect, createSignal, on, onCleanup, type Accessor } from "solid-js";
 import type { PathsWith, Query } from "../api/client";
 import { events as defaultStream, type ApiEvent, type EventStream, type Topic } from "../api/events";
 import { fetchPage, MAX_LIMIT } from "../api/paginate";
+import type { Page } from "../api/types";
 
 export interface ListSourceOptions<T> {
   path: PathsWith<"get">;
@@ -28,7 +30,7 @@ export interface ListSourceOptions<T> {
   /** How the change of a row is detected for the flash (default: JSON of the row). */
   signature?: (row: T) => string;
   stream?: EventStream;
-  /** Pages reloaded at most on a live update (default 5); beyond that the list restarts. */
+  /** Requests at most, of up to 1,000 rows each, when the rows are read again (default 5); rows beyond them load again as the grid scrolls. */
   maxLivePages?: number;
 }
 
@@ -42,7 +44,10 @@ export interface ListSource<T> {
   hasMore: Accessor<boolean>;
   loadMore: () => void;
   reload: () => void;
-  /** As `reload`, and resolves once the rows are in (or the read failed or was replaced). */
+  /**
+   * As `reload`, and resolves once the rows are in or the read failed; a read that is replaced ends with the one in its
+   * place. One that nothing replaces (the page is left, the list is switched off) failed: `error` says so.
+   */
   reread: () => Promise<void>;
   /** The store revision the rows were read at. */
   revision: Accessor<number | undefined>;
@@ -67,6 +72,11 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
   const [flash, setFlash] = createSignal<ReadonlySet<string>>(new Set());
 
   let generation = 0;
+  /** The rows the person loaded; the page that a read again adds behind them does not count. */
+  let loaded = 0;
+  let latest: Promise<void> | undefined;
+  /** An event came while something was read: the read that begins next is for it. */
+  let queued: { atLeast: number | undefined } | undefined;
   let controller: AbortController | undefined;
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
@@ -74,9 +84,9 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
   const enabled = () => options.enabled?.() ?? true;
   const params = () => options.pathParams?.();
 
-  const request = (cursorValue: string | null, signal: AbortSignal, atLeast?: number) =>
+  const request = (cursorValue: string | null, signal: AbortSignal, limit = pageSize, atLeast?: number) =>
     fetchPage<T>(options.path, {
-      limit: pageSize,
+      limit,
       cursor: cursorValue,
       query: options.query(),
       path: params(),
@@ -91,32 +101,6 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
     return { gen: generation, signal: controller.signal };
   };
 
-  const loadFirst = async () => {
-    if (!enabled()) return;
-    const { gen, signal } = begin();
-    setLoading(true);
-    setError(undefined);
-    try {
-      const page = await request(null, signal);
-      if (gen !== generation) return;
-      batch(() => {
-        setRows(page.items);
-        setCursor(page.next_cursor ?? null);
-        setRevision(typeof page.revision === "number" ? page.revision : undefined);
-        setInitial(false);
-        setLoading(false);
-      });
-      if (typeof page.revision === "number") stream.resumeFrom(page.revision);
-    } catch (err) {
-      if (gen !== generation || (err instanceof DOMException && err.name === "AbortError")) return;
-      batch(() => {
-        setError(err);
-        setInitial(false);
-        setLoading(false);
-      });
-    }
-  };
-
   const loadMore = async () => {
     const next = cursor();
     if (!next || loading() || !enabled()) return;
@@ -128,23 +112,27 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
       if (gen !== generation) return;
       batch(() => {
         const seen = new Set(rows().map(options.rowId));
-        setRows([...rows(), ...page.items.filter((r) => !seen.has(options.rowId(r)))]);
+        loaded = setRows([...rows(), ...page.items.filter((r) => !seen.has(options.rowId(r)))]).length;
         setCursor(page.next_cursor ?? null);
         setLoading(false);
       });
     } catch (err) {
-      if (gen !== generation || (err instanceof DOMException && err.name === "AbortError")) return;
+      if (gen !== generation) return;
       batch(() => {
         setError(err);
         setLoading(false);
       });
     }
+    refreshQueued();
   };
 
-  /** Reloads as many rows as are shown, at least as new as `atLeast`, and flashes changes. */
-  const refresh = async (atLeast?: number) => {
+  /**
+   * Reads the loaded rows and one page more, at least as new as `atLeast`, and flashes changes: a
+   * row that others were added before is still found. A list with no rows yet reads its first page.
+   */
+  const read = async (atLeast?: number): Promise<void> => {
     if (!enabled()) return;
-    const shown = rows().length;
+    const wanted = loaded + pageSize;
     const { gen, signal } = begin();
     setLoading(true);
     try {
@@ -153,14 +141,16 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
       let pages = 0;
       let rev: number | undefined;
       do {
-        const page = await request(next, signal, atLeast);
-        if (gen !== generation) return;
+        const page: Page<T> = await request(next, signal, Math.min(MAX_LIMIT, wanted - items.length), atLeast);
+        if (gen !== generation) return latest;
         if (rev === undefined && typeof page.revision === "number") rev = page.revision;
         items.push(...page.items);
         next = page.next_cursor ?? null;
         pages += 1;
-      } while (next && items.length < shown && pages < (options.maxLivePages ?? 5));
-      const before = new Map(rows().map((r) => [options.rowId(r), signature(r)]));
+      } while (next && loaded > 0 && items.length < wanted && pages < (options.maxLivePages ?? 5));
+      loaded ||= items.length;
+      // The first rows of a list change nothing.
+      const before = new Map((initial() ? [] : rows()).map((r) => [options.rowId(r), signature(r)]));
       const changed = new Set<string>();
       for (const row of items) {
         const id = options.rowId(row);
@@ -171,6 +161,7 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
         setRows(items);
         setCursor(next);
         setRevision(rev);
+        setInitial(false);
         setLoading(false);
         setError(undefined);
         if (changed.size > 0) setFlash(changed);
@@ -181,25 +172,41 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
       }
       if (rev !== undefined) stream.resumeFrom(rev);
     } catch (err) {
-      if (gen !== generation || (err instanceof DOMException && err.name === "AbortError")) return;
+      if (gen !== generation) return latest;
+      // An abort with no read in its place too: nobody knows whether the rows are still good.
       batch(() => {
         setError(err);
+        setInitial(false);
         setLoading(false);
       });
+    } finally {
+      if (gen === generation) refreshQueued();
     }
+  };
+  const refresh = (atLeast = queued?.atLeast): Promise<void> => {
+    queued = undefined;
+    return (latest = read(atLeast));
+  };
+  /** At the end of a read; the grid can have asked for the next page by then, which goes first. */
+  const refreshQueued = () => {
+    if (queued && !loading()) void refresh();
   };
 
   // The query, the path parameters and the enabled flag decide what the list is.
   createEffect(
     on(
       () => [enabled(), JSON.stringify(params() ?? null), JSON.stringify(options.query())] as const,
-      ([on]) => {
-        if (!on) return;
+      ([on, path], before) => {
+        // The rows of another path belong to another object; those of another query stay until its own are in.
+        if (before && before[1] !== path) setRows([]);
+        if (!on) return controller?.abort();
+        loaded = 0;
         batch(() => {
           setInitial(true);
           setCursor(null);
+          setError(undefined);
         });
-        void loadFirst();
+        void refresh();
       },
     ),
   );
@@ -211,14 +218,22 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
       (event) => {
         if (options.relevant && !options.relevant(event)) return;
         clearTimeout(liveTimer);
-        liveTimer = setTimeout(() => void refresh(event.revision), 150);
+        liveTimer = setTimeout(() => {
+          if (loading()) queued = { atLeast: event.revision };
+          else void refresh(event.revision);
+        }, 150);
       },
       revision,
     ),
-    stream.onReset(topic, () => void loadFirst()),
+    // eslint-disable-next-line solid/reactivity -- an event callback, like an event handler
+    stream.onReset(topic, () => {
+      setError(undefined);
+      void refresh();
+    }),
   ]);
 
   onCleanup(() => {
+    queued = undefined;
     controller?.abort();
     clearTimeout(liveTimer);
     clearTimeout(flashTimer);
@@ -233,7 +248,8 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
     hasMore: () => cursor() !== null,
     loadMore: () => void loadMore(),
     reload: () => void refresh(),
-    reread: () => refresh(),
+    // The options can be those of a page that is gone, and throw.
+    reread: () => refresh().catch((err: unknown) => void setError(err)),
     revision,
     flashed: (id) => flash().has(id),
   };

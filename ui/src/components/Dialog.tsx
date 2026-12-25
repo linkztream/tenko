@@ -38,7 +38,9 @@ export function Dialog(props: DialogProps) {
     }
     const first = items[0];
     const last = items[items.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
+    // The panel, or a text in it, can have the focus: before the first control comes the page.
+    const beforeFirst = first && document.activeElement && first.compareDocumentPosition(document.activeElement) & Node.DOCUMENT_POSITION_PRECEDING;
+    if (e.shiftKey && (document.activeElement === first || beforeFirst)) {
       e.preventDefault();
       last?.focus();
     } else if (!e.shiftKey && document.activeElement === last) {
@@ -60,7 +62,10 @@ export function Dialog(props: DialogProps) {
       <div
         class="overlay open"
         onMouseDown={(e) => {
-          if (e.target === e.currentTarget) props.onClose();
+          if (e.target !== e.currentTarget) return;
+          // The dialog can stay, and so does the focus then.
+          e.preventDefault();
+          props.onClose();
         }}
       >
         <div

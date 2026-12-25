@@ -1,7 +1,7 @@
 // Deleting and restoring an IPAM object (IPAM-09). Both go through the plan dialog: the
 // delete is previewed (what goes with it, what is refused), then applied. A delete is a soft
 // delete, so its toast offers Undo, which restores the object at once.
-import { createSignal, Show } from "solid-js";
+import { createSignal, Show, untrack } from "solid-js";
 import { ANY_REVISION } from "../api/client";
 import { errorMessage } from "../api/problem";
 import { toast } from "../components/toast";
@@ -24,7 +24,11 @@ interface Props {
   onClose: () => void;
 }
 
-export function DeleteDialog(props: Props & { cascade?: boolean | undefined }) {
+/** The object as it was when its dialog was opened: that is what the plan was previewed for, and the toast and its Undo outlive the page. */
+const opened = <P extends Props>(props: P): P => untrack(() => ({ ...props }));
+
+export function DeleteDialog(live: Props & { cascade?: boolean | undefined }) {
+  const props = opened(live);
   const writeToast = useWriteToast();
   const [cascade, setCascade] = createSignal(false);
   const offered = () => !!props.cascade && CASCADING.has(props.collection);
@@ -75,7 +79,8 @@ export function DeleteDialog(props: Props & { cascade?: boolean | undefined }) {
   );
 }
 
-export function RestoreDialog(props: Props) {
+export function RestoreDialog(live: Props) {
+  const props = opened(live);
   const writeToast = useWriteToast();
   const words = () => ({ kind: kindWord(props.kind), label: props.label });
   return (

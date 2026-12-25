@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { api } from "../../api/client";
 import { bridgeMockEvents } from "../../audit/testkit";
 import { IPAM_IDS } from "../../api/mock/ipam/api";
-import { server } from "../../api/mock/node";
+import { hold, server } from "../../api/mock/node";
 import { reconcileState } from "../../api/mock/reconcile-store";
 import type { Prefix } from "../../api/types";
 import { paths } from "../../app/paths";
@@ -261,6 +261,39 @@ describe("setting a policy", () => {
     await startEditing();
     expect(field("field-mode-adopt_hosts").checked).toBe(true);
     expect(field("field-min_sightings").value).toBe("2");
+  });
+});
+
+describe("the answer to a save or a clear", () => {
+  const unavailable = () => HttpResponse.json({ type: "about:blank", title: "", status: 503, code: "sys.store.unavailable", detail: "", params: {} }, { status: 503 });
+  const save = async (sightings: string) => {
+    await startEditing();
+    fill("field-min_sightings", sightings);
+    fireEvent.click(screen.getByTestId("form-submit"));
+  };
+  const clear = () => Promise.resolve(fireEvent.click(screen.getByTestId("adoption-clear")));
+
+  // The person's own write is no change by somebody else.
+  it.each<[string, string, () => Promise<unknown>, (() => Response) | undefined, string]>([
+    ["a save", "is on its way", () => save("3"), undefined, "own"],
+    ["a save", "fails", () => save("3"), unavailable, "own"],
+    ["a clear", "is on its way", clear, undefined, "default"],
+  ])("is in view at once, and the next save after %s is accepted while the read of the policy %s", async (_act, _read, act, answer, from) => {
+    await openPanel(P.iot);
+    const read = hold("get", "/api/v1/prefixes/:id/adoption", { answer });
+    if (answer) read.release();
+    await act();
+    await waitFor(() => expect(read.held()).toBe(1));
+    if (answer) await screen.findByTestId("error-notice");
+    expect(source().dataset.source).toBe(from);
+    await startEditing();
+    fireEvent.click(field("field-mode-adopt_all"));
+    fill("field-min_sightings", "4");
+    fireEvent.click(screen.getByTestId("form-submit"));
+    await waitFor(() => expect(screen.queryByTestId("dialog-adoption-form")).toBeNull());
+    expect(policyOf(P.iot)?.policy).toMatchObject({ mode: "adopt_all", min_sightings: 4 });
+    expect(constraints()).toContain("Only after 4 sightings by one source");
+    read.release();
   });
 });
 
@@ -526,6 +559,22 @@ describe("live updates", () => {
     await waitFor(() => expect(effective().dataset.mode).toBe("adopt_hosts"), { timeout: 4000 });
     expect(source().dataset.source).toBe("inherited");
     expect(constraints()).toContain("Only addresses inside a DHCP pool");
+  });
+
+  it("does not replace a policy that changed since the form was opened, also when the panel shows it already", async () => {
+    stopBridge = bridgeMockEvents();
+    await openPanel(P.iot);
+    await startEditing();
+    fill("field-min_sightings", "7");
+    const read = await getAdoptionPolicy(P.iot);
+    await setAdoptionPolicy(P.iot, { mode: "adopt_hosts", only_dhcp_pools: true, vendors: [], min_sightings: 9, host_mode: "dynamic" }, read.revision);
+    await waitFor(() => expect(constraints()).toContain("Only after 9 sightings by one source"));
+    fireEvent.click(screen.getByTestId("form-submit"));
+    await screen.findByText(/^Someone changed the policy meanwhile/);
+    expect(policyOf(P.iot)?.policy.min_sightings).toBe(9);
+    // The person has been told; the next save replaces it.
+    fireEvent.click(screen.getByTestId("form-submit"));
+    await waitFor(() => expect(policyOf(P.iot)?.policy.min_sightings).toBe(7));
   });
 
   it("keeps what is typed while the policy changes elsewhere", async () => {

@@ -1,7 +1,7 @@
 // The dialogs of the zone list: create a zone (name, kind, SOA names, name servers, serial
 // policy, the primaries of a secondary or stub zone) and delete one with its records. The form
 // checks the names before it sends; the server's refusals land on the field they name.
-import { createMemo, createResource, createSignal, For, Show } from "solid-js";
+import { createMemo, createResource, createSignal, For, Show, untrack } from "solid-js";
 import { fetchAll } from "../api/paginate";
 import { ApiError } from "../api/problem";
 import type { Prefix, Tenant, Vrf } from "../api/types";
@@ -220,14 +220,16 @@ export function CreateZoneDialog(props: { onClose: () => void; onDone: (zone: Zo
 }
 
 export function DeleteZoneDialog(props: { zone: Zone; onClose: () => void; onDone: () => void }) {
+  // The zone the question was asked about: the page may drop it before the answer to the delete arrives.
+  const { id, name } = untrack(() => props.zone);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<unknown>();
   const confirm = async () => {
     setBusy(true);
     setError(undefined);
     try {
-      await deleteZone(props.zone.id);
-      toast({ kind: "ok", title: t("dns.zone.delete.done", { name: props.zone.name }) });
+      await deleteZone(id);
+      toast({ kind: "ok", title: t("dns.zone.delete.done", { name }) });
       props.onDone();
     } catch (err) {
       // A zone that is gone already is what the person wanted.
@@ -239,7 +241,7 @@ export function DeleteZoneDialog(props: { zone: Zone; onClose: () => void; onDon
   };
   return (
     <ConfirmDialog
-      title={t("dns.zone.delete.title", { name: props.zone.name })}
+      title={t("dns.zone.delete.title", { name })}
       testid="dialog-zone-delete"
       danger
       busy={busy()}
@@ -249,7 +251,7 @@ export function DeleteZoneDialog(props: { zone: Zone; onClose: () => void; onDon
       onClose={props.onClose}
       body={
         <>
-          <p>{t("dns.zone.delete.body", { name: props.zone.name, count: props.zone.rrsets, rrsets: formatNumber(props.zone.rrsets) })}</p>
+          <p>{t("dns.zone.delete.body", { name, count: props.zone.rrsets, rrsets: formatNumber(props.zone.rrsets) })}</p>
           <ErrorNotice error={error()} />
         </>
       }

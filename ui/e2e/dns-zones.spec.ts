@@ -4,16 +4,16 @@
 // against the real server while it answers the DNS routes with 501 (until WP4.2 lands).
 // WP6.2 adds the dynamic update section of the settings tab.
 //
-// EVERY SCENARIO BUT THE LAST FAKES THE DNS ROUTES (support/dns-mock.ts, which says why): the
-// views are proven against the declared contract with the mock service; the rest of the API
-// (setup, sign-in, the shell, events) is the real server.
+// EVERY SCENARIO BUT THE LAST AND THE ONE OF THE EDITS IN PLACE FAKES THE DNS ROUTES
+// (support/dns-mock.ts, which says why): the views are proven against the declared contract with
+// the mock service; the rest of the API (setup, sign-in, the shell, events) is the real server.
 
 import type { Locator, Page } from "@playwright/test";
 import { signInAsViewer } from "./support/accounts";
 import { FakeDns } from "./support/dns-mock";
 import { expect, test } from "./support/fixtures";
 import { expectRendered } from "./support/i18n";
-import { gridRow } from "./support/ui";
+import { gridRow, withKey } from "./support/ui";
 
 const record = (page: Page, key: string): Locator => gridRow(page, "dns-records", key);
 
@@ -96,6 +96,30 @@ test("creates a zone, adds records, changes them in a batch with the diff and de
   expect(fake.zone("home.example.test")).toBeUndefined();
 });
 
+test("adds the DS of a child zone, changes it in place and shows the refusal at the apex", async ({ page, signedIn }) => {
+  void signedIn;
+  const fake = await FakeDns.install(page);
+  await page.goto(`/dns/zones/${fake.zone("example.test")?.id}`);
+  // The digest as other servers print it: upper case, with a space.
+  await addRrset(page, "lab", "DS", `12345 13 2 ${"AB".repeat(28)} ${"CD".repeat(4)}`);
+  const digest = "ab".repeat(28) + "cd".repeat(4);
+  const data = record(page, "lab/DS/0").locator('[data-col="data"]');
+  await expect(data).toHaveText(`12345 13 2 ${digest}`);
+  expect(fake.sent.at(-1)?.body).toMatchObject({
+    changes: [{ op: "add", name: "lab.example.test", type: "DS", records: [{ type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest }] }],
+  });
+  await editCell(page, "lab/DS/0", "data", `12346 13 2 ${digest}`);
+  await expect(data).toHaveText(`12346 13 2 ${digest}`);
+
+  await page.getByTestId("dns-rrset-add").click();
+  const dialog = page.getByTestId("dialog-rrset-form");
+  await dialog.getByTestId("field-name").fill("@");
+  await dialog.getByTestId("field-type").selectOption("DS");
+  await dialog.getByTestId("field-data").fill(`12345 13 2 ${digest}`);
+  await dialog.getByTestId("form-submit").click();
+  await expect(dialog.getByTestId("error-notice")).toHaveAttribute("data-code", "dns.record.invalid");
+});
+
 test("keeps an RRset of IPAM read-only until it is taken over", async ({ page, signedIn }) => {
   void signedIn;
   const fake = await FakeDns.install(page);
@@ -110,7 +134,133 @@ test("keeps an RRset of IPAM read-only until it is taken over", async ({ page, s
   await expect(nas.getByTestId("rrset-taken-over")).toBeVisible();
   await editCell(page, "nas/A/0", "data", "192.0.2.111");
   await expect(nas.getByTestId("rrset-origin")).toHaveAttribute("data-kind", "manual");
-  expect(fake.sent.at(-1)?.body).toMatchObject({ changes: [{ name: "nas.example.test", type: "A", op: "set", take_over: true }] });
+  const nasSet = { name: "nas.example.test", type: "A", take_over: true };
+  expect(fake.sent.at(-1)?.body).toMatchObject({ changes: [{ ...nasSet, op: "add", records: [{ type: "A", address: "192.0.2.111" }] }, { ...nasSet, op: "remove" }] });
+});
+
+// No fake: the order of the changes, the TTL and the spelling of an address are the real server's.
+test("loses no record to edits in place, in a batch and on a page older than the server (real zone routes)", async ({ page, api, signedIn }) => {
+  void signedIn;
+  const zone = await api.post<{ id: string }>("/dns/zones", {
+    name: "example.test",
+    kind: "primary",
+    serial: "counter",
+    soa: { mname: "ns1.example.test", rname: "hostmaster.example.test" },
+    name_servers: ["ns1.example.test"],
+  });
+  // What another administrator writes.
+  const change = (op: string, type: string, ttl: number, ...records: object[]) =>
+    api.post(`/dns/zones/${zone.id}/records/batch`, { changes: [{ op, name: "www.example.test", type, ttl, records: records.map((r) => ({ type, ...r })) }] });
+  const add = (type: string, ...addresses: string[]) => change("add", type, 120, ...addresses.map((address) => ({ address })));
+  const stored = async (type: string) => {
+    const list = await api.get<{ items: { ttl: number; records: { address?: string; host?: string; strings?: string[] }[] }[] }>(`/dns/zones/${zone.id}/records`, { type });
+    return list.items.map((s) => [s.ttl, ...s.records.map((r) => r.address ?? r.host ?? (r.strings ?? []).map((part) => part.length).join("+")).sort()]);
+  };
+  await add("A", "192.0.2.80", "192.0.2.81");
+  await add("AAAA", "2001:db8::10");
+  await page.goto(`/dns/zones/${zone.id}`);
+  const data = (key: string) => record(page, key).locator('[data-col="data"]');
+
+  // The first row takes the value that the second gives up, the TTL changes between them.
+  await page.getByTestId("dns-batch-toggle").check();
+  await editCell(page, "www/A/0", "data", "192.0.2.81");
+  await editCell(page, "www/A/0", "ttl", "600");
+  await editCell(page, "www/A/1", "data", "192.0.2.82");
+  await expect(page.getByTestId("dns-batch")).toHaveAttribute("data-count", "3");
+  const applyBatch = async () => {
+    await page.getByTestId("dns-batch-review").click();
+    await page.getByTestId("dialog-batch-diff").getByTestId("plan-confirm").click();
+    await expect(page.getByTestId("dialog-batch-diff")).toHaveCount(0);
+  };
+  await applyBatch();
+  expect(await stored("A")).toEqual([[600, "192.0.2.81", "192.0.2.82"]]);
+
+  // While a batch waits, another administrator deletes the record that a TTL edit would name and
+  // changes the TTL of a set of one: the record stays away and that TTL stays.
+  await editCell(page, "www/A/0", "ttl", "900");
+  await editCell(page, "www/AAAA/0", "data", "2001:db8::11");
+  await change("remove", "A", 600, { address: "192.0.2.81" });
+  await change("add", "AAAA", 60, { address: "2001:db8::10" });
+  await applyBatch();
+  expect(await stored("A")).toEqual([[900, "192.0.2.82"]]);
+  expect(await stored("AAAA")).toEqual([[60, "2001:db8::11"]]);
+  await page.getByTestId("dns-batch-toggle").uncheck();
+  await change("set", "A", 600, { address: "192.0.2.81" }, { address: "192.0.2.82" });
+
+  // The only record of its RRset: the same address in another spelling, and the NS of the apex.
+  await expect(data("www/AAAA/0")).toHaveText("2001:db8::11");
+  await editCell(page, "www/AAAA/0", "data", "2001:DB8:0:0::11");
+  expect(await stored("AAAA")).toEqual([[60, "2001:db8::11"]]);
+  // A long text pasted as one string is the record the server has cut; a short one cut anew is another.
+  await change("add", "TXT", 60, { strings: ["k".repeat(300)] });
+  await page.reload();
+  await expect(data("www/TXT/0")).toHaveText(`"${"k".repeat(255)}" "${"k".repeat(45)}"`);
+  await editCell(page, "www/TXT/0", "data", "k".repeat(300));
+  expect(await stored("TXT")).toEqual([[60, "255+45"]]);
+  await editCell(page, "www/TXT/0", "data", '"ab" "c"');
+  await expect(data("www/TXT/0")).toHaveText('"ab" "c"');
+  await editCell(page, "www/TXT/0", "data", "abc");
+  expect(await stored("TXT")).toEqual([[60, "3"]]);
+  await editCell(page, "@/NS/0", "data", "ns2");
+  await expect(data("@/NS/0")).toHaveText("ns2.example.test");
+
+  // An edited record keeps its place on the page, and the next keys are for that record.
+  await expect(data("www/A/1")).toHaveText("192.0.2.82");
+  await data("www/A/0").click();
+  for (const address of ["192.0.2.84", "192.0.2.81"]) {
+    await page.keyboard.press("Enter");
+    await page.getByTestId("cell-editor").fill(address);
+    await page.keyboard.press("Enter");
+    await expect(data("www/A/0")).toHaveText(address);
+    await expect(data("www/A/1")).toHaveText("192.0.2.82");
+    await expect(page.getByTestId("cell-editor")).toHaveCount(0);
+  }
+  expect(await stored("A")).toEqual([[600, "192.0.2.81", "192.0.2.82"]]);
+
+  // Esc gives the keys back to the grid, though the browser sends a blur to the field that it takes away.
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("cell-editor")).toHaveValue("192.0.2.81");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("cell-editor")).toHaveValue("192.0.2.82");
+  await page.keyboard.press("Escape");
+
+  // Another administrator adds a record while the page keeps the list it has. The save names the revision that the
+  // page shows, so the server refuses it; Esc shows the new list, where the same value is saved.
+  await add("A", "192.0.2.90");
+  await data("www/A/0").dblclick();
+  const editor = page.getByTestId("cell-editor");
+  await editor.fill("192.0.2.83");
+  await editor.press("Enter");
+  await expect(withKey(page, "toast", "bad")).toBeVisible();
+  await expect(editor).toHaveValue("192.0.2.83");
+  expect(await stored("A")).toEqual([[120, "192.0.2.81", "192.0.2.82", "192.0.2.90"]]);
+  await editor.press("Escape");
+  await expect(data("www/A/2")).toHaveText("192.0.2.90");
+  await editCell(page, "www/A/0", "data", "192.0.2.83");
+  expect(await stored("A")).toEqual([[120, "192.0.2.82", "192.0.2.83", "192.0.2.90"]]);
+});
+
+test("a field that was scrolled out of view comes back whole below the header when the person types on", async ({ page, signedIn }) => {
+  void signedIn;
+  const fake = await FakeDns.install(page);
+  const sets = fake.rrsets("example.test");
+  const mail = sets.find((s) => s.name === "mail.example.test");
+  if (!mail) throw new Error("the fake has no mail.example.test");
+  for (let i = 0; i < 300; i += 1) sets.push({ ...mail, name: `h${String(i).padStart(3, "0")}.example.test` });
+  await page.goto(`/dns/zones/${fake.zone("example.test")?.id}`);
+  await record(page, "h001/A/0").locator('[data-col="data"]').dblclick();
+  const editor = page.getByTestId("cell-editor");
+  await editor.fill("192.0.2.7");
+  await page.mouse.wheel(0, 3000);
+  await expect(editor).not.toBeInViewport();
+  await page.keyboard.type("7");
+  await expect(editor).toHaveValue("192.0.2.77");
+  await expect(editor).toBeInViewport({ ratio: 1 });
+  const header = await page.getByTestId("grid-dns-records").locator("thead th").first().boundingBox();
+  const field = await editor.boundingBox();
+  expect(field?.y).toBeGreaterThanOrEqual((header?.y ?? Infinity) + (header?.height ?? 0));
 });
 
 test("edits the SOA values and the name servers on the settings tab", async ({ page, signedIn }) => {

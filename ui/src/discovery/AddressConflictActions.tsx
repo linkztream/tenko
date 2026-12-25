@@ -18,7 +18,7 @@ import { conflictHosts, isAddressConflict, keepProposal } from "./conflicts";
 import type { Host } from "../api/types";
 import "./conflicts.css";
 
-type Open = { kind: "decommission"; host: Host } | { kind: "keep" } | null;
+type Open = { kind: "decommission"; host: Host } | { kind: "keep"; proposal: Proposal } | null;
 
 function bytes(text: string): number {
   return new TextEncoder().encode(text.trim()).length;
@@ -67,7 +67,7 @@ export function AddressConflictActions(props: { proposal: Proposal }) {
           </Show>
         )}
       </For>
-      <button type="button" class="btn" data-testid="conflict-keep" onClick={() => setDialog({ kind: "keep" })}>
+      <button type="button" class="btn" data-testid="conflict-keep" onClick={() => setDialog({ kind: "keep", proposal: props.proposal })}>
         <Icon name="check" />
         {t("discovery.conflict.keep")}
       </button>
@@ -85,7 +85,7 @@ export function AddressConflictActions(props: { proposal: Proposal }) {
             />
           ) : (
             <KeepBothDialog
-              proposal={props.proposal}
+              proposal={d.proposal}
               onClose={() => setDialog(null)}
               onDone={() => {
                 setDialog(null);

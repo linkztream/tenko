@@ -1,16 +1,16 @@
 // The IPAM view (/ipam and /ipam/prefixes/<network>/<length>): the prefix tree of the VRF in
 // view on the left, the selected prefix on the right (design: shell-and-ipam mockup).
 // `[` focuses the tree and `]` the grid. A prefix in the URL is looked up in the VRF in view
-// (or the `vrf` of the link); when it exists in other VRFs only, the view switches to it, and
-// when several VRFs have it, it asks which one.
+// (or the `vrf` of the link); when it exists in other VRFs only, the view switches to it, unless
+// the link names a VRF, and when several VRFs have it, it asks which one.
 import { useNavigate, useParams, useSearchParams } from "@solidjs/router";
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js";
 import { api } from "../api/client";
 import { events } from "../api/events";
 import { may } from "../auth/gate";
-import { createLiveQuery } from "../api/live";
+import { createLiveQuery, latest } from "../api/live";
 import { fetchAll } from "../api/paginate";
-import type { Prefix, TreeNode, Vlan } from "../api/types";
+import type { Prefix, TreeNode, Vlan, Vrf } from "../api/types";
 import { decodeSegment, paths } from "../app/paths";
 import { Icon } from "../components/Icon";
 import { ErrorNotice } from "../components/Notice";
@@ -56,8 +56,11 @@ export default function IpamView() {
   const scope = useScope();
   const vlans = useVlans();
   const [filter, setFilter] = createSignal("");
-  const [creating, setCreating] = createSignal(false);
+  /** The VRF the open form for a new network was opened in; it stays when the address changes. */
+  const [creating, setCreating] = createSignal<Vrf>();
   let treeList: HTMLUListElement | undefined;
+  /** The part of the pane before that had the focus. */
+  let hadFocus: string | undefined;
 
   const cidr = () => (params.network ? `${decodeSegment(params.network)}/${decodeSegment(params.length)}` : null);
   const linkVrf = () => (typeof search.vrf === "string" ? search.vrf : undefined);
@@ -65,42 +68,53 @@ export default function IpamView() {
   // A `vrf` in the link selects that VRF once.
   createEffect(() => {
     const id = linkVrf();
-    if (id && scope.vrfById(id) && scope.vrf()?.id !== id) scope.choose(id);
+    if (id && scope.vrfById(id) && untrack(scope.vrf)?.id !== id) scope.choose(id);
   });
 
-  const vrfId = () => scope.vrf()?.id;
+  // The VRFs that cannot be read again take nothing off the page.
+  const vrfId = createMemo<string | undefined>((last) => scope.vrf()?.id ?? last);
   const tree = useTree(vrfId);
+  /** The VRF that the prefix of the URL is read in: the one that the link names, also when the view cannot switch to it. */
+  const wanted = () => linkVrf() ?? vrfId();
+  const noSuchVrf = () => !!linkVrf() && !!scope.data() && !scope.vrfById(linkVrf());
 
-  /** The prefix of the URL in the VRF in view, or the VRFs that have it. */
+  /** The prefix of the URL in that VRF, or the VRFs that have it. */
   const [found, { refetch }] = createResource(
     () => {
       const c = cidr();
-      const v = vrfId();
+      const v = vrfId() && wanted();
       return c && v ? ([c, v] as const) : false;
     },
     async ([c, v]) => {
       const here = await api.get("/api/v1/prefixes", { query: { vrf: v, within: c, limit: 50 } });
       const exact = here.items.find((p) => p.cidr === c);
-      if (exact) return { prefix: exact as Prefix, elsewhere: [] as Prefix[] };
+      if (exact) return { cidr: c, vrf: v, prefix: exact as Prefix, elsewhere: [] as Prefix[] };
       const all = await api.get("/api/v1/prefixes", { query: { within: c, limit: 200 } });
-      return { prefix: null, elsewhere: all.items.filter((p) => p.cidr === c) as Prefix[] };
+      return { cidr: c, vrf: v, prefix: null, elsewhere: all.items.filter((p) => p.cidr === c) as Prefix[] };
     },
   );
+  /** What was read for the address in view, undefined until it is: a read that fails later keeps it, another address does not. */
+  const answer = createMemo<ReturnType<typeof found>>((last) => {
+    const f = latest(found) ?? last;
+    return f?.cidr === cidr() && f?.vrf === wanted() ? f : undefined;
+  });
+  /** Why the address in view could not be read. */
+  const failed = (): unknown => (found.state === "errored" ? found.error : cidr() && !vrfId() ? scope.error() : undefined);
 
-  // Exactly one other VRF has it: show it there.
+  // Exactly one other VRF has it: show it there. A link that names its VRF names no other network.
   createEffect(() => {
-    const f = found();
-    if (f && !f.prefix && f.elsewhere.length === 1) scope.choose(f.elsewhere[0]!.vrf);
+    const f = answer();
+    if (f && !f.prefix && !linkVrf() && f.elsewhere.length === 1) scope.choose(f.elsewhere[0]!.vrf);
   });
 
   // Keep the prefix current: an event that touches it reads it again.
   const off = events.subscribe("ipam", (e) => {
-    const id = found()?.prefix?.id;
+    const id = selected()?.id;
     if (id && [...e.objects, ...e.deleted].some((o) => o.kind === "prefix" && o.id === id)) void refetch();
   });
   onCleanup(off);
 
-  const selected = () => found()?.prefix ?? null;
+  const selected = () => answer()?.prefix ?? null;
   const node = () => tree.tree()?.nodes.find((n) => n.id === selected()?.id);
   // A new prefix is offered where one could be created; inside a supernet in view, as its child,
   // only when the supernet itself may be written.
@@ -135,7 +149,7 @@ export default function IpamView() {
       icon: "plus",
       label: () => t("ipam.tree.add"),
       when: canAdd,
-      run: () => setCreating(true),
+      run: () => setCreating(scope.vrf()),
     },
     {
       id: "ipam.focus_tree",
@@ -175,7 +189,7 @@ export default function IpamView() {
                 title={t("ipam.tree.add")}
                 data-testid="ipam-add-prefix"
                 disabled={!scope.vrf()}
-                onClick={() => setCreating(true)}
+                onClick={() => setCreating(scope.vrf())}
               >
                 <Icon name="plus" />
               </button>
@@ -196,27 +210,31 @@ export default function IpamView() {
             <span class="grow">{t("ipam.tree.drag_hint")}</span>
           </div>
         </aside>
-        <section class="ipam-main" aria-label={selected()?.cidr ?? t("ipam.overview.label")}>
-          <Show when={found.error}>
+        <section class="ipam-main" aria-label={cidr() ?? t("ipam.overview.label")}>
+          <Show when={failed()}>
             <div class="page-body">
-              <ErrorNotice error={found.error} />
+              <ErrorNotice error={failed()} />
             </div>
           </Show>
           <Show
-            when={selected()}
+            when={selected()?.id}
+            keyed
             fallback={
-              <Show
-                when={cidr() && found() && !found()?.prefix}
-                fallback={<VrfOverview scope={scope} tree={tree.tree()} vlanOf={vlans.vlanOf} onOpen={open} />}
-              >
+              <Show when={cidr()} fallback={<VrfOverview scope={scope} tree={tree.tree()} vlanOf={vlans.vlanOf} onOpen={open} />}>
                 <div class="page-body">
                   <Show
-                    when={(found()?.elsewhere.length ?? 0) > 1}
-                    fallback={<p class="muted">{t("ipam.prefix.not_found", { cidr: cidr() ?? "" })}</p>}
+                    when={(answer()?.elsewhere.length ?? 0) > 1}
+                    fallback={
+                      <Show when={!failed()}>
+                        <p class="muted" role="status">
+                          {answer() || scope.data()?.vrfs.length === 0 ? t(noSuchVrf() ? "ipam.prefix.no_vrf" : "ipam.prefix.not_found", { cidr: cidr() ?? "" }) : t("common.loading")}
+                        </p>
+                      </Show>
+                    }
                   >
                     <p>{t("ipam.prefix.in_several", { cidr: cidr() ?? "" })}</p>
                     <ul class="list">
-                      <For each={found()?.elsewhere ?? []}>
+                      <For each={answer()?.elsewhere ?? []}>
                         {(p) => (
                           <li>
                             <button
@@ -241,34 +259,51 @@ export default function IpamView() {
               </Show>
             }
           >
-            {(prefix) => (
-              <PrefixPane
-                prefix={prefix()}
-                node={node()}
-                tree={tree.tree()}
-                vrf={scope.vrf()}
-                tenant={scope.tenant()?.name}
-                vlanOf={vlans.vlanOf}
-                onChanged={() => {
-                  void refetch();
-                  tree.refetch();
-                }}
-              />
-            )}
+            {(id) => {
+              // This network and no other, also for what outlives the pane: a write on its way, an Undo in a toast.
+              const prefix = createMemo<Prefix>((last) => (selected()?.id === id ? selected()! : last!));
+              // The keys of a person who was in its list, or in the filter of that, go on in the next pane.
+              onCleanup(() => {
+                const at = document.activeElement;
+                const list = at?.closest(".ipam-main table")?.id;
+                hadFocus = list ? `#${list}` : at?.closest(".ipam-main .filterbar") ? ".ipam-main .filterbar input" : undefined;
+              });
+              onMount(() => {
+                if (hadFocus && document.activeElement === document.body) document.querySelector<HTMLElement>(hadFocus)?.focus({ preventScroll: true });
+              });
+              const vrf = () => scope.vrfById(prefix().vrf);
+              return (
+                <PrefixPane
+                  prefix={prefix()}
+                  node={node()}
+                  tree={tree.tree()}
+                  vrf={vrf()}
+                  tenant={scope.tenantOf(vrf())?.name}
+                  vlanOf={vlans.vlanOf}
+                  onChanged={() => {
+                    void refetch();
+                    tree.refetch();
+                  }}
+                />
+              );
+            }}
           </Show>
         </section>
       </div>
-      <Show when={creating() && canAdd() && scope.vrf()}>
-        <PrefixForm
-          vrf={scope.vrf()!}
-          parentCidr={selected()?.role === "supernet" ? selected()?.cidr : undefined}
-          onClose={() => setCreating(false)}
-          onDone={(p) => {
-            setCreating(false);
-            tree.refetch();
-            navigate(paths.prefix(p.cidr));
-          }}
-        />
+      <Show when={creating()} keyed>
+        {(vrf) => (
+          <PrefixForm
+            vrf={vrf}
+            parentCidr={selected()?.role === "supernet" ? selected()?.cidr : undefined}
+            onClose={() => setCreating(undefined)}
+            onDone={(p) => {
+              setCreating(undefined);
+              tree.refetch();
+              // The network that was created, also when the page shows another VRF by now.
+              navigate(paths.prefix(p.cidr, p.vrf === vrfId() ? undefined : p.vrf));
+            }}
+          />
+        )}
       </Show>
     </div>
   );

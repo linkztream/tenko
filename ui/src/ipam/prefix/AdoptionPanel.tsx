@@ -4,9 +4,10 @@
 // again. Writes carry the revision of the own policy the person saw (`If-Match`; 0 when the
 // prefix has none). Administrators and operators edit; everyone else reads.
 import { A } from "@solidjs/router";
-import { createEffect, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { outcomeUnknown } from "../../api/client";
 import { createLiveQuery } from "../../api/live";
-import { ApiError, isApiError } from "../../api/problem";
+import { ApiError, errorMessage, isApiError } from "../../api/problem";
 import type { AssignmentMode, Prefix } from "../../api/types";
 import { ASSIGNMENT_MODES } from "../../api/types";
 import { paths } from "../../app/paths";
@@ -76,10 +77,17 @@ export function AdoptionPanel(props: { prefix: Prefix }) {
       return { value: view };
     },
   });
-  // `latest` rethrows the error of a failed read; the error is shown below instead.
-  const view = () => (live.value.error ? undefined : live.value.latest);
+  // The policy last read, or answered to an own write. A later read that fails takes nothing off the panel, so what is
+  // being typed stays; the error is shown above it.
+  const [view, setView] = createSignal<PolicyView>();
+  createEffect(() => {
+    const read = live.latest();
+    if (read) setView(read);
+  });
 
   const [editing, setEditing] = createSignal(false);
+  // The revision the form was opened at, until a refusal has told that the policy changed since.
+  const [openedAt, setOpenedAt] = createSignal<PolicyView["revision"]>();
   const [mode, setMode] = createSignal<AdoptionMode>("manual");
   const [pools, setPools] = createSignal(false);
   const [vendors, setVendors] = createSignal("");
@@ -88,6 +96,16 @@ export function AdoptionPanel(props: { prefix: Prefix }) {
   const [error, setError] = createSignal<unknown>(null);
   const [local, setLocal] = createSignal<{ field: string; message: string } | null>(null);
   const [busy, setBusy] = createSignal(false);
+  let gone = false;
+  onCleanup(() => (gone = true));
+
+  /** Shows why a write failed; when the page has gone on, a message names the network. */
+  const fail = (err: unknown) => {
+    setError(err);
+    if (!gone) return;
+    const prefix = props.prefix.cidr;
+    toast({ kind: "bad", title: outcomeUnknown(err) ? t("ipam.adoption.unknown", { prefix }) : t("ipam.adoption.failed", { prefix }), body: errorMessage(err) });
+  };
 
   /** Starts the form from the own policy, or from the one in force when the prefix inherits. */
   const fill = (v: PolicyView) => {
@@ -138,13 +156,17 @@ export function AdoptionPanel(props: { prefix: Prefix }) {
     setBusy(true);
     setError(null);
     try {
-      await setAdoptionPolicy(props.prefix.id, body, v.revision);
+      const saved = await setAdoptionPolicy(props.prefix.id, body, openedAt() ?? v.revision);
       setEditing(false);
+      setView(saved);
       toast({ kind: "ok", title: t("ipam.adoption.saved", { prefix: props.prefix.cidr }) });
       live.refetch();
     } catch (err) {
-      setError(err);
-      if (isApiError(err, "ipam.revision_mismatch")) live.refetch();
+      fail(err);
+      if (isApiError(err, "ipam.revision_mismatch")) {
+        setOpenedAt(undefined);
+        live.refetch();
+      }
     } finally {
       setBusy(false);
     }
@@ -156,12 +178,13 @@ export function AdoptionPanel(props: { prefix: Prefix }) {
     setBusy(true);
     setError(null);
     try {
-      await clearAdoptionPolicy(props.prefix.id, v.revision);
+      const cleared = await clearAdoptionPolicy(props.prefix.id, v.revision);
       setEditing(false);
+      setView(cleared);
       toast({ kind: "ok", title: t("ipam.adoption.cleared", { prefix: props.prefix.cidr }) });
       live.refetch();
     } catch (err) {
-      setError(err);
+      fail(err);
       if (isApiError(err, "ipam.revision_mismatch")) live.refetch();
     } finally {
       setBusy(false);
@@ -173,7 +196,7 @@ export function AdoptionPanel(props: { prefix: Prefix }) {
       <h3 id="adoption-title" class="sr-only">
         {t("ipam.adoption.title")}
       </h3>
-      <Show when={live.value.error && !view()}>
+      <Show when={live.value.error}>
         <ErrorNotice error={live.value.error} />
       </Show>
       <Show when={view()} fallback={<Show when={!live.value.error}><p class="muted" role="status">{t("common.loading")}</p></Show>}>
@@ -230,6 +253,7 @@ export function AdoptionPanel(props: { prefix: Prefix }) {
                         data-testid="adoption-edit"
                         onClick={() => {
                           setError(null);
+                          setOpenedAt(v().revision);
                           setEditing(true);
                         }}
                       >

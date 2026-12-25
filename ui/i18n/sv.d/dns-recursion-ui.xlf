@@ -183,7 +183,7 @@
         <segment><source>Enter a zone name, or `.` for the root.</source><target>Ange ett zonnamn, eller `.` för roten.</target></segment>
       </unit>
       <unit id="dns.anchor.check.ds">
-        <segment><source>A DS record is four fields: key tag, algorithm, digest type and a hexadecimal digest.</source><target>En DS-post har fyra fält: nyckeltagg, algoritm, digesttyp och en hexadecimal digest.</target></segment>
+        <segment><source>A DS record is four fields: key tag, algorithm, digest type and the whole digest in hexadecimal.</source><target>En DS-post har fyra fält: nyckeltagg, algoritm, digesttyp och hela digesten hexadecimalt.</target></segment>
       </unit>
       <unit id="dns.anchor.check.dnskey">
         <segment><source>A DNSKEY record is four fields: flags, protocol, algorithm and a Base64 key.</source><target>En DNSKEY-post har fyra fält: flaggor, protokoll, algoritm och en Base64-nyckel.</target></segment>

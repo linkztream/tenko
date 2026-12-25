@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll } from "vitest";
 import { resetMockDb } from "../../api/mock/db";
 import { resetLayoutStoreForTest } from "../../grid/layoutStore";
 import { server } from "../../api/mock/node";
+import { forgetSentNames } from "../../ipam/prefix/sentNames";
 import { forgetHosts } from "../../ipam/resolve";
 import { lazyPartsSettled } from "../../shell/lazyParts";
 
@@ -28,6 +29,8 @@ afterEach(async () => {
   resetLayoutStoreForTest();
   // Cached hosts belong to the mock state of the test that read them.
   forgetHosts();
+  // So do the names that it sent.
+  forgetSentNames();
 });
 
 afterAll(() => {

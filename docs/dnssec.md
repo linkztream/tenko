@@ -70,7 +70,7 @@ The policy decides which keys sign the zone and whether the DS at the parent sti
 
 A zone signed online is trusted by validating resolvers only when its parent holds a DS record for its key-signing key. Copy the DS lines from `tenko dns dnssec status` or the DNSSEC tab (SHA-256, digest type 2) into the parent zone: at your registrar for a domain under a public TLD, or in the parent zone of your own DNS. The zone also publishes CDS and CDNSKEY records for the same key (RFC 7344), which parents that scan for them (some registries and registrars) pick up by themselves. Until the parent holds the DS the zone validates as insecure, which is the same as unsigned: nothing breaks while you set it up.
 
-When Tenko serves the parent zone too, add the DS there as an RRset of the delegation (a `set` change of type DS at the child's name through `POST /api/v1/dns/zones/{id}/records/batch`, with `key_tag`, `algorithm`, `digest_type` and `digest` as the status shows them); Tenko answers a DS query at the child's apex from the parent.
+When Tenko serves the parent zone too, add the DS there at the child's name, beside the NS records of the delegation: on the parent zone's **Records** tab choose **Add RRset** and the type DS, and paste the part of the DS line after `IN DS` (key tag, algorithm, digest type and digest) as the data. Write each record on one line, without parentheses and with the algorithm as a number, not a mnemonic such as `ECDSAP256SHA256`. Through the API it is a `set` change of type DS in `POST /api/v1/dns/zones/{id}/records/batch`, with `key_tag`, `algorithm`, `digest_type` and `digest` as the status shows them. Tenko answers a DS query at the child's apex from the parent.
 
 ## 4. Key rollovers
 

@@ -1,12 +1,15 @@
 // The live view of the DHCP lists against a page that states the revision its rows are complete
 // at: an event newer than the page means read again, also when the read that the event caused
-// comes back older than it (the role's table takes a commit after the store announced it).
-import { createRoot, createSignal } from "solid-js";
+// comes back older than it (the role's table takes a commit after the store announced it). An
+// event that comes while the list is read does not end that read.
+import { HttpResponse } from "msw";
+import { createEffect, createRoot, createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventStream } from "../../api/events";
+import { createListSource, type ListSource } from "../../grid/source";
 import { createLiveRefresh, LEASE_TABLE } from "./live";
 
-/** The real stream over a stand-in connection; `send` delivers a `dhcp` event at a revision. */
+/** The real stream over a stand-in connection; `send` delivers a `dhcp` event at a revision, `reset` one that says to read anew. */
 function fakeStream() {
   const listeners = new Map<string, (e: Event) => void>();
   const source = { addEventListener: (type: string, fn: (e: Event) => void) => listeners.set(type, fn), close: () => undefined };
@@ -15,7 +18,8 @@ function fakeStream() {
     const data = JSON.stringify({ topic: "dhcp", revision, tables: [LEASE_TABLE] });
     listeners.get("dhcp")?.(new MessageEvent("dhcp", { data, lastEventId: String(revision) }));
   };
-  return { stream, send };
+  const reset = () => listeners.get("reset")?.(new MessageEvent("reset", { data: "{}" }));
+  return { stream, send, reset };
 }
 
 /** A view over a page at `start` whose reads answer the revisions of `answers`, then the last one again. */
@@ -33,7 +37,7 @@ function view(start: number, answers: number[]) {
   let done = () => undefined as void;
   createRoot((dispose) => {
     done = dispose;
-    createLiveRefresh({ table: LEASE_TABLE, revision, refresh, stream });
+    createLiveRefresh({ table: LEASE_TABLE, revision, loading: () => false, refresh, stream });
   });
   // Started after the view subscribed: the first connection carries its topic.
   stream.start();
@@ -98,43 +102,116 @@ describe("the live view of a DHCP list", () => {
     expect(live.reads()).toBe(11);
   });
 
-  it("checks only the page of the last read, when a newer read replaced an older one", async () => {
-    const { stream, send } = fakeStream();
+  /** A view over a page at revision 5; each read ends when the test says so, with the revision its page is at then, if it has one. */
+  function slowView() {
+    const { stream, send, reset } = fakeStream();
     const [revision, setRevision] = createSignal(5);
-    const pending: (() => void)[] = [];
-    let reads = 0;
-    const answers = [undefined, 12];
+    const [loading, setLoading] = createSignal(false);
+    const reads: ((revision?: number) => Promise<void>)[] = [];
     const refresh = () => {
-      const answer = answers[reads];
-      reads += 1;
+      const id = reads.length + 1;
+      setLoading(true);
       return new Promise<void>((done) => {
-        pending.push(() => {
+        reads.push(async (at) => {
           // A replaced read sets nothing, as the list source drops it.
-          if (answer !== undefined) setRevision(answer);
+          if (at !== undefined) setRevision(at);
+          if (id === reads.length) setLoading(false);
           done();
+          await vi.advanceTimersByTimeAsync(0);
         });
       });
     };
-    let dispose = () => undefined as void;
-    createRoot((done) => {
-      dispose = () => {
+    const { dispose, control } = createRoot((end) => ({
+      control: createLiveRefresh({ table: LEASE_TABLE, revision, loading, refresh, stream }),
+      dispose: () => {
         stream.stop();
-        done();
-      };
-      createLiveRefresh({ table: LEASE_TABLE, revision, refresh, stream });
-    });
+        end();
+      },
+    }));
     stream.start();
+    return { send, reset, reads, control, dispose };
+  }
+
+  it("starts no read while one runs, and one follows it for all changes since", async () => {
+    const { send, reads, dispose } = slowView();
+    for (const revision of [10, 11, 12]) {
+      send(revision);
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(reads).toHaveLength(1);
+    await reads[0]?.(10);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(reads).toHaveLength(2);
+    await reads[1]?.(12);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(reads).toHaveLength(2);
+    dispose();
+  });
+
+  it("the read that would follow does not when the view is paused meanwhile", async () => {
+    const { send, reads, control, dispose } = slowView();
+    send(10);
+    await vi.advanceTimersByTimeAsync(0);
+    send(11);
+    await vi.advanceTimersByTimeAsync(1_000);
+    control.setLive(false);
+    await reads[0]?.(10);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(reads).toHaveLength(1);
+    dispose();
+  });
+
+  it("checks only the page of the last read, when a newer read replaced an older one", async () => {
+    const { send, reset, reads, dispose } = slowView();
     send(10);
     await vi.advanceTimersByTimeAsync(0);
     send(12);
     await vi.advanceTimersByTimeAsync(200);
-    expect(reads).toBe(2);
+    expect(reads).toHaveLength(1);
+    reset();
+    expect(reads).toHaveLength(2);
     // The replaced read comes back first, still at 5; then the last one, at 12.
-    pending[0]!();
-    await vi.advanceTimersByTimeAsync(0);
-    pending[1]!();
+    await reads[0]?.();
+    await reads[1]?.(12);
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(reads).toBe(2);
+    expect(reads).toHaveLength(2);
+    dispose();
+  });
+
+  it("a list shows its rows and gets its next pages while changes come faster than it is read", async () => {
+    const { stream, send } = fakeStream();
+    let revision = 1;
+    let cut = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      (url, init) =>
+        new Promise((resolve, reject) => {
+          const at = Number(new URL(String(url), "http://localhost").searchParams.get("cursor") ?? 0);
+          let answered = false;
+          setTimeout(() => {
+            answered = true;
+            resolve(HttpResponse.json({ items: [{ id: `row ${at}` }], next_cursor: at < 3 ? String(at + 1) : null, revision }));
+          }, 400);
+          init?.signal?.addEventListener("abort", () => {
+            if (!answered) cut += 1;
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        }),
+    );
+    let list!: ListSource<{ id: string }>;
+    const dispose = createRoot((end) => {
+      list = createListSource<{ id: string }>({ path: "/api/v1/dhcp/leases", query: () => ({}), rowId: (row) => row.id, pageSize: 1, stream });
+      createLiveRefresh({ table: LEASE_TABLE, revision: list.revision, loading: list.loading, refresh: () => list.reread(), stream });
+      // As the grid does while the end of the rows is in view.
+      createEffect(() => list.hasMore() && !list.loading() && list.loadMore());
+      return end;
+    });
+    stream.start();
+    for (let ms = 0; ms < 3_000; ms += 300) {
+      send((revision += 1));
+      await vi.advanceTimersByTimeAsync(300);
+    }
+    expect([list.rows().map((row) => row.id), cut]).toEqual([["row 0", "row 1", "row 2", "row 3"], 0]);
+    stream.stop();
     dispose();
   });
 
@@ -150,7 +227,7 @@ describe("the live view of a DHCP list", () => {
     let dispose = () => undefined as void;
     createRoot((done) => {
       dispose = done;
-      control = createLiveRefresh({ table: LEASE_TABLE, revision, refresh, stream });
+      control = createLiveRefresh({ table: LEASE_TABLE, revision, loading: () => false, refresh, stream });
     });
     control!.setLive(false);
     send(10);

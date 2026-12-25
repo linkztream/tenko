@@ -93,7 +93,9 @@ const context: DnsContext = {
   newSecret: () => btoa(String.fromCharCode(...randomBytes(32))),
 };
 
-let state: DnsState = seedDns(context);
+/** What is there from the start has the present revision; the first write gets the next one. */
+const seeded = (): DnsState => seedDns({ ...context, nextRevision: () => db.revision });
+let state: DnsState = seeded();
 let logState: DnsLogState = seedDnsLog();
 let resolver: ResolverState = seedResolver(context);
 // WP6.4: the views, seeded after the zones (they add two scopes to example.test).
@@ -104,7 +106,7 @@ const transfers = new Map<string, TransferStatus>();
 
 onMockReset(() => {
   transfers.clear();
-  state = seedDns(context);
+  state = seeded();
   logState = seedDnsLog();
   resolver = seedResolver(context);
   views = seedViews(context, state);
@@ -180,7 +182,8 @@ const zoneRef = (id: string): ObjectRef => ({ kind: "zone", id });
 
 /** Commits one write on the `dns` topic and audits it. */
 function write(action: string, objects: ObjectRef[], kind: string, tables: string[], context?: Record<string, string>): void {
-  commit("dns", { objects, tables, kind });
+  // On the server an event names an object only for a row of dns.zones (crates/tenko-api/src/sse/mod.rs, `EventRoutes`).
+  commit("dns", { ...(tables.includes("dns.zones") ? { objects } : {}), tables, kind });
   appendAudit({ action, objects, ...(context ? { context } : {}) });
 }
 
@@ -413,8 +416,8 @@ const records = [
     return guard("dns.write", () => {
       const dryRun = ctx.query("dry_run") === "true";
       const result = changeRecords(state, context, ctx.params.id, body as Record<string, unknown>, dryRun);
-      if (!dryRun) {
-        write("dns.record.change", [zoneRef(ctx.params.id)], "dns.zone.serial", ["dns.rrsets", "dns.zones"], {
+      if (!dryRun && result.changes.length > 0) {
+        write("dns.record.change", [zoneRef(ctx.params.id)], "dns.zone.serial", ["dns.rrsets", "dns.journal", "dns.journal_bytes"], {
           changes: String(result.changes.length),
         });
       }

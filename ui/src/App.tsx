@@ -1,6 +1,6 @@
 import { Navigate, Router, useLocation, useNavigate, useSearchParams, type RouteDefinition, type RouteSectionProps } from "@solidjs/router";
-import { createEffect, lazy, Match, onMount, Switch, type Component, type JSX } from "solid-js";
-import { collectRoutes, topSegment, type AppRoute } from "./app/router";
+import { createEffect, lazy, Match, onMount, Show, Switch, type Component, type JSX } from "solid-js";
+import { collectRoutes, objectParams, topSegment, type AppRoute } from "./app/router";
 import { paths, safeNext } from "./app/paths";
 import { authState, isAdmin, onSessionExpired } from "./auth/session";
 import { IconSprite } from "./components/Icon";
@@ -89,12 +89,21 @@ function FocusGate(props: { access: "public" | "setup" | "session" | "admin"; ch
 
 function decorate(route: AppRoute): Component<RouteSectionProps> {
   const Inner = route.component;
+  const names = objectParams(route);
   const titled: Component<RouteSectionProps> = (props) => {
     createEffect(() => {
       // A title whose pack is still on its way waits, so the tab never shows the key.
       document.title = route.title && hasMessage(route.title) ? `${t(route.title)} - ${PRODUCT}` : PRODUCT;
     });
-    return route.access === "admin" && !isAdmin() ? <Forbidden /> : <Inner {...props} />;
+    // The router keeps a page when only its parameters change. Another object in the address starts
+    // the page over, so nothing that was read, typed or opened for the one before is left for it.
+    const object = () => JSON.stringify(names.map((name) => props.params[name] ?? props.location.query[name]));
+    if (route.access === "admin" && !isAdmin()) return <Forbidden />;
+    return (
+      <Show when={object()} keyed>
+        {(_object) => <Inner {...props} />}
+      </Show>
+    );
   };
   if ((route.layout ?? "shell") === "shell") return titled;
   const access = route.access ?? "session";

@@ -40,7 +40,7 @@ import {
   type ZonePatch,
 } from "./api";
 import { mayWriteDns } from "./access";
-import { canonical, hasSource, parseTtl, splitList, targetName, validName } from "./model";
+import { absoluteName, canonical, hasSource, parseTtl, splitList, targetName, validName } from "./model";
 import { parseUpstream, upstreamText } from "./forwarders/model";
 import { Check, describedBy, Field, fieldErrors, profileInForce } from "./Parts";
 import { createKerberosDraft, kerberosOf, KerberosSection } from "./ZoneKerberos";
@@ -835,7 +835,7 @@ export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }
   // The NS RRset of the apex, edited as a list of host names.
   const [apexNs] = createResource(() => listRecords(zone.id, { name: zone.name, type: "NS" }).then((sets) => sets.find((s) => s.name === zone.name && s.type === "NS")));
   const [servers, setServers] = createSignal<string | null>(null);
-  const serverText = createMemo(() => servers() ?? (apexNs.latest?.records ?? []).map((r) => (r.type === "NS" ? r.host : "")).join(", "));
+  const serverText = createMemo(() => servers() ?? (apexNs.latest?.records ?? []).map((r) => (r.type === "NS" ? absoluteName(r.host) : "")).join(", "));
 
   const save = async (event: Event) => {
     event.preventDefault();

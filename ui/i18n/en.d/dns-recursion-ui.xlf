@@ -183,7 +183,7 @@
         <segment><source>Enter a zone name, or `.` for the root.</source></segment>
       </unit>
       <unit id="dns.anchor.check.ds">
-        <segment><source>A DS record is four fields: key tag, algorithm, digest type and a hexadecimal digest.</source></segment>
+        <segment><source>A DS record is four fields: key tag, algorithm, digest type and the whole digest in hexadecimal.</source></segment>
       </unit>
       <unit id="dns.anchor.check.dnskey">
         <segment><source>A DNSKEY record is four fields: flags, protocol, algorithm and a Base64 key.</source></segment>

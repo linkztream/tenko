@@ -146,7 +146,7 @@ export function setStalenessHandler(handler: ((value: string | null) => void) | 
   onStaleness = handler;
 }
 
-/** Codes after which a POST may still have made its change, or is still making it. */
+/** Codes after which a write may still have made its change, or is still making it. */
 const OUTCOME_UNKNOWN: ReadonlySet<string> = new Set([
   "sys.store.timeout",
   "sys.store.shutting_down",
@@ -157,7 +157,21 @@ const OUTCOME_UNKNOWN: ReadonlySet<string> = new Set([
   CLIENT_CODES.network,
 ]);
 
-/** Per URL, the last POST without a key of its caller whose outcome is unknown: its body and key. */
+/** The errors of writes that ended with one of these codes. */
+const unknownOutcomes = new WeakSet<ApiError>();
+
+/** Whether the change of a failed request may have been made all the same; a read that failed changed nothing. */
+export function outcomeUnknown(err: unknown): boolean {
+  return err instanceof ApiError && unknownOutcomes.has(err);
+}
+
+/** Marks an error of a caller who found out that nothing tells whether the change was made; `outcomeUnknown` is true for it. */
+export function withOutcomeUnknown(err: ApiError): ApiError {
+  unknownOutcomes.add(err);
+  return err;
+}
+
+/** Per URL, the last POST when its outcome is unknown and its caller gave no key: its body and key. */
 const unanswered = new Map<string, { body: string; key: string }>();
 
 export function newIdempotencyKey(): string {
@@ -202,11 +216,8 @@ function retryAfterSeconds(res: Response): number | undefined {
 async function readBody(res: Response): Promise<unknown> {
   if (res.status === 204 || res.status === 205) return undefined;
   const type = res.headers.get("content-type") ?? "";
-  if (type.includes("json")) {
-    const text = await res.text();
-    return text ? JSON.parse(text) : undefined;
-  }
-  return res.text();
+  const text = await res.text();
+  return type.includes("json") ? JSON.parse(text) : text;
 }
 
 /**
@@ -249,14 +260,24 @@ export async function rawExchange<T>(
     const again = sent === undefined ? undefined : unanswered.get(url);
     headers["Idempotency-Key"] = options.idempotencyKey ?? (again !== undefined && again.body === sent ? again.key : newIdempotencyKey());
   }
-  const remember = (code: string | undefined) => {
-    if (sent === undefined) return;
-    if (code !== undefined && OUTCOME_UNKNOWN.has(code)) unanswered.set(url, { body: sent, key: headers["Idempotency-Key"] ?? "" });
+  const remember = (err?: ApiError) => {
+    const unknown = err !== undefined && OUTCOME_UNKNOWN.has(err.code);
+    if (unknown && method !== "get") unknownOutcomes.add(err);
+    if (method !== "post") return;
+    if (unknown && sent !== undefined) unanswered.set(url, { body: sent, key: headers["Idempotency-Key"] ?? "" });
     else unanswered.delete(url);
   };
   if (method !== "get" && options.ifMatch !== undefined) {
     headers["If-Match"] = options.ifMatch === ANY_REVISION ? ANY_REVISION : `"${options.ifMatch}"`;
   }
+
+  /** Whether the time limit of the caller has ended: that is no answer, and not an abort. */
+  const timedOut = () => options.signal?.reason instanceof DOMException && options.signal.reason.name === "TimeoutError";
+  const noAnswer = (cause: unknown): ApiError => {
+    const err = new ApiError({ status: 0, code: CLIENT_CODES.network, title: "", detail: String(cause) });
+    remember(err);
+    return err;
+  };
 
   let res: Response;
   try {
@@ -267,10 +288,9 @@ export async function rawExchange<T>(
       credentials: "same-origin",
       signal: options.signal ?? null,
     });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") throw err;
-    remember(CLIENT_CODES.network);
-    throw new ApiError({ status: 0, code: CLIENT_CODES.network, title: "", detail: String(err) });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError" && !timedOut()) throw cause;
+    throw noAnswer(cause);
   }
 
   onStaleness?.(res.headers.get("tenko-staleness"));
@@ -278,13 +298,16 @@ export async function rawExchange<T>(
   try {
     parsed = await readBody(res);
   } catch (err) {
+    if (timedOut()) throw noAnswer(err);
     // A read cut short by the caller's abort is an abort, not an empty answer.
     if (options.signal?.aborted) throw err instanceof DOMException && err.name === "AbortError" ? err : new DOMException("The operation was aborted.", "AbortError");
+    // The write was made or not: a good answer that was cut short does not tell which.
+    if (res.ok && method !== "get") throw noAnswer(err);
     parsed = undefined;
   }
   if (!res.ok) {
     const err = new ApiError(toProblem(res.status, parsed), retryAfterSeconds(res));
-    remember(err.code);
+    remember(err);
     // A missing or expired session, not a failed sign-in attempt.
     if (res.status === 401 && (err.code === "auth.unauthenticated" || err.code === "auth.session_expired")) {
       onUnauthorized?.(err);
@@ -299,7 +322,7 @@ export async function rawExchange<T>(
     }
     throw err;
   }
-  remember(undefined);
+  remember();
   const etag = res.headers.get("etag");
   return { value: parsed as T, etag: etag === null ? null : etag.replace(/^W\//, "").replace(/^"(.*)"$/, "$1") };
 }

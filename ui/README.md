@@ -112,6 +112,16 @@ finds them with `import.meta.glob`, so adding an area never edits a shared file.
 component is loaded with `lazy()`, so every area is its own chunk. Build every link with
 `src/app/paths.ts`; never write a path by hand.
 
+A page is the page of the object its address names: it starts over when a parameter that its path
+cannot do without (`:id`, not `:tab?`) changes, also when no other page was between, as after two
+steps back in one act. A route whose object other parameters name, of the path or the query, lists
+them in `object`. A page that stays on purpose, such as a list with a panel (`:id?`) or the tree of
+the networks, keys the part that shows the object by its id and hands that part a value of its own,
+taken when it was opened, never a live read of what the page shows now: a write on its way, the
+Undo in a toast and an open dialog outlive the part, and would reach the next object. Such a page
+shows the object that the address names, or that it is being read, or that it could not be read.
+`src/app/addressed.test.tsx` holds every route with such a parameter to this.
+
 ## Conventions
 
 ### API

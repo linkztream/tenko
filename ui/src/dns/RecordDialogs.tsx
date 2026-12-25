@@ -1,9 +1,10 @@
-// The dialogs of the record grid: add an RRset (or records to one), the diff of a batch after
-// its dry run with Apply, and the confirmation that takes over an RRset another writer owns
+// The dialogs of the record grid: add an RRset (or records to one), the review of a batch with
+// the diff of its dry run and Apply, and the confirmation that takes over an RRset another writer owns
 // (IPAM keeps `ipam` records; a change of one replaces it and makes it manual).
 import { createSignal, For, Show, untrack } from "solid-js";
+import { newIdempotencyKey, outcomeUnknown } from "../api/client";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
-import { ErrorNotice } from "../components/Notice";
+import { ErrorNotice, Notice } from "../components/Notice";
 import { t } from "../i18n";
 import type { BatchResult, RecordChange, RrSet, Zone } from "./api";
 import { diffKind, EDITABLE_TYPES, ownerName, parseRecords, parseTtl, recordText, relativeName, validName, type EditableType } from "./model";
@@ -21,15 +22,30 @@ const EXAMPLE: Record<EditableType, string> = {
   SRV: "0 100 389 ldap",
   TXT: '"v=spf1 -all"',
   CAA: '0 issue "ca.example.test"',
+  // In groups, so the line wraps on a narrow screen.
+  DS: "12345 13 2 0123456789abcdef 0123456789abcdef 0123456789abcdef 0123456789abcdef",
 };
+
+/** The idempotency key of a request, for one dialog: only the request before, sent again from the same dialog, is a retry. */
+export type KeyOf = (request: string) => string;
+
+export function requestKeys(): KeyOf {
+  let sent = { request: "", key: "" };
+  return (request) => {
+    if (sent.request !== request) sent = { request, key: newIdempotencyKey() };
+    return sent.key;
+  };
+}
 
 export function RrsetDialog(props: {
   zone: Pick<Zone, "name" | "soa">;
   /** An existing RRset to add records to (name and type fixed). */
   rrset?: RrSet | undefined;
+  /** Whether that RRset is deleted by the time the records come: they make a new one. */
+  deleted?: boolean | undefined;
   /** Whether the change joins the batch instead of being sent now. */
   batch: boolean;
-  onSubmit: (change: RecordChange) => Promise<void>;
+  onSubmit: (change: RecordChange, keyOf: KeyOf) => Promise<void>;
   onClose: () => void;
 }) {
   let first!: HTMLInputElement | HTMLTextAreaElement;
@@ -42,6 +58,8 @@ export function RrsetDialog(props: {
   const [errors, setErrors] = createSignal<Record<string, string>>({});
   const [error, setError] = createSignal<unknown>();
   const [busy, setBusy] = createSignal(false);
+
+  const keyOf = requestKeys();
 
   const example = () => EXAMPLE[type() as EditableType] ?? "";
 
@@ -60,7 +78,9 @@ export function RrsetDialog(props: {
     setBusy(true);
     setError(undefined);
     try {
-      await props.onSubmit({ op: "add", name: owner, type: type(), ttl: seconds, records: parsed.records });
+      // A TTL sets the whole RRset: one that nobody touched may be older than the server's.
+      const untouched = fixed && !props.deleted && seconds === fixed.ttl;
+      await props.onSubmit({ op: "add", name: owner, type: type(), ...(untouched ? {} : { ttl: seconds }), records: parsed.records }, keyOf);
       props.onClose();
     } catch (err) {
       setError(err);
@@ -111,7 +131,7 @@ export function RrsetDialog(props: {
             />
           </Field>
         </div>
-        <Field id="data" label={t("dns.rrset.field.data")} error={errors().data} help={t("dns.rrset.field.data_help", { example: example() })}>
+        <Field id="data" label={t("dns.rrset.field.data")} error={errors().data} help={t(type() === "DS" ? "dns.rrset.field.ds_help" : "dns.rrset.field.data_help", { example: example() })}>
           <textarea
             ref={(el) => {
               if (fixed) first = el;
@@ -147,24 +167,61 @@ function setText(set: RrSet | null | undefined): string {
   return `${set.ttl} ${set.records.map((r) => recordText(r)).join(" | ")}${set.origin !== "manual" ? ` (${originWord(set.origin)})` : ""}`;
 }
 
-/** The diff of a dry run: one line per RRset that changes, with Apply. */
-export function DiffDialog(props: {
-  zone: Pick<Zone, "name">;
-  result: BatchResult;
-  busy: boolean;
-  error: unknown;
-  onApply: () => void;
-  onClose: () => void;
-}) {
-  let apply!: HTMLButtonElement;
+/**
+ * What the review of a batch shows. With neither a result nor an error its dry run is on its way; with an error alone
+ * that failed, and with both Apply did.
+ */
+export interface Review {
+  result?: BatchResult;
+  error?: unknown;
+  /** Apply is on its way. */
+  applying?: boolean;
+  /** The result is what was written, and not what the person reviewed. */
+  applied?: boolean;
+  /** Nothing was written now, after an Apply of the same review whose outcome is not known. */
+  nothing?: boolean;
+}
+
+/**
+ * The diff of a dry run, one line per RRset that changes, with Apply; or what Apply wrote, when that is something else.
+ * While Apply is on its way it stays open: what the page under it would add to the batch would be lost. The focus is
+ * on the line that says how far it has come, and goes to Apply only by the person: no key meant for something else applies.
+ */
+export function DiffDialog(props: { zone: Pick<Zone, "name">; review: Review; onApply: () => void; onClose: () => void }) {
+  let back!: HTMLButtonElement;
+  let line: HTMLParagraphElement | undefined;
+  const title = () => t(!props.review.applied ? "dns.batch.diff_title" : props.review.nothing ? "dns.batch.nothing_title" : "dns.batch.differs_title");
+  const changes = () => props.review.result?.changes ?? [];
+  const status = () => {
+    const { result, error, applying } = props.review;
+    if (applying) return t("dns.batch.applying");
+    if (result && error) return t(outcomeUnknown(error) ? "dns.rrset.unknown" : "dns.rrset.failed");
+    if (result) return t("dns.batch.diff_summary", { count: result.changes.length });
+    return t(error ? "dns.batch.check_failed" : "dns.batch.checking");
+  };
   return (
-    <Dialog label={t("dns.batch.diff_title")} onClose={props.onClose} class="dialog wide dns-dialog dns-diff" testid="dialog-batch-diff" initialFocus={() => apply}>
-      <h2 class="dialog-title">{t("dns.batch.diff_title")}</h2>
+    <Dialog
+      label={title()}
+      onClose={() => !props.review.applying && props.onClose()}
+      class="dialog wide dns-dialog dns-diff"
+      testid="dialog-batch-diff"
+      initialFocus={() => line ?? back}
+    >
+      <h2 class="dialog-title">{title()}</h2>
       <div class="dialog-body">
-        <p data-testid="plan-summary" data-count={props.result.changes.length}>
-          {t("dns.batch.diff_summary", { count: props.result.changes.length })}
-        </p>
-        <Show when={props.result.changes.length > 0}>
+        <Show
+          when={props.review.applied}
+          fallback={
+            <p ref={line} tabIndex={-1} role="status" data-testid="plan-summary" data-count={props.review.result?.changes.length}>
+              {status()}
+            </p>
+          }
+        >
+          <Notice kind="warn" role="alert" testid="batch-differs">
+            {props.review.nothing ? t("dns.batch.nothing") : t("dns.batch.differs", { count: changes().length })}
+          </Notice>
+        </Show>
+        <Show when={changes().length > 0}>
           <div class="table-wrap">
             <table class="plain">
               <thead>
@@ -177,7 +234,7 @@ export function DiffDialog(props: {
                 </tr>
               </thead>
               <tbody>
-                <For each={props.result.changes}>
+                <For each={changes()}>
                   {(d) => (
                     <tr data-testid="plan-change" data-kind={diffKind(d)} data-key={`${d.name}/${d.type}`}>
                       <td>
@@ -194,22 +251,27 @@ export function DiffDialog(props: {
             </table>
           </div>
         </Show>
-        <ErrorNotice error={props.error} />
+        <ErrorNotice error={props.review.error} />
       </div>
       <div class="dialog-actions">
-        <button type="button" class="btn ghost" data-testid="plan-cancel" onClick={() => props.onClose()}>
-          {t("dns.batch.back")}
+        <button ref={back} type="button" class="btn ghost" data-testid="plan-cancel" disabled={props.review.applying} onClick={() => props.onClose()}>
+          {t(props.review.applied ? "common.action.close" : "dns.batch.back")}
         </button>
-        <button
-          ref={apply}
-          type="button"
-          class="btn primary"
-          data-testid="plan-confirm"
-          disabled={props.busy || props.result.changes.length === 0}
-          onClick={() => props.onApply()}
-        >
-          {t("dns.batch.apply", { count: props.result.changes.length })}
-        </button>
+        <Show when={!props.review.applied}>
+          <button
+            type="button"
+            class="btn primary"
+            data-testid="plan-confirm"
+            disabled={props.review.applying || changes().length === 0}
+            onClick={() => {
+              // A button that is off loses the focus, and the keys then go to the page.
+              line?.focus();
+              props.onApply();
+            }}
+          >
+            {t("dns.batch.apply", { count: changes().length })}
+          </button>
+        </Show>
       </div>
     </Dialog>
   );

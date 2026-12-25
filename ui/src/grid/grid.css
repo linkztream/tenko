@@ -5,7 +5,9 @@
  */
 
 .grid-shell { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
-.grid-shell .grid-wrap { flex: 1; }
+/* The browser scrolls to the text of a field when the person types: below the sticky header (30px) with the whole
+   field. A scroll margin of the field has no effect on that in Chromium. */
+.grid-shell .grid-wrap { flex: 1; scroll-padding-block-start: 38px; }
 .grid-wrap.stale table.grid tbody { opacity: 0.6; transition: opacity var(--dur-2); }
 
 .grid col.c-check { width: 34px; }
@@ -22,10 +24,14 @@ table.grid:focus { outline: none; }
 .grid tr.loading-row td { color: var(--ink-3); }
 .grid tr.loading-row:hover td { background: transparent; }
 .grid td .cell-input { font: inherit; }
+/* A refusal can be longer than the room beside its field. */
+.grid td .cell-hint { white-space: normal; }
+/* A field that waits for the answer to its save. */
+.grid td .cell-input[aria-busy="true"] { border-color: var(--line-strong); outline-color: transparent; background: var(--surface-2); color: var(--ink-3); }
 .grid tr[draggable="true"] { cursor: default; }
 
 .grid-empty { padding: 0 var(--sp-2); }
-.grid-error { display: grid; gap: var(--sp-4); justify-items: start; padding: var(--sp-6); }
+.grid-error { display: grid; gap: var(--sp-4); justify-items: start; padding: var(--sp-4) var(--sp-5); border-top: 1px solid var(--line); }
 
 .grid-foot {
   display: flex; align-items: center; gap: var(--sp-6);

@@ -9,9 +9,10 @@ const view = () => withPacks([...PACKS, "discovery"], () => import("./IpamView")
 
 export const routes: AppRoute[] = [
   { path: "/ipam", component: lazy(view()), title: "shell.nav.ipam" },
-  { path: "/ipam/prefixes/:network/:length", component: lazy(view()), title: "shell.nav.ipam" },
+  // The tree of the networks stays when another prefix is chosen in it; the pane beside it starts over.
+  { path: "/ipam/prefixes/:network/:length", component: lazy(view()), title: "shell.nav.ipam", object: [] },
   { path: "/ipam/addresses", component: lazy(withPacks(PACKS, () => import("./address/AddressesView"))), title: "ipam.nav.addresses" },
-  { path: "/ipam/addresses/:ip", component: lazy(withPacks(PACKS, () => import("./address/AddressView"))), title: "ipam.nav.addresses" },
+  { path: "/ipam/addresses/:ip", component: lazy(withPacks(PACKS, () => import("./address/AddressView"))), title: "ipam.nav.addresses", object: ["ip", "vrf"] },
   // The VLAN page also shows the error texts of the network controller (errors.connect.*; the
   // guardrail refusals are in the jobs pack).
   { path: "/ipam/vlans", component: lazy(withPacks([...PACKS, "connectors", "jobs"], () => import("./tenancy/VlansView"))), title: "ipam.nav.vlans" },
@@ -22,5 +23,5 @@ export const routes: AppRoute[] = [
   // WP8.2: the reconciliation view.
   // The reconciliation view shares the side panel and the words of the findings with Discovery.
   { path: "/ipam/reconcile", component: lazy(withPacks([...PACKS, "discovery", "jobs"], () => import("./reconcile/ReconcileView"))), title: "ipam.reconcile.title" },
-  { path: "/ipam/move", component: lazy(withPacks([...PACKS, "jobs"], () => import("./move/MovePreview"))), title: "move.title" },
+  { path: "/ipam/move", component: lazy(withPacks([...PACKS, "jobs"], () => import("./move/MovePreview"))), title: "move.title", object: ["target", "objects"] },
 ];

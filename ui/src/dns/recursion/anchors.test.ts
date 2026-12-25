@@ -116,7 +116,7 @@ describe("keyShape", () => {
     expect(keyShape("ds", `20326 8 2 ${digest}`)).toBe(true);
     expect(keyShape("ds", `  20326   8 2 ${digest.toLowerCase()}  `)).toBe(true);
     // The digest may be written in groups, as dig prints it.
-    expect(keyShape("ds", "20326 8 2 E06D44B8 0B8F1D39")).toBe(true);
+    expect(keyShape("ds", `20326 8 2 ${digest.slice(0, 56)} ${digest.slice(56)}`)).toBe(true);
   });
 
   it("refuses a malformed DS record", () => {
@@ -128,6 +128,10 @@ describe("keyShape", () => {
     // An odd number of hexadecimal digits is not a digest.
     expect(keyShape("ds", "20326 8 2 ABC")).toBe(false);
     expect(keyShape("ds", `123456 8 2 ${digest}`)).toBe(false);
+    // The rule of the record editor: whole numbers in range and a whole digest.
+    expect(keyShape("ds", `99999 8 2 ${digest}`)).toBe(false);
+    expect(keyShape("ds", `20326 999 2 ${digest}`)).toBe(false);
+    expect(keyShape("ds", "20326 8 2 E06D44B8 0B8F1D39")).toBe(false);
   });
 
   it("accepts a DNSKEY record: flags, protocol, algorithm and a Base64 key", () => {

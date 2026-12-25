@@ -3,9 +3,10 @@
 // rows of the record grid, the zone predicates, the diff kind, list splitting and the access
 // list entries.
 import { describe, expect, it } from "vitest";
-import type { AclEntry, RecordData, RrSet } from "./api";
+import type { AclEntry, RecordData, RecordDiff, RrSet } from "./api";
 import {
   EDITABLE_TYPES,
+  editText,
   MAX_TTL,
   aclEntryText,
   canonical,
@@ -23,6 +24,8 @@ import {
   recordText,
   relativeName,
   reverseName,
+  sameDiffs,
+  sameRecord,
   splitList,
   targetName,
   validName,
@@ -271,6 +274,42 @@ describe("parseRecord", () => {
     expect(parseRecord("CAA", "0 issue", ZONE)).toEqual({ ok: false, code: "caa" });
     expect(parseRecord("CAA", '0 issue "a" "b"', ZONE)).toEqual({ ok: false, code: "caa" });
   });
+  it("parses DS and gives the digest in lower case, as the API returns it", () => {
+    const digest = "0123456789ABCDEF".repeat(4);
+    expect(parseRecord("DS", `12345 13 2 ${digest}`, ZONE)).toEqual({
+      ok: true,
+      data: { type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: digest.toLowerCase() },
+    });
+  });
+  it("joins a DS digest printed with white space", () => {
+    const parsed = parseRecord("DS", `12345 13 2 ${"AB".repeat(28)} \t${"CD".repeat(4)}`, ZONE);
+    expect(parsed).toMatchObject({ ok: true, data: { digest: "ab".repeat(28) + "cd".repeat(4) } });
+  });
+  it.each([
+    ["a key tag above 65535", `65536 13 2 ${"ab".repeat(32)}`],
+    ["an algorithm above 255", `12345 256 2 ${"ab".repeat(32)}`],
+    ["a digest type above 255", `12345 13 256 ${"ab".repeat(32)}`],
+    ["an odd number of hex digits", "12345 13 3 abc"],
+    ["a digest that is not hexadecimal", `12345 13 2 ${"xy".repeat(32)}`],
+    ["no digest", "12345 13 2"],
+    ["a missing field", `12345 13 ${"ab".repeat(32)}`],
+    ["the name and IN DS in front", `lab.example.test. IN DS 12345 13 2 ${"ab".repeat(32)}`],
+  ])("answers ds for %s", (_name, text) => {
+    expect(parseRecord("DS", text, ZONE)).toEqual({ ok: false, code: "ds" });
+  });
+  it("takes the largest key tag, algorithm and digest type", () => {
+    expect(parseRecord("DS", "65535 255 255 ab", ZONE)).toMatchObject({ ok: true, data: { key_tag: 65535, algorithm: 255, digest_type: 255 } });
+  });
+  it.each([
+    [1, 20],
+    [2, 32],
+    [4, 48],
+  ])("asks for the whole digest of digest type %i: %i octets", (digestType, octets) => {
+    const parse = (length: number) => parseRecord("DS", `12345 13 ${digestType} ${"ab".repeat(length)}`, ZONE);
+    expect(parse(octets).ok).toBe(true);
+    expect(parse(octets - 1)).toEqual({ ok: false, code: "ds" });
+    expect(parse(octets + 1)).toEqual({ ok: false, code: "ds" });
+  });
   it("answers empty for blank text and type for a type it does not edit", () => {
     expect(parseRecord("A", "   ", ZONE)).toEqual({ ok: false, code: "empty" });
     expect(parseRecord("SOA", "x", ZONE)).toEqual({ ok: false, code: "type" });
@@ -291,12 +330,73 @@ describe("round trip of recordText and parseRecord", () => {
     { type: "TXT", strings: ["one", 'two "quoted"', "back\\slash"] },
     { type: "CAA", flags: 128, tag: "issuewild", value: "ca.example.test" },
     { type: "DNAME", target: "other.example.test" },
+    { type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: "ab".repeat(32) },
   ];
   it("covers every editable type", () => {
     expect(new Set(samples.map((s) => s.type))).toEqual(new Set(EDITABLE_TYPES));
   });
   it.each(samples.map((s, i) => [`${s.type} #${i}`, s] as const))("gives %s back", (_name, record) => {
     expect(parseRecord(record.type, recordText(record), ZONE)).toEqual({ ok: true, data: record });
+  });
+});
+
+describe("what an editor opens with, saved as it is", () => {
+  const texts = ["", "two  spaces", ' "quoted" ', "back\\\\slash", "\\195\\165\\010", "a;b", "\u00e5"];
+  const names = ["lan", ".", "www.example.test", "_ldap._tcp.other.test", "*", "*.example.test"];
+  const records: RecordData[] = [
+    { type: "A", address: "192.0.2.1" },
+    { type: "AAAA", address: "2001:db8::1" },
+    { type: "AAAA", address: "::ffff:192.0.2.1" },
+    { type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: "ab".repeat(32) },
+    { type: "DS", key_tag: 0, algorithm: 0, digest_type: 9, digest: "ab" },
+    { type: "TXT", strings: texts },
+    { type: "TXT", strings: ["k".repeat(255), "k".repeat(45)] },
+    ...texts.map((text): RecordData => ({ type: "TXT", strings: [text] })),
+    ...texts.map((value): RecordData => ({ type: "CAA", flags: 128, tag: "issue", value })),
+    { type: "CAA", flags: 0, tag: "Issue", value: "ca.example.test" },
+    ...names.flatMap((name): RecordData[] => [
+      { type: "CNAME", target: name },
+      { type: "DNAME", target: name },
+      { type: "PTR", target: name },
+      { type: "NS", host: name },
+      { type: "MX", preference: 10, exchange: name },
+      { type: "SRV", priority: 1, weight: 2, port: 3, target: name },
+    ]),
+  ];
+
+  it("covers every editable type", () => {
+    expect(new Set(records.map((r) => r.type))).toEqual(new Set(EDITABLE_TYPES));
+  });
+  it.each(records.map((r, i) => [`${r.type} #${i}`, r] as const))("is the same record in every zone: %s", (_name, record) => {
+    for (const zone of ["lan", "example.test", "."]) {
+      expect(parseRecord(record.type, editText(record).trim(), zone, record)).toEqual({ ok: true, data: record });
+    }
+  });
+  it("shows a target of one label without the dot", () => {
+    expect(recordText({ type: "MX", preference: 10, exchange: "lan" })).toBe("10 lan");
+  });
+  it("takes another CAA tag in lower case", () => {
+    const from: RecordData = { type: "CAA", flags: 0, tag: "Issue", value: "x" };
+    expect(parseRecord("CAA", '0 IssueWild "x"', ZONE, from)).toEqual({ ok: true, data: { ...from, tag: "issuewild" } });
+  });
+});
+
+describe("sameDiffs", () => {
+  const a = (address: string): RecordData => ({ type: "A", address });
+  const set = (more: Partial<RrSet> = {}) => ({ scope: "default", name: "www.example.test", type: "A", ttl: 300, origin: "manual", records: [a("192.0.2.1"), a("192.0.2.2")], ...more }) as RrSet;
+  const diff = (before: RrSet | null, after: RrSet | null, name = "www.example.test"): RecordDiff => ({ scope: "default", name, type: "A", before, after });
+  const seen = [diff(set(), null), diff(null, set(), "one.example.test")];
+
+  it.each<[string, RecordDiff[], boolean]>([
+    ["the same in another order", [diff(null, set({ records: [a("192.0.2.2"), a("192.0.2.1")] }), "one.example.test"), diff(set(), null)], true],
+    ["another TTL", [diff(set({ ttl: 60 }), null), diff(null, set(), "one.example.test")], false],
+    ["another record", [diff(set(), null), diff(null, set({ records: [a("192.0.2.1"), a("192.0.2.3")] }), "one.example.test")], false],
+    ["another origin", [diff(set({ origin: "ipam" }), null), diff(null, set(), "one.example.test")], false],
+    ["an RRset that is there now and was not", [diff(set(), null), diff(set(), set(), "one.example.test")], false],
+    ["another owner", [diff(set(), null), diff(null, set(), "two.example.test")], false],
+    ["one RRset less", [diff(set(), null)], false],
+  ])("%s", (_name, written, same) => {
+    expect(sameDiffs(seen, written)).toBe(same);
   });
 });
 
@@ -470,5 +570,32 @@ describe("parseAclEntries", () => {
     expect(parseAclEntries("192.0.2.0/24\n\nnot an entry\nalso bad")).toEqual({ ok: false, line: 3 });
     expect(parseAclEntries("key")).toEqual({ ok: false, line: 1 });
     expect(parseAclEntries("192.0.2.0/33")).toEqual({ ok: false, line: 1 });
+  });
+});
+
+// The server compares the wire form (crates/tenko-core/src/dns/rdata.rs: `write_wire`, `split_txt`, `TextBytes`).
+describe("sameRecord", () => {
+  const txt = (...strings: string[]): RecordData => ({ type: "TXT", strings });
+  const caa = (value: string): RecordData => ({ type: "CAA", flags: 0, tag: "issue", value });
+  it.each<[string, RecordData, RecordData]>([
+    ["an address in another spelling", { type: "AAAA", address: "2001:db8::10" }, { type: "AAAA", address: "2001:db8:0:0::10" }],
+    ["a string of more than 255 octets and its parts", txt("k".repeat(300)), txt("k".repeat(255), "k".repeat(45))],
+    ["a cut that does not divide a character", txt("\u00e5".repeat(200)), txt("\u00e5".repeat(127), "\u00e5".repeat(73))],
+    ["an octet by its number", txt("a\\059b\\\\"), txt("a;b\\\\")],
+    ["a control character", txt("a\tb"), txt("a\\009b")],
+    ["the value of a CAA", caa("ca.example.test\\; x"), caa("ca.example.test; x")],
+  ])("knows %s", (_, one, other) => {
+    expect(sameRecord(one, other)).toBe(true);
+    expect(sameRecord(other, one)).toBe(true);
+  });
+  it.each<[string, RecordData, RecordData]>([
+    ["strings cut differently", txt("ab", "c"), txt("abc")],
+    ["an empty string more", txt("ab", ""), txt("ab")],
+    ["a long string cut elsewhere", txt("k".repeat(300)), txt("k".repeat(45), "k".repeat(255))],
+    ["a backslash", txt("a\\\\b"), txt("ab")],
+    ["the case of a text", txt("A"), txt("a")],
+    ["another type", { type: "CNAME", target: "www.example.test" }, { type: "DNAME", target: "www.example.test" }],
+  ])("tells apart %s", (_, one, other) => {
+    expect(sameRecord(one, other)).toBe(false);
   });
 });

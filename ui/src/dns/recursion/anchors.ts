@@ -8,7 +8,7 @@
 import { api } from "../../api/client";
 import type { components } from "../../api/generated/schema";
 import { fetchAll } from "../../api/paginate";
-import { canonical, validName } from "../model";
+import { canonical, parseRecord, validName } from "../model";
 
 type S = components["schemas"];
 export type TrustAnchorItem = S["TrustAnchorItem"];
@@ -100,12 +100,12 @@ export function keyCounts(anchor: TrustAnchorItem): { valid: number; pending: nu
 /** The shape a typed DS (`<key tag> <algorithm> <digest type> <hex digest>`) or DNSKEY record
  * (`<flags> <protocol> <algorithm> <base64 key>`) has; the server parses it again. */
 export function keyShape(kind: "ds" | "dnskey", text: string): boolean {
+  if (kind === "ds") return parseRecord("DS", text, ".").ok;
   const parts = text.trim().split(/\s+/);
   if (parts.length < 4) return false;
   const [a, b, c] = parts as [string, string, string];
   if (![a, b, c].every((p) => /^\d{1,5}$/.test(p))) return false;
-  const rest = parts.slice(3).join("");
-  return kind === "ds" ? /^[0-9a-f]+$/i.test(rest) && rest.length % 2 === 0 : /^[A-Za-z0-9+/]+=*$/.test(rest);
+  return /^[A-Za-z0-9+/]+=*$/.test(parts.slice(3).join(""));
 }
 
 /**

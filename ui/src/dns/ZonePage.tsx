@@ -5,18 +5,17 @@
 // zone the owners of its names (secure dynamic updates). The zone follows the `dns`
 // topic; a 501 of the API (WP4.2 not landed) or the module switched off shows the notice.
 import { A, useNavigate, useParams } from "@solidjs/router";
-import { createSignal, For, Match, Show, Switch } from "solid-js";
+import { createMemo, createSignal, For, Match, Show, Switch, untrack } from "solid-js";
 import { createLiveQuery, latest } from "../api/live";
 import { decodeSegment } from "../app/paths";
 import { Icon } from "../components/Icon";
-import { ErrorNotice } from "../components/Notice";
 import { PageHead } from "../components/PageHead";
 import { toast } from "../components/toast";
 import { t } from "../i18n";
 import { exportZoneFile, getZone, servedSerial, type Zone } from "./api";
 import { mayWriteDns } from "./access";
 import { DnsNav } from "./DnsNav";
-import { DnsProblem, downloadText, unavailable, ZoneChips } from "./Parts";
+import { DnsProblem, downloadText, ZoneChips } from "./Parts";
 import { dnsPaths, type ZoneTab } from "./paths";
 import { OwnersTab } from "./OwnersTab";
 import { RecordsTab } from "./RecordsTab";
@@ -31,8 +30,9 @@ const TABS: readonly ZoneTab[] = ["records", "owners", "settings", "history", "d
 
 export default function ZonePage() {
   const params = useParams<{ id: string; tab?: string }>();
+  // The route starts the page over for another zone (App.tsx), with no edits that wait for the zone before.
+  const id = untrack(() => decodeSegment(params.id));
   const navigate = useNavigate();
-  const id = () => decodeSegment(params.id);
   const tab = (): ZoneTab => (TABS.includes(params.tab as ZoneTab) ? (params.tab as ZoneTab) : "records");
   const [deleting, setDeleting] = createSignal(false);
   const [exporting, setExporting] = createSignal(false);
@@ -40,13 +40,14 @@ export default function ZonePage() {
 
   const query = createLiveQuery({
     topics: ["dns"],
-    relevant: (e) => [...e.objects, ...e.deleted].some((o) => o.kind === "zone" && o.id === id()),
+    relevant: (e) => [...e.objects, ...e.deleted].some((o) => o.kind === "zone" && o.id === id),
     fetch: async (signal) => {
-      const zone = await getZone(id(), signal);
+      const zone = await getZone(id, signal);
       return { value: zone, revision: zone.revision };
     },
   });
-  const zone = () => latest(query);
+  // The zone last read stays while a later read fails: the records tab holds edits that nobody sent yet.
+  const zone = createMemo<Zone | undefined>((last) => latest(query) ?? last);
   const [saved, setSaved] = createSignal<Zone | null>(null);
   // A save answers the new zone before the event arrives; show it at once.
   const current = () => {
@@ -67,7 +68,7 @@ export default function ZonePage() {
   };
 
   return (
-    <div class="page dns-page" data-testid="page-dns-zone" data-id={id()}>
+    <div class="page dns-page" data-testid="page-dns-zone" data-id={id}>
       <DnsNav />
       <Show
         when={current()}
@@ -76,11 +77,7 @@ export default function ZonePage() {
             <PageHead title={t("dns.zones.title")} />
             <div class="page-body">
               <Show when={query.value.error} fallback={<p class="muted">{t("common.loading")}</p>}>
-                {(err) => (
-                  <Show when={unavailable(err())} fallback={<ErrorNotice error={err()} />}>
-                    <DnsProblem error={err()} />
-                  </Show>
-                )}
+                <DnsProblem error={query.value.error} />
               </Show>
             </div>
           </>
@@ -145,6 +142,7 @@ export default function ZonePage() {
                 )}
               </For>
             </div>
+            <DnsProblem error={query.value.error} />
             <Switch>
               <Match when={tab() === "records"}>
                 <RecordsTab zone={z()} onWritten={() => query.refetch()} />

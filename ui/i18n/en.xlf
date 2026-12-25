@@ -3381,6 +3381,18 @@
       <unit id="grid.saving">
         <segment><source>Saving…</source></segment>
       </unit>
+      <unit id="grid.not_saved">
+        <notes><note category="description">Title of the message when the save of a grid cell failed. label names the cell, for example TTL of www A.</note></notes>
+        <segment><source>{label} was not saved</source></segment>
+      </unit>
+      <unit id="grid.save_unknown">
+        <notes><note category="description">Title of the message when no answer says whether the save of a grid cell was made. label names the cell, for example TTL of www A.</note></notes>
+        <segment><source>{label}: it is not known whether this was saved</source></segment>
+      </unit>
+      <unit id="grid.newer">
+        <notes><note category="description">In the grid footer while a cell is edited and the list has changed behind it.</note></notes>
+        <segment><source>Newer rows are shown when the edit ends.</source></segment>
+      </unit>
     </group>
     <group id="ipam">
       <unit id="ipam.plan.heading">
@@ -3765,6 +3777,9 @@
       <unit id="ipam.prefix.not_found">
         <segment><source>No prefix {cidr} in this VRF.</source></segment>
       </unit>
+      <unit id="ipam.prefix.no_vrf">
+        <segment><source>No prefix {cidr} here: the address names a VRF that does not exist.</source></segment>
+      </unit>
       <unit id="ipam.prefix.in_several">
         <segment><source>{cidr} exists in several VRFs. Choose one:</source></segment>
       </unit>
@@ -3968,8 +3983,20 @@
       <unit id="ipam.addresses.empty">
         <segment><source>No addresses in this prefix yet.</source></segment>
       </unit>
+      <unit id="ipam.address.edit_dns_name">
+        <notes><note category="description">Accessible name of the cell editor of the DNS name, and its name in the message of a failed save. ip is the address.</note></notes>
+        <segment><source>DNS name of {ip}</source></segment>
+      </unit>
       <unit id="ipam.address.renamed">
         <segment><source>{ip} is now {name}</source></segment>
+      </unit>
+      <unit id="ipam.address.already_named">
+        <notes><note category="description">Told when a new DNS name of an address asked for what the address has: another person gave it that name, or an earlier request that got no answer was made. name is – for no name.</note></notes>
+        <segment><source>The DNS name of {ip} is already {name}</source></segment>
+      </unit>
+      <unit id="ipam.address.unanswered">
+        <notes><note category="description">Under the message that an address already has the DNS name that was typed. An earlier change of the name got no answer, and the server can still make it.</note></notes>
+        <segment><source>An earlier change of this address got no answer and can still be made. Look at the list again.</source></segment>
       </unit>
       <unit id="ipam.address.claimed">
         <segment><source>Claimed {ip}</source></segment>
@@ -9045,6 +9072,14 @@
       </unit>
       <unit id="ipam.adoption.cleared">
         <segment><source>{prefix} inherits its adoption policy again</source></segment>
+      </unit>
+      <unit id="ipam.adoption.failed">
+        <notes><note category="description">Title of the message when a policy was not saved or cleared, and the person has left its network. prefix is that network.</note></notes>
+        <segment><source>The adoption policy of {prefix} was not changed</source></segment>
+      </unit>
+      <unit id="ipam.adoption.unknown">
+        <notes><note category="description">Title of the message when no answer says whether a policy was saved or cleared, and the person has left its network. prefix is that network.</note></notes>
+        <segment><source>It is not known whether the adoption policy of {prefix} was changed</source></segment>
       </unit>
       <unit id="ipam.adoption.stale">
         <segment><source>Someone changed the policy meanwhile; the summary above shows it as it is now. Save again to replace it with yours.</source></segment>

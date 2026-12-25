@@ -45,6 +45,18 @@ async function settings(zone: string) {
 const patches = (writes: ReturnType<typeof recordWrites>) => writes().filter((w) => w.method === "PATCH");
 const input = (form: HTMLElement, id: string) => within(form).getByTestId(id) as HTMLInputElement;
 
+describe("the name servers of the apex", () => {
+  it("of one label stay when something else is saved", async () => {
+    const ns = dnsState().rrsets.get(PRIMARY)?.find((s) => s.name === "example.test" && s.type === "NS");
+    if (ns) ns.records = [{ type: "NS", host: "ns" }];
+    const { form } = await settings(PRIMARY);
+    const writes = recordWrites();
+    fireEvent.click(within(form).getByTestId("form-submit"));
+    expect(await screen.findByText("Settings of example.test saved")).toBeTruthy();
+    expect(writes().filter((w) => w.url.includes("/records/batch"))).toEqual([]);
+  });
+});
+
 describe("the transfer section of a primary zone", () => {
   it("shows the access lists by name, the NOTIFY targets and the switches", async () => {
     const { view, form } = await settings(PRIMARY);

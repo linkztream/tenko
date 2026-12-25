@@ -11,7 +11,8 @@
 // names under example.test, addresses of RFC 5737 and RFC 3849.
 import type { components } from "../generated/schema";
 import type { ImportReport, NameOwner, OriginCount, RecordChange, TypeCount, Zone } from "../../dns/types";
-import { canonical, inZone, parseRecord, rrsetKey, sameRecord, validName } from "../../dns/model";
+import { canonical, cutString, inZone, octets, parseRecord, rrsetKey, sameRecord, validName } from "../../dns/model";
+import { normalizeIp } from "../../ipam/ip";
 import {
   CLAIM_HELD_LISTED,
   claimDigest,
@@ -180,8 +181,9 @@ function bump(state: DnsState, ctx: DnsContext, zone: DnsZone, revision: number)
     soa.records = [soaData(zone)];
     soa.ttl = soaTtl(zone);
     soa.updated = stamp(ctx);
+    soa.revision = revision;
   } else {
-    sets.push(rrset(ctx, zone.name, "SOA", soaTtl(zone), [soaData(zone)]));
+    sets.push(rrset(ctx, revision, zone.name, "SOA", soaTtl(zone), [soaData(zone)]));
     sets.sort(compareSets);
   }
   zone.revision = revision;
@@ -189,8 +191,8 @@ function bump(state: DnsState, ctx: DnsContext, zone: DnsZone, revision: number)
   refreshCounts(state, zone);
 }
 
-function rrset(ctx: DnsContext, name: string, type: string, ttl: number, records: RecordData[], origin: S["Origin"] = "manual"): DnsRrSet {
-  return { scope: "default", name, type, ttl, records, origin, key: null, updated: stamp(ctx) };
+function rrset(ctx: DnsContext, revision: number, name: string, type: string, ttl: number, records: RecordData[], origin: S["Origin"] = "manual"): DnsRrSet {
+  return { scope: "default", name, type, ttl, records, origin, key: null, updated: stamp(ctx), revision };
 }
 
 // ---------------------------------------------------------------------------------
@@ -280,32 +282,32 @@ export function seedDns(ctx: DnsContext): DnsState {
       [
         example.id,
         [
-          rrset(ctx, ex, "SOA", 3600, [soaData(example)]),
-          rrset(ctx, ex, "NS", 3600, [ns]),
-          rrset(ctx, ex, "MX", 3600, [{ type: "MX", preference: 10, exchange: "mail.example.test" }]),
-          rrset(ctx, ex, "TXT", 3600, [{ type: "TXT", strings: ["v=spf1 mx -all"] }]),
-          rrset(ctx, `_ldap._tcp.${ex}`, "SRV", 3600, [{ type: "SRV", priority: 0, weight: 100, port: 389, target: "nas.example.test" }]),
-          rrset(ctx, `ftp.${ex}`, "CNAME", 3600, [{ type: "CNAME", target: "www.example.test" }]),
-          rrset(ctx, `gw.${ex}`, "A", 300, [a("192.0.2.1")], "ipam"),
-          rrset(ctx, `gw.${ex}`, "AAAA", 300, [{ type: "AAAA", address: "2001:db8:0:10::1" }], "ipam"),
-          rrset(ctx, `mail.${ex}`, "A", 3600, [a("192.0.2.25")]),
-          rrset(ctx, `nas.${ex}`, "A", 300, [a("192.0.2.11")], "ipam"),
-          rrset(ctx, `ns1.${ex}`, "A", 3600, [a("192.0.2.53")]),
-          rrset(ctx, `sw-core.${ex}`, "A", 300, [a("192.0.2.2")], "ipam"),
-          rrset(ctx, `www.${ex}`, "A", 3600, [a("192.0.2.80"), a("192.0.2.81")]),
+          rrset(ctx, revision, ex, "SOA", 3600, [soaData(example)]),
+          rrset(ctx, revision, ex, "NS", 3600, [ns]),
+          rrset(ctx, revision, ex, "MX", 3600, [{ type: "MX", preference: 10, exchange: "mail.example.test" }]),
+          rrset(ctx, revision, ex, "TXT", 3600, [{ type: "TXT", strings: ["v=spf1 mx -all"] }]),
+          rrset(ctx, revision, `_ldap._tcp.${ex}`, "SRV", 3600, [{ type: "SRV", priority: 0, weight: 100, port: 389, target: "nas.example.test" }]),
+          rrset(ctx, revision, `ftp.${ex}`, "CNAME", 3600, [{ type: "CNAME", target: "www.example.test" }]),
+          rrset(ctx, revision, `gw.${ex}`, "A", 300, [a("192.0.2.1")], "ipam"),
+          rrset(ctx, revision, `gw.${ex}`, "AAAA", 300, [{ type: "AAAA", address: "2001:db8:0:10::1" }], "ipam"),
+          rrset(ctx, revision, `mail.${ex}`, "A", 3600, [a("192.0.2.25")]),
+          rrset(ctx, revision, `nas.${ex}`, "A", 300, [a("192.0.2.11")], "ipam"),
+          rrset(ctx, revision, `ns1.${ex}`, "A", 3600, [a("192.0.2.53")]),
+          rrset(ctx, revision, `sw-core.${ex}`, "A", 300, [a("192.0.2.2")], "ipam"),
+          rrset(ctx, revision, `www.${ex}`, "A", 3600, [a("192.0.2.80"), a("192.0.2.81")]),
         ].sort(compareSets),
       ],
       [
         reverse.id,
         [
-          rrset(ctx, rv, "SOA", 3600, [soaData(reverse)]),
-          rrset(ctx, rv, "NS", 3600, [ns]),
-          rrset(ctx, `1.${rv}`, "PTR", 300, [ptr("gw.example.test")], "ipam"),
-          rrset(ctx, `2.${rv}`, "PTR", 300, [ptr("sw-core.example.test")], "ipam"),
-          rrset(ctx, `11.${rv}`, "PTR", 300, [ptr("nas.example.test")], "ipam"),
+          rrset(ctx, revision, rv, "SOA", 3600, [soaData(reverse)]),
+          rrset(ctx, revision, rv, "NS", 3600, [ns]),
+          rrset(ctx, revision, `1.${rv}`, "PTR", 300, [ptr("gw.example.test")], "ipam"),
+          rrset(ctx, revision, `2.${rv}`, "PTR", 300, [ptr("sw-core.example.test")], "ipam"),
+          rrset(ctx, revision, `11.${rv}`, "PTR", 300, [ptr("nas.example.test")], "ipam"),
         ].sort(compareSets),
       ],
-      [lab.id, [rrset(ctx, lab.name, "SOA", 3600, [soaData(lab)])]],
+      [lab.id, [rrset(ctx, revision, lab.name, "SOA", 3600, [soaData(lab)])]],
       [corp.id, []],
     ]),
     acls: [
@@ -414,9 +416,9 @@ export function createZone(state: DnsState, ctx: DnsContext, body: Record<string
   state.zones.push(zone);
   const sets: DnsRrSet[] = [];
   if (kind === "primary" || kind === "rpz") {
-    sets.push(rrset(ctx, name, "SOA", soa.ttl ?? 3600, [soaData(zone)]));
+    sets.push(rrset(ctx, revision, name, "SOA", soa.ttl ?? 3600, [soaData(zone)]));
     const hosts = nameServers.length > 0 ? nameServers : [soa.mname];
-    sets.push(rrset(ctx, name, "NS", soa.ttl ?? 3600, hosts.map((host) => ({ type: "NS", host }))));
+    sets.push(rrset(ctx, revision, name, "NS", soa.ttl ?? 3600, hosts.map((host) => ({ type: "NS", host }))));
   }
   state.rrsets.set(zone.id, sets);
   refreshCounts(state, zone);
@@ -601,6 +603,20 @@ function recordError(name: string, type: string, reason: string): never {
   return fail(400, "dns.record.invalid", { name, type, reason });
 }
 
+/** The strings the server keeps of a text (DNS-24), each as it was written. */
+function cutText(text: string): string[] {
+  const units = text.match(/\\\d{3}|\\?[^]/gu) ?? [];
+  return cutString(octets(text)).map(({ length }) => {
+    let part = "";
+    for (let left = length; left > 0; ) {
+      const unit = units.shift() ?? "";
+      part += unit;
+      left -= octets(unit).length;
+    }
+    return part;
+  });
+}
+
 function checkChange(zone: DnsZone, raw: unknown): RecordChange {
   if (!raw || typeof raw !== "object") return fail(400, "sys.invalid_request", {}, "a change is not an object");
   const c = raw as Record<string, unknown>;
@@ -615,21 +631,25 @@ function checkChange(zone: DnsZone, raw: unknown): RecordChange {
   if (ttl !== undefined && ttl !== null && (typeof ttl !== "number" || !Number.isInteger(ttl) || ttl < 0 || ttl > 2_147_483_647)) {
     return recordError(name, type, "the TTL is out of range");
   }
-  const records = Array.isArray(c.records) ? (c.records as RecordData[]) : [];
-  for (const r of records) {
+  const listed = Array.isArray(c.records) ? (c.records as RecordData[]) : [];
+  for (const r of listed) {
     if (!r || typeof r !== "object" || (r.type !== type && !(r.type === "unknown" && type.startsWith("TYPE")))) {
       return recordError(name, type, "a record does not match the type of the RRset");
     }
   }
-  if ((op === "set" || op === "add" || op === "remove") && records.length === 0 && op !== "remove") {
-    return recordError(name, type, "the RRset has no records");
-  }
+  if (op !== "delete" && listed.length === 0) return recordError(name, type, "the change lists no records");
+  // The server compares records in wire form: one spelling of an address, a long text cut, and a record counts once.
+  const records = listed
+    .map((r): RecordData => (r.type === "AAAA" ? { ...r, address: normalizeIp(r.address) } : r.type === "TXT" ? { ...r, strings: r.strings.flatMap(cutText) } : r))
+    .filter((r, i, all) => all.findIndex((x) => sameRecord(x, r)) === i);
   if (type === "SOA" && name !== zone.name) return recordError(name, type, "SOA is allowed at the apex only");
   if (type === "SOA") return recordError(name, type, "the SOA changes with the zone settings");
   if (type === "CNAME" && name === zone.name) return recordError(name, type, "CNAME is not allowed at the apex");
-  if (type === "CNAME" && records.length > 1) return recordError(name, type, "a CNAME RRset holds one record");
+  if (type === "DS" && name === zone.name) return recordError(name, type, "DS belongs to the parent zone, not the apex");
+  if (type === "DS" && name.startsWith("*.")) return recordError(name, type, "a wildcard owns no NS, SOA or DS");
   const change: RecordChange = { name, type, op, records, ttl: typeof ttl === "number" ? ttl : null, scope: "default" };
   if (c.take_over === true) change.take_over = true;
+  if (typeof c.expect_revision === "number") change.expect_revision = c.expect_revision;
   return change;
 }
 
@@ -652,26 +672,38 @@ function applyChange(sets: DnsRrSet[], zone: DnsZone, change: RecordChange, ctx:
       break;
     case "remove":
       next = (existing?.records ?? []).filter((e) => !records.some((r) => sameRecord(e, r)));
-      if (records.length === 0) next = existing?.records ?? [];
       break;
     case "delete":
       next = [];
       break;
   }
-  if (change.name === zone.name && change.type === "NS" && next.length === 0) {
-    fail(409, "dns.record.conflict", { name: change.name, type: "NS", reason: "the apex needs an NS RRset" });
-  }
   if (next.length === 0) {
     if (index >= 0) sets.splice(index, 1);
     return;
   }
-  const updated: DnsRrSet = { scope: "default", name: change.name, type: change.type, ttl, records: next, origin: "manual", key: null, updated: stamp(ctx) };
+  const updated: DnsRrSet = { scope: "default", name: change.name, type: change.type, ttl, records: next, origin: "manual", key: null, updated: stamp(ctx), revision: existing?.revision };
   if (index >= 0) sets[index] = updated;
   else sets.push(updated);
-  // A CNAME stands alone at its owner.
-  const owner = sets.filter((s) => s.name === change.name && s.type !== "RRSIG" && s.type !== "NSEC");
+}
+
+/** The rules of a changed owner. As on the server they hold for the result of a batch, not for each step of it. */
+function checkOwner(sets: readonly DnsRrSet[], zone: DnsZone, { name, type }: RecordChange): void {
+  const owner = sets.filter((s) => s.name === name && s.type !== "RRSIG" && s.type !== "NSEC");
+  const single = owner.find((s) => (s.type === "CNAME" || s.type === "DNAME") && s.records.length > 1);
+  if (single) recordError(name, single.type, "a CNAME, DNAME or SOA set has exactly one record");
   if (owner.some((s) => s.type === "CNAME") && owner.length > 1) {
-    fail(409, "dns.record.conflict", { name: change.name, type: change.type, reason: "a CNAME cannot stand beside other data" });
+    fail(409, "dns.record.conflict", { name, type, reason: "a CNAME cannot stand beside other data" });
+  }
+  if (name === zone.name && type === "NS" && !owner.some((s) => s.type === "NS")) {
+    recordError(name, type, "the zone apex needs an NS set");
+  }
+}
+
+/** Refuses a batch with a change whose RRset is not at the revision that it expects; 0 says that there is none. */
+function checkRevisions(sets: readonly DnsRrSet[], changes: readonly RecordChange[]): void {
+  for (const { name, type, expect_revision } of changes) {
+    const at = sets.find((s) => rrsetKey(s) === rrsetKey({ scope: "default", name, type }))?.revision ?? 0;
+    if (typeof expect_revision === "number" && expect_revision !== at) fail(409, "dns.record.changed", { scope: "default", name, type });
   }
 }
 
@@ -687,13 +719,17 @@ export function changeRecords(
   if (!Array.isArray(body.changes) || body.changes.length === 0) return fail(400, "sys.invalid_request", {}, "the batch has no changes");
   const changes = body.changes.map((c) => checkChange(zone, c));
   const before = setsOf(state, zone);
+  checkRevisions(before, changes);
   const after = before.map((s) => ({ ...s, records: [...s.records] }));
   for (const change of changes) applyChange(after, zone, change, ctx);
+  for (const change of changes) checkOwner(after, zone, change);
   after.sort(compareSets);
   const diffs = diffSets(before, after);
-  if (dryRun) return { changes: diffs, dry_run: true, revision: null, serial: null };
+  const written = dryRun || diffs.length === 0 ? undefined : ctx.nextRevision();
+  for (const diff of diffs) if (diff.after) diff.after.revision = written;
+  if (written === undefined) return { changes: diffs, dry_run: dryRun, revision: null, serial: null };
   state.rrsets.set(zone.id, after);
-  bump(state, ctx, zone, ctx.nextRevision());
+  bump(state, ctx, zone, written);
   return { changes: diffs, dry_run: false, revision: zone.revision, serial: zone.soa_serial };
 }
 
@@ -705,7 +741,9 @@ function diffSets(before: readonly DnsRrSet[], after: readonly DnsRrSet[]): S["R
   for (const key of keys) {
     const b = was.get(key);
     const a = now.get(key);
-    if (b && a && b.ttl === a.ttl && b.origin === a.origin && JSON.stringify(b.records) === JSON.stringify(a.records)) continue;
+    // The order of the records is no difference.
+    const same = b && a && b.records.length === a.records.length && a.records.every((r) => b.records.some((x) => sameRecord(x, r)));
+    if (same && b.ttl === a.ttl && b.origin === a.origin) continue;
     const ref = (a ?? b) as DnsRrSet;
     out.push({ name: ref.name, type: ref.type, scope: ref.scope, before: b ?? null, after: a ?? null });
   }
@@ -834,7 +872,7 @@ export function parseZoneFile(text: string, zone: string, dialect: S["ZoneFileDi
     // Data names in a zone file are relative to $ORIGIN unless they end with a dot.
     const absolute = rest
       .split(/\s+/)
-      .map((word) => (/^[a-z_][a-z0-9_.-]*$/i.test(word) && !word.endsWith(".") && !/^\d/.test(word) && type !== "TXT" && type !== "CAA" ? `${word}.${origin}.` : word))
+      .map((word) => (/^[a-z_][a-z0-9_.-]*$/i.test(word) && !word.endsWith(".") && !/^\d/.test(word) && type !== "TXT" && type !== "CAA" && type !== "DS" ? `${word}.${origin}.` : word))
       .join(" ");
     const parsed = parseRecord(type, absolute, zone);
     if (!parsed.ok) {
@@ -983,8 +1021,10 @@ export function importZoneFile(
     ...(windows ? claimReport(plan, digest, made, write && !approved, part) : {}),
   };
   if (!write) return report;
+  const revision = ctx.nextRevision();
+  for (const set of kept) set.revision ??= revision;
   state.rrsets.set(zone.id, kept.sort(compareSets));
-  bump(state, ctx, zone, ctx.nextRevision());
+  bump(state, ctx, zone, revision);
   return { ...report, revision: zone.revision, serial: zone.soa_serial };
 }
 
@@ -1036,6 +1076,8 @@ function dataText(r: RecordData): string {
       return r.strings.map(quoted).join(" ");
     case "CAA":
       return `${r.flags} ${r.tag} ${quoted(r.value)}`;
+    case "DS":
+      return `${r.key_tag} ${r.algorithm} ${r.digest_type} ${r.digest.toUpperCase()}`;
     case "SOA":
       return `${fqdn(r.mname)} ${fqdn(r.rname)} ${r.serial} ${r.refresh} ${r.retry} ${r.expire} ${r.minimum}`;
     default:

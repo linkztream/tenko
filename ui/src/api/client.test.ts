@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ANY_REVISION, api, buildPath, queryString, rawRequest, setUnauthorizedHandler } from "./client";
+import { ANY_REVISION, api, buildPath, outcomeUnknown, queryString, rawRequest, setUnauthorizedHandler, withOutcomeUnknown } from "./client";
 import { setLocale } from "../i18n";
 import { fetchAll, fetchPage, pages } from "./paginate";
 import { ApiError, CLIENT_CODES, errorMessage, fieldErrorMessage, isApiError, toProblem } from "./problem";
@@ -124,6 +124,30 @@ describe("requests", () => {
     expect(keys[6]).not.toBe(keys[5]);
     expect(keys[7]).not.toBe(keys[6]);
     expect(new Set([keys[0], keys[2], keys[3], keys[6], keys[7]]).size).toBe(5);
+  });
+
+  it("sends the key of an unknown outcome again also when the same address was read since", async () => {
+    const answers = [() => problem(503, "sys.store.timeout"), () => json({ items: [] }), () => json({}, 201)];
+    const calls = stubFetch(() => (answers.shift() as () => Response)());
+    const send = () => api.post("/api/v1/dns/zones", { body: { name: "read-since.example.test" } as never });
+    await send().catch(() => undefined);
+    await api.get("/api/v1/dns/zones");
+    await send();
+    expect(header(calls[2], "Idempotency-Key")).toBe(header(calls[0], "Idempotency-Key"));
+  });
+
+  it("does not send the key of an unknown outcome again once another POST with its own key was made", async () => {
+    const answers = [() => problem(503, "sys.store.timeout"), () => json({}, 200), () => json({}, 200)];
+    const calls = stubFetch(() => (answers.shift() as () => Response)());
+    const path = { path: { id: "z1" } };
+    const add = { changes: [{ op: "add", name: "www.example.test", type: "A", records: [{ type: "A", address: "192.0.2.82" }] }] } as const;
+    const change = { changes: [{ ...add.changes[0], records: [{ type: "A", address: "192.0.2.83" }] }] } as const;
+    await api.post("/api/v1/dns/zones/{id}/records/batch", { ...path, body: add as never }).catch(() => undefined);
+    await api.post("/api/v1/dns/zones/{id}/records/batch", { ...path, body: change as never, idempotencyKey: "edit-1" });
+    await api.post("/api/v1/dns/zones/{id}/records/batch", { ...path, body: add as never });
+    const keys = calls.map((call) => header(call, "Idempotency-Key"));
+    expect(keys[1]).toBe("edit-1");
+    expect(keys[2]).not.toBe(keys[0]);
   });
 
   it("sends no Idempotency-Key when the caller passes null (large uploads)", async () => {
@@ -336,6 +360,53 @@ describe("problem details", () => {
     );
   });
 
+  it.each<["get" | "post" | "patch" | "delete", string, () => Response, boolean]>([
+    ["post", "gets no answer", () => { throw new TypeError("Failed to fetch"); }, true],
+    ["patch", "gets a proxy's own 504", () => new Response("<h1>Gateway Timeout</h1>", { status: 504 }), true],
+    ["delete", "runs out of time in the store", () => problem(503, "sys.store.timeout"), true],
+    ["post", "is refused", () => problem(409, "dns.record.origin"), false],
+    ["get", "gets no answer", () => { throw new TypeError("Failed to fetch"); }, false],
+    ["get", "runs out of time in the store", () => problem(503, "sys.store.timeout"), false],
+  ])("knows whether a change can have been made when a %s %s", async (method, _, answer, unknown) => {
+    stubFetch(answer);
+    expect(outcomeUnknown(await rawRequest(method, "/api/v1/dns/zones").catch((err: unknown) => err))).toBe(unknown);
+  });
+
+  it("knows it of an error of a caller who could not find out", () => {
+    const refusal = new ApiError({ status: 409, code: "dns.record.changed", title: "", detail: "" });
+    expect(outcomeUnknown(refusal)).toBe(false);
+    expect(withOutcomeUnknown(refusal)).toBe(refusal);
+    expect(outcomeUnknown(refusal)).toBe(true);
+  });
+
+  // The connection breaks after the headers, or a proxy ends the body early.
+  describe.each<[string, () => BodyInit]>([
+    ["breaks off", () => new ReadableStream({ pull: (body) => body.error(new TypeError("network error")) })],
+    ["ends too early", () => '{"changes": ['],
+    ["is empty", () => ""],
+  ])("an answer whose JSON body %s", (_, body) => {
+    const answer = () => new Response(body(), { status: 200, headers: { "content-type": "application/json" } });
+
+    it.each(["post", "put", "patch", "delete"] as const)("does not tell whether a %s made its change", async (method) => {
+      stubFetch(answer);
+      const err = await rawRequest(method, "/api/v1/dns/zones").catch((e: unknown) => e);
+      expect([isApiError(err, CLIENT_CODES.network), outcomeUnknown(err)]).toEqual([true, true]);
+    });
+
+    it("lets the same POST go again with its key", async () => {
+      const calls = stubFetch(answer);
+      const send = () => rawRequest("post", "/api/v1/dns/zones", { body: { name: "cut.example.test" } }).catch(() => undefined);
+      await send();
+      await send();
+      expect(header(calls[1] as Call, "Idempotency-Key")).toBe(header(calls[0] as Call, "Idempotency-Key"));
+    });
+
+    it("is no value of a read", async () => {
+      stubFetch(answer);
+      expect(await rawRequest("get", "/api/v1/dns/zones")).toBeUndefined();
+    });
+  });
+
   it("says that a change may have been saved after a store error with an unknown outcome", () => {
     const tail = " If this was a change, it may have been saved: reload and check before you try again.";
     const words: Record<string, string> = {
@@ -427,6 +498,31 @@ describe("pagination", () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     control.abort();
     expect(await outcome).toBe("AbortError");
+  });
+
+  it.each([
+    ["the headers", false, "TimeoutError"],
+    ["the headers, in a browser that calls that an abort", false, "AbortError"],
+    ["the end of the body", true, "TimeoutError"],
+    ["the end of the body, in a browser that calls that an abort", true, "AbortError"],
+  ])("a time limit of the caller that ends before %s is no answer, and a change can have been made", async (_, headers, name) => {
+    for (const method of ["post", "get"] as const) {
+      const control = new AbortController();
+      let waits = () => undefined as void;
+      const waiting = new Promise<void>((resolve) => (waits = resolve));
+      const cut = () =>
+        new Promise<never>((_, reject) => {
+          control.signal.addEventListener("abort", () => reject(new DOMException("", name)));
+          waits();
+        });
+      stubFetch(() => (headers ? new Response(new ReadableStream({ pull: cut }), { headers: { "content-type": "application/json" } }) : cut()));
+      const outcome = rawRequest(method, "/api/v1/users", { signal: control.signal }).catch((err: unknown) => err);
+      await waiting;
+      control.abort(new DOMException("The time is up.", "TimeoutError"));
+      const err = await outcome;
+      expect(err).toMatchObject({ code: CLIENT_CODES.network });
+      expect(outcomeUnknown(err)).toBe(method === "post");
+    }
   });
 
   it.each([

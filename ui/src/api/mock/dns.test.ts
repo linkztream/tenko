@@ -234,6 +234,49 @@ describe("listRecords", () => {
   });
 });
 
+// Rows 1 and 2 of the record grid: what the server gives and refuses (docs/dns.md section 3).
+describe("the revision of an RRset", () => {
+  const www = () => find(EX, "www.example.test", "A");
+  const add = (address: string, more: object = {}) => ({ name: "www.example.test", type: "A", op: "add", records: [a(address)], ...more });
+  const send = (dryRun: boolean, ...changes: object[]) => changeRecords(state, ctx, EX, { changes }, dryRun);
+
+  it("stands in the list, and in the answer before and after the write", () => {
+    expect(sets(EX).every((s) => s.revision === 1)).toBe(true);
+    const dry = send(true, add("192.0.2.82"));
+    expect([dry.changes[0]?.before?.revision, dry.changes[0]?.after?.revision]).toEqual([1, undefined]);
+    const { changes, revision } = send(false, add("192.0.2.82"), { ...add("192.0.2.83"), name: "new.example.test" }, { name: "mail.example.test", type: "A", op: "delete" });
+    expect(revision).toBe(rev);
+    expect(changes.map((c) => [c.name, c.before?.revision, c.after?.revision])).toEqual([
+      ["mail.example.test", 1, undefined],
+      ["new.example.test", undefined, rev],
+      ["www.example.test", 1, rev],
+    ]);
+    expect([www()?.revision, find(EX, "example.test", "SOA")?.revision, find(EX, "ns1.example.test", "A")?.revision]).toEqual([rev, rev, 1]);
+  });
+  it("stays when a change changes nothing", () => {
+    expect(send(false, add("192.0.2.80", { expect_revision: 1 }))).toMatchObject({ changes: [], revision: null });
+    expect(www()?.revision).toBe(1);
+    send(false, add("192.0.2.80"), { ...add("192.0.2.83"), name: "new.example.test" });
+    expect(www()?.revision).toBe(1);
+  });
+  it.each([false, true])("that a change expects and the RRset does not have refuses the whole batch (dry run: %s)", (dryRun) => {
+    const f = failure(() => send(dryRun, { ...add("192.0.2.25"), name: "mail.example.test" }, add("192.0.2.82", { expect_revision: 7 })));
+    expect([f.status, f.code, f.params]).toEqual([409, "dns.record.changed", { scope: "default", name: "www.example.test", type: "A" }]);
+    expect(www()?.records).toHaveLength(2);
+    // Before every other refusal, and also when the change would change nothing.
+    expect(failure(() => send(dryRun, { ...add("192.0.2.9", { expect_revision: 7 }), name: "gw.example.test" })).code).toBe("dns.record.changed");
+    expect(failure(() => send(dryRun, add("192.0.2.80", { expect_revision: 7 }))).code).toBe("dns.record.changed");
+  });
+  it("is judged before the batch for each change, and 0 says that there is no RRset", () => {
+    send(false, add("192.0.2.82", { expect_revision: 1 }), add("192.0.2.83", { expect_revision: 1 }));
+    expect(www()?.records).toHaveLength(4);
+    expect(failure(() => send(false, add("192.0.2.84", { expect_revision: 0 }))).code).toBe("dns.record.changed");
+    expect(failure(() => send(false, { ...add("192.0.2.84", { expect_revision: 1 }), name: "new.example.test" })).code).toBe("dns.record.changed");
+    send(false, { ...add("192.0.2.84", { expect_revision: 0 }), name: "new.example.test" });
+    expect(find(EX, "new.example.test", "A")?.records).toEqual([a("192.0.2.84")]);
+  });
+});
+
 describe("changeRecords", () => {
   const wwwAdd = { changes: [{ name: "www.example.test", type: "A", op: "add", records: [a("192.0.2.82")] }] };
 
@@ -300,9 +343,60 @@ describe("changeRecords", () => {
       { origin: "manual", rrsets: 10 },
     ]);
   });
+  it("refuses a DS at the apex and at a wildcard, as the server does", () => {
+    const records = [{ type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: "ab".repeat(32) }];
+    for (const name of ["example.test", "*.example.test"]) {
+      const f = failure(() => changeRecords(state, ctx, EX, { changes: [{ op: "add", name, type: "DS", records }] }, false));
+      expect([f.status, f.code, f.params.name]).toEqual([400, "dns.record.invalid", name]);
+    }
+  });
   it("cannot delete the apex NS", () => {
     const f = failure(() => changeRecords(state, ctx, EX, { changes: [{ name: "example.test", type: "NS", op: "delete" }] }, false));
-    expect([f.status, f.code]).toEqual([409, "dns.record.conflict"]);
+    // As `check_apex` of crates/tenko-core/src/dns/rrset.rs.
+    expect([f.status, f.code]).toEqual([400, "dns.record.invalid"]);
+  });
+  // The rules of crates/tenko-dns/src/zone/records.rs (`check`) that a `remove` and an `add` in one batch meet.
+  it("checks the apex NS and a CNAME once, after the last change", () => {
+    const replace = (name: string, type: string, from: unknown, to: unknown) =>
+      changeRecords(state, ctx, EX, { changes: [{ op: "remove", name, type, records: [from] }, { op: "add", name, type, ttl: 60, records: [to] }] }, false);
+    replace("example.test", "NS", { type: "NS", host: "ns1.example.test" }, { type: "NS", host: "ns2.example.test" });
+    expect(find(EX, "example.test", "NS")).toMatchObject({ ttl: 60, records: [{ type: "NS", host: "ns2.example.test" }] });
+    replace("ftp.example.test", "CNAME", { type: "CNAME", target: "www.example.test" }, { type: "CNAME", target: "mail.example.test" });
+    expect(find(EX, "ftp.example.test", "CNAME")?.records).toEqual([{ type: "CNAME", target: "mail.example.test" }]);
+    // The record to remove is no longer the server's: two would stand, and the server refuses that.
+    const stale = failure(() => replace("ftp.example.test", "CNAME", { type: "CNAME", target: "www.example.test" }, { type: "CNAME", target: "ns1.example.test" }));
+    expect([stale.status, stale.code]).toEqual([400, "dns.record.invalid"]);
+    expect(find(EX, "ftp.example.test", "CNAME")?.records).toEqual([{ type: "CNAME", target: "mail.example.test" }]);
+  });
+  it("knows an IPv6 address in every spelling and a record given twice", () => {
+    const aaaa = (address: string) => ({ type: "AAAA", address });
+    const run = (op: string, ...records: unknown[]) => changeRecords(state, ctx, EX, { changes: [{ op, name: "www.example.test", type: "AAAA", records }] }, false);
+    run("add", aaaa("2001:DB8:0:0::10"), aaaa("2001:db8::10"), aaaa("2001:db8::11"));
+    expect(find(EX, "www.example.test", "AAAA")?.records).toEqual([aaaa("2001:db8::10"), aaaa("2001:db8::11")]);
+    run("remove", aaaa("2001:db8:0::11"));
+    expect(find(EX, "www.example.test", "AAAA")?.records).toEqual([aaaa("2001:db8::10")]);
+  });
+  it("cuts a text of more than 255 octets, and no character, as the server does", () => {
+    const long = ["k".repeat(300), "\u00e5".repeat(200), `\\195\\165${"\\;".repeat(254)}`, "short"];
+    changeRecords(state, ctx, EX, { changes: [{ op: "add", name: "long.example.test", type: "TXT", records: [{ type: "TXT", strings: long }] }] }, false);
+    expect(find(EX, "long.example.test", "TXT")?.records).toEqual([
+      {
+        type: "TXT",
+        strings: ["k".repeat(255), "k".repeat(45), "\u00e5".repeat(127), "\u00e5".repeat(73), `\\195\\165${"\\;".repeat(253)}`, "\\;", "short"],
+      },
+    ]);
+  });
+  it("writes nothing when the RRset ends as it was, whatever the order of its records", () => {
+    const serial = zoneOf(EX).soa_serial;
+    const change = (op: string) => ({ op, name: "www.example.test", type: "A", records: [a("192.0.2.80")] });
+    const result = changeRecords(state, ctx, EX, { changes: [change("remove"), change("add")] }, false);
+    expect(result).toEqual({ changes: [], dry_run: false, revision: null, serial: null });
+    expect(find(EX, "www.example.test", "A")?.records).toEqual([a("192.0.2.80"), a("192.0.2.81")]);
+    expect(zoneOf(EX).soa_serial).toBe(serial);
+  });
+  it("refuses a remove that lists no records", () => {
+    const f = failure(() => changeRecords(state, ctx, EX, { changes: [{ name: "www.example.test", type: "A", op: "remove" }] }, true));
+    expect([f.status, f.code]).toEqual([400, "dns.record.invalid"]);
   });
   it("refuses SOA changes", () => {
     const soa = { type: "SOA", mname: "ns1.example.test", rname: "hostmaster.example.test", serial: 1, refresh: 1, retry: 1, expire: 1, minimum: 1 };
@@ -397,6 +491,14 @@ describe("parseZoneFile", () => {
     const f = failure(() => parse("www A 192.0.2.80\nbad A 999.0.0.1\n"));
     expect([f.status, f.code, f.params.line]).toEqual([422, "dns.zonefile.invalid", "2"]);
   });
+  it("reads a DS whose digest starts with a letter and is split", () => {
+    const { records, losses } = parse(`lab DS 12345 13 2 ( ${"AB".repeat(28)}\n    ${"CD".repeat(4)} )\n`);
+    expect(losses).toEqual([]);
+    expect(records[0]).toMatchObject({
+      name: "lab.example.test",
+      data: { type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: "ab".repeat(28) + "cd".repeat(4) },
+    });
+  });
   it("turns an unknown type, the SOA and a foreign owner into losses", () => {
     const text = "@ IN SOA ns1 hostmaster 1 2 3 4 5\nhost LOC 52 22 23 N 4 53 32 E 0m\nother.test. A 192.0.2.1\nok A 192.0.2.2\n";
     const { records, losses } = parse(text);
@@ -488,6 +590,13 @@ describe("exportZoneFile", () => {
     const withoutSoa = (text: string) => text.split("\n").filter((line) => !line.includes("\tSOA\t"));
     expect(withoutSoa(second)).toEqual(withoutSoa(first));
     expect(second).not.toBe(first);
+  });
+  it("writes the digest of a DS in upper case, as the server does, and reads it in lower case", () => {
+    importZoneFile(state, ctx, EX, { zone_file: `lab 300 DS 12345 13 2 ${"ab".repeat(32)}` }, true);
+    const line = `lab.example.test.\t300\tIN\tDS\t12345 13 2 ${"AB".repeat(32)}`;
+    expect(exportZoneFile(state, EX).split("\n")).toContain(line);
+    importZoneFile(state, ctx, EX, { zone_file: line }, true);
+    expect(find(EX, "lab.example.test", "DS")?.records).toEqual([{ type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: "ab".repeat(32) }]);
   });
   it("fails for an unknown zone", () => {
     expect(failure(() => exportZoneFile(state, "missing")).status).toBe(404);

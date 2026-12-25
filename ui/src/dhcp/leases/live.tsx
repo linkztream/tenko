@@ -1,13 +1,15 @@
 // The live view of a DHCP list (WP7.5): follows the `dhcp` event topic and refreshes the visible
 // page when a lease or history table changed, sampled by sampler.ts so a busy server costs one
-// read per interval, not one per change. The toggle pauses it; turning it on reads once.
+// read per interval, not one per change. A change that comes while the list is read, or the next
+// page of it, does not end that read, but has one after it: on a slow link the rows would never
+// come. The toggle pauses it; turning it on reads once.
 //
 // A page states the revision its rows are complete at. An event at or below it is in the page; a
 // newer one is not yet, and that holds for a page read after the event too: the server announces
 // a lease change when the store commits it, and the DHCP role's table, which the lease list reads,
 // takes it a moment later. So the view keeps the newest change it has an event for and reads
 // again, sampled and with a growing pause, until a page reaches it.
-import { createSignal, onCleanup, Show, type Accessor } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show, type Accessor } from "solid-js";
 import { events as defaultStream, type ApiEvent, type EventStream } from "../../api/events";
 import { t } from "../../i18n";
 import { arrive, initialSampler, refreshed, SAMPLER, settle } from "./sampler";
@@ -45,6 +47,8 @@ export interface LiveRefreshOptions {
   table: string;
   /** Reads the visible page again; resolves once the page is in. */
   refresh: () => Promise<void> | void;
+  /** Whether the list is read now, also when this view did not ask for it. */
+  loading: Accessor<boolean>;
   /** The revision the page was read at: an event at or below it is in the page already. */
   revision?: () => number | undefined;
   stream?: EventStream;
@@ -65,6 +69,8 @@ export function createLiveRefresh(options: LiveRefreshOptions): LiveRefresh {
   let behind = 0;
   /** The reads started; only the last one's page is checked (a newer read replaces an older one). */
   let reads = 0;
+  /** A change came while the list was read: one read follows. */
+  let queued = false;
   let disposed = false;
 
   /** `count` changes arrived (none for a read again): a sampled refresh is scheduled when none is. */
@@ -85,7 +91,8 @@ export function createLiveRefresh(options: LiveRefreshOptions): LiveRefresh {
       behind = 0;
       return;
     }
-    if (behind >= BEHIND_READS) return;
+    // The read that is due is checked at its end.
+    if (state.due || behind >= BEHIND_READS) return;
     behind += 1;
     clearTimeout(behindTimer);
     behindTimer = setTimeout(() => schedule(0), Math.min(BEHIND_MAX_MS, SAMPLER.intervalMs * 2 ** (behind - 1)));
@@ -93,6 +100,7 @@ export function createLiveRefresh(options: LiveRefreshOptions): LiveRefresh {
 
   /** Reads the page; once the last read started is in, checks it against the newest change seen. */
   const read = () => {
+    queued = false;
     reads += 1;
     const id = reads;
     void Promise.resolve(options.refresh()).then(() => {
@@ -104,7 +112,8 @@ export function createLiveRefresh(options: LiveRefreshOptions): LiveRefresh {
     timer = undefined;
     state = refreshed(state, Date.now());
     setFolded(state.folded);
-    read();
+    if (options.loading()) queued = true;
+    else read();
     clearTimeout(settleTimer);
     settleTimer = setTimeout(() => {
       state = settle(state, Date.now());
@@ -112,7 +121,14 @@ export function createLiveRefresh(options: LiveRefreshOptions): LiveRefresh {
     }, SAMPLER.windowMs);
   };
 
+  createEffect(() => {
+    if (options.loading() || !queued) return;
+    queued = false;
+    schedule(0);
+  });
+
   const stop = () => {
+    queued = false;
     clearTimeout(timer);
     clearTimeout(settleTimer);
     clearTimeout(behindTimer);

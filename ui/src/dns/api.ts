@@ -70,12 +70,20 @@ export async function listRecords(id: string, query: { name?: string; type?: str
   return all.items;
 }
 
-/** Sends a batch; `dryRun` answers the diff and writes nothing. */
-export function changeRecords(id: string, changes: readonly RecordChange[], dryRun: boolean): Promise<BatchResult> {
+/** How long a page waits for the answer to a write: twice as long as the server lets a write wait by default (`[store] write_timeout_secs`). */
+export const ANSWER_LIMIT_MS = 120_000;
+
+/**
+ * Sends a batch; `dryRun` answers the diff and writes nothing. Without a key the client's rule for a retry applies.
+ * One that is not answered within `ANSWER_LIMIT_MS` ends as one that got no answer.
+ */
+export function changeRecords(id: string, changes: readonly RecordChange[], dryRun: boolean, idempotencyKey?: string): Promise<BatchResult> {
   return api.post("/api/v1/dns/zones/{id}/records/batch", {
     path: { id },
     query: { dry_run: dryRun || undefined },
     body: { changes: changes.map(wireChange) },
+    idempotencyKey,
+    signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
   });
 }
 

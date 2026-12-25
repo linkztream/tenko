@@ -2,6 +2,7 @@
 // hosts in the conflict, or keep both. The hosts come from the parameters of the proposal.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { recordEvent } from "../api/mock/db";
 import { HOST_IDS, ipamState } from "../api/mock/ipam/api";
 import { putAddressConflict, RECONCILE_IDS, reconcileState } from "../api/mock/reconcile-store";
 import { bridgeMockEvents } from "../audit/testkit";
@@ -150,6 +151,25 @@ describe("keeping both claims", () => {
     // The panel follows the decision: nothing is left to decide.
     await waitFor(() => expect(screen.queryByTestId("conflict-keep")).toBeNull());
     expect(decommissionButtons()).toHaveLength(0);
+  });
+
+  it("keeps the claims at the revision the question was asked for, not at the one the panel read since", async () => {
+    stopBridge = bridgeMockEvents();
+    const writes = recordWrites();
+    const conflict = putAddressConflict({ rule: SHARED, ip: "192.0.2.77", hosts: [id("ha"), id("tenko1")] });
+    await openPanel(conflict.id);
+    fireEvent.click(await screen.findByTestId("conflict-keep"));
+    const dialog = await screen.findByTestId("dialog-keep");
+    // The reconciler finds a third host on the address.
+    const changed = putAddressConflict({ rule: SHARED, ip: "192.0.2.77", hosts: [id("ha"), id("tenko1"), id("printer-1")] });
+    reconcileState().proposals.delete(changed.id);
+    reconcileState().proposals.set(conflict.id, { ...changed, id: conflict.id, revision: (conflict.revision ?? 0) + 1 });
+    recordEvent("ipam", { objects: [{ kind: "proposal", id: conflict.id }], tables: ["ipam.proposals"] });
+    await waitFor(() => expect(decommissionButtons()).toHaveLength(3));
+    fireEvent.click(within(dialog).getByTestId("form-submit"));
+    expect((await within(dialog).findByTestId("error-notice")).dataset.code).toBe("ipam.proposal.revision_mismatch");
+    expect(writes().map((w) => w.headers["If-Match"])).toEqual([`"${conflict.revision}"`]);
+    expect(stored(conflict.id)?.state).toBe("open");
   });
 
   it("sends no reason when none is given, and refuses a reason that is too long", async () => {

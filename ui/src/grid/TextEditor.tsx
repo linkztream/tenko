@@ -1,23 +1,30 @@
 // An inline text editor for a grid cell (design.css `.cell-input`, `.cell-hint`): Enter
 // commits, Esc cancels, and a one-line hint below says what the change does ("Updates the
 // DNS name as a job"). The edit commits as it is typed: small edits preview inline.
-import { createSignal, onMount, Show, untrack } from "solid-js";
+import { createSignal, onMount, Show } from "solid-js";
+import { outcomeUnknown } from "../api/client";
 import { errorMessage } from "../api/problem";
+import { toast } from "../components/toast";
 import { t } from "../i18n";
+import { isMoveKey } from "./focus";
 
 export function TextEditor(props: {
   value: string;
   /** Accessible name of the field. */
   label: string;
   hint?: string;
-  /** Saves the value; a rejected promise keeps the editor open with the message. */
+  /**
+   * Saves the text, also one typed as it was; a rejected promise is told in a toast, and in the
+   * editor, which then stays open, while its field has the focus.
+   */
   commit: (value: string) => Promise<void>;
   close: () => void;
   /** Checks the value before saving; returns a message when it is not acceptable. */
   validate?: (value: string) => string | null;
 }) {
   let input!: HTMLInputElement;
-  const [value, setValue] = createSignal(untrack(() => props.value));
+  /** What the person typed; null while the field is as it opened. */
+  const [typed, setTyped] = createSignal<string | null>(null);
   const [error, setError] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
 
@@ -28,8 +35,8 @@ export function TextEditor(props: {
 
   const save = async () => {
     if (busy()) return;
-    const next = value().trim();
-    if (next === props.value.trim()) {
+    const next = typed()?.trim();
+    if (next === undefined) {
       props.close();
       return;
     }
@@ -38,12 +45,20 @@ export function TextEditor(props: {
       setError(problem);
       return;
     }
+    setError(null);
     setBusy(true);
     try {
       await props.commit(next);
       props.close();
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      // The field can be out of view, or gone with its page.
+      toast({ kind: "bad", title: t(outcomeUnknown(err) ? "grid.save_unknown" : "grid.not_saved", { label: props.label }), body: `${next || "–"}: ${message}` });
+      if (document.activeElement !== input) {
+        props.close();
+        return;
+      }
+      setError(message);
       setBusy(false);
     }
   };
@@ -53,38 +68,43 @@ export function TextEditor(props: {
       <input
         ref={input}
         class="cell-input"
-        value={value()}
+        value={typed() ?? props.value}
         aria-label={props.label}
         aria-invalid={error() ? "true" : undefined}
-        aria-describedby="cell-hint"
-        disabled={busy()}
+        aria-describedby={busy() ? undefined : "cell-hint"}
+        aria-busy={busy() ? "true" : undefined}
+        readOnly={busy()}
         spellcheck={false}
         data-testid="cell-editor"
         onInput={(e) => {
-          setValue(e.currentTarget.value);
+          setTyped(e.currentTarget.value);
           setError(null);
         }}
         onKeyDown={(e) => {
-          e.stopPropagation();
+          // While it saves, the arrows and the like are for the grid; letters stay with the field.
+          if (!(busy() && isMoveKey(e.key) && e.key.length > 1)) e.stopPropagation();
           if (e.key === "Enter") {
             e.preventDefault();
             void save();
           } else if (e.key === "Escape") {
             e.preventDefault();
-            props.close();
+            if (!busy()) props.close();
           }
         }}
         onBlur={() => {
-          if (!busy() && !error()) props.close();
+          // The field of a window in the background is still the active element.
+          if (!busy() && document.activeElement !== input) props.close();
         }}
       />
-      <Show when={error() ?? props.hint}>
-        <span id="cell-hint" class="cell-hint" role={error() ? "alert" : undefined}>
-          {error() ?? props.hint}
-        </span>
+      <Show when={error() ?? (busy() ? undefined : props.hint)}>
+        {(text) => (
+          <span id="cell-hint" class="cell-hint" role={error() ? "alert" : undefined}>
+            {text()}
+          </span>
+        )}
       </Show>
       <Show when={busy()}>
-        <span class="sr-only" role="status">
+        <span class="cell-hint" role="status">
           {t("grid.saving")}
         </span>
       </Show>

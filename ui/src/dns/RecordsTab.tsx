@@ -1,13 +1,16 @@
 // The records of a zone on the Phase 1 grid: one row per record, the records of an RRset
 // together with the owner, type, TTL and origin on the RRset's first row; paged through
 // `list_dns_records` with the owner-prefix, type and origin filters. Enter edits the TTL (of
-// the RRset) or the data (of one record) in place. Writes go out as one change each, or, in
-// batch mode, collect until Review sends them as a dry run, shows the diff and applies them.
+// the RRset) or the data (of one record) in place. Each write is one batch of its own, or, in
+// batch mode, they collect until Review sends them as a dry run, shows the diff and applies them:
+// the review opens at once, and cannot be closed while Apply is on its way.
+// A write of its own names the revision of the RRset that the person saw, and the server refuses
+// it when the RRset has another one; the tab remembers its own writes, which the list need not show.
 // RRsets IPAM keeps (`ipam`, and the other writers' origins) are read-only until the person
 // takes one over; the change then carries `take_over`.
-import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import type { PathsWith } from "../api/client";
-import { errorMessage } from "../api/problem";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, untrack, type Accessor, type Setter } from "solid-js";
+import { outcomeUnknown, withOutcomeUnknown, type PathsWith } from "../api/client";
+import { ApiError, errorMessage, isApiError } from "../api/problem";
 import { Icon } from "../components/Icon";
 import { ConfirmDialog } from "../components/Dialog";
 import { Notice } from "../components/Notice";
@@ -17,20 +20,48 @@ import { createListSource } from "../grid/source";
 import { TextEditor } from "../grid/TextEditor";
 import type { Column, RowAction } from "../grid/types";
 import { formatNumber, t } from "../i18n";
-import { changeRecords, ORIGINS, RECORDS_PATH, type BatchResult, type Origin, type RecordChange, type RrSet, type Zone } from "./api";
+import { ANSWER_LIMIT_MS, changeRecords, listRecords, ORIGINS, RECORDS_PATH, type BatchResult, type Origin, type RrSet, type Zone } from "./api";
 import { mayWriteDns } from "./access";
-import { isEditableType, isOwned, parseRecord, parseTtl, recordRows, recordText, relativeName, rrsetKey, type RecordRow } from "./model";
+import {
+  addToDraft,
+  asAsked,
+  becomes,
+  changedRows,
+  draftKey,
+  draftOp,
+  draftSet,
+  isEdit,
+  openAfterRead,
+  openAfterWrite,
+  ownWrites,
+  reread,
+  singleChanges,
+  standsAt,
+  takeOver,
+  toChanges,
+  ttlIn,
+  typedTwice,
+  waitingDeletes,
+  type DraftItem,
+  type OwnWrite,
+  type Unanswered,
+} from "./draft";
+import { editText, isEditableType, isOwned, parseRecord, parseTtl, recordRows, recordText, relativeName, rrsetKey, sameDiffs, type RecordRow } from "./model";
 import { checkMessage, OriginTag, originWord } from "./Parts";
-import { DiffDialog, RrsetDialog, TakeOverDialog } from "./RecordDialogs";
+import { DiffDialog, requestKeys, RrsetDialog, TakeOverDialog, type KeyOf, type Review } from "./RecordDialogs";
 
 /** The types offered by the type filter. */
-const FILTER_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT", "CAA"] as const;
+const FILTER_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT", "CAA", "DNAME", "DS"] as const;
 
+type ReviewDialog = { kind: "diff"; review: Accessor<Review>; show: Setter<Review>; keyOf: KeyOf };
 type Dialog =
-  | { kind: "add"; rrset?: RrSet }
+  | { kind: "add"; rrset?: RrSet; deleted?: boolean }
   | { kind: "delete"; rrset: RrSet }
   | { kind: "takeover"; rrset: RrSet }
-  | { kind: "diff"; result: BatchResult };
+  | ReviewDialog;
+
+/** The last own write that the zone has, and its tab: one that was left and opened again meanwhile is another tab. */
+const [lastMade, setLastMade] = createSignal<{ zone: string; tab: object }>();
 
 export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
   const zoneName = () => props.zone.name;
@@ -39,11 +70,11 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
   const [type, setType] = createSignal("");
   const [origin, setOrigin] = createSignal<Origin | "">("");
   const [batch, setBatch] = createSignal(false);
-  const [draft, setDraft] = createSignal<RecordChange[]>([]);
+  const [draft, setDraft] = createSignal<DraftItem[]>([]);
   const [taken, setTaken] = createSignal<ReadonlySet<string>>(new Set());
   const [dialog, setDialog] = createSignal<Dialog | null>(null);
-  const [busy, setBusy] = createSignal(false);
-  const [applyError, setApplyError] = createSignal<unknown>();
+  /** What own writes made of the rows, until the list is read again. */
+  const [became, setBecame] = createSignal<ReadonlyMap<string, string>>(new Map());
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => clearTimeout(timer));
@@ -53,16 +84,27 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
     timer = setTimeout(() => setName(value.trim().toLowerCase()), 200);
   };
 
+  // The page makes one tab for each zone. A write brings a new object of it, which must not start the list again.
+  const zoneId = createMemo(() => props.zone.id);
   const source = createListSource<RrSet>({
     path: RECORDS_PATH as PathsWith<"get">,
-    pathParams: () => ({ id: props.zone.id }),
+    pathParams: () => ({ id: zoneId() }),
     query: () => ({ name: name() || undefined, type: type() || undefined, origin: origin() || undefined }),
     rowId: rrsetKey,
     topics: ["dns"],
-    relevant: (e) => e.objects.some((o) => o.kind === "zone" && o.id === props.zone.id),
+    relevant: (e) => e.objects.some((o) => o.kind === "zone" && o.id === zoneId()),
+    maxLivePages: Infinity,
   });
-  const rows = createMemo(() => recordRows(source.rows()));
-  const pending = createMemo(() => new Set(draft().map((c) => rrsetKey({ scope: "default", name: c.name, type: c.type }))));
+  const rows = createMemo<RecordRow[]>((before) => recordRows(source.rows(), before, untrack(became)), []);
+  createEffect(on(rows, () => setBecame(new Map()), { defer: true }));
+  /** The single writes that were answered: the list need not show them yet. */
+  const own: OwnWrite[] = [];
+  /** The single writes that got no answer and can still be made. */
+  let unanswered: readonly Unanswered[] = [];
+  createEffect(on(source.rows, (sets) => (unanswered = openAfterRead(unanswered, sets))));
+  /** The RRset of an act as the list has it now. */
+  const inList = (item: DraftItem): RrSet | undefined => source.rows().find((set) => rrsetKey(set) === draftKey(item));
+  const pending = createMemo(() => new Set(draft().map(draftKey)));
 
   // WP6.1: the records of a secondary zone come from its zone transfers; an RRset of origin
   // `transfer` is read-only for everyone (no take-over), and nothing is added or changed in a secondary zone.
@@ -70,67 +112,197 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
   const fixed = (set: RrSet) => secondary() || set.origin === "transfer";
   const owned = (set: RrSet) => isOwned(set.origin) || taken().has(rrsetKey(set));
   const editable = (set: RrSet) => mayWriteDns() && !fixed(set) && owned(set) && set.type !== "SOA";
-  const takeOver = (set: RrSet) => (isOwned(set.origin) ? {} : { take_over: true });
 
-  /** Sends one change now, or adds it to the batch. */
-  const submit = async (change: RecordChange): Promise<void> => {
-    if (batch()) {
-      setDraft([...draft(), change]);
+  /** An RRset as zone `id` has it now. */
+  const readSet = async (id: string, set: RrSet): Promise<RrSet | undefined> =>
+    (await listRecords(id, { name: set.name, type: set.type }, AbortSignal.timeout(ANSWER_LIMIT_MS))).find((s) => rrsetKey(s) === rrsetKey(set));
+
+  /** Sends a draft to zone `id` as one batch; one that changes nothing is not sent. */
+  const send = async (id: string, items: readonly DraftItem[], dryRun: boolean, keyOf: KeyOf): Promise<BatchResult> => {
+    const changes = toChanges(await reread(items, (set) => readSet(id, set)));
+    return changes.length > 0 ? changeRecords(id, changes, dryRun, keyOf(JSON.stringify([dryRun, changes]))) : { changes: [], dry_run: dryRun };
+  };
+
+  let last: Promise<unknown> = Promise.resolve();
+  /** The list read that the last failed write started. */
+  let afterFailure: Promise<void> = Promise.resolve();
+  /**
+   * Runs the writes of the tab one after another, in the order of the acts: what one is sent for is
+   * what the one before it left. After one that failed the list is read again: no event tells the
+   * page what the zone has now.
+   */
+  const inTurn = <R,>(write: () => Promise<R>): Promise<R> => {
+    const turn = last.then(write);
+    last = turn.catch(() => void (afterFailure = source.reread()));
+    return turn;
+  };
+
+  const tab = {};
+  /** Zone `id` has what was typed: each such record takes the place, and the cursor, of its old one. */
+  const made = (id: string, items: readonly DraftItem[]): void => {
+    setBecame(new Map([...became(), ...changedRows(items)]));
+    props.onWritten();
+    setLastMade({ zone: id, tab });
+  };
+  createEffect(on(lastMade, (made) => made && made.tab !== tab && made.zone === zoneId() && source.reload(), { defer: true }));
+
+  /**
+   * Sends one act for the RRset that the person saw (`set`; none: an Add of one that the list does not
+   * have), at the revision where the own writes since then left it. Without `keyOf` the client's rule
+   * for a retry applies.
+   */
+  const sendOne = async (id: string, item: DraftItem, set: RrSet | undefined, keyOf?: KeyOf): Promise<BatchResult> => {
+    const at = set && standsAt(item, set, own);
+    if (at && typedTwice(item, at)) throw new ApiError({ status: 409, code: "dns.record.exists", title: "", detail: "" });
+    const changes = singleChanges(item, at);
+    try {
+      const result = await changeRecords(id, changes, false, keyOf?.(JSON.stringify([id, changes])));
+      own.push(...ownWrites(result.changes));
+      unanswered = openAfterWrite(unanswered, result.changes);
+      return result;
+    } catch (err) {
+      if (outcomeUnknown(err)) unanswered = [...unanswered, { act: item, revision: at?.revision }];
+      throw err;
+    }
+  };
+
+  /**
+   * An act wrote nothing: by a good answer without a change, or by `refusal`, for the RRset had another
+   * revision than the one that was sent. An earlier request of the same act can have made it, and the
+   * good answer can be the stored one of such a request. So the list, which was read since, says what is
+   * told: the zone has it, it was not made, or, after a refusal, that nobody knows.
+   */
+  const wroteNothing = (id: string, item: DraftItem, refusal?: ApiError): void => {
+    const now = source.error() ? undefined : inList(item);
+    if (now ? asAsked(item, now) : !refusal) {
+      made(id, [item]);
+      const canCome = unanswered.some((u) => draftKey(u.act) === draftKey(item));
+      toast({ kind: "info", title: t(canCome ? "dns.rrset.unchanged_unanswered" : "dns.rrset.unchanged") });
       return;
     }
-    const result = await changeRecords(props.zone.id, [change], false);
-    toast({ kind: "ok", title: t("dns.rrset.saved", { count: result.changes.length, serial: String(result.serial ?? "") }) });
-    source.reload();
-    props.onWritten();
+    const code = draftOp(item) === "set" ? "dns.record.changed.field" : "dns.record.changed";
+    const told = new ApiError({ status: 409, code, title: "", detail: "" });
+    throw now ? told : withOutcomeUnknown(told);
   };
 
+  /** Sends one change or edit now, or adds it to the batch. */
+  const submit = async (item: DraftItem, set: RrSet | undefined = isEdit(item) ? item.rrset : undefined, keyOf?: KeyOf): Promise<void> => {
+    if (batch()) {
+      setDraft(addToDraft(draft(), item));
+      return;
+    }
+    const id = zoneId();
+    let result: BatchResult;
+    try {
+      result = await inTurn(() => sendOne(id, item, set, keyOf));
+    } catch (err) {
+      if (!isApiError(err, "dns.record.changed")) throw err;
+      await afterFailure;
+      return wroteNothing(id, item, err);
+    }
+    const { length: count } = result.changes;
+    if (count > 0) made(id, [item]);
+    // An editor stays busy until its row shows what was typed: Enter would open the old record again. The
+    // message waits as well: after it the person types on, and a busy field takes no text.
+    await source.reread();
+    if (count === 0) return wroteNothing(id, item);
+    toast({ kind: "ok", title: t("dns.rrset.saved", { count, serial: String(result.serial ?? "") }) });
+  };
+
+  /** Tells how Remove, Delete, or an Add or Apply whose dialog is gone, failed. */
+  const failed = (err: unknown): void => {
+    toast({ kind: "bad", title: t(outcomeUnknown(err) ? "dns.rrset.unknown" : "dns.rrset.failed"), body: errorMessage(err) });
+  };
+
+  const openReview = (first: Review): ReviewDialog => {
+    const [review, show] = createSignal(first);
+    const opened = { kind: "diff", review, show, keyOf: requestKeys() } as const;
+    setDialog(opened);
+    return opened;
+  };
+
+  /** Opens the review at once, so that the person types nothing under it, and fills it when the dry run answers, unless it was closed. */
   const review = async () => {
-    setBusy(true);
-    setApplyError(undefined);
+    const { show, keyOf } = openReview({});
     try {
-      const result = await changeRecords(props.zone.id, draft(), true);
-      setDialog({ kind: "diff", result });
-    } catch (err) {
-      setApplyError(err);
-      setDialog({ kind: "diff", result: { changes: [], dry_run: true } });
-    } finally {
-      setBusy(false);
+      show({ result: await send(zoneId(), draft(), true, keyOf) });
+    } catch (error) {
+      show({ error });
     }
   };
 
-  const apply = async () => {
-    setBusy(true);
-    setApplyError(undefined);
+  let table!: HTMLTableElement;
+  /** After an Apply the button that opened the review is off, for nothing waits: the list gets the focus. */
+  const closeReview = () => {
+    setDialog(null);
+    if (document.activeElement === document.body) table.focus({ preventScroll: true });
+  };
+
+  /** The review stays open until each request of Apply was answered, or `ANSWER_LIMIT_MS` have passed without an answer. */
+  const apply = async (reviewed: ReviewDialog) => {
+    const { result: seen, error: before } = reviewed.review();
+    if (!seen) return;
+    // An earlier press of Apply that got no answer can have been made, however this one ends.
+    const again = outcomeUnknown(before);
+    reviewed.show({ result: seen, applying: true });
     try {
-      const result = await changeRecords(props.zone.id, draft(), false);
+      const items = draft();
+      const id = zoneId();
+      const answer = await inTurn(() => send(id, items, false, reviewed.keyOf));
+      // A retry can get what was planned, with the revision of the first write: then nothing was written now (docs/dns.md, section 3).
+      const replayed = answer.changes.some((c) => (c.before?.revision ?? 0) > (answer.revision ?? Infinity));
+      const result = replayed ? { ...answer, changes: [] } : answer;
+      const count = result.changes.length;
+      const nothing = again && count === 0;
+      // The person can have left the tab: then the message alone tells how Apply ended.
+      const left = dialog() !== reviewed;
+      const differs = !sameDiffs(seen.changes, result.changes);
       setDraft([]);
-      setDialog(null);
-      toast({ kind: "ok", title: t("dns.batch.applied", { count: result.changes.length, serial: String(result.serial ?? "") }) });
+      if (differs) openReview({ result, applied: true, nothing });
+      else closeReview();
+      if (nothing) toast({ kind: "info", title: t("dns.batch.nothing") });
+      else {
+        toast({
+          kind: "ok",
+          title: t("dns.batch.applied", { count, serial: String(result.serial ?? "") }),
+          body: left && differs ? t("dns.batch.differs_title") : undefined,
+        });
+      }
+      made(id, items);
       source.reload();
-      props.onWritten();
-    } catch (err) {
-      setApplyError(err);
-    } finally {
-      setBusy(false);
+    } catch (error) {
+      if (again && error instanceof ApiError) withOutcomeUnknown(error);
+      if (dialog() === reviewed) reviewed.show({ result: seen, error });
+      else failed(error);
     }
+  };
+  onCleanup(() => setDialog(null));
+
+  // An editor starts from what waits in the batch, so that the server's value typed again is an edit.
+  const ttlText = (set: RrSet): string => String(ttlIn(draft(), set) ?? set.ttl);
+  const dataText = ({ rrset, record }: RecordRow): string => {
+    const next = becomes(draft(), rrset, record);
+    return next === null ? "" : editText(next ?? record);
   };
 
   const ttlEditor: CellEditor<RecordRow> = (p) => (
     <TextEditor
-      value={String(p.row.rrset.ttl)}
+      value={ttlText(p.row.rrset)}
       label={t("dns.rrset.edit_ttl", { name: relativeName(p.row.rrset.name, zoneName()), type: p.row.rrset.type })}
       hint={batch() ? t("dns.batch.hint") : t("dns.rrset.edit_hint")}
       validate={(v) => (parseTtl(v) === null ? t("dns.check.ttl") : null)}
-      commit={(v) =>
-        submit({ op: "set", name: p.row.rrset.name, type: p.row.rrset.type, ttl: parseTtl(v), records: p.row.rrset.records, ...takeOver(p.row.rrset) })
-      }
+      commit={(v) => {
+        const ttl = parseTtl(v);
+        if (ttl === null) return Promise.reject(new Error("ttl"));
+        return batch() && v === ttlText(p.row.rrset) ? Promise.resolve() : submit({ rrset: p.row.rrset, ttl });
+      }}
       close={p.close}
     />
   );
 
   const dataEditor: CellEditor<RecordRow> = (p) => (
     <TextEditor
-      value={recordText(p.row.record)}
+      value={dataText(p.row)}
       label={t("dns.rrset.edit_data", { name: relativeName(p.row.rrset.name, zoneName()), type: p.row.rrset.type })}
       hint={batch() ? t("dns.batch.hint") : t("dns.rrset.edit_hint")}
       validate={(v) => {
@@ -138,10 +310,9 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
         return parsed.ok ? null : checkMessage(parsed.code);
       }}
       commit={(v) => {
-        const parsed = parseRecord(p.row.rrset.type, v, zoneName());
+        const parsed = parseRecord(p.row.rrset.type, v, zoneName(), p.row.record);
         if (!parsed.ok) return Promise.reject(new Error(parsed.code));
-        const records = p.row.rrset.records.map((r, i) => (i === p.row.index ? parsed.data : r));
-        return submit({ op: "set", name: p.row.rrset.name, type: p.row.rrset.type, ttl: p.row.rrset.ttl, records, ...takeOver(p.row.rrset) });
+        return batch() && v === dataText(p.row) ? Promise.resolve() : submit({ rrset: p.row.rrset, from: p.row.record, to: parsed.data });
       }}
       close={p.close}
     />
@@ -203,15 +374,19 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
   ];
 
   const actions: RowAction<RecordRow>[] = [
-    { id: "add", label: () => t("dns.do.add_records"), hidden: (r) => !editable(r.rrset) || !isEditableType(r.rrset.type), run: (r) => setDialog({ kind: "add", rrset: r.rrset }) },
+    {
+      id: "add",
+      label: () => t("dns.do.add_records"),
+      hidden: (r) => !editable(r.rrset) || !isEditableType(r.rrset.type),
+      // The dialog shows the TTL that waits in the batch, if one does.
+      run: (r) =>
+        setDialog({ kind: "add", rrset: { ...r.rrset, ttl: ttlIn(draft(), r.rrset) ?? r.rrset.ttl }, deleted: waitingDeletes(draft(), r.rrset).length > 0 }),
+    },
     {
       id: "remove",
       label: () => t("dns.do.remove_record"),
       hidden: (r) => !editable(r.rrset) || r.rrset.records.length < 2,
-      run: (r) =>
-        void submit({ op: "remove", name: r.rrset.name, type: r.rrset.type, records: [r.record], ...takeOver(r.rrset) }).catch((err: unknown) =>
-          toast({ kind: "bad", title: t("dns.rrset.failed"), body: errorMessage(err) }),
-        ),
+      run: (r) => void submit({ rrset: r.rrset, from: r.record, to: null }).catch(failed),
     },
     { id: "delete", label: () => t("dns.do.delete_rrset"), danger: true, hidden: (r) => !editable(r.rrset), run: (r) => setDialog({ kind: "delete", rrset: r.rrset }) },
     {
@@ -277,13 +452,13 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
           <ul class="dns-draft" aria-label={t("dns.batch.list_label")}>
             <For each={draft()}>
               {(c, i) => (
-                <li data-testid="batch-item" data-index={i()} data-key={`${c.name}/${c.type}`}>
-                  <span class="tag">{t(`dns.op.${c.op}`)}</span> <span class="mono">{relativeName(c.name, zoneName())}</span>{" "}
-                  <span class="mono">{c.type}</span>
+                <li data-testid="batch-item" data-index={i()} data-key={`${draftSet(c).name}/${draftSet(c).type}`}>
+                  <span class="tag">{t(`dns.op.${draftOp(c)}`)}</span> <span class="mono">{relativeName(draftSet(c).name, zoneName())}</span>{" "}
+                  <span class="mono">{draftSet(c).type}</span>
                   <button
                     type="button"
                     class="icon-btn"
-                    aria-label={t("dns.batch.drop", { name: relativeName(c.name, zoneName()), type: c.type })}
+                    aria-label={t("dns.batch.drop", { name: relativeName(draftSet(c).name, zoneName()), type: draftSet(c).type })}
                     data-testid="batch-item-drop"
                     onClick={() => setDraft(draft().filter((_, j) => j !== i()))}
                   >
@@ -297,7 +472,7 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
           <button type="button" class="btn sm ghost" data-testid="dns-batch-discard" disabled={draft().length === 0} onClick={() => setDraft([])}>
             {t("dns.batch.discard")}
           </button>
-          <button type="button" class="btn sm primary" data-testid="dns-batch-review" disabled={draft().length === 0 || busy()} onClick={() => void review()}>
+          <button type="button" class="btn sm primary" data-testid="dns-batch-review" disabled={draft().length === 0} onClick={() => void review()}>
             {t("dns.batch.review")}
           </button>
         </div>
@@ -305,6 +480,7 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
       <div class="dns-list-body">
         <DataGrid
           id="dns-records"
+          ref={(el) => (table = el)}
           label={t("dns.records.label", { zone: zoneName() })}
           noSelection
           columns={columns}
@@ -321,6 +497,7 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
           onRetry={source.reload}
           flashed={(id) => source.flashed(id.split("#")[0] ?? id)}
           editors={{ ttl: ttlEditor, data: dataEditor }}
+          became={became()}
           rowActions={actions}
           empty={
             <div class="empty" data-testid="dns-records-empty">
@@ -331,9 +508,26 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
       </div>
       <Show when={dialog()} keyed>
         {(d) => {
+          // The answer to an Add can come when another dialog has taken its place.
+          const close = () => dialog() === d && setDialog(null);
           switch (d.kind) {
             case "add":
-              return <RrsetDialog zone={props.zone} rrset={d.rrset} batch={batch()} onSubmit={submit} onClose={() => setDialog(null)} />;
+              return (
+                <RrsetDialog
+                  zone={props.zone}
+                  rrset={d.rrset}
+                  deleted={d.deleted}
+                  batch={batch()}
+                  onSubmit={(c, keyOf) =>
+                    submit({ ...c, take_over: taken().has(draftKey(c)) }, inList(c), keyOf).catch((err: unknown) => {
+                      // The dialog tells it while it is open.
+                      if (dialog() !== d) failed(err);
+                      throw err;
+                    })
+                  }
+                  onClose={close}
+                />
+              );
             case "delete":
               return (
                 <ConfirmDialog
@@ -346,9 +540,7 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
                   onClose={() => setDialog(null)}
                   onConfirm={() => {
                     setDialog(null);
-                    void submit({ op: "delete", name: d.rrset.name, type: d.rrset.type, ...takeOver(d.rrset) }).catch((err: unknown) =>
-                      toast({ kind: "bad", title: t("dns.rrset.failed"), body: errorMessage(err) }),
-                    );
+                    void submit({ op: "delete", name: d.rrset.name, type: d.rrset.type, ...takeOver(d.rrset) }, d.rrset).catch(failed);
                   }}
                 />
               );
@@ -365,7 +557,7 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
                 />
               );
             case "diff":
-              return <DiffDialog zone={props.zone} result={d.result} busy={busy()} error={applyError()} onApply={() => void apply()} onClose={() => setDialog(null)} />;
+              return <DiffDialog zone={props.zone} review={d.review()} onApply={() => void apply(d)} onClose={closeReview} />;
           }
         }}
       </Show>

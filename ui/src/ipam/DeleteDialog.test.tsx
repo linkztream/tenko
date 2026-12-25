@@ -1,4 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import { ADDRESS_IDS, IPAM_IDS, ipamState } from "../api/mock/ipam/api";
@@ -105,6 +106,24 @@ describe("delete dialog", () => {
     expect(await screen.findByText("Restored prefix 192.0.2.0/24")).toBeTruthy();
     // The view is told once more, so it can show the restored object.
     await waitFor(() => expect(onDone).toHaveBeenCalledTimes(2));
+  });
+
+  // The page around the dialog stays and goes on to another object, or reads this one again.
+  it("deletes, names and restores the object it was opened for, at the revision that was previewed", async () => {
+    const writes = recordWrites();
+    const lab = { id: IPAM_IDS.prefix.lab, label: "203.0.113.0/25", revision: ipamState().data.prefix.get(IPAM_IDS.prefix.lab)!.meta.revision! };
+    const [shown, show] = createSignal(lab);
+    renderRoute(() => <DeleteDialog collection="prefixes" id={shown().id} kind="prefix" label={shown().label} revision={shown().revision} onDone={() => {}} onClose={() => {}} />);
+    const dialog = await screen.findByTestId("dialog-delete");
+    await within(dialog).findByTestId("plan-summary");
+    show({ id: IPAM_IDS.prefix.lan, label: "192.0.2.0/24", revision: lab.revision + 1 });
+    fireEvent.click(within(dialog).getByTestId("plan-confirm"));
+    expect(await screen.findByText("Deleted prefix 203.0.113.0/25")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(await screen.findByText("Restored prefix 203.0.113.0/25")).toBeTruthy();
+    const sent = applied(writes());
+    expect(sent.map((w) => w.url)).toEqual([expect.stringContaining(lab.id), expect.stringContaining(lab.id)]);
+    expect(sent[0]?.headers["If-Match"]).toBe(`"${lab.revision}"`);
   });
 
   it("tells when the undo does not work", async () => {

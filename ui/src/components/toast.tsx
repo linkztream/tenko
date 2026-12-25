@@ -57,7 +57,14 @@ export function Toasts() {
             <div>
               <div class="t">{item.title}</div>
             </div>
-            <button type="button" class="icon-btn toast-close" aria-label={t("common.action.dismiss")} onClick={() => dismissToast(item.id)}>
+            {/* A press leaves the focus where it is: in the editor of a refused text, for example, which a blur would end. */}
+            <button
+              type="button"
+              class="icon-btn toast-close"
+              aria-label={t("common.action.dismiss")}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => dismissToast(item.id)}
+            >
               <Icon name="x" size="xs" />
             </button>
             <Show when={item.body}>

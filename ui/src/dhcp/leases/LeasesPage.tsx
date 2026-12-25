@@ -146,7 +146,7 @@ export default function LeasesPage() {
     return list.reread();
   };
   const reload = () => void reread();
-  const live = createLiveRefresh({ table: LEASE_TABLE, revision: list.revision, refresh: reread });
+  const live = createLiveRefresh({ table: LEASE_TABLE, revision: list.revision, loading: list.loading, refresh: reread });
 
   const change = (name: (typeof LEASE_FILTER_NAMES)[number], value: string) => setSearch({ [name]: value === "" ? undefined : value }, { replace: true });
   const reset = () => setSearch(Object.fromEntries(LEASE_FILTER_NAMES.map((name) => [name, undefined])), { replace: true });

@@ -107,4 +107,16 @@ describe("focus and aria stay as they were", () => {
     fireEvent.keyDown(panel, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("wraps Shift+Tab from the panel itself, and keeps the focus on a press beside it, which closes", () => {
+    const { panel, onClose } = mountForm();
+    panel.focus();
+    expect(fireEvent.keyDown(panel, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(screen.getByTestId("submit"));
+    // Tab from the panel goes to the first control by itself.
+    panel.focus();
+    expect(fireEvent.keyDown(panel, { key: "Tab" })).toBe(true);
+    expect(fireEvent.mouseDown(panel.parentElement as HTMLElement)).toBe(false);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

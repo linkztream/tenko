@@ -1,15 +1,22 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { http, HttpResponse } from "msw";
+import { getResponse, http, HttpResponse } from "msw";
+import { api } from "../api/client";
 import { ADDRESS_IDS, IPAM_IDS, ipamState } from "../api/mock/ipam/api";
-import { server } from "../api/mock/node";
+import { ipamRoutes } from "../api/mock/ipam/routes";
+import { recordEvent } from "../api/mock/db";
+import { hold, server } from "../api/mock/node";
+import { Problem } from "../api/mock/reply";
 import { listScopes } from "../dhcp/api";
 import type { Vrf } from "../api/types";
 import { paths } from "../app/paths";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
+import { bridgeMockEvents } from "../audit/testkit";
 import { signInAlex } from "../auth/account/testkit";
+import { session, setSessionForTest } from "../auth/session";
 import IpamView from "./IpamView";
+import { t } from "../i18n";
 import { chooseVrf } from "./scope";
 import { confirmPlan, recordWrites, submitForm } from "./testkit";
 import { resetTreeStateForTest } from "./tree/PrefixTree";
@@ -84,9 +91,9 @@ function openNode(cidr: string) {
 
 /** The prefix pane of a prefix, once it shows that prefix. */
 async function paneOf(cidr: string): Promise<HTMLElement> {
-  const pane = await screen.findByTestId("prefix-pane");
+  await screen.findByTestId("prefix-pane");
   await waitFor(() => expect(screen.getByTestId("prefix-pane").dataset.key).toBe(cidr));
-  return pane;
+  return screen.getByTestId("prefix-pane");
 }
 
 /** The pane of a network with its address grid loaded. */
@@ -1095,6 +1102,601 @@ describe("editing an address in the grid", () => {
     expect(alert.textContent).not.toBe("");
     expect(within(dnsCell("192.0.2.41")).getByTestId("cell-editor")).toBeTruthy();
     expect(stored("192.0.2.41").dns_name).toBe("thermostat-1.example.test");
+  });
+
+  /** Types a name over the one of an address; with Enter unless told otherwise. */
+  function rename(ip: string, name: string, enter = true): HTMLInputElement {
+    fireEvent.dblClick(dnsCell(ip));
+    const editor = within(dnsCell(ip)).getByTestId("cell-editor") as HTMLInputElement;
+    fireEvent.input(editor, { target: { value: name } });
+    if (enter) fireEvent.keyDown(editor, { key: "Enter" });
+    return editor;
+  }
+
+  /** Holds the reads of the address list; the map above it reads the same path without the hosts. */
+  const holdList = (answer?: () => Response) =>
+    hold("get", "/api/v1/prefixes/:id/addresses", { when: (url) => url.searchParams.get("expand") === "host", answer });
+
+  it("writes nothing and says nothing when the name is typed as it was", async () => {
+    const writes = recordWrites();
+    await openNetwork("192.0.2.0/24");
+    rename("192.0.2.43", "cam-door.example.test");
+    await waitFor(() => expect(screen.queryByTestId("cell-editor")).toBeNull());
+    expect(writes()).toEqual([]);
+    expect(screen.queryByTestId("toast")).toBeNull();
+  });
+
+  it("names the address in the message of a refused name, for the field can be gone by then", async () => {
+    await openNetwork("192.0.2.0/24");
+    const field = rename("192.0.2.41", "not a name");
+    expect((await screen.findByTestId("toast")).textContent).toContain("DNS name of 192.0.2.41 was not saved");
+    expect(field.getAttribute("aria-label")).toBe("DNS name of 192.0.2.41");
+  });
+
+  it("opens with the name that a save gave while the grid still draws the old one, and saves the next", async () => {
+    await openNetwork("192.0.2.0/24");
+    const list = holdList();
+    rename("192.0.2.41", "hall-thermostat.example.test");
+    await screen.findByText("192.0.2.41 is now hall-thermostat.example.test");
+    // The second editor opens before the list is read again, and its save is slow: the rows of its start stay.
+    const slow = hold("patch", "/api/v1/addresses/:id", { once: true });
+    rename("192.0.2.42", "cellar-thermostat.example.test");
+    await waitFor(() => expect(slow.held()).toBe(1));
+    list.release();
+    await waitFor(() => expect(within(dnsCell("192.0.2.41")).queryByTestId("cell-editor")).toBeNull());
+    expect(dnsCell("192.0.2.41").textContent).toBe("thermostat-1.example.test");
+    fireEvent.dblClick(dnsCell("192.0.2.41"));
+    const again = within(dnsCell("192.0.2.41")).getByTestId("cell-editor") as HTMLInputElement;
+    expect(again.value).toBe("hall-thermostat.example.test");
+    fireEvent.input(again, { target: { value: "attic-thermostat.example.test" } });
+    fireEvent.keyDown(again, { key: "Enter" });
+    slow.release();
+    await waitFor(() => expect(screen.queryByTestId("cell-editor")).toBeNull());
+    expect([stored("192.0.2.41").dns_name, stored("192.0.2.42").dns_name]).toEqual(["attic-thermostat.example.test", "cellar-thermostat.example.test"]);
+    expect(screen.getAllByTestId("toast").filter((el) => el.dataset.key === "bad")).toEqual([]);
+  });
+
+  it("ends when the new name is in, also when the event of the save reads the list again, and the next name is saved too", async () => {
+    const stop = bridgeMockEvents();
+    await openNetwork("192.0.2.0/24");
+    const list = holdList();
+    const editor = rename("192.0.2.41", "hall-thermostat.example.test");
+    await waitFor(() => expect(list.held()).toBe(1));
+    expect(editor.isConnected).toBe(true);
+    list.release();
+    await waitFor(() => expect(screen.queryByTestId("cell-editor")).toBeNull());
+    // The read after the save, and the one for its event.
+    await waitFor(() => expect(list.held()).toBe(2));
+    expect(dnsCell("192.0.2.41").textContent).toBe("hall-thermostat.example.test");
+    rename("192.0.2.41", "attic-thermostat.example.test");
+    await waitFor(() => expect(screen.queryByTestId("cell-editor")).toBeNull());
+    expect(stored("192.0.2.41").dns_name).toBe("attic-thermostat.example.test");
+    expect(dnsCell("192.0.2.41").textContent).toBe("attic-thermostat.example.test");
+    stop();
+  });
+
+  const IP = "192.0.2.41";
+  const OLD = "thermostat-1.example.test";
+  const NEW = "hall-thermostat.example.test";
+  const UNKNOWN = `DNS name of ${IP}: it is not known whether this was saved`;
+  const REFUSED = `DNS name of ${IP} was not saved`;
+  const already = (name: string) => `The DNS name of ${IP} is already ${name}`;
+
+  /** The next rename gets no answer; it is made all the same, unless `made` is false. */
+  const loseAnswer = (made = true) =>
+    server.use(
+      http.patch(
+        "/api/v1/addresses/:id",
+        async ({ request }) => {
+          if (made) await getResponse(ipamRoutes, request.clone());
+          return HttpResponse.error();
+        },
+        { once: true },
+      ),
+    );
+  const refusal = () => new Problem("sys.store.unavailable", { status: 503 }).reply.toResponse();
+  /** The reads of the address list get this answer; undefined: that of the server. */
+  function listAnswers() {
+    const list: { answer?: (() => Response) | undefined } = {};
+    server.use(http.get("/api/v1/prefixes/:id/addresses", ({ request }) => (new URL(request.url).searchParams.get("expand") === "host" ? list.answer?.() : undefined)));
+    return list;
+  }
+  /** What another person makes of the name. */
+  const another = (name: string) => api.patch("/api/v1/addresses/{id}", { path: { id: ADDRESS_IDS[IP] as string }, body: { dns_name: name } });
+  const field = () => within(dnsCell(IP)).queryByTestId("cell-editor") as HTMLInputElement | null;
+  const enter = (name?: string) => {
+    const editor = field() as HTMLInputElement;
+    if (name !== undefined) fireEvent.input(editor, { target: { value: name } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+  };
+  const titles = () => screen.queryAllByTestId("toast").map((el) => el.querySelector(".t")?.textContent);
+  const told = (...expected: string[]) => waitFor(() => expect(titles()).toEqual(expected));
+  const revisions = (writes: ReturnType<typeof recordWrites>) => writes().filter((w) => w.method === "PATCH").map((w) => w.headers["If-Match"]);
+
+  describe("and the answer to a new name does not come", () => {
+    it("says that the address has the name when the list shows it", async () => {
+      await openNetwork("192.0.2.0/24");
+      loseAnswer();
+      rename(IP, NEW);
+      await told(already(NEW));
+      await waitFor(() => expect(field()).toBeNull());
+      expect(dnsCell(IP).textContent).toBe(NEW);
+    });
+
+    it.each([
+      ["as it was", NEW, NEW],
+      ["in capitals and with a dot at the end", "Hall-Thermostat.Example.Test.", NEW],
+      ["as nothing", "", ""],
+    ])("does not say that it was not saved when it is sent again: typed %s", async (_, typed, name) => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = refusal;
+      loseAnswer();
+      rename(IP, typed);
+      await told(UNKNOWN);
+      expect(stored(IP).dns_name ?? "").toBe(name);
+      list.answer = undefined;
+      enter();
+      await told(UNKNOWN, already(name || "–"));
+      await waitFor(() => expect(field()).toBeNull());
+      expect(dnsCell(IP).textContent).toBe(name);
+      // The second request named the revision that the person saw, so the server refused it.
+      const [first, second, ...more] = revisions(writes);
+      expect([second, more]).toEqual([first, []]);
+    });
+
+    it.each<[string, () => Response]>([
+      ["cannot be read", refusal],
+      ["lacks the address", () => HttpResponse.json({ items: [], next_cursor: null, revision: 1 })],
+    ])("says that it is not known, also when it is sent again and the list %s", async (_, answer) => {
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = answer;
+      loseAnswer();
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      enter();
+      await told(UNKNOWN, UNKNOWN);
+      expect(field()?.value).toBe(NEW);
+    });
+
+    it.each([
+      ["the list cannot be read", false, true, UNKNOWN],
+      ["the list shows the old name, which the first request can still replace", true, false, UNKNOWN],
+      ["the list shows the name", true, true, already(NEW)],
+    ])("and the second request is refused for another reason: %s", async (_, readable, made, last) => {
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = refusal;
+      loseAnswer(made);
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      if (readable) list.answer = undefined;
+      hold("patch", "/api/v1/addresses/:id", { answer: refusal }).release();
+      enter();
+      await told(UNKNOWN, last);
+    });
+
+    it("says that it was not saved when the address has the name of another person since", async () => {
+      await openNetwork("192.0.2.0/24");
+      loseAnswer(false);
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      await another("lobby-thermostat.example.test");
+      enter();
+      await told(UNKNOWN, REFUSED);
+      expect(field()?.value).toBe(NEW);
+      expect(stored(IP).dns_name).toBe("lobby-thermostat.example.test");
+    });
+
+    // The first request was made, and the page could not read that: its rows have the old name.
+    it.each([
+      ["the old name", OLD],
+      ["a third name", "attic-thermostat.example.test"],
+    ])("writes %s over the name that the lost request gave", async (_, name) => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = refusal;
+      loseAnswer();
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      const own = stored(IP).meta.revision;
+      list.answer = undefined;
+      enter(name);
+      await told(UNKNOWN, `${IP} is now ${name}`);
+      expect(stored(IP).dns_name).toBe(name);
+      expect(revisions(writes).at(-1)).toBe(`"${own}"`);
+      await waitFor(() => expect(field()).toBeNull());
+      expect(dnsCell(IP).textContent).toBe(name);
+    });
+
+    it.each([
+      ["in the field that is still open", false],
+      ["in a field that is opened again", true],
+    ])("says that the lost request can still be made when the old name is typed back %s", async (_, again) => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      loseAnswer(false);
+      const editor = rename(IP, NEW);
+      await told(UNKNOWN);
+      if (again) {
+        fireEvent.keyDown(editor, { key: "Escape" });
+        await waitFor(() => expect(field()).toBeNull());
+        fireEvent.dblClick(dnsCell(IP));
+      }
+      enter(OLD);
+      await told(UNKNOWN, already(OLD));
+      expect(screen.getAllByTestId("toast").at(-1)?.textContent).toContain("An earlier change of this address got no answer and can still be made. Look at the list again.");
+      expect(stored(IP).dns_name).toBe(OLD);
+      expect(revisions(writes)).toHaveLength(2);
+      await waitFor(() => expect(field()).toBeNull());
+    });
+
+    it("writes nothing over the name of another person when the old name is typed back", async () => {
+      await openNetwork("192.0.2.0/24");
+      loseAnswer(false);
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      await another("lobby-thermostat.example.test");
+      enter(OLD);
+      await told(UNKNOWN, REFUSED);
+      expect(stored(IP).dns_name).toBe("lobby-thermostat.example.test");
+    });
+
+    it("does not send a name again and again when the list is older than the refusal", async () => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      loseAnswer(false);
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      loseAnswer(false);
+      enter(OLD);
+      await told(UNKNOWN, already(OLD));
+      await waitFor(() => expect(field()).toBeNull());
+      hold("patch", "/api/v1/addresses/:id", { answer: () => new Problem("ipam.revision_mismatch", { status: 412, params: { kind: "address" } }).reply.toResponse() }).release();
+      rename(IP, "attic-thermostat.example.test");
+      await told(UNKNOWN, already(OLD), REFUSED);
+      expect(revisions(writes)).toHaveLength(3);
+    });
+
+    // The list is read by the event of the request while the field is still open.
+    it("writes the old name in the field that stood there before the list had the name of the lost request", async () => {
+      const stop = bridgeMockEvents();
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = refusal;
+      loseAnswer();
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      list.answer = undefined;
+      const read = holdList();
+      await api.patch("/api/v1/addresses/{id}", { path: { id: ADDRESS_IDS["192.0.2.42"] as string }, body: { dns_name: "plug.example.test" } });
+      await waitFor(() => expect(read.held()).toBe(1));
+      read.release();
+      await waitFor(() => expect(addressGrid().textContent).toContain(t("grid.newer")));
+      enter(OLD);
+      await told(UNKNOWN, `${IP} is now ${OLD}`);
+      expect(stored(IP).dns_name).toBe(OLD);
+      stop();
+    });
+
+    it("says nothing when a name is typed as it was after the lost request is known", async () => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      loseAnswer();
+      rename(IP, NEW);
+      await told(already(NEW));
+      await waitFor(() => expect(field()).toBeNull());
+      rename(IP, NEW);
+      await waitFor(() => expect(field()).toBeNull());
+      expect(revisions(writes)).toHaveLength(1);
+      expect(titles()).toEqual([already(NEW)]);
+    });
+
+    it("says that it is not known when somebody deleted the prefix meanwhile", async () => {
+      const stop = bridgeMockEvents();
+      await openNetwork("192.0.2.0/24");
+      const write = hold("patch", "/api/v1/addresses/:id", { answer: () => HttpResponse.error() });
+      rename(IP, NEW);
+      await waitFor(() => expect(write.held()).toBe(1));
+      server.use(http.get("/api/v1/prefixes", () => HttpResponse.json({ items: [], next_cursor: null, revision: 1 })));
+      recordEvent("ipam", { objects: [{ kind: "prefix", id: screen.getByTestId("prefix-pane").dataset.id as string }] });
+      await waitFor(() => expect(screen.queryByTestId("prefix-pane")).toBeNull());
+      write.release();
+      await told(UNKNOWN);
+      stop();
+    });
+  });
+
+  // The page shows the old name, and the person has sent another one for the address at that revision.
+  describe("and an earlier name was sent for the address", () => {
+    const THIRD = "attic-thermostat.example.test";
+    const now = (name: string) => `${IP} is now ${name}`;
+    /** Goes to another page and back: the page is made anew and reads its list. */
+    async function reopen(history: Awaited<ReturnType<typeof openNetwork>>["history"], leave = () => undefined as void) {
+      history.set({ value: "/ipam/move" });
+      await screen.findByTestId("move-route");
+      leave();
+      history.back();
+      await paneOf("192.0.2.0/24");
+      await waitFor(() => expect(addressRows().length).toBeGreaterThan(0));
+    }
+    /** Goes to another tab of the page and back: the rows stay as they were read. */
+    function otherTab() {
+      fireEvent.click(tab("History"));
+      fireEvent.click(tab("Addresses"));
+    }
+    /** The next rename is made when `land` is called, long after the page was told that no answer came. */
+    function late() {
+      let request: Request | undefined;
+      server.use(
+        http.patch(
+          "/api/v1/addresses/:id",
+          (info) => {
+            request = info.request.clone();
+            return HttpResponse.error();
+          },
+          { once: true },
+        ),
+      );
+      return async () => void (await getResponse(ipamRoutes, request as Request));
+    }
+
+    it.each([
+      ["the old name", OLD],
+      ["a third name", THIRD],
+    ])("%s is written over a saved one that the list could not show", async (_, name) => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = refusal;
+      rename(IP, NEW);
+      await told(now(NEW));
+      await waitFor(() => expect(field()).toBeNull());
+      const own = stored(IP).meta.revision;
+      expect(dnsCell(IP).textContent).toBe(OLD);
+      list.answer = undefined;
+      rename(IP, name);
+      await told(now(NEW), now(name));
+      expect(stored(IP).dns_name).toBe(name);
+      expect(revisions(writes).at(-1)).toBe(`"${own}"`);
+    });
+
+    it("the name of another person over it is not written over", async () => {
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = refusal;
+      rename(IP, NEW);
+      await told(now(NEW));
+      await waitFor(() => expect(field()).toBeNull());
+      await another("lobby-thermostat.example.test");
+      list.answer = undefined;
+      rename(IP, OLD);
+      await told(now(NEW), REFUSED);
+      expect(stored(IP).dns_name).toBe("lobby-thermostat.example.test");
+    });
+
+    it.each([
+      ["the old name", OLD, true],
+      ["a third name", THIRD, true],
+      ["the old name, and the first gets no answer,", OLD, false],
+    ])("%s waits for the answer to the first, and is written after it", async (_, name, good) => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      const slow = hold("patch", "/api/v1/addresses/:id", { once: true, answer: good ? undefined : () => HttpResponse.error() });
+      rename(IP, NEW);
+      await waitFor(() => expect(slow.held()).toBe(1));
+      otherTab();
+      rename(IP, name);
+      await screen.findByText("Saving…");
+      // Another request goes to the server and back: a write that did not wait would be sent by then.
+      await fetch(`/api/v1/addresses/${ADDRESS_IDS[IP]}`);
+      expect([revisions(writes).length, titles()]).toEqual([1, []]);
+      slow.release();
+      await told(...(good ? [now(NEW), now(name)] : [UNKNOWN, already(name)]));
+      expect(stored(IP).dns_name).toBe(name);
+      await waitFor(() => expect(field()).toBeNull());
+    });
+
+    it("a third name typed over one that is saved, whose answer is late, is told last", async () => {
+      const { history } = await openNetwork("192.0.2.0/24");
+      let answer = () => undefined as void;
+      const late = new Promise<void>((go) => (answer = go));
+      server.use(
+        http.patch(
+          "/api/v1/addresses/:id",
+          async ({ request }) => {
+            const made = await getResponse(ipamRoutes, request.clone());
+            await late;
+            return made;
+          },
+          { once: true },
+        ),
+      );
+      rename(IP, NEW);
+      await waitFor(() => expect(stored(IP).dns_name).toBe(NEW));
+      await reopen(history);
+      expect(dnsCell(IP).textContent).toBe(NEW);
+      rename(IP, THIRD);
+      await screen.findByText("Saving…");
+      answer();
+      await told(now(NEW), now(THIRD));
+      expect(stored(IP).dns_name).toBe(THIRD);
+    });
+
+    it("the old name is sent when the page was left after a lost answer, and the person is told what can come", async () => {
+      const { history } = await openNetwork("192.0.2.0/24");
+      const land = late();
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      await reopen(history);
+      expect(dnsCell(IP).textContent).toBe(OLD);
+      rename(IP, OLD);
+      await told(UNKNOWN, already(OLD));
+      expect(screen.getAllByTestId("toast").at(-1)?.textContent).toContain("An earlier change of this address got no answer and can still be made.");
+      await land();
+      expect(stored(IP).dns_name).toBe(NEW);
+    });
+
+    it.each<[string, string, (() => Response) | undefined]>([
+      ["that is no name", "not a name", undefined],
+      ["that the server could not take", NEW, refusal],
+    ])("the old name is not sent after one %s: nothing was changed", async (_, name, answer) => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      if (answer) hold("patch", "/api/v1/addresses/:id", { answer }).release();
+      rename(IP, name);
+      await told(REFUSED);
+      enter(OLD);
+      await waitFor(() => expect(field()).toBeNull());
+      expect([revisions(writes).length, titles()]).toEqual([1, [REFUSED]]);
+    });
+
+    it("the old name is sent when a name was refused for the revision once, also when it is refused for another reason after that", async () => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = refusal;
+      await another("lobby-thermostat.example.test");
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      hold("patch", "/api/v1/addresses/:id", { once: true, answer: refusal }).release();
+      enter();
+      await told(UNKNOWN, REFUSED);
+      list.answer = undefined;
+      const sent = revisions(writes).length;
+      enter(OLD);
+      await told(UNKNOWN, REFUSED, REFUSED);
+      expect(revisions(writes)).toHaveLength(sent + 1);
+      expect(stored(IP).dns_name).toBe("lobby-thermostat.example.test");
+    });
+
+    it("it is known also after the session of the same person was read again", async () => {
+      await openNetwork("192.0.2.0/24");
+      const list = listAnswers();
+      list.answer = refusal;
+      rename(IP, NEW);
+      await told(now(NEW));
+      await waitFor(() => expect(field()).toBeNull());
+      setSessionForTest({ ...(session() as NonNullable<ReturnType<typeof session>>) });
+      list.answer = undefined;
+      rename(IP, OLD);
+      await told(now(NEW), now(OLD));
+      expect(stored(IP).dns_name).toBe(OLD);
+    });
+
+    /** The browser is another person's now. */
+    const anotherPerson = () => {
+      const s = session() as NonNullable<ReturnType<typeof session>>;
+      setSessionForTest({ ...s, user: { ...s.user, id: "0190d1c2-0000-7000-8000-0000000000ff" } });
+    };
+    it.each([
+      [
+        "signs out and in again",
+        () => {
+          const s = session();
+          setSessionForTest(null);
+          setSessionForTest(s);
+        },
+      ],
+      ["leaves the page to another person", anotherPerson],
+    ])("nothing of it is known after the person %s", async (_, change) => {
+      const writes = recordWrites();
+      const { history } = await openNetwork("192.0.2.0/24");
+      late();
+      rename(IP, NEW);
+      await told(UNKNOWN);
+      await reopen(history, change);
+      rename(IP, OLD);
+      await waitFor(() => expect(field()).toBeNull());
+      expect([revisions(writes).length, titles()]).toEqual([1, [UNKNOWN]]);
+    });
+
+    it("an edit that waits is not sent in the name of another person", async () => {
+      const writes = recordWrites();
+      await openNetwork("192.0.2.0/24");
+      const slow = hold("patch", "/api/v1/addresses/:id", { once: true });
+      rename(IP, NEW);
+      await waitFor(() => expect(slow.held()).toBe(1));
+      otherTab();
+      rename(IP, THIRD);
+      await screen.findByText("Saving…");
+      anotherPerson();
+      slow.release();
+      await told(now(NEW), REFUSED);
+      expect([revisions(writes).length, stored(IP).dns_name]).toEqual([1, NEW]);
+    });
+  });
+
+  it.each([
+    ["the same name", "hall-thermostat.example.test", true, "The DNS name of 192.0.2.41 is already hall-thermostat.example.test"],
+    ["another name", "lobby-thermostat.example.test", true, "DNS name of 192.0.2.41 was not saved"],
+    ["a name that the page cannot read", "hall-thermostat.example.test", false, "DNS name of 192.0.2.41: it is not known whether this was saved"],
+  ])("tells what the address has when another person gave it %s after the field was opened", async (_, name, readable, title) => {
+    await openNetwork("192.0.2.0/24");
+    const editor = rename("192.0.2.41", "hall-thermostat.example.test", false);
+    await api.patch("/api/v1/addresses/{id}", { path: { id: ADDRESS_IDS["192.0.2.41"] as string }, body: { dns_name: name } });
+    if (!readable) holdList(() => new Problem("sys.store.unavailable", { status: 503 }).reply.toResponse()).release();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect((await screen.findByTestId("toast")).querySelector(".t")?.textContent).toBe(title);
+    expect(stored("192.0.2.41").dns_name).toBe(name);
+  });
+
+  describe.each([
+    ["is open", false],
+    ["saves", true],
+  ])("and the prefix changes while the editor %s", (_, saves) => {
+    it.each([
+      ["the new list is read", true],
+      ["the read fails", false],
+    ])("the old rows are gone at once, also when %s", async (_, good) => {
+      await openNetwork("192.0.2.0/24");
+      const write = hold("patch", "/api/v1/addresses/:id");
+      rename("192.0.2.41", "hall-thermostat.example.test", saves);
+      if (saves) await waitFor(() => expect(write.held()).toBe(1));
+      const list = holdList(good ? undefined : () => new Problem("sys.store.unavailable", { status: 503 }).reply.toResponse());
+      fireEvent.click(treeNode("198.51.100.0/24").querySelector(".tnode") as HTMLElement);
+      await paneOf("198.51.100.0/24");
+      expect(gridRows()).toEqual([]);
+      expect(screen.queryByTestId("cell-editor")).toBeNull();
+      await waitFor(() => expect(list.held()).toBe(1));
+      list.release();
+      if (good) await waitFor(() => expect(addressRows().length).toBeGreaterThan(0));
+      else await within(addressGrid()).findByTestId("error-notice");
+      expect(addressRows().filter((r) => !r.dataset.key?.startsWith("198.51.100."))).toEqual([]);
+      expect(addressRows().length > 0).toBe(good);
+      // A save goes on without its page; a text that was not saved is dropped.
+      write.release();
+      if (saves) await screen.findByText("192.0.2.41 is now hall-thermostat.example.test");
+      expect(stored("192.0.2.41").dns_name).toBe(saves ? "hall-thermostat.example.test" : "thermostat-1.example.test");
+    });
+  });
+
+  // The grid of the addresses is made anew for each prefix.
+  it.each<[string, () => HTMLElement, (() => HTMLElement) | undefined]>([
+    ["the address grid", () => within(addressGrid()).getByRole("grid"), undefined],
+    ["a cell editor", () => within(dnsCell("198.51.100.1")).getByTestId("cell-editor"), undefined],
+    ["the filter", () => within(screen.getByTestId("filterbar-prefix-addresses")).getByTestId("filter-input"), () => within(screen.getByTestId("filterbar-prefix-addresses")).getByTestId("filter-input")],
+  ])("Back to the prefix before leaves the keys to the person whose focus was in %s", async (from, focused, stays) => {
+    const { history } = await openNetwork("192.0.2.0/24");
+    // A grid that takes no other's place does not ask for the focus.
+    expect(document.activeElement).toBe(document.body);
+    history.set({ value: paths.prefix("198.51.100.0/24") });
+    await paneOf("198.51.100.0/24");
+    await waitFor(() => expect(addressRows()[0]?.dataset.key).toBe("198.51.100.1"));
+    if (from === "a cell editor") fireEvent.dblClick(dnsCell("198.51.100.1"));
+    focused().focus();
+    expect(document.activeElement).toBe(focused());
+    history.back();
+    await paneOf("192.0.2.0/24");
+    await waitFor(() => expect(addressRows().length).toBeGreaterThan(0));
+    const grid = within(addressGrid()).getByRole("grid");
+    expect(document.activeElement).toBe(stays?.() ?? grid);
+    if (stays) return;
+    fireEvent.keyDown(document.activeElement as Element, { key: "ArrowDown" });
+    expect(document.getElementById(grid.getAttribute("aria-activedescendant") ?? "")?.closest("tr")).toBe(gridRows()[1]);
   });
 
   it("does not edit a free gap", async () => {

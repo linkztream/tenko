@@ -615,7 +615,8 @@ table.grid { width: 100%; border-collapse: separate; border-spacing: 0; table-la
 .toast.ok { border-inline-start-color: var(--job-done); }
 .toast.bad { border-inline-start-color: var(--job-failed); }
 .toast .t { font-weight: var(--fw-semibold); }
-.toast .b { grid-column: 2; color: var(--ink-2); font-size: var(--fs-12); }
+/* A body can carry what a person typed: a long text without a space, or many lines. */
+.toast .b { grid-column: 2; max-height: 30vh; overflow: auto; overflow-wrap: anywhere; color: var(--ink-2); font-size: var(--fs-12); }
 .toast .acts { grid-column: 2 / 4; display: flex; gap: var(--sp-3); margin-top: var(--sp-2); }
 
 /* Command palette */

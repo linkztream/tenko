@@ -67,7 +67,7 @@ function fieldError(dialog: HTMLElement, field: string): string | undefined {
   return dialog.querySelector(`[data-testid="field-error"][data-field="${field}"]`)?.textContent ?? undefined;
 }
 
-const DS = "12345 8 2 ABCDEF0123456789ABCDEF0123456789";
+const DS = `12345 8 2 ${"ABCDEF0123456789".repeat(4)}`;
 const PROBLEM = { type: "about:blank", params: {} };
 
 describe("the trust anchors", () => {
@@ -191,7 +191,7 @@ describe("adding a trust anchor", () => {
     fireEvent.click(within(dialog).getByTestId("form-submit"));
     await waitFor(() => expect(within(dialog).getAllByTestId("field-error").map((e) => e.dataset.field)).toEqual(["anchor-zone", "anchor-key"]));
     expect(fieldError(dialog, "anchor-zone")).toBe("Enter a zone name, or `.` for the root.");
-    expect(fieldError(dialog, "anchor-key")).toBe("A DS record is four fields: key tag, algorithm, digest type and a hexadecimal digest.");
+    expect(fieldError(dialog, "anchor-key")).toBe("A DS record is four fields: key tag, algorithm, digest type and the whole digest in hexadecimal.");
     expect(within(dialog).getByTestId("field-anchor-key").getAttribute("aria-invalid")).toBe("true");
     expect(writes()).toHaveLength(0);
     expect(await axeViolations(dialog)).toEqual([]);

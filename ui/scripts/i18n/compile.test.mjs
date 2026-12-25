@@ -1579,6 +1579,12 @@ describe("the language packs of ui/i18n", () => {
     expect(english.length).toBeGreaterThan(0);
     expect(swedish).toEqual(english);
   });
+
+  it("write their letters as letters: XLIFF knows no \\u escape, so a person would read it", () => {
+    const { messages } = loadCatalog(dir);
+    const escaped = [...messages].flatMap(([code, table]) => [...table.values()].filter((m) => /\\u[0-9a-f]{4}/i.test(m.text)).map((m) => `${code} ${m.key}`));
+    expect(escaped).toEqual([]);
+  });
 });
 
 describe("message packs", () => {

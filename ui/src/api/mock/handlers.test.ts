@@ -41,6 +41,7 @@ import {
 import { handlers, ok, route } from "./handlers";
 import { checkPassword, isTrivial } from "./policy";
 import { PROFILE_MATRIX, banner, profileSettings, toggleStates } from "./profiles";
+import { DNS_IDS } from "./dns-model";
 import { FetchEventSource } from "./event-source";
 import { advanceMockJobs } from "./job-store";
 import type { MockMetricsSnapshot } from "./metrics-model";
@@ -2279,6 +2280,27 @@ describe("password policy", () => {
       const result = checkPassword(password, { policy: { preset: "hardened" }, breach: "online", userName: name });
       expect(result.violations, name).toEqual([]);
     }
+  });
+});
+
+describe("a record batch", () => {
+  const batch = (op: string, address: string) =>
+    post(`/api/v1/dns/zones/${DNS_IDS.zone.example}/records/batch`, { changes: [{ op, name: "www.example.test", type: "A", records: [{ type: "A", address }] }] });
+
+  // The rows a batch writes on the server have no object in an event (crates/tenko-api/src/sse/mod.rs, `EventRoutes`).
+  it("tells of its tables and names no zone", async () => {
+    resetMockDb("signed-in");
+    expect((await batch("add", "192.0.2.82")).status).toBe(200);
+    const event = db.journal.filter((e) => e.topic === "dns").at(-1);
+    expect(event?.data.tables).toEqual(["dns.rrsets", "dns.journal", "dns.journal_bytes"]);
+    expect(event?.data.objects ?? []).toEqual([]);
+  });
+
+  it("that changes nothing leaves no event and no audit record", async () => {
+    resetMockDb("signed-in");
+    const { revision } = db;
+    expect((await batch("add", "192.0.2.80")).body).toMatchObject({ changes: [], serial: null });
+    expect(db.revision).toBe(revision);
   });
 });
 
