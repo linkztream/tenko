@@ -152,9 +152,11 @@ export default function FindingsView() {
       return n === undefined ? [] : t(`discovery.findings.facts.${level}`, { count: n });
     }).join(" · ");
   // An empty list says that nothing is there only while the counts say so too, of the chosen severities.
+  // A list without `act` does not carry the finding that something could not be read; the counts tell of it.
   const nothing = () => {
-    const all = counts.known()?.total;
-    return !!all && (levels().length > 0 ? levels() : LEVELS).every((level) => all[level] === 0);
+    const all = counts.known();
+    const chosen = levels().length > 0 ? levels() : LEVELS;
+    return !!all && chosen.every((level) => all.total[level] === 0) && (chosen.includes("act") || all.sources.health === 0);
   };
 
   const withQuery = (path: string) => `${path}${location.search}`;
