@@ -32,8 +32,13 @@
 //! | 503 `sys.store.shutting_down` | The node ends before a good load | Yes, after its restart |
 //! | 503 `sys.store.stopped` | The store stopped on a storage failure before a good load | Only after its restart |
 //! | 500 `sys.store.storage`, 500 `sys.internal` | The first load failed on the disk, or on a panic. Tenko tries again, at most a minute apart | Yes, after a minute |
+//! | 500 `sys.store.codec` or `sys.store.storage`, `GET /findings/{id}` only | That finding cannot be read | Not until the record is readable |
 //!
-//! After a good load the last list always answers.
+//! After a good load the last list always answers. While it may lack something it has one
+//! finding more, the marker ([`tenko_ipam::findings::of_unread`]): of the source and the kind
+//! `health`, with the code `sys.store.codec`, to act on. It passes every filter except
+//! `severity`. While it is up, `GET /findings/{id}` asks the one record of a proposal, an
+//! alarm or a job that the index lacks.
 //!
 //! # Authorization
 //!
@@ -42,7 +47,11 @@
 //! an alarm's with read access to the prefix, a job's with read access to the job (its
 //! targets), a row of the reconciliation view with read access to observations (a scoped
 //! reader: where the address lies in its scope), a health condition with read access to the
-//! system. The counts count what the principal sees.
+//! system. The counts count what the principal sees. The marker goes to everybody who may read
+//! the system or something of one of the sources, and names nothing of what is unread. An
+//! identifier that the principal may not read answers as one that nothing has; only the
+//! record of a proposal or a job names its scope, so one that cannot be read answers its
+//! error to everybody who may read something of its source.
 
 use std::sync::Arc;
 
@@ -57,12 +66,12 @@ use tenko_core::{
 use tenko_ipam::{
     findings::{
         Finding, FindingArea, FindingCounts, FindingKind, FindingLevel, FindingQuery,
-        FindingSource, SubjectKind,
+        FindingSource, FindingsIndex, SubjectKind, UNREAD_ID,
     },
     scope::ScopeIndex,
     tables::PREFIXES,
 };
-use tenko_store::{KeyRange, ReadConsistency, ReadViewExt};
+use tenko_store::{KeyRange, ReadConsistency, ReadViewExt, StoreError};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
@@ -91,10 +100,16 @@ const NOT_LOADED_503: &str = "No findings to answer from: this server runs no in
     the node ends (`sys.store.shutting_down`) or its store stopped on a storage failure \
     (`sys.store.stopped`), try again after its restart: if the request was a change, it may have \
     been made; read it before you try again";
-/// What a 500 of the three operations means.
+/// What a 500 of the list and of the counts means.
 const LOAD_FAILED_500: &str = "The first load of the findings failed on the disk \
     (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a \
     minute apart, so try again after a minute";
+/// What a 500 of one finding means.
+const ONE_UNREAD_500: &str = "The first load of the findings failed on the disk \
+    (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a \
+    minute apart, so try again after a minute. Or this finding cannot be read \
+    (`sys.store.codec`, `sys.store.storage`): a retry helps only once its record is readable";
+
 /// How long a request waits for the first load of the index after a start.
 const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -170,7 +185,19 @@ impl Access {
             && self.health
     }
 
+    /// Whether some finding passes, of any source.
+    fn anything(&self) -> bool {
+        self.health
+            || [&self.proposals, &self.prefixes, &self.jobs]
+                .into_iter()
+                .chain(&self.observations)
+                .any(|scope| !scope.is_nothing())
+    }
+
     fn admits(&self, finding: &Finding) -> bool {
+        if finding.id == UNREAD_ID {
+            return self.anything();
+        }
         let object = record_of(finding);
         let by =
             |scope: &ReadScope| scope.admits_by(|index| index.anchors_of_finding(object, finding));
@@ -183,6 +210,27 @@ impl Access {
                 self.observations.as_ref().is_some_and(by)
             }
             FindingSource::Health => self.health,
+        }
+    }
+
+    /// Whether the principal may ask for the record of the finding `id`, which the index
+    /// lacks. An alarm's identifier is its prefix, so its scope is known before the read; the
+    /// scope of a proposal and of a job is known only from the record.
+    fn may_ask(&self, id: &str) -> bool {
+        let Some((source, record)) = id.split_once(':') else {
+            return false;
+        };
+        if source == FindingSource::Proposal.as_str() {
+            !self.proposals.is_nothing()
+        } else if source == FindingSource::Job.as_str() {
+            !self.jobs.is_nothing()
+        } else if source == FindingSource::Alarm.as_str() {
+            record
+                .parse::<PrefixId>()
+                .is_ok_and(|prefix| self.prefixes.admits(&ObjectRef::from(prefix)))
+        } else {
+            source == FindingSource::Reconcile.as_str()
+                && (self.observations.as_ref()).is_some_and(|scope| !scope.is_nothing())
         }
     }
 }
@@ -208,7 +256,7 @@ fn record_of(finding: &Finding) -> ObjectRef {
     tag = "findings",
     operation_id = "list_findings",
     summary = "List findings",
-    description = "U1. Everything Tenko noticed that a person may need to decide on, from every source (open proposals, utilization alarms, the reconciliation view and scan artifacts, jobs waiting for a person, health conditions), each with a severity (`act`, `review`, `info`), a subject, the evidence by reference and a default action. Ordered by severity, then the newest first. A principal sees the findings whose source it may read.",
+    description = "U1. Everything Tenko noticed that a person may need to decide on, from every source (open proposals, utilization alarms, the reconciliation view and scan artifacts, jobs waiting for a person, health conditions), each with a severity (`act`, `review`, `info`), a subject, the evidence by reference and a default action. Ordered by severity, then the newest first. A principal sees the findings whose source it may read. When Tenko could not read everything its findings come from, the list has one finding more, of the kind and the source `health` with the code `sys.store.codec`: findings may then be missing or out of date. Everybody who may read some finding gets it, and it passes every filter except `severity`, so a list of only `review` or `info` does not carry it.",
     params(
         crate::list::PageParams,
         ("severity" = Option<String>, Query, description = "Only findings of these severities: `act`, `review`, `info`. Repeat the parameter or separate the values with commas."),
@@ -324,7 +372,7 @@ async fn within(
     tag = "findings",
     operation_id = "count_findings",
     summary = "Count findings per severity, area and source",
-    description = "U1. The counts every surface reads: the rail badges, the status bar and the dashboard. `problems` is `act` plus `review`; information is never counted as a problem. `sources.proposal` equals the open proposals of `GET /proposals?state=open`. A principal counts the findings whose source it may read.",
+    description = "U1. The counts every surface reads: the rail badges, the status bar and the dashboard. `problems` is `act` plus `review`; information is never counted as a problem. `sources.proposal` equals the open proposals of `GET /proposals?state=open`. A principal counts the findings whose source it may read. The finding that says that something could not be read (`sys.store.codec`) counts among `act`, the area `nodes` and the source `health`.",
     responses(
         (status = 200, description = "The counts", body = FindingCounts),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
@@ -364,7 +412,7 @@ async fn count_findings(
         (status = 200, description = "The finding", body = Finding),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such finding, or none the principal may read (`findings.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 500, description = LOAD_FAILED_500, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 500, description = ONE_UNREAD_500, body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = NOT_LOADED_503, body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -378,14 +426,43 @@ async fn get_finding(
 ) -> Result<Json<Finding>, ApiError> {
     let service = service(&app, findings, sources, cx.now).await?;
     let access = Access::of(&app, &cx, index.as_ref().map(|Extension(index)| index));
-    service
-        .index()
-        .get(&id)
+    let found = match service.index().get(&id) {
+        Some(finding) => Some(finding),
+        None => unlisted(&app, service.index(), &access, &id).await?,
+    };
+    found
         .filter(|finding| access.everything() || access.admits(finding))
         .map(Json)
         .ok_or_else(|| {
             ApiError::new(NOT_FOUND, 404, format!("no finding {id}")).with_param("id", id.clone())
         })
+}
+
+/// The finding `id` that the index lacks: none while the index has everything. While the
+/// marker is up its own record answers, or that the record cannot be read; a finding of the
+/// reconciliation view has no record, and is unknown once the view was read.
+async fn unlisted(
+    app: &AppState,
+    index: &FindingsIndex,
+    access: &Access,
+    id: &str,
+) -> Result<Option<Finding>, ApiError> {
+    if index.get(UNREAD_ID).is_none() || !access.may_ask(id) {
+        return Ok(None);
+    }
+    if id.starts_with("reconcile:") {
+        return if index.view_never_read() {
+            Err(ApiError::new(
+                StoreError::CODEC,
+                500,
+                "the findings of the reconciliation view cannot be read",
+            ))
+        } else {
+            Ok(None)
+        };
+    }
+    let view = app.store.read(ReadConsistency::Local).await?;
+    Ok(FindingsIndex::read_record(view.as_ref(), id)?)
 }
 
 #[cfg(test)]
