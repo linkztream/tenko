@@ -144,13 +144,15 @@ impl ScopedEvents {
             Topic::Dns => global(ObjectRef::singleton(ObjectKind::Zone)),
             // WP7.0: lease events are personal data; global DHCP readers only.
             Topic::Dhcp => global(tenko_core::dhcp::server_object()),
-            // An event of the findings index that names no record (the reconciliation view,
-            // health): for anyone who reads some finding.
+            // An event of the findings index that names no record (a load, the reconciliation
+            // view, the topology, health, or that something is unread): for anyone who reads
+            // some finding. It tells no more than that the list changed, and at which revision.
             Topic::Findings => {
                 reaches(ObjectKind::Proposal)
                     || reaches(ObjectKind::Job)
                     || reaches(ObjectKind::Prefix)
                     || reaches(ObjectKind::Observation)
+                    || global(ObjectRef::singleton(ObjectKind::System))
             }
         }
     }

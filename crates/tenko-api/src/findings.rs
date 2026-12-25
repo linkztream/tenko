@@ -609,8 +609,9 @@ impl FindingsService {
                                 Err(_) => break,
                             };
                             match self.index.apply(view.as_ref(), &change_set) {
-                                // Only an event without an object reaches everybody who gets
-                                // the marker.
+                                // Who may read the system, or something of one source, gets the
+                                // marker and an event without an object. One that names the
+                                // changed records reaches only those who may read one of them.
                                 Ok(applied) if applied.marker => self.publish(&[]),
                                 Ok(applied) => {
                                     if !applied.changed.is_empty() {
