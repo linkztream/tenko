@@ -2,10 +2,11 @@
 //! 152): one store double under the findings service and the routes, a second one under the
 //! lease view, rows that do not decode, and the log lines and events of the test.
 //!
-//! The double ([`Rig`]) fails or panics a scan per table, stops, refuses to open a journal
-//! stream, ends one as lagged, and opens its views or gives its changes later. Rows are
-//! written past it, so what a test arms never fails the setup. Every time is the paused clock
-//! of tokio. "Bad" is a key or a value of the one byte `0xff`, which nothing decodes.
+//! The double ([`Rig`]) fails or panics a scan per table, has rows that are cut short, stops,
+//! refuses to open a journal stream, ends one as lagged, and opens its views or gives its
+//! changes later. Rows are written past it, so what a test arms never fails the setup. Every
+//! time is the paused clock of tokio. "Bad" is a key or a value of the one byte `0xff`, which
+//! nothing decodes.
 
 use std::{
     collections::BTreeMap,
@@ -99,6 +100,8 @@ pub(crate) enum Fault {
 
 struct Plan {
     faults: Vec<(TableName, Fault)>,
+    /// The tables whose rows are cut short.
+    short: Vec<TableName>,
     stopped: bool,
     no_watch: bool,
     /// No view opens before this time.
@@ -129,6 +132,7 @@ impl Rig {
             inner,
             plan: Arc::new(Mutex::new(Plan {
                 faults: Vec::new(),
+                short: Vec::new(),
                 stopped: false,
                 no_watch: false,
                 opens: Instant::now(),
@@ -153,6 +157,12 @@ impl Rig {
     /// From now on every scan is answered.
     pub(crate) fn heal(&self) {
         lock(&self.plan).faults.clear();
+    }
+
+    /// From now on a row of `table` that is read by key is shorter than the eight bytes of its
+    /// revision, which the store on disk answers as a storage error.
+    pub(crate) fn cut_short(&self, table: &TableName) {
+        lock(&self.plan).short.push(table.clone());
     }
 
     /// The store stops on a storage failure: no view and no stream opens, and the open
@@ -228,8 +238,17 @@ impl ReadView for RigView {
     }
 
     fn get(&self, table: &TableName, key: &[u8]) -> Result<Option<Versioned>, StoreError> {
-        lock(&self.plan).gets.push((table.clone(), Instant::now()));
-        self.inner.get(table, key)
+        let short = {
+            let mut plan = lock(&self.plan);
+            plan.gets.push((table.clone(), Instant::now()));
+            plan.short.contains(table)
+        };
+        match self.inner.get(table, key)? {
+            Some(_) if short => Err(StoreError::Storage(
+                "stored value is shorter than its revision".to_owned(),
+            )),
+            row => Ok(row),
+        }
     }
 
     fn scan(
@@ -605,6 +624,11 @@ impl Bench {
             stopped,
             started: OnceLock::new(),
         }
+    }
+
+    /// From now on every caller has the rights of `reads`.
+    pub(crate) fn read_as(&mut self, reads: Reads) {
+        self.state.authorizer = Some(Arc::new(reads));
     }
 
     /// Starts the lease view's follower and the findings service, as the server does.

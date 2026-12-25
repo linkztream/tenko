@@ -943,6 +943,41 @@ mod unread {
         assert_eq!(bench.loads().len(), 1, "no timer tries a bad row again");
     }
 
+    /// Row D8d: the marker comes, and goes, in one change set with a proposal that leaves the
+    /// list, and comes back. The event that tells of the marker does not name the proposal.
+    #[tokio::test(start_paused = true)]
+    async fn the_event_of_the_marker_does_not_name_a_record_that_changed_with_it() {
+        let bench = Bench::new().await;
+        let proposal = bench.propose("00:00:5e:00:53:01", "192.0.2.11").await;
+        bench.start_loaded().await;
+        let mut events = bench.events().await;
+        let alarm = ALARMS.key(&bench.network);
+        for comes in [true, false] {
+            bench
+                .write(|batch| {
+                    if comes {
+                        batch.put(ALARMS.name().clone(), alarm.clone(), BAD.to_vec());
+                        batch.delete_typed(&PROPOSALS, &proposal.id);
+                    } else {
+                        batch.delete(ALARMS.name().clone(), alarm.clone());
+                        batch
+                            .put_typed(&PROPOSALS, &proposal.id, &proposal)
+                            .expect("proposal");
+                    }
+                })
+                .await;
+            pass(ms(10)).await;
+            let id = format!("proposal:{}", proposal.id);
+            let listed = bench.findings.index().get(&id).is_some();
+            assert_eq!((bench.is_marked(), listed), (comes, !comes));
+            let mut new = events.new_ones();
+            let all = format!("{new:?}");
+            new.retain(|event| event.get("objects").is_none() && event.get("deleted").is_none());
+            assert_eq!(new.len(), 1, "one event without an object: {all}");
+            assert_without_an_object(&new[0]);
+        }
+    }
+
     /// How the view's read fails after a good load.
     #[derive(Debug, Clone, Copy)]
     enum Unread {
@@ -1275,6 +1310,32 @@ mod unread {
         assert!(bench.list().await.is_marked());
     }
 
+    /// Row D7d: the marker names nothing, so a right to something of one source is enough,
+    /// also to another network than the one of the bad row. In the list and in the counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_of_one_network_or_one_source_gets_the_marker_and_its_count() {
+        use ObjectKind::{Job, Observation, Prefix, Proposal};
+
+        let mut bench = Bench::new().await;
+        start_marked(&bench).await;
+        let network = bench.other;
+        let one_network =
+            [Proposal, Prefix, Job, Observation].map(|kind| Reads::within(kind, network));
+        let one_source = [Prefix, Job, Observation].map(Reads::all_of);
+        for reads in one_network.into_iter().chain(one_source) {
+            let rights = format!("{:?}", reads.0);
+            bench.read_as(reads);
+            let list = bench.list().await;
+            assert!(list.is_marked(), "{rights}: {}", list.body);
+            let counts = bench.get("/findings/counts").await;
+            assert_eq!(
+                counts.body["sources"]["health"], 1,
+                "{rights}: {}",
+                counts.body
+            );
+        }
+    }
+
     /// Row D9a: the marker passes every filter except the severity.
     #[tokio::test(start_paused = true)]
     async fn the_marker_passes_the_filters() {
@@ -1484,5 +1545,127 @@ mod unread {
                 answer.assert_problem(404, "findings.not_found");
             }
         }
+    }
+
+    /// The finding `id` answers this caller as `unknown`, an identifier that nothing has: with
+    /// 404 and the same body.
+    async fn assert_as_unknown(bench: &Bench, id: &str, unknown: &str) {
+        let answer = bench.get(&format!("/findings/{id}")).await;
+        answer.assert_problem(404, "findings.not_found");
+        let nothing = bench.get(&format!("/findings/{unknown}")).await;
+        assert_eq!(
+            answer.body.to_string().replace(id, "<id>"),
+            nothing.body.to_string().replace(unknown, "<id>")
+        );
+    }
+
+    /// Row D12k: the proposal of D12d, whose record names its network, from a reader of the
+    /// proposals of another network and from one of this network.
+    #[tokio::test(start_paused = true)]
+    async fn the_id_of_a_proposal_behind_a_bad_key_row_answers_in_its_network_only() {
+        let mut bench = Bench::new().await;
+        let [_, hidden] = behind_a_bad_key(&bench).await;
+        let id = format!("proposal:{hidden}");
+        bench.read_as(Reads::within(ObjectKind::Proposal, bench.other));
+        let unknown = format!("proposal:{}", ProposalId::generate());
+        assert_as_unknown(&bench, &id, &unknown).await;
+
+        bench.read_as(Reads::within(ObjectKind::Proposal, bench.network));
+        let answer = bench.get(&format!("/findings/{id}")).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(answer.body["id"], id);
+    }
+
+    /// Row D12l: a record that cannot be read does not say its scope, and its error would say
+    /// that it exists. So a caller whose right to the source is narrower than all gets what an
+    /// unknown identifier gives, in the record's own network too. A reader of all gets the
+    /// error.
+    #[tokio::test(start_paused = true)]
+    async fn the_id_of_a_record_that_cannot_be_read_is_unknown_to_a_narrower_right() {
+        let mut bench = Bench::new().await;
+        let proposal = bench.propose("00:00:5e:00:53:01", "192.0.2.11").await;
+        bench
+            .spoil(PROPOSALS.name(), PROPOSALS.key(&proposal.id))
+            .await;
+        let job = bad_job(&bench).await.replace("/findings/", "");
+        let records = [
+            (ObjectKind::Job, job, format!("job:{}", JobId::generate())),
+            (
+                ObjectKind::Proposal,
+                format!("proposal:{}", proposal.id),
+                format!("proposal:{}", ProposalId::generate()),
+            ),
+        ];
+        for code in ["sys.store.codec", "sys.store.storage"] {
+            for (kind, id, unknown) in &records {
+                bench.read_as(Reads::all_of(*kind));
+                bench
+                    .get(&format!("/findings/{id}"))
+                    .await
+                    .assert_problem(500, code);
+                for network in [bench.network, bench.other] {
+                    bench.read_as(Reads::within(*kind, network));
+                    assert_as_unknown(&bench, id, unknown).await;
+                }
+            }
+            // The second time each of the two rows is shorter than eight bytes.
+            bench.rig.cut_short(JOBS.name());
+            bench.rig.cut_short(PROPOSALS.name());
+        }
+    }
+
+    /// Row D12m: a proposal whose row is bad, from a caller who may read no proposal.
+    #[tokio::test(start_paused = true)]
+    async fn the_id_of_a_bad_proposal_is_not_found_for_a_caller_who_reads_no_proposal() {
+        let bench = Bench::read_by(Reads::all_of(ObjectKind::Job)).await;
+        let bad = bench.propose("00:00:5e:00:53:01", "192.0.2.11").await;
+        bench.spoil(PROPOSALS.name(), PROPOSALS.key(&bad.id)).await;
+        start_marked(&bench).await;
+        bench
+            .get(&format!("/findings/proposal:{}", bad.id))
+            .await
+            .assert_problem(404, "findings.not_found");
+    }
+
+    /// Row D12n: the identifier of D12f, from a caller who may read no observation.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_view_is_not_found_for_a_caller_who_reads_no_observation() {
+        let bench = Bench::read_by(Reads::all_of(ObjectKind::Proposal)).await;
+        bench.spoil(FACTS.name(), BAD).await;
+        start_marked(&bench).await;
+        bench
+            .get(&format!("/findings/{NOTHING_IN_THE_VIEW}"))
+            .await
+            .assert_problem(404, "findings.not_found");
+    }
+
+    /// Shape 10: the error of a decoder can quote the stored value, so the text of the answer
+    /// does not come from it.
+    #[tokio::test(start_paused = true)]
+    async fn the_error_of_one_record_does_not_hold_the_stored_value() {
+        use tenko_store::{ReadConsistency, ReadViewExt as _};
+
+        const STORED: &str = "stored-value-of-the-test";
+        let bench = Bench::new().await;
+        let job = bench.job(JobState::Waiting).await;
+        let value = tenko_core::codec::to_cbor(&serde_json::json!({ "state": STORED }));
+        bench
+            .write(|batch| {
+                batch.put(JOBS.name().clone(), JOBS.key(&job), value.expect("CBOR"));
+            })
+            .await;
+        let view = bench.store.read(ReadConsistency::Local).await;
+        let error = view
+            .expect("view")
+            .get_typed(&JOBS, &job)
+            .expect_err("no such state")
+            .to_string();
+        assert!(error.contains(STORED), "the decoder quotes it: {error}");
+        bench.start();
+        pass(ms(10)).await;
+        assert!(bench.is_marked(), "the marker is up");
+        let answer = bench.get(&format!("/findings/job:{job}")).await;
+        answer.assert_problem(500, "sys.store.codec");
+        assert!(!answer.body.to_string().contains(STORED), "{}", answer.body);
     }
 }
