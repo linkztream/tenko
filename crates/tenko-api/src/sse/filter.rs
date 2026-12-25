@@ -194,3 +194,34 @@ impl EventFilter for ScopedEvents {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tenko_core::{AuthStrength, SessionId, UserId};
+    use tenko_store::MemStore;
+
+    use super::*;
+    use crate::routes::findings::testkit::Reads;
+
+    /// Issue 152, row D8e: the event that tells that the findings lack something names no
+    /// object. A caller who may read only the system has that finding in the list, so the event
+    /// comes. A caller who may read no finding gets neither.
+    #[test]
+    fn the_findings_event_without_an_object_comes_to_a_reader_of_the_system() {
+        let principal = Principal::User {
+            id: UserId::generate(),
+            session: SessionId::generate(),
+            strength: AuthStrength::Passkey,
+            delegation: None,
+        };
+        for (kind, comes) in [(ObjectKind::System, true), (ObjectKind::Secret, false)] {
+            let filter = ScopedEvents::new(
+                Arc::new(Reads::all_of(kind)),
+                Arc::new(ScopeIndex::new()),
+                Arc::new(MemStore::default()),
+            );
+            let selected = filter.select(&principal, Topic::Findings, &[]);
+            assert_eq!(selected == Admission::All, comes, "{kind:?}: {selected:?}");
+        }
+    }
+}
