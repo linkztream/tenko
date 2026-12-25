@@ -434,10 +434,11 @@ impl std::fmt::Debug for ViewRead {
 /// rate limited by the caller); health conditions are set by the status
 /// ([`FindingsIndex::set_health`]). A request reads the index, never the sources.
 ///
-/// What cannot be read is said. A row that does not decode hides nothing but its own finding,
-/// which stays as it last was, and while such a row, the view ([`Unread::View`]) or a load
-/// after a good one ([`Unread::Load`]) is unread the index lists one finding more, the marker
-/// ([`map::of_unread`]).
+/// What cannot be read is said. The finding of a row that does not decode stays as it last
+/// was. An alarm or a job hides nothing else; an open proposal or a row of its key table also
+/// makes the view unread, which reads both. While such a row, the view ([`Unread::View`]) or a
+/// load after a good one ([`Unread::Load`]) is unread the index lists one finding more, the
+/// marker ([`map::of_unread`]).
 #[derive(Debug)]
 pub struct FindingsIndex {
     config: FindingsConfig,
