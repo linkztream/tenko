@@ -3065,7 +3065,7 @@ export interface paths {
         };
         /**
          * List findings
-         * @description U1. Everything Tenko noticed that a person may need to decide on, from every source (open proposals, utilization alarms, the reconciliation view and scan artifacts, jobs waiting for a person, health conditions), each with a severity (`act`, `review`, `info`), a subject, the evidence by reference and a default action. Ordered by severity, then the newest first. A principal sees the findings whose source it may read.
+         * @description U1. Everything Tenko noticed that a person may need to decide on, from every source (open proposals, utilization alarms, the reconciliation view and scan artifacts, jobs waiting for a person, health conditions), each with a severity (`act`, `review`, `info`), a subject, the evidence by reference and a default action. Ordered by severity, then the newest first. A principal sees the findings whose source it may read. When Tenko could not read everything its findings come from, the list has one finding more, of the kind and the source `health` with the code `sys.store.codec`: findings may then be missing or out of date. Everybody who may read some finding gets it, and it passes every filter except `severity`, so a list of only `review` or `info` does not carry it.
          */
         get: operations["list_findings"];
         put?: never;
@@ -3085,7 +3085,7 @@ export interface paths {
         };
         /**
          * Count findings per severity, area and source
-         * @description U1. The counts every surface reads: the rail badges, the status bar and the dashboard. `problems` is `act` plus `review`; information is never counted as a problem. `sources.proposal` equals the open proposals of `GET /proposals?state=open`. A principal counts the findings whose source it may read.
+         * @description U1. The counts every surface reads: the rail badges, the status bar and the dashboard. `problems` is `act` plus `review`; information is never counted as a problem. `sources.proposal` equals the open proposals of `GET /proposals?state=open`. A principal counts the findings whose source it may read. The finding that says that something could not be read (`sys.store.codec`) counts among `act`, the area `nodes` and the source `health`.
          */
         get: operations["count_findings"];
         put?: never;
@@ -42342,7 +42342,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The first load of the findings failed on the disk (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a minute apart, so try again after a minute */
+            /** @description The first load of the findings failed on the disk (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a minute apart, so try again after a minute. Or this finding cannot be read (`sys.store.codec`, `sys.store.storage`): a retry helps only once its record is readable */
             500: {
                 headers: {
                     [name: string]: unknown;
