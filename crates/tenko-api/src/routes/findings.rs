@@ -49,9 +49,9 @@
 //! reader: where the address lies in its scope), a health condition with read access to the
 //! system. The counts count what the principal sees. The marker goes to everybody who may read
 //! the system or something of one of the sources, and names nothing of what is unread. An
-//! identifier that the principal may not read answers as one that nothing has; only the
-//! record of a proposal or a job names its scope, so one that cannot be read answers its
-//! error to everybody who may read something of its source.
+//! identifier that the principal may not read answers as one that nothing has. Only the record
+//! of a proposal or a job names its scope, and the error of one that cannot be read says that
+//! it exists: a principal who may read all of its source gets the error, any other the 404.
 
 use std::sync::Arc;
 
@@ -231,6 +231,18 @@ impl Access {
         } else {
             source == FindingSource::Reconcile.as_str()
                 && (self.observations.as_ref()).is_some_and(|scope| !scope.is_nothing())
+        }
+    }
+
+    /// Whether the principal may learn that the record of the finding `id` cannot be read, and
+    /// so that it exists. The scope of an alarm is known ([`Self::may_ask`]); that of a
+    /// proposal or a job is not, so only who reads all of them may.
+    fn may_know_unread(&self, id: &str) -> bool {
+        match id.split_once(':') {
+            Some(("alarm", _)) => true,
+            Some(("proposal", _)) => self.proposals.is_all(),
+            Some(("job", _)) => self.jobs.is_all(),
+            _ => false,
         }
     }
 }
@@ -439,8 +451,9 @@ async fn get_finding(
 }
 
 /// The finding `id` that the index lacks: none while the index has everything. While the
-/// marker is up its own record answers, or that the record cannot be read; a finding of the
-/// reconciliation view has no record, and is unknown once the view was read.
+/// marker is up its own record answers, or that the record cannot be read, to whom that may be
+/// said; a finding of the reconciliation view has no record, and is unknown once the view was
+/// read.
 async fn unlisted(
     app: &AppState,
     index: &FindingsIndex,
@@ -462,7 +475,15 @@ async fn unlisted(
         };
     }
     let view = app.store.read(ReadConsistency::Local).await?;
-    Ok(FindingsIndex::read_record(view.as_ref(), id)?)
+    match FindingsIndex::read_record(view.as_ref(), id) {
+        Err(error)
+            if (error.is(StoreError::CODEC) || error.is(StoreError::STORAGE))
+                && !access.may_know_unread(id) =>
+        {
+            Ok(None)
+        }
+        read => Ok(read?),
+    }
 }
 
 #[cfg(test)]
