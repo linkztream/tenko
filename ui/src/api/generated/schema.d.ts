@@ -42342,7 +42342,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The first load of the findings failed on the disk (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a minute apart, so try again after a minute. Or this finding cannot be read (`sys.store.codec`, `sys.store.storage`): a retry helps only once its record is readable */
+            /** @description The first load of the findings failed on the disk (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a minute apart, so try again after a minute. Or this finding cannot be read (`sys.store.codec`, `sys.store.storage`): a retry helps only once its record is readable. For a proposal or a job only a principal who may read all of them gets this answer, any other a 404. While no read of the reconciliation view has been good since the start, every `reconcile:` identifier answers `sys.store.codec` to a principal who may read observations */
             500: {
                 headers: {
                     [name: string]: unknown;

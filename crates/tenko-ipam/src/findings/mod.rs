@@ -58,11 +58,13 @@
 //!
 //! # What cannot be read
 //!
-//! A row that does not decode hides nothing but its own finding, and an index that could not
-//! read everything says so with one finding more, the marker ([`of_unread`]): while a row
-//! does not decode, while the reconciliation view is unread, and after a failed load that
-//! followed a good one ([`FindingsIndex::set_unread`]). What the index had of the unread part
-//! stays listed as it last was. The marker passes every filter except the severity.
+//! An index that could not read everything says so with one finding more, the marker
+//! ([`of_unread`]): while a row does not decode, while the reconciliation view is unread, and
+//! after a failed load that followed a good one ([`FindingsIndex::set_unread`]). What the index
+//! had of the unread part stays listed as it last was; after a start it is missing. An alarm or
+//! a job that does not decode hides no other finding. An open proposal, or a row of its key
+//! table, also makes the reconciliation view unread, and with it every finding of the view. The
+//! marker passes every filter except the severity.
 
 mod index;
 pub mod map;
