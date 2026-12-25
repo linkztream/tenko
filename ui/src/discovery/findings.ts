@@ -90,6 +90,14 @@ export function proposalOf(finding: Pick<Finding, "source" | "evidence">): strin
   return finding.source === "proposal" ? finding.evidence.id : undefined;
 }
 
+/**
+ * Whether a finding says that others may be missing or out of date, because the server could not
+ * read everything they come from. It stands in every list but one of other severities.
+ */
+export function saysUnread(finding: Pick<Finding, "source" | "code">): boolean {
+  return finding.source === "health" && finding.code === "sys.store.codec";
+}
+
 /** The kind of the reconciliation view's row a finding stands for (`ipam.reconcile.view.ghost`). */
 export function viewKindOf(finding: Pick<Finding, "source" | "code">): ViewKind | undefined {
   if (finding.source !== "reconcile") return undefined;

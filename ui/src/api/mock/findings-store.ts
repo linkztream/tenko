@@ -306,8 +306,9 @@ export function mockFindings(): MockFinding[] {
       code: item.code,
       params: item.params ?? {},
       evidence: { id: item.code, path: "/system/status" },
-      // As the server: a disk short of room is freed on the host, no page to open.
-      action: [...DISK_CODES, "sys.store.disk_unknown"].includes(item.code) ? "none" : "open_status",
+      // As the server: a disk short of room is freed on the host, and the log says what could not
+      // be read; no page to open.
+      action: [...DISK_CODES, "sys.store.disk_unknown", "sys.store.codec"].includes(item.code) ? "none" : "open_status",
       since: item.since ?? new Date().toISOString(),
       source: "health",
     });
