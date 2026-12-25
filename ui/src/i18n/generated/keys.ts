@@ -1681,6 +1681,7 @@ export type MessageKey =
   | "dashboard.finding.health.migrate.takeover.not_stopped"
   | "dashboard.finding.health.sys.clock.held"
   | "dashboard.finding.health.sys.clock.jumped"
+  | "dashboard.finding.health.sys.store.codec"
   | "dashboard.finding.health.sys.update.installer_repair"
   | "dashboard.finding.kind.conflict"
   | "dashboard.finding.kind.dns"
@@ -4874,6 +4875,7 @@ export type MessageKey =
   | "errors.sys.not_ready"
   | "errors.sys.rate_limited"
   | "errors.sys.shutting_down"
+  | "errors.sys.store.codec"
   | "errors.sys.store.no_quorum"
   | "errors.sys.store.precondition_failed"
   | "errors.sys.store.shutting_down"
@@ -12228,6 +12230,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.finding.health.migrate.takeover.not_stopped",
   "dashboard.finding.health.sys.clock.held",
   "dashboard.finding.health.sys.clock.jumped",
+  "dashboard.finding.health.sys.store.codec",
   "dashboard.finding.health.sys.update.installer_repair",
   "dashboard.finding.kind.conflict",
   "dashboard.finding.kind.dns",
@@ -15421,6 +15424,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.sys.not_ready",
   "errors.sys.rate_limited",
   "errors.sys.shutting_down",
+  "errors.sys.store.codec",
   "errors.sys.store.no_quorum",
   "errors.sys.store.precondition_failed",
   "errors.sys.store.shutting_down",

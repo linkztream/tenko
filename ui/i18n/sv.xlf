@@ -894,6 +894,9 @@
       <unit id="errors.sys.store.storage">
         <segment><source>The store failed to read or write its disk. If this was a change, it may have been saved: reload and check before you try again.</source><target>Lagret kunde inte läsa eller skriva sin disk. Om detta var en ändring kan den ha sparats: läs in på nytt och kontrollera innan du försöker igen.</target></segment>
       </unit>
+      <unit id="errors.sys.store.codec">
+        <segment><source>Tenko could not read a stored record. The node's log says why.</source><target>Tenko kunde inte läsa en lagrad post. Nodens logg säger varför.</target></segment>
+      </unit>
       <unit id="errors.auth.unauthenticated">
         <segment><source>Sign in to continue.</source><target>Logga in för att fortsätta.</target></segment>
       </unit>
