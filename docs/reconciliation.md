@@ -671,6 +671,7 @@ A finding is anything Tenko noticed that a person may need to decide on (U1 of t
 | View row `rogue` whose discovered-host proposal was decided | `unknown_device` | info | none | ipam |
 | A sighting of a network's edge address (section 4.8) | `scan_artifact` | info | none | ipam |
 | Health condition: error / warning / informational (the severities of `GET /system/diagnostics`); low disk (`node.disk.low`) at the severity it names, `act` and `error` to act on and `review` to review ([observability.md](observability.md) section 4) | `health` | act / review / info | `open_status`; none for a disk short of room (`node.disk.low`, `sys.store.disk_reserve`, `sys.store.disk_unknown`), whose text says what to free on the host | by its code: `dns.*` dns, `dhcp.*` dhcp, `ipam.*` ipam, `connect.*` connectors, `cluster.*` and the store nodes, the rest settings |
+| Something that the findings come from cannot be read (section 12.4): the code `sys.store.codec`, whatever the cause | `health` | act | none; the node's log says why | nodes |
 | The topology root's sources disagree and no choice covers the candidates ([topology.md](topology.md) section 6.1; source `topology`) | `topology_root` | review | `use_root` | topology |
 | An IoT-classed host on a non-IoT WLAN; a host's address outside its SSID's VLAN (section 4.12; source `topology`) | `wlan_class`, `wlan_prefix` | review | `move_host`, with Keep on this WLAN | topology |
 
@@ -694,23 +695,46 @@ The index lives in memory on every controller (`tenko_ipam::findings::FindingsIn
 - the health conditions are set by every read of the status, and by a findings request when they are older than 15 seconds;
 - a lag behind the journal or a gap reloads the index.
 
+**What cannot be read is said.** Before the first good load the endpoints answer an error, never an empty list; after it the last list always answers with 200.
+
+| Answer | When | Worth a retry |
+|---|---|---|
+| 503 `findings.unavailable` | This server runs no index | No |
+| 503 `sys.not_ready`, `reason` `starting` | The first load has not ended; a request waits at most 5 s for it | Yes, in seconds |
+| 503 `sys.store.shutting_down` | The node ends before a good load | Yes, after its restart |
+| 503 `sys.store.stopped` | The store stopped on a storage failure before a good load | Only after its restart |
+| 500 `sys.store.storage`, 500 `sys.internal` | The first load failed on the disk, or on a panic | Yes, after a minute |
+| 500 `sys.store.codec` or `sys.store.storage`, `GET /findings/{id}` only | That finding cannot be read | Not until the record is readable |
+
+A failed load is tried again after 1 s, then after twice the time, at most a minute. `GET /health/ready` does not wait for the findings.
+
+After a good load the list has one finding more while it may lack something, the **marker** (code `sys.store.codec`, to act on): "Tenko could not read everything its findings come from. Findings may be missing or out of date here. The node's log says why." It is up while
+
+- a stored proposal, alarm or job, or a row of their key tables, does not decode. Such a row hides no other finding, and its own finding stays as it last was. The marker goes when the row is written again or deleted; no timer tries a row again;
+- the reconciliation view cannot be read. The view is all or nothing, since without one fact a live host reads as a ghost: its findings stay as they were. A lease view ([dhcp.md](dhcp.md) section 12.3) that was never built, or that has not reached a revision that a refresh asked for 30 s ago, counts as unread too. The first load waits for its first build until 4 s after the load began;
+- a load after a good one failed, or the store stopped.
+
+The marker names nothing of what is unread, since it goes to everybody who may read the system or something of the proposals, prefixes, jobs or observations. It passes every filter except `severity`: a list of `review` or `info` only does not carry it. While it is up, `GET /findings/{id}` reads the one record of a proposal, an alarm or a job that the index lacks. One that is no finding now, and one outside the caller's scope, answers 404. Only the record of a proposal or a job names its scope, so one that cannot be read answers its error to everybody who may read something of its source. A finding of the view answers 500 `sys.store.codec` until the view has been read once since the start, then 404 when it is not listed.
+
+The system status and the diagnostics have the marker, or the error of the first load, as one warning more, an error. The log has one warning per code of a failed load and of an unread view, and one per table when its unread rows change, with their count and the first five identifiers; for `ipam.proposal_keys` only the count, since such a key can hold a MAC address.
+
 The counts are cached until the next change, so a read of the counts costs a copy; on 10,000 open proposals the first count stays well under its budget of 50 ms (`findings::tests::the_counts_of_ten_thousand_proposals_stay_within_budget`).
 
 | Endpoint | Operation | Notes |
 |---|---|---|
 | `GET /api/v1/findings` | `list_findings` | filters `severity`, `kind`, `subject`, `area`, `source` (repeatable or comma-separated), `prefix` (a prefix identifier), `site` (a site identifier: its prefixes) and `q` (text of the summary, the subject or the code); ordered by severity, then the newest first; paged with `limit` (1 to 1,000) and `cursor` |
 | `GET /api/v1/findings/counts` | `count_findings` | `total` and `problems`, `areas` (one member per area: ipam, dns, dhcp, discovery, topology, jobs, connectors, nodes, settings, each with `act`, `review` and `info`) and `sources`; the rail badges and the status bar read it |
-| `GET /api/v1/findings/{id}` | `get_finding` | one finding; 404 `findings.not_found` |
+| `GET /api/v1/findings/{id}` | `get_finding` | one finding; 404 `findings.not_found`; 500 when it cannot be read |
 
-A server without the service answers 503 `findings.unavailable`. A principal sees the findings whose source it may read: a proposal's where it may read the proposal (a scoped reader: where the proposal's subject lies in its scope), an alarm's where it may read the prefix, a job's where it may read the job, a view row's where it may read observations, a health condition's where it may read the system. The counts count what the principal sees.
+A principal sees the findings whose source it may read: a proposal's where it may read the proposal (a scoped reader: where the proposal's subject lies in its scope), an alarm's where it may read the prefix, a job's where it may read the job, a view row's where it may read observations, a health condition's where it may read the system. The counts count what the principal sees.
 
 Identifiers are derived from the source's and stay the same while the source lasts: `proposal:<id>`, `alarm:<prefix id>`, `job:<id>`, `reconcile:<digest of the view row's key>`, `health:<digest of the code and its parameters>`, `topology:root:<digest of the candidates>` and `topology:wlan:<digest of the rule, the host and the SSID>`. A topology finding keeps the time this controller first saw it as its `since`.
 
-The topic `findings` of `GET /api/v1/events` carries one event per change of the index, kind `findings.changed`, with the proposals, prefixes and jobs whose findings changed among `objects` (none for a change of the view or of health) and `params.revision`, the store revision the index applied. It is published after the index applied the change, so a client that reloads on the event reads the new state. These events come from the index, not the journal, and are not replayed: a client reloads the counts when it connects.
+The topic `findings` of `GET /api/v1/events` carries one event per change of the index, kind `findings.changed`, with the proposals, prefixes and jobs whose findings changed among `objects` (none for a change of the view, of health or of the marker, nor for a load of the index) and `params.revision`, the store revision the index applied. It is published after the index applied the change, so a client that reloads on the event reads the new state. These events come from the index, not the journal, and are not replayed: a client reloads the counts when it connects.
 
 ### 12.5 Tests
 
-`crates/tenko-ipam/src/findings/tests.rs` covers the mapping per source and severity, the ghost aging, the counts per severity, area and source, the conflict listed once, and the budget of the counts. `crates/tenko-ipam/tests/findings.rs` runs the reconciler: the guard rail for IPv4 (network and broadcast address) and IPv6 (the subnet-router anycast address is an artifact, the last address an ordinary one), an open conflict on the network address closed with its reason on the proposal, a ghost that ages into a finding to review, and the index following a proposal through change sets. `crates/tenko-api/src/routes/findings/tests.rs` checks that the counts equal the open proposals of the Discovery list, that a decision reaches the counts and the `findings` topic, the filters and the paging, and that a principal counts only what it may read.
+`crates/tenko-ipam/src/findings/tests.rs` covers the mapping per source and severity, the ghost aging, the counts per severity, area and source, the conflict listed once, and the budget of the counts. `crates/tenko-ipam/tests/findings.rs` runs the reconciler: the guard rail for IPv4 (network and broadcast address) and IPv6 (the subnet-router anycast address is an artifact, the last address an ordinary one), an open conflict on the network address closed with its reason on the proposal, a ghost that ages into a finding to review, and the index following a proposal through change sets. `crates/tenko-api/src/routes/findings/tests.rs` checks that the counts equal the open proposals of the Discovery list, that a decision reaches the counts and the `findings` topic, the filters and the paging, and that a principal counts only what it may read. What cannot be read has its tests in the second part of the last two files, on a store that fails, panics, stops or lags (`routes/findings/testkit.rs`).
 
 ### 12.6 In the web UI
 
