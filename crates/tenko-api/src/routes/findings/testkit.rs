@@ -703,7 +703,8 @@ impl Bench {
         self.findings.index().get(MARKER).is_some()
     }
 
-    /// The findings of the reconciliation view in the index.
+    /// The findings of the reconciliation view in the index. The marker is none of them: it
+    /// passes the filter of the source because it passes every filter except the severity.
     pub(crate) fn view_findings(&self) -> Vec<Finding> {
         let query = FindingQuery {
             sources: vec![FindingSource::Reconcile],
@@ -711,7 +712,9 @@ impl Bench {
             ..FindingQuery::default()
         };
         let page = self.findings.index().list(&query, &|_| true);
-        page.expect("the list").items
+        let mut items = page.expect("the list").items;
+        items.retain(|finding| finding.id != MARKER);
+        items
     }
 
     /// The events of the topic `findings` from now on.
