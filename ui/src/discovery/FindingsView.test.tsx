@@ -453,6 +453,17 @@ describe("what the header, the chips and the empty list do not claim", () => {
     expect(empty()).toContain("Nothing to show");
   });
 
+  it("a severity filter that leaves out that something could not be read: \"Nothing to show\"", async () => {
+    allWell();
+    await open(paths.discovery({ severity: "review" }));
+    expect(empty()).toContain("No proposal matches the filter");
+    cleanup();
+    setMockHealthFindings([{ code: "sys.store.codec", severity: "act", area: "nodes", summary: "not everything could be read" }]);
+    await open(paths.discovery({ severity: "review" }));
+    expect(empty()).not.toContain("No proposal matches the filter");
+    expect(empty()).toContain("Nothing to show");
+  });
+
   it("V20c: the chip of a chosen kind without a row has no number", async () => {
     allWell();
     await open("/discovery?kind=conflict");
