@@ -83,6 +83,11 @@ const ERRORS: &[&str] = &[
     tenko_store::StoreError::DISK_RESERVE,
     tenko_store::StoreError::STOPPED,
     tenko_store::api::DISK_UNKNOWN,
+    // The findings are not loaded, or they lack what a stored record that does not decode
+    // says (`crate::findings::FindingsService::add_unread`).
+    tenko_store::StoreError::STORAGE,
+    tenko_store::StoreError::CODEC,
+    tenko_core::error::codes::INTERNAL,
     // A controller that stopped writing for good under a fence that also stops its dns and
     // dhcp roles; a conflict keeps them serving and stays a warning.
     tenko_store::FenceReason::Reverted.code(),
@@ -392,6 +397,7 @@ async fn system_diagnostics(
     tail: Option<Extension<Arc<LogTail>>>,
     auth: Option<Extension<Arc<tenko_auth::AuthService>>>,
     mirrors: Option<Extension<Arc<tenko_migrate::mirror::MirrorService>>>,
+    findings: Option<Extension<Arc<crate::findings::FindingsService>>>,
     Ctx(ctx): Ctx,
 ) -> Result<Json<SystemDiagnostics>, ApiError> {
     state.authorize(&ctx.principal, Action::Read, &super::system_object())?;
@@ -402,6 +408,9 @@ async fn system_diagnostics(
     status
         .warnings
         .extend(crate::routes::migrate::warnings(mirrors.map(|Extension(m)| m)).await);
+    if let Some(Extension(findings)) = findings {
+        findings.add_unread(&mut status.warnings);
+    }
     let view = state.store.read(ReadConsistency::Local).await?;
     let profile = view
         .get_typed(&tenko_auth::model::SETTINGS, &())?

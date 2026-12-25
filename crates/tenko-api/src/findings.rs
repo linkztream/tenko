@@ -42,7 +42,7 @@ use futures::StreamExt;
 use tenko_core::{Coded, CodedError, ObjectRef, Revision, Timestamp};
 use tenko_ipam::{
     IpamResult,
-    findings::{FindingLevel, FindingsConfig, FindingsIndex, HealthItem, Unread},
+    findings::{FindingLevel, FindingsConfig, FindingsIndex, HealthItem, UNREAD_ID, Unread},
     observe::dhcp::LeaseFacts,
     topology::TopologyService,
 };
@@ -341,6 +341,32 @@ impl FindingsService {
 
     fn is_loaded(&self) -> bool {
         matches!(*self.progress.borrow(), Progress::Loaded)
+    }
+
+    /// Adds to the warnings of the status what the findings cannot read, unless they have its
+    /// code already (the disk guard reports a stopped store too): the error of the last load
+    /// while none has been good, then the marker. The caller gives its warnings to the index
+    /// first ([`Self::set_health`]), so that this one never becomes a second finding.
+    pub fn add_unread(&self, warnings: &mut Vec<StatusWarning>) {
+        let warning = if let Progress::Failed(error) = &*self.progress.borrow() {
+            let error = error.coded_error();
+            StatusWarning {
+                code: error.code.to_string(),
+                detail: error.detail.clone(),
+                params: error.params.clone(),
+            }
+        } else if let Some(marker) = self.index.get(UNREAD_ID) {
+            StatusWarning {
+                code: marker.code,
+                detail: marker.summary,
+                params: marker.params,
+            }
+        } else {
+            return;
+        };
+        if warnings.iter().all(|held| held.code != warning.code) {
+            warnings.push(warning);
+        }
     }
 
     /// Whether the health conditions are older than [`HEALTH_TTL`] or were never set.
