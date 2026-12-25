@@ -227,7 +227,7 @@ mod tests {
             .filter_map(|operation| operation["responses"]["503"]["description"].as_str())
             .filter(|text| text.contains("`sys.store.") || text.contains("`node.roles.store`"))
             .collect();
-        assert_eq!(descriptions.len(), 19, "{descriptions:#?}");
+        assert_eq!(descriptions.len(), 22, "{descriptions:#?}");
         for text in descriptions {
             assert!(
                 text.ends_with(
