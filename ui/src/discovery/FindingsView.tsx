@@ -12,7 +12,7 @@
 //
 // Filters live in the URL: `severity` (act, review, info: a chip each, the status bar links set
 // it), `kind` (a chip per kind with its count, applied on the loaded rows so the other chips keep
-// theirs), `prefix` (a chip that removes it) and `q` (the query field, sent after a pause).
+// theirs; the finding that says that others may be missing stays under each), `prefix` (a chip that removes it) and `q` (the query field, sent after a pause).
 //
 // Selecting a row opens the side panel: a proposal's (/discovery/<proposal id>, as before), or a
 // row of the reconciliation view's (/discovery/<finding id>); a finding of another source (a job,
@@ -41,7 +41,7 @@ import { ReconcileReportDialog, RejectDialog } from "./dialogs";
 import { DiscoveryNav } from "./DiscoveryNav";
 import { findingColumns } from "./findingColumns";
 import { DecisionPanel, type PanelTarget } from "./FindingPanel";
-import { FINDING_KINDS, findingRule, kindGlyph, kindWord, LEVELS, levelWord, proposalOf, rowClassOf, selectionOf, type Finding, type FindingKind, type FindingLevel } from "./findings";
+import { FINDING_KINDS, findingRule, kindGlyph, kindWord, LEVELS, levelWord, proposalOf, rowClassOf, saysUnread, selectionOf, type Finding, type FindingKind, type FindingLevel } from "./findings";
 import { readPrefix, useSourceNames } from "./refs";
 import "./discovery.css";
 import "./findings.css";
@@ -111,10 +111,10 @@ export default function FindingsView() {
   });
   const [prefixInfo] = createResource(prefix, (id) => readPrefix(id));
 
-  /** The rows of the chosen kinds; every chip counts the loaded rows of its kind. */
+  /** The rows of the chosen kinds, and what says that some may be missing; every chip counts the loaded rows of its kind. */
   const rows = createMemo(() => {
     const chosen = kinds();
-    return chosen.length === 0 ? source.rows() : source.rows().filter((f) => chosen.includes(f.kind));
+    return chosen.length === 0 ? source.rows() : source.rows().filter((f) => chosen.includes(f.kind) || saysUnread(f));
   });
   const kindCounts = createMemo(() => {
     const out = new Map<FindingKind, number>();
