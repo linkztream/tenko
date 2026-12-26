@@ -3,9 +3,11 @@
 //
 // The service Metrics lets a controller read another controller's current figures and the
 // history of its dashboard tiles, so the dashboard of any controller shows the whole cluster.
-// A caller needs the role `controller`. A build before work package WP3.5 answers
-// UNIMPLEMENTED to both methods, a build before the dashboard history (WP18.1) to History; a
-// controller whose API has not started yet answers UNAVAILABLE.
+// A caller needs the role `controller`, and either a node record that names the role and holds
+// its certificate or, without a record, membership of the callee's Raft group and no revocation
+// that names it; any other caller gets PERMISSION_DENIED. A build before work package WP3.5
+// answers UNIMPLEMENTED to both methods, a build before the dashboard history (WP18.1) to
+// History; a controller whose API has not started yet answers UNAVAILABLE.
 syntax = "proto3";
 
 package tenko.cluster.v1;

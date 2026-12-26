@@ -50,13 +50,14 @@ The two rounds share the services of `compose.yml`; `account` runs the controlle
    the node with `POST /dns/kerberos/import`, the request `tenko dns kerberos import`
    sends. The route takes an interactive session, so the round signs in rather than using a
    token.
-2. The access list `ad-lab` (every principal of `LAB.EXAMPLE.TEST`) and the two zones,
+2. The access list `ad-lab` (every principal of `LAB.EXAMPLE.TEST`, and the TSIG key
+   `app.lab.example.test` for the last rows) and the two zones,
    secure only (`require_tsig`, the Kerberos settings of the realm, ownership `windows`,
    Domain Controllers and Domain Admins privileged by their SIDs from the controller), and
    the address of `ns1.lab.example.test`, the SOA's `mname`, whose SPN the clients ask a
    ticket for. The round runs under the Lab profile (for the plain HTTP API), which
    requires no signature whatever `require_tsig` says: what refuses an unsigned update here
-   is the list, which names principals and no address. Under Standard and Hardened
+   is the list, which names principals and a key and no address. Under Standard and Hardened
    `require_tsig` holds as well.
 3. The rows:
 
@@ -95,6 +96,17 @@ round creates two more computer accounts for them, `WSBOB$` and `SRV01$`.
 | `own.static` | `SRV01$` cannot claim its static record |
 | `own.release` | After a release through the owner view, the name is not open to another principal |
 | `own.assign` | The name reassigned to `bob` with his SID: `bob` changes it and owns it, `assigned` |
+
+Last, who writes what answers for other names ([docs/dns.md](../../../docs/dns.md) section 13.2), in the same zone, which keeps owners. The list also names the TSIG key of a program, `app.lab.example.test`, generated for the run.
+
+| Row | Check |
+|---|---|
+| `own.delegate` | A user is REFUSED an NS at `_tcp`; `_ldap._tcp` still answers with the controller |
+| `own.admin_ns` | The domain administrator adds an NS at the apex |
+| `own.dc_again` | The controller's `samba_dnsupdate` registers its records again, as in `gss.dc` |
+| `own.key_sign_in` | The key is REFUSED an SRV at `_ldap._tcp` and an A at the apex; neither is answered |
+| `own.key_others` | The key is REFUSED a wildcard and an NS at `_tcp` |
+| `own.key_ordinary` | The key adds an A at `app` |
 
 Every successful `nsupdate -g` row is also a check of the answers' signatures: `nsupdate`
 verifies the GSS-TSIG of the TKEY answer and of each update answer and reports a failure.

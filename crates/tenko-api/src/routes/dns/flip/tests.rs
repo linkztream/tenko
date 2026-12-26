@@ -7,6 +7,7 @@
 //! the DNS rights reaches every tenant's zones and none without them. While a takeover or
 //! revert job targets a zone, its flip to secondary (row H14), its change, its deletion and an
 //! import that would change its own row (row H18) are refused; a record write is not.
+//! The act that makes open names static: who may ask for it, its answers and its refusals.
 
 use std::{sync::Arc, time::Duration};
 
@@ -555,6 +556,274 @@ async fn a_caller_without_dns_rights_is_forbidden_before_the_hold_of_a_zone() {
             before,
             "{method} {uri}: nothing written"
         );
+    }
+}
+
+// ----- the act that makes open names static ------------------------------------------------
+
+fn make_static(id: &str) -> String {
+    format!("/dns/zones/{id}/make-static")
+}
+
+/// Opens names of the zone `id` as an old flip left them, straight in the store: `files`,
+/// written last by the account that a person released it from, and an AAAA beside the address
+/// that `PC01$` owns.
+async fn open_names(h: &Harness, id: &str) {
+    use tenko_core::dns::{
+        KerberosUpdate, NameOwner, NameOwnerKey, Origin, OwnerSource, PrincipalName, Rdata, Realm,
+        RecordData, RrSet, ScopeName, UpdatePolicy, ZoneId,
+        tables::{NAME_OWNERS, RRSETS},
+    };
+    let store: Arc<dyn Store> = h.env.store.clone();
+    let zones = ZoneService::with_direct_jobs(store, None, ZoneConfig::default());
+    let cx = tenko_core::RequestCtx::system(tenko_core::SystemComponent::Dns);
+    let zone: ZoneId = id.parse().expect("a zone id");
+    let realm = Realm::new("EXAMPLE.TEST").expect("realm");
+    let kerberos = tenko_dns::zone::ZoneChange {
+        update: Some(UpdatePolicy {
+            kerberos: Some(KerberosUpdate::for_realm(realm)),
+            ..UpdatePolicy::default()
+        }),
+        ..tenko_dns::zone::ZoneChange::default()
+    };
+    zones
+        .update(&cx, zone, kerberos, None)
+        .await
+        .expect("the Kerberos settings");
+    let principal = |text: &str| PrincipalName::parse(text).expect("principal");
+    let v4 = |last: u8| RecordData::A {
+        address: [192, 0, 2, last].into(),
+    };
+    let v6 = RecordData::Aaaa {
+        address: "2001:db8::21".parse().expect("address"),
+    };
+    let mut batch = WriteBatch::for_request(&cx);
+    for (label, data, origin, writer) in [
+        ("files", v4(80), Origin::Ad, Some("FILES$@EXAMPLE.TEST")),
+        ("pc01", v4(21), Origin::Dynamic, Some("PC01$@EXAMPLE.TEST")),
+        ("pc01", v6, Origin::Ad, None),
+    ] {
+        let rrset = RrSet {
+            zone,
+            scope: ScopeName::DEFAULT,
+            name: format!("{label}.example.test").parse().expect("name"),
+            rtype: data.rtype(),
+            ttl: 1_200,
+            rdata: vec![Rdata::from_data(&data)],
+            origin,
+            key: None,
+            principal: writer.map(principal),
+            updated: tenko_core::ipam::Stamp::new(cx.now, cx.principal.clone()),
+        };
+        batch
+            .put_typed(&RRSETS, &rrset.key(), &rrset)
+            .expect("encode");
+    }
+    let key = NameOwnerKey {
+        zone,
+        scope: ScopeName::DEFAULT,
+        name: "pc01.example.test".parse().expect("name"),
+    };
+    let owner = NameOwner {
+        sid: None,
+        principal: principal("PC01$@EXAMPLE.TEST"),
+        since: cx.now,
+        hold_until: None,
+        how: OwnerSource::Claimed,
+    };
+    batch.put_typed(&NAME_OWNERS, &key, &owner).expect("encode");
+    h.env.store.propose(batch).await.expect("the open names");
+}
+
+/// Row S10. The list needs `dns.write`, which a token may hold; the write also needs a session
+/// that signed in within five minutes.
+#[tokio::test]
+async fn the_act_checks_who_asks() {
+    let (h, admin, operator, viewer) = harness().await;
+    let id = zone(&h, &admin).await;
+    open_names(&h, &id).await;
+    let uri = make_static(&id);
+    let list = json!({"dry_run": true});
+    let listed = h.call("POST", &uri, Cookie(&operator), Some(&list)).await;
+    listed.assert_status(200);
+    let write = json!({"approve": listed.body["digest"]});
+    let token = h
+        .call(
+            "POST",
+            "/auth/tokens",
+            Cookie(&admin),
+            Some(&json!({ "name": "ci", "expires_in_days": 30 })),
+        )
+        .await;
+    token.assert_status(201);
+    let token = token.body["token"].as_str().expect("token").to_owned();
+    for body in [&list, &write] {
+        h.call("POST", &uri, Cookie(&viewer), Some(body))
+            .await
+            .assert_problem(403, "auth.forbidden");
+    }
+    h.call("POST", &uri, Bearer(&token), Some(&list))
+        .await
+        .assert_status(200);
+    h.call("POST", &uri, Bearer(&token), Some(&write))
+        .await
+        .assert_problem(403, "auth.forbidden");
+
+    age(&h, &operator).await;
+    h.call("POST", &uri, Cookie(&operator), Some(&write))
+        .await
+        .assert_problem(403, "auth.step_up_required");
+    // The list holds each set's revision, so it is the same only when nothing was written.
+    let again = h.call("POST", &uri, Cookie(&operator), Some(&list)).await;
+    again.assert_status(200);
+    assert_eq!(again.body, listed.body);
+    h.call("POST", &uri, Cookie(&admin), Some(&write))
+        .await
+        .assert_status(200);
+}
+
+/// The answer of the act: each set as the zone's record list shows it, with the account that
+/// wrote it and the owner that gets it, and the counts; the write answers the same with its
+/// revision.
+#[tokio::test]
+async fn the_act_answers_its_list_as_the_records_show_it() {
+    let (h, admin, operator, _) = harness().await;
+    let id = zone(&h, &admin).await;
+    open_names(&h, &id).await;
+    let records = format!("/dns/zones/{id}/records?origin=ad");
+    let shown = h.call("GET", &records, Cookie(&operator), None).await;
+    shown.assert_status(200);
+    let shown = shown.body["items"].as_array().expect("items").clone();
+    assert_eq!(shown.len(), 2);
+    let uri = make_static(&id);
+    let list = json!({"dry_run": true, "dynamic": false});
+    let listed = h.call("POST", &uri, Cookie(&operator), Some(&list)).await;
+    listed.assert_status(200);
+    let sets = listed.body["sets"].as_array().expect("sets");
+    assert_eq!(sets.len(), 2);
+    for (set, record) in sets.iter().zip(&shown) {
+        for (field, value) in record.as_object().expect("a record") {
+            assert_eq!(&set[field], value, "{field} of {record}");
+        }
+    }
+    assert_eq!(sets[0]["principal"], "FILES$@EXAMPLE.TEST");
+    assert!(
+        sets[0].get("owner").is_none_or(Value::is_null),
+        "{}",
+        sets[0]
+    );
+    let owner = sets[1]["owner"].to_string();
+    assert!(owner.contains("PC01$@EXAMPLE.TEST"), "{owner}");
+    for (field, value) in [
+        ("zone", json!(id)),
+        ("dry_run", json!(true)),
+        ("rrsets", json!(1)),
+        ("to_owner", json!(1)),
+        ("imported", json!(0)),
+        ("left", json!(0)),
+        ("more", json!(0)),
+    ] {
+        assert_eq!(listed.body[field], value, "{field}");
+    }
+    let digest = listed.body["digest"].as_str().expect("a digest");
+    assert!(listed.body.get("revision").is_none_or(Value::is_null));
+
+    let write = json!({"dynamic": false, "approve": digest});
+    let written = h.call("POST", &uri, Cookie(&operator), Some(&write)).await;
+    written.assert_status(200);
+    let mut expected = listed.body.clone();
+    expected["dry_run"] = json!(false);
+    expected["revision"] = written.body["revision"].clone();
+    assert!(!expected["revision"].is_null());
+    assert_eq!(written.body, expected);
+    let left = h.call("GET", &records, Cookie(&operator), None).await;
+    assert_eq!(left.body["items"], json!([]));
+
+    // The list is empty now, so the digest is another list's.
+    let stale = h.call("POST", &uri, Cookie(&operator), Some(&write)).await;
+    stale.assert_problem(409, "dns.zone.make_static.changed");
+    let now = h.call("POST", &uri, Cookie(&operator), Some(&list)).await;
+    assert_eq!(stale.body["params"]["digest"], now.body["digest"]);
+    let bare = h
+        .call("POST", &uri, Cookie(&operator), Some(&json!({})))
+        .await;
+    bare.assert_problem(400, "dns.zone.invalid");
+    assert_eq!(bare.body["params"]["field"], "approve");
+}
+
+/// Row S11. No zone, a secondary zone and a catalog zone refuse the list and the write. In a
+/// zone with nothing to close both answer zeros, and the write changes and audits nothing.
+#[tokio::test]
+async fn the_act_refuses_a_zone_that_is_no_primary_and_writes_nothing_without_open_names() {
+    let (h, admin, operator, _) = harness().await;
+    let id = zone(&h, &admin).await;
+    let uri = make_static(&id);
+    let list = json!({"dry_run": true});
+    let listed = h.call("POST", &uri, Cookie(&operator), Some(&list)).await;
+    listed.assert_status(200);
+    let before = h.env.store.status().revision;
+    let write = json!({"approve": listed.body["digest"]});
+    let written = h.call("POST", &uri, Cookie(&operator), Some(&write)).await;
+    written.assert_status(200);
+    for body in [&listed.body, &written.body] {
+        for count in ["rrsets", "to_owner", "imported", "left", "more"] {
+            assert_eq!(body[count], 0, "{count}");
+        }
+        assert_eq!(body["sets"], json!([]));
+        assert!(body.get("revision").is_none_or(Value::is_null), "{body}");
+    }
+    // An audit record would be a write too.
+    assert_eq!(h.env.store.status().revision, before, "nothing written");
+
+    let catalog = h
+        .call(
+            "POST",
+            "/dns/zones",
+            Cookie(&admin),
+            Some(&json!({"name": "catalog.example.test", "kind": "primary", "catalog": true,
+                          "name_servers": ["ns1.example.test"],
+                          "soa": {"mname": "ns1.example.test", "rname": "hostmaster.example.test"}})),
+        )
+        .await;
+    catalog.assert_status(201);
+    let catalog = catalog.body["id"].as_str().expect("id").to_owned();
+    h.call(
+        "POST",
+        &format!("/dns/zones/{id}/flip"),
+        Cookie(&operator),
+        Some(&to_secondary(&json!({"address": "192.0.2.5"}))),
+    )
+    .await
+    .assert_status(200);
+    let none = tenko_core::dns::ZoneId::generate().to_string();
+    let before = h.env.store.status().revision;
+    for (zone, status, code) in [
+        (&none, 404, "dns.zone.not_found"),
+        (&id, 409, "dns.zone.flip.not_primary"),
+        (&catalog, 409, "dns.zone.flip.catalog"),
+    ] {
+        for body in [&list, &write] {
+            h.call("POST", &make_static(zone), Cookie(&operator), Some(body))
+                .await
+                .assert_problem(status, code);
+        }
+    }
+    assert_eq!(h.env.store.status().revision, before, "nothing written");
+}
+
+/// Row S13. A field that the server does not know is refused, not passed over: a later form of
+/// the call must not be answered as this one.
+#[tokio::test]
+async fn the_act_refuses_a_field_it_does_not_know() {
+    let (h, admin, operator, _) = harness().await;
+    let id = zone(&h, &admin).await;
+    for body in [
+        json!({"dry_run": true, "scope": "inside"}),
+        json!({"dry_run": true, "Dynamic": true}),
+    ] {
+        h.call("POST", &make_static(&id), Cookie(&operator), Some(&body))
+            .await
+            .assert_problem(400, "sys.invalid_request");
     }
 }
 

@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | `ghost` | An active address of a managed or dynamic host that no current fact shows, and that nothing has shown for longer than the lease time of the DHCP scope of its network (the reconciler's orphan age where no Tenko scope serves it); only where DHCP or a probe could see it | intent for `reserved` and `static` hosts (IPAM-16); the lease for `dynamic` hosts |
 //! | `rogue` | A current lease or sighting inside a network of intent, at an address without intent, of a device whose MAC address no interface carries | the newest sighting; the row links the open discovered-host proposal (IPAM-15) |
-//! | `orphan` | A DNS record (A, AAAA or PTR of the origins `ipam` and `manual`) for an address that no host holds | the orphan rule for a record IPAM wrote (Phase 2's `dns_orphaned_record`, linked); the record itself for one written by hand |
+//! | `orphan` | A DNS record (A, AAAA or PTR of the origins `ipam` and `manual`) for an address that no host holds | the orphan rule for a record IPAM wrote (Phase 2's `dns_orphaned_record`, linked); the record itself for a static one |
 //! | `ptr_mismatch` | A PTR record whose name is not the address's DNS name of intent or, without one, not a name of its forward records | intent for a managed host's DNS name; the forward record otherwise |
 //! | `conflict` | Two MAC addresses on one address across the leases and the sightings, or an address the DHCP role abandoned on a conflict (WP8.5) (IPAM-23) | none: never resolved automatically |
 //!
@@ -175,7 +175,7 @@ pub enum WinRule {
     NeverAutomatic,
     /// A record IPAM wrote without intent: the orphan rule decides.
     OrphanRule,
-    /// A record written by hand stays as written.
+    /// A static record (origin `manual`) stays as written.
     ManualRecord,
     /// Without a DNS name of intent the forward record wins.
     ForwardRecord,
@@ -211,7 +211,7 @@ impl WinRule {
                 "IPAM wrote the record and no host holds the address any more: the orphan rule removes or proposes it"
             }
             WinRule::ManualRecord => {
-                "a record written by hand stays as written: give the address a host or delete the record"
+                "a static record stays as written: give the address a host or delete the record"
             }
             WinRule::ForwardRecord => {
                 "without a DNS name of intent the forward record wins: correct the PTR record"

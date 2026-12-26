@@ -552,6 +552,11 @@ const ENDPOINTS: &[(&str, &str, &str)] = &[
     // WP14.0: the flip and the release of a zone (stubs).
     ("POST", "/dns/zones/{id}/flip", "flip_dns_zone"),
     ("POST", "/dns/zones/{id}/release", "release_dns_zone"),
+    (
+        "POST",
+        "/dns/zones/{id}/make-static",
+        "make_dns_names_static",
+    ),
     ("GET", "/dns/views", "list_dns_views"),
     ("POST", "/dns/views", "create_dns_view"),
     ("GET", "/dns/views/{id}", "get_dns_view"),

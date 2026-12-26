@@ -1175,8 +1175,8 @@ describe("settings", () => {
   it("refuses a stale revision and applies a matching one", async () => {
     resetMockDb("signed-in");
     const stale = await patch("/api/v1/settings/security", { lockout: "lock_until_unlock" }, { headers: { "if-match": '"1"' } });
-    const problem = expectProblem(stale, 412, "sys.store.precondition_failed");
-    expect(problem.params).toEqual({ expected: "1", actual: String(INITIAL_REVISION) });
+    // As the server answers here and for a user (crates/tenko-api/src/routes/settings.rs, users.rs).
+    expectProblem(stale, 409, "auth.conflict");
 
     const fresh = await patch<SecuritySettingsView>(
       "/api/v1/settings/security",
@@ -1195,8 +1195,8 @@ describe("settings", () => {
     // The old revision is stale now; `*` always applies.
     expectProblem(
       await patch("/api/v1/settings/security", { mfa: "everyone" }, { headers: { "if-match": `"${INITIAL_REVISION}"` } }),
-      412,
-      "sys.store.precondition_failed",
+      409,
+      "auth.conflict",
     );
     const star = await patch<SecuritySettingsView>("/api/v1/settings/security", { mfa: "everyone" }, { headers: { "if-match": "*" } });
     expect(star.status).toBe(200);
@@ -1653,8 +1653,8 @@ describe("users", () => {
     const id = MOCK_USER_IDS.sam;
     expectProblem(
       await patch(`/api/v1/users/${id}`, { display_name: "Sam E." }, { headers: { "if-match": '"1"' } }),
-      412,
-      "sys.store.precondition_failed",
+      409,
+      "auth.conflict",
     );
     const done = await patch<UserInfo>(`/api/v1/users/${id}`, { display_name: "Sam E.", language: "" }, { headers: { "if-match": `"${INITIAL_REVISION}"` } });
     expect(done.status).toBe(200);
@@ -1664,9 +1664,11 @@ describe("users", () => {
     expect(done.res.headers.get("etag")).toBe(`"${done.body.revision}"`);
     expectProblem(
       await patch(`/api/v1/users/${id}`, { display_name: "Again" }, { headers: { "if-match": `"${INITIAL_REVISION}"` } }),
-      412,
-      "sys.store.precondition_failed",
+      409,
+      "auth.conflict",
     );
+    // A deletion has no such check.
+    expect((await del(`/api/v1/users/${id}`, { headers: { "if-match": `"${INITIAL_REVISION}"` } })).status).toBe(204);
   });
 
   it("disables a user, ends their sessions and resets a password", async () => {

@@ -23,6 +23,7 @@ import { renderRoute } from "../app/testing/render";
 import { alex, signInAlex } from "../auth/account/testkit";
 import { setSessionForTest } from "../auth/session";
 import { resetGroupStateForTest } from "../grid/groups";
+import { setLocale } from "../i18n";
 import { applied, confirmPlan, recordWrites } from "../ipam/testkit";
 import FindingsStatus from "../shell/FindingsStatus";
 import { useFindingCounts, type FindingCounts, type LevelCounts } from "../shell/findings";
@@ -43,8 +44,9 @@ beforeEach(async () => {
   await signInAlex();
 });
 
-afterEach(() => {
+afterEach(async () => {
   setSessionForTest(null);
+  await setLocale("en");
 });
 
 function renderList(url: string = paths.discovery()) {
@@ -247,6 +249,25 @@ describe("the default action of a row", () => {
     expect(link("reconcile:ptr").getAttribute("href")).toBe(paths.address("192.0.2.30"));
     expect(link("reconcile:ptr").textContent).toBe("Fix PTR");
     expect(link("health:h1").getAttribute("href")).toBe(paths.nodes());
+  });
+
+  it("leads from the names without an owner to the zone's dialog that makes them static", async () => {
+    const findings = [
+      { id: "health:z1", kind: "health", severity: "review", area: "dns", subject: { kind: "node", label: "dns.zone.unclaimed", objects: [] }, summary: "8 record sets of corp.example.test came without an owner", code: "dns.zone.unclaimed", params: { zone: "corp.example.test", zone_id: "z1", count: "8" }, evidence: { id: "dns.zone.unclaimed", path: "/system/status" }, action: "open_status", since: iso(Date.now()), source: "health" },
+    ];
+    server.use(http.get("*/api/v1/findings", () => HttpResponse.json({ items: findings, next_cursor: null, revision: 1 })));
+    renderList();
+    await waitFor(() => expect(findingRows()).toHaveLength(1));
+    const link = within(rowOf("health:z1")).getByTestId("finding-action");
+    expect(link.textContent).toBe("Make names static");
+    expect(link.getAttribute("href")).toBe("/dns/zones/z1?act=make-static");
+    const evidence = () => screen.getByTestId("finding-evidence").textContent;
+    expect(evidence()).toBe(
+      "8 record sets of corp.example.test came without an owner: by a flip in 0.0.12 or 0.0.13, an approved Windows import, or a released owner. A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership; locator names (_ldap, _msdcs) are not open. Make names static closes them. After an import or a release, let the computers register first: in a zone that takes secure updates with the Windows ownership rules, a static name refuses them.",
+    );
+    await setLocale("sv");
+    await waitFor(() => expect(evidence()).toContain("8 postuppsättningar i corp.example.test kom utan ägare"));
+    expect(screen.getByTestId("finding-action").textContent).toBe("Gör namn statiska");
   });
 
   it("opens a job's finding on its job instead of a panel", async () => {

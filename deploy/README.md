@@ -36,6 +36,24 @@ Three ways to a running node, each in one command, and the same command again up
 A virtual machine needs no script of its own: install the distribution, then run
 `install.sh` in it as on any Linux machine.
 
+### Synchronize the host's clock first
+
+Tenko never sets the clock. It judges leases, certificates and approvals by it. Synchronize it
+before the first start: a clock that is corrected by more than five seconds after Tenko has
+started is a jump, and parts of Tenko then wait until an administrator confirms the clock
+([cluster.md](../docs/cluster.md), section 12.8).
+
+In an Active Directory domain, take the time from the domain controllers. A domain
+controller that keeps time from its own clock reports an error of about ten seconds. If the
+host does not accept it, raise `RootDistanceMaxSec=` (systemd-timesyncd) or `maxdistance`
+(chrony). Otherwise point every node at the same approved sources, four where you can, and
+prefer sources with NTS (authenticated NTP): in chrony, the option `nts` on a `server` line.
+A container uses the clock of its host: synchronize the host.
+
+`timedatectl` on Linux and `w32tm /query /status` on Windows show whether the host is
+synchronized. Synchronized means that the host follows its source, not that the source is
+right. Tenko does not check this for you yet.
+
 ### A Linux machine
 
 While the repository is private, bring the binary along: copy the release asset

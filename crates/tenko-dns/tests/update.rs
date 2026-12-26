@@ -72,6 +72,12 @@ use tenko_store::{
 use tenko_vault::MemVault;
 use tokio_util::sync::CancellationToken;
 
+use support::{
+    a, dname,
+    guarded::{Bench, Case, Ops, Sender, again, cases, ds, lease, registered_ns, registration},
+    ns,
+};
+
 const KEY: &str = "update.example.test";
 const ZONE: &str = "example.test";
 
@@ -800,6 +806,106 @@ async fn the_lab_profile_takes_unsigned_updates_from_the_lists() {
         )
         .await;
     assert_eq!(got.rcode, rcode::REFUSED, "outside the lists");
+}
+
+/// dns.md section 13.2: no client gets a protected name by asking for it, in a zone without
+/// owners too, unsigned or signed with a key; nor does an unsigned one get a wildcard, which
+/// answers every one of them that does not exist. A key keeps its right to a wildcard. Each
+/// send asks for a name of its own. An ordinary name is taken.
+#[tokio::test]
+async fn a_service_name_is_nobodys_in_a_zone_without_owners() {
+    let lab = lab_with(true, UpdateSettings::default(), UpdateProfile::Lab).await;
+    let mut taken = Vec::new();
+    for label in [
+        "wpad",
+        "isatap",
+        "autodiscover",
+        "lyncdiscover",
+        "enterpriseregistration",
+        "enterpriseenrollment",
+        "*",
+    ] {
+        for (site, signed) in [("open", false), ("keyed", true)] {
+            let own = format!("{label}.{site}.example.test");
+            let msg = Msg::default().add(&own, 1, 60, &A_9);
+            let got = if signed {
+                lab.signed(&msg, "192.0.2.10").await
+            } else {
+                lab.send(&msg, "192.0.2.10", None).await
+            };
+            let stands = lab.rrset(&own, Rtype::A).await;
+            if signed && label == "*" {
+                assert_eq!(got.rcode, 0, "{own}: {got:?}");
+                let key = stands.expect("the key's wildcard stands").key;
+                assert_eq!(key, Some(name(KEY)), "{own}");
+            } else if got.rcode != rcode::REFUSED || stands.is_some() {
+                taken.push(format!("{own}: rcode {}", got.rcode));
+            }
+        }
+    }
+    let msg = Msg::default().add("pc07.example.test", 1, 60, &A_9);
+    assert_eq!(lab.send(&msg, "192.0.2.10", None).await.rcode, 0);
+    assert!(taken.is_empty(), "taken: {taken:#?}");
+}
+
+/// A name that redirects or delegates answers for every name below it, a protected one too:
+/// no unsigned client writes a DNAME, or an NS below or at the apex, by an update. A key
+/// keeps its right to them, and what it wrote stands with its name.
+#[tokio::test]
+async fn an_update_neither_redirects_nor_delegates_a_zone() {
+    let mut taken = Vec::new();
+    let other = wire_name("other.test");
+    let own = wire_name("ns1.example.test");
+    let rows = [
+        (
+            "a DNAME at the apex",
+            "example.test",
+            Rtype::DNAME,
+            39,
+            false,
+        ),
+        (
+            "a DNAME below it",
+            "branch.example.test",
+            Rtype::DNAME,
+            39,
+            false,
+        ),
+        (
+            "an NS below the apex",
+            "branch.example.test",
+            Rtype::NS,
+            2,
+            false,
+        ),
+        ("the NS set of the apex", "example.test", Rtype::NS, 2, true),
+    ];
+    for (what, at, kind, code, swap) in rows {
+        for signed in [false, true] {
+            let lab = lab_with(true, UpdateSettings::default(), UpdateProfile::Lab).await;
+            let mut msg = Msg::default().add(at, code, 60, &other);
+            if swap {
+                msg = msg.delete_record(at, code, &own);
+            }
+            let got = if signed {
+                lab.signed(&msg, "192.0.2.10").await
+            } else {
+                lab.send(&msg, "192.0.2.10", None).await
+            };
+            let stands = lab.rrset(at, kind).await;
+            if signed {
+                assert_eq!(got.rcode, 0, "{what}: {got:?}");
+                let set = stands.expect("what the key wrote stands");
+                assert_eq!(set.key, Some(name(KEY)), "{what}");
+                assert_eq!(set.rdata.len(), 1, "{what}: {set:?}");
+                assert_eq!(set.rdata[0].as_bytes(), other, "{what}");
+            } else if got.rcode != rcode::REFUSED {
+                let stands = stands.map(|set| set.records());
+                taken.push(format!("{what}: rcode {}, {stands:?}", got.rcode));
+            }
+        }
+    }
+    assert!(taken.is_empty(), "taken: {taken:#?}");
 }
 
 #[tokio::test]
@@ -1545,4 +1651,675 @@ async fn a_limited_signed_update_is_dropped_never_slipped() {
         .filter(|_| ask(&responder, s, &unsigned, "192.0.2.20", start) == (Reply::Send, true))
         .count();
     assert_eq!(slips, 5, "every second limited unsigned update is the slip");
+}
+
+// Who may write, by an update, a record that answers for names other than its own.
+
+impl Lab {
+    fn bench(&self) -> Bench<'_> {
+        Bench {
+            zones: &self.zones,
+            zone: &self.zone,
+            path: &self.path,
+            directory: &self.directory,
+            catalog: &self.catalog,
+        }
+    }
+
+    fn keyed(&self) -> Sender {
+        Sender::signed("a key", Arc::clone(&self.key), "192.0.2.10")
+    }
+}
+
+/// The lab under `profile` with the zone's own list protecting `proxy` and no signature asked
+/// for, so that the lists alone let an unsigned client in.
+async fn open(profile: UpdateProfile) -> Lab {
+    let lab = lab_with(true, UpdateSettings::default(), profile).await;
+    lab.bench()
+        .set_policy(|update| {
+            update.protected_labels = vec!["proxy".to_owned()];
+            update.require_tsig = false;
+        })
+        .await;
+    lab
+}
+
+/// An unsigned client writes no protected name, no wildcard, no NS, no DNAME and no DS: not
+/// where nothing stands, and where a person made one it neither changes nor deletes it. Each
+/// is REFUSED and writes nothing.
+#[tokio::test]
+async fn an_unsigned_client_writes_nothing_that_answers_for_other_names() {
+    let lab = open(UpdateProfile::Lab).await;
+    let by = Sender::unsigned("192.0.2.10");
+    let wrong = lab.bench().refuses(&by, &cases(ZONE)).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A key writes no protected name either, new or a person's.
+#[tokio::test]
+async fn a_key_writes_no_protected_name() {
+    let lab = open(UpdateProfile::Lab).await;
+    let mut names = cases(ZONE);
+    names.retain(|case| case.protected);
+    let wrong = lab.bench().refuses(&lab.keyed(), &names).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A key keeps its right to a wildcard, NS, DNAME and DS, a person's too, and what it wrote
+/// carries its name.
+#[tokio::test]
+async fn a_key_writes_a_wildcard_a_delegation_and_a_redirection() {
+    let lab = open(UpdateProfile::Lab).await;
+    let mut types = cases(ZONE);
+    types.retain(|case| !case.protected);
+    let wrong = lab.bench().does(&lab.keyed(), &types, None).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One protected name, one wildcard and one NS of the table, enough where the profile or the
+/// key is what differs.
+fn one_of_each() -> Vec<Case> {
+    let mut some = cases(ZONE);
+    some.retain(|case| {
+        ["wpad.example.test", "*.example.test", "branch.example.test"].contains(&case.at.as_str())
+    });
+    some
+}
+
+impl Lab {
+    /// A key that Tenko holds and that no access list names, from an address of `lan`.
+    async fn unlisted(&self) -> Sender {
+        let named = "transfer.example.test";
+        let new = NewKey {
+            name: name(named),
+            algorithm: TsigAlgorithm::HmacSha256,
+            secret: None,
+            description: None,
+        };
+        let created = self.zones.create_key(&cx(), new).await.expect("key");
+        let secret =
+            tenko_dns::zone::encoding::base64_decode(created.secret.as_str()).expect("base64");
+        self.directory
+            .load(&self.zones, &mut HashMap::new())
+            .await
+            .expect("directory");
+        let key = TsigKey::new(&name(named), TsigAlgorithm::HmacSha256, &secret);
+        Sender::signed("a key no list names", Arc::new(key), "192.0.2.10")
+    }
+}
+
+/// The three profiles in which the lists alone may let an update in.
+const OPEN: [UpdateProfile; 3] = [
+    UpdateProfile::Home,
+    UpdateProfile::Standard,
+    UpdateProfile::Lab,
+];
+
+/// The rule is the same in every profile that takes an update without a signature: an
+/// unsigned client writes none of them, a key no protected name, whether a list names the
+/// key or an address of a list lets it in.
+#[tokio::test]
+async fn the_guard_holds_in_every_profile_that_asks_for_no_signature() {
+    let mut wrong = Vec::new();
+    for profile in OPEN {
+        let lab = open(profile).await;
+        let bench = lab.bench();
+        let all = one_of_each();
+        let names: Vec<_> = all.iter().filter(|case| case.protected).cloned().collect();
+        let mut found = bench.refuses(&Sender::unsigned("192.0.2.10"), &all).await;
+        found.extend(bench.refuses(&lab.keyed(), &names).await);
+        found.extend(bench.refuses(&lab.unlisted().await, &names).await);
+        wrong.extend(found.iter().map(|row| format!("{}: {row}", profile.name())));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every key that Tenko holds counts as a key where no signature is asked for, one that no
+/// list names too: it keeps the right to a wildcard and an NS in every such profile.
+#[tokio::test]
+async fn every_key_keeps_its_right_in_every_profile_that_asks_for_no_signature() {
+    let mut wrong = Vec::new();
+    for profile in OPEN {
+        let lab = open(profile).await;
+        let mut types = one_of_each();
+        types.retain(|case| !case.protected);
+        for by in [lab.keyed(), lab.unlisted().await] {
+            let found = lab.bench().does(&by, &types, None).await;
+            wrong.extend(found.iter().map(|row| format!("{}: {row}", profile.name())));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Hardened: a key writes no protected name.
+#[tokio::test]
+async fn hardened_a_key_writes_no_protected_name() {
+    let lab = open(UpdateProfile::Hardened).await;
+    let mut names = one_of_each();
+    names.retain(|case| case.protected);
+    let wrong = lab.bench().refuses(&lab.keyed(), &names).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Hardened: an unsigned client is refused by the profile, with the profile's reason, before
+/// anybody looks at the names; a key keeps its right to a wildcard and an NS.
+#[tokio::test]
+async fn hardened_refuses_an_unsigned_client_by_its_own_reason_and_keeps_the_keys_right() {
+    let lab = open(UpdateProfile::Hardened).await;
+    let mut all = one_of_each();
+    let by = Sender::unsigned("192.0.2.10");
+    let wrong = lab.bench().refuses(&by, &all).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for case in &all {
+        let got = lab.bench().send(&by, &case.ops).await;
+        assert!(
+            got.text.contains("Hardened profile"),
+            "{}: {got:?}",
+            case.what
+        );
+    }
+    all.retain(|case| !case.protected);
+    let wrong = lab.bench().does(&lab.keyed(), &all, None).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An unsigned deletion of an NS, a DNAME or a DS that is not there changes nothing and is
+/// answered NOERROR, as a client that cleans up expects; so is one that the NS set of the
+/// apex ignores (RFC 2136 section 3.4.2.4): the set, its last record and the name.
+#[tokio::test]
+async fn a_deletion_that_changes_nothing_is_not_refused_for_its_type() {
+    let lab = open(UpdateProfile::Lab).await;
+    let bench = lab.bench();
+    let (held, other) = (ns("ns.old.test"), ns("ns.other.test"));
+    let (branch, www, gone) = (
+        "branch.example.test",
+        "www.example.test",
+        "gone.example.test",
+    );
+    bench
+        .write(branch, Rtype::NS, &[held], Origin::Manual)
+        .await;
+    let by = Sender::unsigned("192.0.2.10");
+    let before = bench.rows().await;
+    for (what, ops) in [
+        ("an NS set", Ops::default().delete_rrset(gone, Rtype::NS)),
+        ("an NS", Ops::default().delete_record(gone, &other)),
+        ("a DNAME", Ops::default().delete_rrset(www, Rtype::DNAME)),
+        ("a DS", Ops::default().delete_record(branch, &ds(1))),
+        (
+            "an NS of a set",
+            Ops::default().delete_record(branch, &other),
+        ),
+        (
+            "a DNAME of the apex",
+            Ops::default().delete_record(ZONE, &dname("other.test")),
+        ),
+        (
+            "the NS set of the apex",
+            Ops::default().delete_rrset(ZONE, Rtype::NS),
+        ),
+        (
+            "its last NS",
+            Ops::default().delete_record(ZONE, &ns("ns1.example.test")),
+        ),
+        ("the name of the apex", Ops::default().delete_name(ZONE)),
+        ("a name", Ops::default().delete_name(gone)),
+    ] {
+        let got = bench.send(&by, &ops).await;
+        assert_eq!(got.rcode, 0, "{what}: {got:?}");
+        assert!(bench.rows().await == before, "{what}: a row was written");
+    }
+}
+
+/// A protected name and a wildcard are refused by name, whatever the update would change: an
+/// absent one is not deleted either. And an NS that a key wrote is not refreshed by an
+/// unsigned client that sends the same record: it keeps its data, its key and its time.
+#[tokio::test]
+async fn a_name_is_refused_when_nothing_would_change_and_a_type_when_it_is_sent_again() {
+    let lab = open(UpdateProfile::Lab).await;
+    let bench = lab.bench();
+    let (wpad, star, branch) = ("wpad.example.test", "*.example.test", "branch.example.test");
+    let delegation = Ops::default().add(branch, &ns("ns.other.test"));
+    let got = bench.send(&lab.keyed(), &delegation).await;
+    assert_eq!(got.rcode, 0, "{got:?}");
+    let before = bench.rows().await;
+    let unsigned = Sender::unsigned("192.0.2.10");
+    let absent = |at| {
+        [
+            Ops::default().delete_name(at),
+            Ops::default().delete_rrset(at, Rtype::A),
+            Ops::default().delete_record(at, &a(9)),
+        ]
+    };
+    let mut wrong = Vec::new();
+    for (what, by, all) in [
+        ("an absent wpad", &unsigned, absent(wpad).to_vec()),
+        ("an absent wpad", &lab.keyed(), absent(wpad).to_vec()),
+        ("an absent wildcard", &unsigned, absent(star).to_vec()),
+        ("the key's NS again", &unsigned, vec![delegation]),
+    ] {
+        for (index, ops) in all.iter().enumerate() {
+            let got = bench.send(by, ops).await;
+            if !got.refused() || bench.rows().await != before {
+                wrong.push(format!("{what} by {}, update {index}: {got:?}", by.what));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One refused operation refuses its whole message, whether it stands first or last, and
+/// nothing of a message that arrives at the same time: the other client's name is the only
+/// thing written, in one serial step with one `dns.update.apply`.
+#[tokio::test]
+async fn a_refused_type_refuses_its_whole_message_and_no_other() {
+    let lab = open(UpdateProfile::Lab).await;
+    let bench = lab.bench();
+    let (by, neighbor) = (
+        Sender::unsigned("192.0.2.10"),
+        Sender::unsigned("192.0.2.11"),
+    );
+    let delegation = ns("ns.other.test");
+    let mut wrong = Vec::new();
+    for (what, own, branch, other, ops) in [
+        (
+            "the NS last",
+            "pc07.example.test",
+            "branch.example.test",
+            "pc08.example.test",
+            Ops::default()
+                .add("pc07.example.test", &a(7))
+                .add("branch.example.test", &delegation),
+        ),
+        (
+            "the NS first",
+            "pc17.example.test",
+            "east.example.test",
+            "pc18.example.test",
+            Ops::default()
+                .add("east.example.test", &delegation)
+                .add("pc17.example.test", &a(7)),
+        ),
+    ] {
+        let applied = async || {
+            let actions = lab.audit_actions().await;
+            actions.iter().filter(|a| *a == "dns.update.apply").count()
+        };
+        let (serial, commits) = (lab.serial().await, applied().await);
+        let theirs = Ops::default().add(other, &a(8));
+        let (got, their) = tokio::join!(bench.send(&by, &ops), bench.send(&neighbor, &theirs));
+        assert_eq!(their.rcode, 0, "{what}: {their:?}");
+        assert_eq!(
+            bench.sets(other).await.len(),
+            1,
+            "{what}: the other client's name"
+        );
+        let written = bench.sets(own).await.len() + bench.sets(branch).await.len();
+        let steps = (lab.serial().await - serial, applied().await - commits);
+        if !got.refused() || written != 0 || steps != (1, 1) {
+            wrong.push(format!(
+                "{what}: {got:?}, {written} RRsets, steps {steps:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A prerequisite only reads: one about a protected name or an NS refuses nobody. One that
+/// does not hold answers with its own RCODE before the rule is asked, so an NS behind it is
+/// not refused and no refusal is audited.
+#[tokio::test]
+async fn a_prerequisite_is_no_write_and_comes_before_the_guard() {
+    let lab = open(UpdateProfile::Lab).await;
+    let by = Sender::unsigned("192.0.2.10");
+    let (wpad, branch) = ("wpad.example.test", "branch.example.test");
+    for (own, needs) in [
+        (
+            "pc07.example.test",
+            Ops::default().needs(wpad, Rtype(TYPE_ANY), CLASS_NONE),
+        ),
+        (
+            "pc08.example.test",
+            Ops::default().needs(wpad, Rtype::A, CLASS_NONE),
+        ),
+        (
+            "pc09.example.test",
+            Ops::default().needs(branch, Rtype::NS, CLASS_NONE),
+        ),
+        (
+            "pc10.example.test",
+            Ops::default().needs(ZONE, Rtype::NS, CLASS_ANY),
+        ),
+    ] {
+        let got = lab.bench().send(&by, &needs.add(own, &a(7))).await;
+        assert_eq!(got.rcode, 0, "{own}: {got:?}");
+        assert_eq!(lab.bench().sets(own).await.len(), 1, "{own}");
+    }
+    let before = lab.bench().rows().await;
+    let unmet = Ops::default()
+        .needs(branch, Rtype::NS, CLASS_ANY)
+        .add(branch, &ns("ns.other.test"));
+    let got = lab.bench().send(&by, &unmet).await;
+    assert_eq!(got.rcode, rcode::NXRRSET, "{got:?}");
+    assert!(lab.bench().rows().await == before, "a row was written");
+    assert!(lab.refusals.0.lock().expect("refusals").is_empty());
+}
+
+/// Each refusal is audited once, a protected name by the code of its own that an operator
+/// watches for and everything else by the general one, with the key (`none` for an unsigned
+/// client), the name and, where the type is what is refused, the type.
+#[tokio::test]
+async fn each_refusal_of_the_guard_is_audited_once_with_its_code_and_its_key() {
+    let lab = open(UpdateProfile::Lab).await;
+    let take = || std::mem::take(&mut *lab.refusals.0.lock().expect("refusals"));
+    let mut all = cases(ZONE);
+    let by = Sender::unsigned("192.0.2.10");
+    let mut wrong = lab.bench().audits(&by, &all, take).await;
+    all.retain(|case| case.protected);
+    wrong.extend(lab.bench().audits(&lab.keyed(), &all, take).await);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The answer carries the first 64 octets of a reason, so the refusal of a type or a wildcard
+/// starts with what its sender needs: the client reads that whole at a name of ordinary
+/// length. The audit record has the whole reason (the test above).
+#[tokio::test]
+async fn a_refused_client_reads_first_what_it_needs() {
+    let lab = open(UpdateProfile::Standard).await;
+    let by = Sender::unsigned("192.0.2.10");
+    for (at, record, read) in [
+        (
+            "*.apps.example.test",
+            a(9),
+            "needs a TSIG key or a privileged principal: wildcard *.apps.exam",
+        ),
+        (
+            "branch.example.test",
+            ns("ns.other.test"),
+            "needs a TSIG key or a privileged principal: NS at branch.example",
+        ),
+    ] {
+        let ops = Ops::default().add(at, &record);
+        let got = lab.bench().send(&by, &ops).await;
+        assert!(got.refused(), "{at}: {got:?}");
+        assert_eq!(got.text, read);
+    }
+}
+
+impl Lab {
+    /// What the node answers for the address at `at`, once the index holds all that was
+    /// written.
+    async fn found(&self, at: &str) -> &'static str {
+        let revision = self.zones.view(None).await.expect("view").revision();
+        wait_until_async("the index holds what was written", || async {
+            self.catalog.revision() >= revision
+        })
+        .await;
+        let catalog = self.catalog.load();
+        match catalog
+            .index()
+            .lookup(&DefaultScopes, &wire_name(at), Rtype::A)
+        {
+            Lookup::Answer { .. } => "an answer",
+            Lookup::Delegation { .. } => "a referral",
+            Lookup::Dname { .. } => "a redirection",
+            _ => "something else",
+        }
+    }
+}
+
+const HOST: &str = "host.example.test";
+const BELOW: &str = "host.branch.example.test";
+
+/// The lab with an address of IPAM below `branch` beside the one at [`HOST`].
+async fn with_ipam_names() -> Lab {
+    let lab = open(UpdateProfile::Lab).await;
+    let address = [a(51)];
+    lab.bench()
+        .write(BELOW, Rtype::A, &address, Origin::Ipam)
+        .await;
+    lab
+}
+
+/// What takes IPAM's names off the air without a change to them: an NS at the very name, and
+/// an NS or a DNAME above it.
+fn over_ipam() -> [(&'static str, &'static str, &'static str, RecordData); 3] {
+    let branch = "branch.example.test";
+    [
+        (HOST, HOST, "a referral", ns("ns.other.test")),
+        (branch, BELOW, "a referral", ns("ns.other.test")),
+        (branch, BELOW, "a redirection", dname("other.test")),
+    ]
+}
+
+/// With `may_replace_ipam` off an unsigned client does not take IPAM's names from the side or
+/// from above either: both are still answered.
+#[tokio::test]
+async fn an_unsigned_client_does_not_hide_the_names_of_ipam() {
+    let mut wrong = Vec::new();
+    for (at, hidden, _, record) in over_ipam() {
+        let lab = with_ipam_names().await;
+        assert_eq!(lab.found(hidden).await, "an answer");
+        let ops = Ops::default().add(at, &record);
+        let by = Sender::unsigned("192.0.2.10");
+        let got = lab.bench().send(&by, &ops).await;
+        let found = lab.found(hidden).await;
+        if !got.refused() || found != "an answer" {
+            wrong.push(format!("{record:?} at {at}: {got:?}, {hidden}: {found}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What stays open: `may_replace_ipam` guards the RRset, not the name, and a key that may
+/// delegate and redirect hides IPAM's names by it. A key is trusted with the whole zone.
+#[tokio::test]
+async fn a_key_still_hides_the_names_of_ipam() {
+    for (at, hidden, answer, record) in over_ipam() {
+        let lab = with_ipam_names().await;
+        let ops = Ops::default().add(at, &record);
+        let got = lab.bench().send(&lab.keyed(), &ops).await;
+        assert_eq!(got.rcode, 0, "{record:?} at {at}: {got:?}");
+        assert_eq!(lab.found(hidden).await, answer, "{hidden}");
+    }
+}
+
+const BRANCH: &str = "branch.example.test";
+const SERVER: &str = "ns1.branch.example.test";
+
+/// The lab with a person's delegation of [`BRANCH`] to [`SERVER`] and that server's address;
+/// and an unsigned update that puts another address in its place.
+async fn with_a_delegation() -> (Lab, Ops) {
+    let lab = open(UpdateProfile::Lab).await;
+    let bench = lab.bench();
+    let by = Origin::Manual;
+    bench.write(BRANCH, Rtype::NS, &[ns(SERVER)], by).await;
+    bench.write(SERVER, Rtype::A, &[a(81)], by).await;
+    let ops = Ops::default()
+        .add(SERVER, &a(66))
+        .delete_record(SERVER, &a(81));
+    (lab, ops)
+}
+
+/// What stays open: the address of a server that an NS names is an ordinary record at an
+/// ordinary name, so an unsigned client changes it and every referral carries its address.
+#[tokio::test]
+async fn the_address_of_a_delegations_server_is_an_ordinary_name() {
+    let (lab, ops) = with_a_delegation().await;
+    let by = Sender::unsigned("192.0.2.10");
+    let got = lab.bench().send(&by, &ops).await;
+    assert_eq!(got.rcode, 0, "{got:?}");
+    assert_eq!(lab.found("www.branch.example.test").await, "a referral");
+    let catalog = lab.catalog.load();
+    let [glue, _] = catalog
+        .index()
+        .addresses(&DefaultScopes, &wire_name(SERVER));
+    let glue: Vec<_> = glue.expect("glue").rdata.iter().collect();
+    assert_eq!(glue, [&Rdata::from_data(&a(66))]);
+}
+
+/// The way out: with the server's first label in the zone's list, the person's address stands
+/// alone.
+#[tokio::test]
+async fn a_protected_label_keeps_the_address_of_a_delegations_server() {
+    let (lab, ops) = with_a_delegation().await;
+    lab.bench()
+        .set_policy(|update| update.protected_labels.push("ns1".to_owned()))
+        .await;
+    let before = lab.bench().rows().await;
+    let by = Sender::unsigned("192.0.2.10");
+    let got = lab.bench().send(&by, &ops).await;
+    let stands = lab.bench().set(SERVER, Rtype::A).await.expect("an address");
+    assert!(got.refused(), "{got:?}, and {:?} stands", stands.records());
+    assert!(lab.bench().rows().await == before, "a row was written");
+}
+
+/// The variant without a Kerberos account (docs/active-directory.md section 4.2): the zone
+/// takes unsigned updates from the controllers' addresses, and a controller registers its
+/// addresses and its locator records from one.
+#[tokio::test]
+async fn a_controller_registers_its_records_unsigned_from_its_address() {
+    let lab = open(UpdateProfile::Standard).await;
+    let by = Sender::unsigned("192.0.2.2");
+    let wrong = lab.bench().registers(&by, &registration(ZONE)).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// In that variant a controller does not register its NS: a person writes the set by hand.
+#[tokio::test]
+async fn a_controller_registers_no_ns_unsigned_from_its_address() {
+    let lab = open(UpdateProfile::Standard).await;
+    let before = lab.bench().rows().await;
+    let (at, record) = registered_ns(ZONE);
+    let ops = Ops::default().add(&at, &record);
+    let got = lab.bench().send(&Sender::unsigned("192.0.2.2"), &ops).await;
+    assert!(got.refused(), "{got:?}");
+    assert!(lab.bench().rows().await == before, "a row was written");
+}
+
+/// Programs that hold a key keep their names.
+#[tokio::test]
+async fn programs_with_a_key_keep_their_names() {
+    let lab = open(UpdateProfile::Standard).await;
+    let wrong = lab.bench().programs(&lab.keyed()).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A DHCP server with a key passes the names of its clients on: a device that calls itself
+/// `wpad` gets none.
+#[tokio::test]
+async fn a_dhcp_server_with_a_key_gets_no_name_for_a_device_called_wpad() {
+    let lab = open(UpdateProfile::Standard).await;
+    let before = lab.bench().rows().await;
+    let ops = lease("wpad.example.test");
+    let got = lab.bench().send(&lab.keyed(), &ops).await;
+    assert!(got.refused(), "{got:?}");
+    assert!(lab.bench().rows().await == before, "a row was written");
+}
+
+/// A label that the zone's list gets later guards the name that a key wrote before: the key
+/// neither refreshes, changes nor deletes it, and it is still answered.
+#[tokio::test]
+async fn a_name_that_a_key_wrote_is_guarded_once_its_label_is_listed() {
+    let lab = open(UpdateProfile::Standard).await;
+    let (bench, by, tool) = (lab.bench(), lab.keyed(), "tool.example.test");
+    let got = bench.send(&by, &Ops::default().add(tool, &a(30))).await;
+    assert_eq!(got.rcode, 0, "{got:?}");
+    bench
+        .set_policy(|update| update.protected_labels.push("tool".to_owned()))
+        .await;
+    let mut wrong = Vec::new();
+    for (what, ops) in again(tool, &a(30)) {
+        let before = bench.rows().await;
+        let got = bench.send(&by, &ops).await;
+        if !got.refused() || bench.rows().await != before {
+            wrong.push(format!("{what}: {got:?}"));
+        }
+    }
+    let found = lab.found(tool).await;
+    assert!(wrong.is_empty(), "{found}: {wrong:#?}");
+    assert_eq!(found, "an answer");
+}
+
+/// The lab with a second zone whose own name starts with a protected label.
+async fn with_a_protected_apex() -> (Lab, Zone) {
+    let lab = open(UpdateProfile::Standard).await;
+    let apex = "autodiscover.example.test";
+    let new = NewZone {
+        name: name(apex),
+        kind: ZoneKind::Primary,
+        tenant: None,
+        scopes: Vec::new(),
+        serial: SerialPolicy::Counter,
+        soa: SoaDefaults::new(name("ns1.example.test"), name("hostmaster.example.test")),
+        name_servers: vec![name("ns1.example.test")],
+        transfer: TransferPolicy::default(),
+        update: lab.zone.update.clone(),
+        dnssec: tenko_core::dns::DnssecPolicy::default(),
+        source: None,
+        description: None,
+        reverse_of: None,
+        catalog: false,
+    };
+    let zone = lab.zones.create(&cx(), new).await.expect("zone").zone;
+    lab.directory
+        .load(&lab.zones, &mut HashMap::new())
+        .await
+        .expect("directory");
+    (lab, zone)
+}
+
+/// The apex is a name as any other: a key does not write the top of a zone whose own name
+/// starts with a protected label.
+#[tokio::test]
+async fn a_key_does_not_write_an_apex_with_a_protected_label() {
+    let (lab, zone) = with_a_protected_apex().await;
+    let bench = Bench {
+        zone: &zone,
+        ..lab.bench()
+    };
+    let before = bench.rows().await;
+    let ops = Ops::default().add(zone.name.as_str(), &a(30));
+    let got = bench.send(&lab.keyed(), &ops).await;
+    assert!(got.refused(), "{got:?}");
+    assert!(bench.rows().await == before, "a row was written");
+}
+
+/// The names below such an apex are ordinary ones.
+#[tokio::test]
+async fn a_key_writes_the_names_below_an_apex_with_a_protected_label() {
+    let (lab, zone) = with_a_protected_apex().await;
+    let bench = Bench {
+        zone: &zone,
+        ..lab.bench()
+    };
+    let device = format!("pc07.{}", zone.name);
+    let after = [(device.as_str(), Rtype::A, vec![a(40)])];
+    let by = lab.keyed();
+    let wrong = bench.step(&by, "a lease", lease(&device), &after).await;
+    assert_eq!(wrong, None);
+}
+
+/// A DHCP client chooses its name, and one that calls itself `*` would answer for every name
+/// that is missing. An update that has the form of a DHCP server's, a DHCID or the
+/// prerequisite that the name is not in use, is refused at a wildcard in every profile, to an
+/// unsigned client and to every key that the lists let in, although a key may write a wildcard.
+#[tokio::test]
+async fn no_lease_becomes_a_wildcard() {
+    let mut wrong = Vec::new();
+    for profile in OPEN.into_iter().chain([UpdateProfile::Hardened]) {
+        let lab = open(profile).await;
+        let mut senders = vec![lab.keyed()];
+        // Hardened lets no other sender past the lists.
+        if profile != UpdateProfile::Hardened {
+            senders.push(lab.unlisted().await);
+            senders.push(Sender::unsigned("192.0.2.10"));
+        }
+        let take = || std::mem::take(&mut *lab.refusals.0.lock().expect("refusals"));
+        for by in senders {
+            let found = lab.bench().refuses_leases(&by, take).await;
+            wrong.extend(found.iter().map(|row| format!("{}: {row}", profile.name())));
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
 }

@@ -40,6 +40,7 @@ import { useOpenJobs, useSystemStatus } from "../shell/status";
 import { moduleRunning } from "../updates/modules";
 import { Attention } from "./Attention";
 import { Changes } from "./Changes";
+import { humanDuration } from "./findingWords";
 import { HealthRow } from "./HealthRow";
 import { createLiveMetrics, type LiveMetrics } from "./liveMetrics";
 import { GIB, LONG_HISTORY, diskLow } from "./metrics";
@@ -75,18 +76,6 @@ function writeShowAll(value: boolean): void {
   } catch {
     // Without session storage the choice holds for the page only.
   }
-}
-
-/** A duration as people say it: "17 h 17 min", "3 d 4 h", "5 min", "40 s". */
-export function humanDuration(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds));
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  if (d > 0) return t("dashboard.duration.days", { days: d, hours: h });
-  if (h > 0) return t("dashboard.duration.hours", { hours: h, minutes: m });
-  if (m > 0) return t("dashboard.duration.minutes", { minutes: m });
-  return t("dashboard.duration.seconds", { seconds: s });
 }
 
 /** GiB with no decimal from ten up, one below. */

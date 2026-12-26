@@ -1428,6 +1428,73 @@ async fn forget_node(controller: &Controller, node: NodeId) {
         .expect("forget the node");
 }
 
+/// The code of the refusal of `Metrics.Snapshot` and of `Metrics.History`; `None` when the
+/// call was answered.
+async fn metrics_refusals(channel: &tonic::transport::Channel) -> [Option<String>; 2] {
+    let mut metrics = v1::metrics_client::MetricsClient::new(channel.clone());
+    let snapshot = metrics.snapshot(v1::SnapshotRequest::default()).await;
+    let history = metrics.history(v1::HistoryRequest::default()).await;
+    [snapshot.map(drop), history.map(drop)].map(|answer| {
+        answer.err().map(|status| {
+            tenko_cluster::server::code_of(&status)
+                .unwrap_or_else(|| panic!("a refusal without a code: {status:?}"))
+                .to_owned()
+        })
+    })
+}
+
+/// A controller whose node record is gone is refused by the `Metrics` service, also when no
+/// revocation names it: its certificate still passes the handshake.
+#[tokio::test]
+async fn metrics_refuse_a_removed_controller_that_no_revocation_names() {
+    use tenko_cluster::metrics::{EncodedHistory, EncodedSample, SAMPLE_ENCODING};
+
+    let controller = Controller::start().await;
+    let at = Timestamp::from_unix_nanos(1_791_547_200_000_000_000).expect("time");
+    controller.registry.set_metrics_source(Arc::new(WithHistory(
+        EncodedSample {
+            node: NodeId(1),
+            at,
+            encoding: SAMPLE_ENCODING.to_owned(),
+            payload: vec![0xa0],
+            closed: Vec::new(),
+        },
+        Some(EncodedHistory {
+            node: NodeId(1),
+            at,
+            encoding: SAMPLE_ENCODING.to_owned(),
+            payload: vec![0xa0],
+        }),
+    )));
+    let dir = tempfile::tempdir().expect("dir");
+    let token = controller
+        .token(NewEnrollment {
+            roles: vec![Role::Controller],
+            ..NewEnrollment::default()
+        })
+        .await;
+    let (credentials, _) = controller
+        .enroll_with(dir.path(), "controller-2", &token, vec![1])
+        .await
+        .expect("a controller enrolls");
+    let connect = async || {
+        client::connect(
+            &controller.addr.to_string(),
+            credentials.client_config().expect("client configuration"),
+        )
+        .await
+        .expect("the handshake passes")
+    };
+    assert_eq!(metrics_refusals(&connect().await).await, [None, None]);
+
+    forget_node(&controller, credentials.identity.node).await;
+    let unknown = Some("cluster.node.unknown".to_owned());
+    assert_eq!(
+        metrics_refusals(&connect().await).await,
+        [unknown.clone(), unknown]
+    );
+}
+
 /// Waits for the next item of a stream of the cluster port and returns its refusal code.
 async fn ended_with<T: std::fmt::Debug>(
     what: &str,

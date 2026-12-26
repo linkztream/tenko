@@ -274,7 +274,7 @@ fn view_path(row_prefix: Option<tenko_core::PrefixId>, kind: &str) -> String {
 ///
 /// - `conflict`: act, while no open conflict proposal of the address lists it;
 /// - `rogue` without an open proposal (a person rejected it): information;
-/// - `orphan` of a record written by hand, `ptr_mismatch`: review;
+/// - `orphan` of a static record, `ptr_mismatch`: review;
 /// - `ghost`: information until it has been unseen for
 ///   [`FindingsConfig::ghost_review_after`], then review with the action
 ///   [`FindingAction::Decommission`]. `unseen_since` is its last sighting, or the creation of
@@ -379,7 +379,7 @@ pub(crate) fn of_row(
                 FindingLevel::Review,
                 FindingAction::DeleteRecord,
                 format!(
-                    "the DNS records {names} of {} were written by hand and no host holds the address",
+                    "the DNS records {names} of {} are static in Tenko and no host holds the address",
                     row.address
                 ),
                 since,
@@ -560,6 +560,10 @@ pub const MEASURED_PARAMS: &[&str] = &[
     "bytes",
     "margin",
     "raised_at",
+    // A held clock: its size and its end move while the hold stays one.
+    "direction",
+    "jump_secs",
+    "until",
     // The takeover findings (WP14.2): a scope that joins, a new push or a later time keeps
     // the finding while its case, mirrors and ids stay.
     "scopes",

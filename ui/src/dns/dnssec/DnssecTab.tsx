@@ -67,7 +67,9 @@ function when(value: string | null | undefined): string {
 
 /** The form of the zone's policy: the mode, the algorithm of new keys, NSEC or NSEC3, one key. */
 function PolicyForm(props: { zone: Zone; onSaved: (zone: Zone) => void }) {
-  const zone = untrack(() => props.zone);
+  // The zone the form shows: a save compares with it and sends its revision, so a change made meanwhile by another person answers 412.
+  const [shown, setShown] = createSignal(untrack(() => props.zone));
+  const zone = untrack(shown);
   const [mode, setMode] = createSignal<Mode>(zone.dnssec?.mode ?? "off");
   const [algorithm, setAlgorithm] = createSignal<DnssecAlgorithm>(zone.dnssec?.algorithm ?? "ecdsa_p256_sha256");
   const [nsec3, setNsec3] = createSignal(isNsec3(zone.dnssec));
@@ -84,12 +86,13 @@ function PolicyForm(props: { zone: Zone; onSaved: (zone: Zone) => void }) {
     setBusy(true);
     setError(undefined);
     try {
-      const next = await savePolicy(props.zone, {
+      const next = await savePolicy(shown(), {
         mode: mode(),
         algorithm: algorithm(),
         denial: nsec3() ? { kind: "nsec3", iterations: 0, salt: "" } : { kind: "nsec" },
         csk: csk(),
       });
+      setShown(next);
       toast({ kind: "ok", title: t("dns.dnssec.saved") });
       props.onSaved(next);
     } catch (err) {

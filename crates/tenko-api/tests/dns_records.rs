@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tenko_api::state::AppState;
 use tenko_core::{
     RequestCtx, SystemComponent,
-    dns::{DnsName, Origin, Rdata, RecordData, RrSet, Rtype, ScopeName, tables::RRSETS},
+    dns::{DnsName, Origin, Rdata, RecordData, RrSet, ScopeName, tables::RRSETS},
     ipam::Stamp,
 };
 use tenko_dns::zone::{ZoneConfig, ZoneService};
@@ -185,17 +185,21 @@ async fn populated(router: &Router) -> String {
 }
 
 async fn put_ipam(store: &Arc<MemStore>, zone: &str, name: &str, address: &str) {
+    let address = address.parse().expect("address");
+    put(store, zone, name, &RecordData::A { address }, Origin::Ipam).await;
+}
+
+/// Writes one record straight to the store, as a writer other than the API leaves it.
+async fn put(store: &Arc<MemStore>, zone: &str, name: &str, record: &RecordData, origin: Origin) {
     let cx = RequestCtx::system(SystemComponent::Dns);
     let rrset = RrSet {
         zone: zone.parse().expect("zone id"),
         scope: ScopeName::DEFAULT,
         name: DnsName::new(name).expect("name"),
-        rtype: Rtype::A,
+        rtype: record.rtype(),
         ttl: 600,
-        rdata: vec![Rdata::from_data(&RecordData::A {
-            address: address.parse().expect("address"),
-        })],
-        origin: Origin::Ipam,
+        rdata: vec![Rdata::from_data(record)],
+        origin,
         key: None,
         principal: None,
         updated: Stamp::new(cx.now, cx.principal.clone()),
@@ -204,7 +208,7 @@ async fn put_ipam(store: &Arc<MemStore>, zone: &str, name: &str, address: &str) 
     write
         .put_typed(&RRSETS, &rrset.key(), &rrset)
         .expect("stage");
-    store.propose(write).await.expect("ipam write");
+    store.propose(write).await.expect("a write");
 }
 
 #[tokio::test]
@@ -814,4 +818,118 @@ async fn a_revision_is_judged_in_the_scope_of_its_change() {
     let right = expecting(inside("192.0.2.90"), &own.body["revision"]);
     let done = batch(&router, id, vec![right], "").await;
     assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+}
+
+/// A zone with what an update could write before: an NS at `_tcp`, a DNAME at `branch`, a DS
+/// beside a person's NS, a `wpad` and a wildcard, each of the origin `dynamic`. With it the
+/// name and the type of each, and the record a person puts in its place.
+async fn written_by_updates(
+    router: &Router,
+    store: &Arc<MemStore>,
+) -> (String, [(&'static str, Value); 5]) {
+    let id = create_zone(router, "example.test").await;
+    let host = |text: &str| DnsName::new(text).expect("name");
+    let delegation = json!({"op": "set", "name": "signed.example.test", "type": "NS",
+        "records": [{"type": "NS", "host": "ns1.signed.example.test"}]});
+    let reply = batch(router, &id, vec![delegation], "").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let ns = RecordData::Ns {
+        host: host("ns.other.test"),
+    };
+    let dname = RecordData::Dname {
+        target: host("other.test"),
+    };
+    let ds = RecordData::Ds {
+        key_tag: 1,
+        algorithm: 13,
+        digest_type: 2,
+        digest: tenko_core::serde_util::HexBytes(vec![7; 32]),
+    };
+    let address = RecordData::A {
+        address: "192.0.2.66".parse().expect("address"),
+    };
+    let own = json!({"type": "A", "address": "192.0.2.10"});
+    let rows = [
+        (
+            "_tcp.example.test",
+            ns,
+            json!({"type": "NS", "host": "ns1.example.test"}),
+        ),
+        (
+            "branch.example.test",
+            dname,
+            json!({"type": "DNAME", "target": "own.test"}),
+        ),
+        (
+            "signed.example.test",
+            ds,
+            json!({"type": "DS", "key_tag": 2, "algorithm": 13, "digest_type": 2,
+                   "digest": "08".repeat(32)}),
+        ),
+        ("wpad.example.test", address.clone(), own.clone()),
+        ("*.example.test", address, own),
+    ];
+    for (name, record, _) in &rows {
+        put(store, &id, name, record, Origin::Dynamic).await;
+    }
+    (id, rows.map(|(name, _, own)| (name, own)))
+}
+
+/// What an update wrote is found by its type, or by the start of its name where the name is
+/// what gives it away: the five searches of the notice for administrators.
+#[tokio::test]
+async fn records_that_an_update_wrote_are_found_by_type_and_by_the_start_of_the_name() {
+    let (router, _, store) = app();
+    let (id, _) = written_by_updates(&router, &store).await;
+    for (query, found) in [
+        (
+            "?type=NS",
+            vec![
+                "example.test NS",
+                "_tcp.example.test NS",
+                "signed.example.test NS",
+            ],
+        ),
+        ("?type=DNAME", vec!["branch.example.test DNAME"]),
+        ("?type=DS", vec!["signed.example.test DS"]),
+        ("?name=wpad", vec!["wpad.example.test A"]),
+        ("?name=%2A", vec!["*.example.test A"]),
+    ] {
+        let reply = list(&router, &id, query).await;
+        assert_eq!(owners(&reply), found, "{query}");
+    }
+}
+
+/// A person deletes each of them, or puts a record of the zone's own in its place, by taking
+/// it over; without that the API refuses and names the origin.
+#[tokio::test]
+async fn a_person_deletes_or_replaces_what_an_update_wrote_by_taking_it_over() {
+    for replace in [false, true] {
+        let (router, _, store) = app();
+        let (id, rows) = written_by_updates(&router, &store).await;
+        for (name, own) in rows {
+            let mut change = json!({"op": "delete", "name": name, "type": own["type"]});
+            if replace {
+                change["op"] = json!("set");
+                change["records"] = json!([own]);
+            }
+            let refused = batch(&router, &id, vec![change.clone()], "").await;
+            refused.assert_problem(409, "dns.record.origin");
+            assert_eq!(refused.body["params"]["origin"], "dynamic", "{name}");
+            change["take_over"] = json!(true);
+            let done = batch(&router, &id, vec![change], "").await;
+            assert_eq!(done.status, StatusCode::OK, "{name}: {}", done.body);
+            let kind = own["type"].as_str().expect("type");
+            let all = list(&router, &id, &format!("?type={kind}")).await;
+            let items = all.body["items"].as_array().expect("items");
+            let held = items.iter().find(|item| item["name"] == name);
+            if replace {
+                let held = held.expect("it stands");
+                assert_eq!(held["origin"], "manual", "{held}");
+                assert_eq!(held["records"], json!([own]), "{held}");
+            } else {
+                assert_eq!(held, None, "{name}");
+            }
+        }
+    }
 }

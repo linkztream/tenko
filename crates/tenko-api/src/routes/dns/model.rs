@@ -29,6 +29,7 @@ use tenko_core::{
         MatchRule,
         NegativeTrustAnchor,
         Origin,
+        PrincipalName,
         QueryTransport,
         RecordData,
         ResolutionMode,
@@ -184,6 +185,47 @@ pub struct RrSetItem {
     /// The store revision of the RRset, for `expect_revision` of a change; absent in
     /// `after` of a dry run. The answer of a retry can have the one of the first request's
     /// write in `after`; see `revision` of the batch answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+
+/// An RRset that `POST /dns/zones/{id}/make-static` changes, as it was before.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MadeStaticItem {
+    /// The RRset as the zone's record list shows it.
+    #[serde(flatten)]
+    pub rrset: RrSetItem,
+    /// The Kerberos account that wrote it last, when a signed update did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<PrincipalName>,
+    /// The owner of the name, who gets the RRset as a `dynamic` one; absent for an RRset that
+    /// becomes `manual`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<PrincipalName>,
+}
+
+/// The answer of `POST /dns/zones/{id}/make-static`. Every count is a number of RRsets.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ZoneMakeStaticResult {
+    /// The zone.
+    pub zone: ZoneId,
+    /// Whether nothing was changed.
+    pub dry_run: bool,
+    /// The RRsets that become `manual`.
+    pub rrsets: u32,
+    /// The RRsets that become the `dynamic` ones of their name's owner.
+    pub to_owner: u32,
+    /// How many of `rrsets` and `to_owner` together an approved Windows import wrote.
+    pub imported: u32,
+    /// The `dynamic` RRsets at names without an owner that stay open.
+    pub left: u32,
+    /// The RRsets past what one write takes: read the list again after it.
+    pub more: u32,
+    /// The digest of the list, for `approve`.
+    pub digest: String,
+    /// The RRsets that change, in the order of their scopes and names.
+    pub sets: Vec<MadeStaticItem>,
+    /// The revision that committed the change; absent when nothing was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
 }

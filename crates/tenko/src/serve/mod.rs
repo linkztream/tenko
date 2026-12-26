@@ -1070,7 +1070,7 @@ async fn start(
     let mut steps = Steps::new();
     create_data_dir(&resolved.data_dir)?;
     // The clock guard as the previous run left it, before any round can destroy by the clock.
-    clock::restore(&resolved.data_dir, true);
+    let clock_logged = clock::restore(&resolved.data_dir, true);
     // A forced step of the cluster recovery that did not finish: the store may be renamed
     // aside, and a start now would make a new installation out of nothing.
     crate::cluster::recover::check_start(&resolved.data_dir, &resolved.layout().store())?;
@@ -2316,6 +2316,7 @@ async fn start(
             crate::node::enroll::host_name().unwrap_or_else(|| resolved.node_id.to_string()),
             resolved.node_id.to_string(),
         ),
+        clock_logged,
         running.stop.subscribe(),
     )));
     // node-roles: the follower of the stored role set stops with the server.

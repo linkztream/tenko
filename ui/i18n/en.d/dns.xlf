@@ -1148,6 +1148,10 @@
         <notes><note category="description">As errors.dns.record.changed, for a value that was typed into a cell of the list. The field can still be open; until it is closed the list shows the old rows.</note></notes>
         <segment><source>The RRset has changed since the list was read. Press Esc if the field is still open. Look at the list, then make the change again.</source></segment>
       </unit>
+      <unit id="errors.dns.record.changed.name_servers">
+        <notes><note category="description">On the Settings tab of a zone: the server saved the first request (all other settings) and refused the second (the name servers), because the NS set has changed since the form read it. An earlier save whose answer was lost can have made that change, so the text does not say that nothing of the person was saved.</note></notes>
+        <segment><source>The name servers have changed since this form was opened, so this save left them as they are. The other settings were saved. Load the page again, then change the name servers.</source></segment>
+      </unit>
       <unit id="errors.dns.record.exists">
         <notes><note category="description">An edit whose typed value is another record of the same RRset. The UI refuses it itself.</note></notes>
         <segment><source>The RRset holds this record already, in the list or by your last change. The change was not made.</source></segment>
@@ -1180,6 +1184,10 @@
       <unit id="errors.dns.zone.run_list">
         <notes><note category="description">Error: only a takeover run's flip may attach the run's access list to a zone with transfers without a TSIG key.</note></notes>
         <segment><source>Only a takeover run's flip lets its domain controllers transfer this zone without a TSIG key. Attach another access list, or keep Require a TSIG key for transfers on.</source></segment>
+      </unit>
+      <unit id="errors.dns.zone.make_static.changed">
+        <notes><note category="description">Error: the approved list of open names is not the one the zone has now.</note></notes>
+        <segment><source>The open names changed after the list was read, so nothing was written. Read the list again.</source></segment>
       </unit>
       <unit id="errors.dns.key.not_found">
         <segment><source>The key does not exist (any more).</source></segment>
@@ -2316,7 +2324,7 @@
         <segment><source>Protected names</source></segment>
       </unit>
       <unit id="dns.update.protected_labels_help">
-        <segment><source>Comma-separated first labels that no client gets by asking for them, beside the built-in service names (wpad, isatap, autodiscover and others), which are always protected. Only a privileged principal creates such a name by dynamic update, DHCP never writes one for a lease, and a zone file import never makes one claimable. An administrator creates one as a record and gives it an owner in the Owners tab.</source></segment>
+        <segment><source>Comma-separated first labels that no client gets by asking for them, beside the built-in service names (wpad, isatap, autodiscover and others), which are always protected. In every zone, only a privileged principal creates such a name by dynamic update, so a program with a TSIG key does not either; DHCP never writes one for a lease, and a zone file import never makes one claimable. An administrator creates one as a record and, where the zone keeps owners, gives it an owner in the Owners tab.</source></segment>
       </unit>
       <unit id="dns.zone.tab.dnssec">
         <segment><source>DNSSEC</source></segment>
@@ -2618,7 +2626,7 @@
         <segment><source>No ownership: names have no owner</source></segment>
       </unit>
       <unit id="dns.update.kerberos.ownership_help">
-        <segment><source>With the Windows rules, the principal that creates a name owns it, and only that owner or a privileged group may change or delete its records.</source></segment>
+        <segment><source>With the Windows rules, the principal that creates a name owns it, and only that owner or a privileged group may change or delete its records. A program with a TSIG key then writes ordinary names only: no locator record, no wildcard and no record of the type NS, DNAME or DS.</source></segment>
       </unit>
       <unit id="dns.update.kerberos.ownership_hardened">
         <notes><note category="description">Argument: profile is the name of the security profile in force.</note></notes>
@@ -2653,7 +2661,7 @@
         <segment><source>A SID looks like S-1-5-21-1000-2000-3000-512.</source></segment>
       </unit>
       <unit id="dns.update.kerberos.no_privileged">
-        <segment><source>No privileged group is set. No domain controller can then register its locator records (the _ldap, _kerberos and _msdcs names) in this zone.</source></segment>
+        <segment><source>No privileged group is set. No domain controller can then register its locator records (the _ldap, _kerberos and _msdcs names) in this zone while it has the Windows rules, which the Hardened profile always enforces, and no signed update writes a wildcard or a record of the type NS, DNAME or DS. Without these rules, a program with a TSIG key writes all of these.</source></segment>
       </unit>
       <unit id="dns.update.kerberos.domain_sid">
         <segment><source>Domain SID</source></segment>
@@ -2953,7 +2961,7 @@
         <segment><source>Flip {name} to primary</source></segment>
       </unit>
       <unit id="dns.zone.flip.body">
-        <segment><source>Tenko becomes the source of the zone in place. The records stay: the names a DHCP server wrote stay frozen until a takeover adopts them, the other records become AD records that the zone's dynamic updates may change, and the transfers from the primaries stop. The SOA names and the name servers become the values below.</source></segment>
+        <segment><source>Tenko becomes the source of the zone in place. The records stay: the names a DHCP server wrote stay frozen until a takeover adopts them, and the other records become static. In a zone that takes secure updates with the Windows ownership rules, a computer that registers its own name is refused at a static name; in every other zone, whoever the access lists allow can still change it. The transfers from the primaries stop. The SOA names and the name servers become the values below.</source></segment>
       </unit>
       <unit id="dns.zone.flip.submit">
         <segment><source>Flip to primary</source></segment>
@@ -2985,6 +2993,91 @@
       </unit>
       <unit id="dns.zone.release.more">
         <segment><source>and {count, plural, one {one more} other {{more} more}}</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.action">
+        <notes><note category="description">Label of the zone page's action that makes the names static that a computer account can take.</note></notes>
+        <segment><source>Make names static</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.title">
+        <segment><source>Make the open names of {name} static?</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.body">
+        <notes><note category="description">The first paragraph of the dialog that lists the open names of a zone.</note></notes>
+        <segment><source>These record sets came without an owner. A computer account that is called like a name can take it when the zone takes secure updates. Read the list before you confirm it. A writer that is called like the name proves nothing: whoever takes a name is called so. The data stays as it is.</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.count">
+        <notes><note category="description">How many record sets the act changes: {rrsets} become static and {to_owner} go to the owner that the name has already.</note></notes>
+        <segment><source>{count, plural, =0 {This list is empty.} one {One record set changes: {rrsets} becomes static, {to_owner} goes to the owner of its name.} other {# record sets change: {rrsets} become static, {to_owner} go to the owner of their name.}}</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.list">
+        <notes><note category="description">Accessible name of the list of open names.</note></notes>
+        <segment><source>Open names</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.writer">
+        <notes><note category="description">Column: the account or the key that signed the last update of the record set.</note></notes>
+        <segment><source>Written by</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.becomes">
+        <notes><note category="description">Column: what the record set is after the act.</note></notes>
+        <segment><source>Becomes</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.static">
+        <notes><note category="description">The record set becomes static.</note></notes>
+        <segment><source>Static</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.owners">
+        <notes><note category="description">The record set goes to the owner that the name has already.</note></notes>
+        <segment><source>Owned by {owner}</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.shown">
+        <segment><source>Showing {shown} of {total}. Show the whole list before you confirm it.</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.show_all">
+        <segment><source>Show all</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.refused">
+        <notes><note category="description">What the act means for computers that register themselves; {count} of the listed record sets came from an approved Windows import.</note></notes>
+        <segment><source>In a zone that takes secure updates with the Windows ownership rules, a computer is refused at a static name, its own too. That includes names that you approved in a Windows import ({count, plural, =0 {none of these record sets} other {# of these record sets}}) and names that you released from their owner. Let those computers register first. In every other zone, whoever the access lists allow can still change a static name. An update without a signature or signed with a key, when they allow it, can do so in any zone.</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.left">
+        <notes><note category="description">How many record sets the act leaves open, said before and after the write.</note></notes>
+        <segment><source>{count, plural, =0 {No dynamic record set stays open at a name without an owner.} one {# dynamic record set stays open at a name without an owner.} other {# dynamic record sets stay open at names without an owner.}}</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.more">
+        <notes><note category="description">How many open record sets wait for the next round, said before and after the write.</note></notes>
+        <segment><source>{count, plural, one {# more record set is open: one write does not take them all. Read the next list afterwards.} other {# more record sets are open: one write does not take them all. Read the next list afterwards.}}</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.dynamic">
+        <notes><note category="description">Label of the box that adds the dynamic record sets to the list.</note></notes>
+        <segment><source>Also close the dynamic records at names without an owner</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.dynamic_help">
+        <notes><note category="description">Help of the box that adds the dynamic record sets to the list.</note></notes>
+        <segment><source>Any computer account can take such a name when the zone takes secure updates. The records come from a zone that was flipped to primary more than once, from updates without a signature or signed with a key, from a DHCP server in DnsUpdateProxy, or from updates while the zone had no ownership rules. With the Windows ownership rules, a DHCP server that signs with its Windows account is refused at the names that this closes. One that signs with a key, or does not sign, is not refused: it writes its names again, and then they are open again. A name with a DHCID record is never closed.</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.changed">
+        <segment><source>The open names changed after you read the list, so nothing was written. This is the new list. What differs is marked and stands first.</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.new">
+        <notes><note category="description">Mark of a record set that was not in the list the person read, or had other data there.</note></notes>
+        <segment><source>New</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.gone">
+        <segment><source>No longer in the list: {names}.</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.confirm">
+        <notes><note category="description">Button that approves the list and makes the names static.</note></notes>
+        <segment><source>Make static</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.done">
+        <segment><source>{count, plural, =0 {No record set of {name} became static.} one {# record set of {name} is static now.} other {# record sets of {name} are static now.}}</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.done_owner">
+        <segment><source>{count, plural, one {# record set went to the owner of its name.} other {# record sets went to the owner of their name.}}</source></segment>
+      </unit>
+      <unit id="dns.zone.make_static.next">
+        <notes><note category="description">Button that lists the open names that one write did not take.</note></notes>
+        <segment><source>Next list</source></segment>
       </unit>
     </group>
   </file>

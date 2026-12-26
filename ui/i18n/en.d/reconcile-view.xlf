@@ -138,7 +138,7 @@
         <segment><source>IPAM wrote this record, so the orphan rule removes it or proposes removing it.</source></segment>
       </unit>
       <unit id="ipam.reconcile.rule.manual_record">
-        <segment><source>Written by hand, so it stays as written.</source></segment>
+        <segment><source>Static in Tenko, so it stays as written.</source></segment>
       </unit>
       <unit id="ipam.reconcile.rule.forward_record">
         <segment><source>The forward record wins: the PTR record should follow it.</source></segment>

@@ -4,6 +4,8 @@
 //! and expired contexts, a skewed signature, a replay), over a zone service on an
 //! in-memory store and the catalog the node answers from.
 
+mod support;
+
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -14,15 +16,18 @@ use std::{
 use tenko_core::{
     RequestCtx, SystemComponent,
     audit::AuditDraft,
+    clock::testing,
     dns::{
         AclEntry, DnsName, KerberosUpdate, NameOwner, NameOwnerKey, Origin, OwnerSource, Ownership,
         PrincipalName, QueryTransport, Realm, RecordData, Rtype, ScopeName, SerialPolicy, Sid,
         SoaDefaults, TsigAlgorithm, UpdatePolicy, Zone, ZoneKind, tables::NAME_OWNERS,
     },
+    testing::wait_until_async,
     timestamp::Timestamp,
 };
 use tenko_dns::{
     catalog::{self, CatalogHandle},
+    index::{DefaultScopes, Index as _, Lookup},
     respond::Conn,
     store_feed,
     tkey::{
@@ -33,7 +38,7 @@ use tenko_dns::{
     tsig::{self, GSS_TSIG, MacKey, Signer, TsigKey, Verifier},
     update::{
         UpdatePath, UpdateSettings,
-        message::{CLASS_ANY, CLASS_IN, CLASS_NONE, TYPE_ANY, push_record, write_request},
+        message::{CLASS_ANY, CLASS_IN, CLASS_NONE, TYPE_ANY, push_record, rcode, write_request},
         policy::{ProfileCell, UpdateProfile},
     },
     wire::{self, MAX_MESSAGE_LEN},
@@ -48,6 +53,15 @@ use tenko_dns::{
 use tenko_store::{MemStore, ReadViewExt as _, Store, WriteBatch};
 use tenko_vault::MemVault;
 use tokio_util::sync::CancellationToken;
+
+use support::{
+    a, aaaa, dname,
+    guarded::{
+        Bench, DHCID, NO_LEASE, Ops, Sender, again, audited_reason, cases, dhcid, lease,
+        registered_ns, registration,
+    },
+    ns, txt,
+};
 
 const ZONE: &str = "corp.example.test";
 const KEY: &str = "update.corp.example.test";
@@ -405,6 +419,27 @@ impl Lab {
                 .expect("the answer is signed with the context");
         }
         got
+    }
+
+    /// What the node answers for the SRV records at `owner`.
+    fn found(&self, owner: &str) -> &'static str {
+        let catalog = self.catalog.load();
+        match catalog
+            .index()
+            .lookup(&DefaultScopes, &name(owner).to_wire(), Rtype::SRV)
+        {
+            Lookup::Answer { .. } => "an answer",
+            Lookup::Delegation { .. } => "a referral",
+            _ => "something else",
+        }
+    }
+
+    async fn indexed(&self) {
+        let revision = self.zones.view(None).await.expect("view").revision();
+        wait_until_async("the index holds what was written", || async {
+            self.catalog.revision() >= revision
+        })
+        .await;
     }
 
     async fn tsig(&self, msg: &Msg) -> Got {
@@ -766,6 +801,64 @@ async fn dns_28_e46_a_removed_name_is_held_for_its_owner() {
         "after the hold"
     );
     assert_eq!(lab.owner(pc01).await.expect("owner").sid, Some(sid(1002)));
+}
+
+/// OPS-09: the end of a hold takes the name from its owner for good, so while the clock guard
+/// holds the clock no hold has passed, whatever the clock shows.
+#[tokio::test]
+async fn a_hold_does_not_pass_while_the_clock_is_held() {
+    let lab = lab().await;
+    let who = |principal: &str, rid, group, from| {
+        let principal = format!("{principal}@CORP.EXAMPLE.TEST");
+        lab.who(&principal, Some(sid(rid)), vec![sid(group)], from)
+    };
+    let owner = who("pc01$", 1001, 515, "192.0.2.21");
+    let other = who("pc02$", 1002, 515, "192.0.2.22");
+    let controller = who("dc01$", 1000, 516, "192.0.2.2");
+    let past = Timestamp::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("a past time");
+    let names = ["pc01", "one", "two"].map(|label| format!("{label}.corp.example.test"));
+    let mut ended = Vec::new();
+    for name in &names {
+        for msg in [
+            Msg::default().add_a(name, 21),
+            Msg::default().delete_name(name),
+        ] {
+            assert_eq!(lab.gss(&owner, &msg).await, NOERROR);
+        }
+        lab.set_hold(name, past).await;
+        ended.push(lab.owner(name).await.expect("an owner"));
+    }
+    let [taken, back, given] = &names;
+
+    // Fifteen days ahead, past every hold of fourteen.
+    let clock = testing::hold_jump(15 * 86_400_000, past);
+    let take = Msg::default().add_a(taken, 22);
+    assert_eq!(lab.gss(&other, &take).await, REFUSED);
+    assert_eq!(lab.tsig(&take).await, REFUSED);
+    assert_eq!(lab.owner(taken).await.as_ref(), Some(&ended[0]));
+    // The owner comes back to its name, and a controller's update leaves it to the owner.
+    for (signer, name, held) in [(&owner, back, &ended[1]), (&controller, given, &ended[2])] {
+        let add = Msg::default().add_a(name, 23);
+        assert_eq!(lab.gss(signer, &add).await, NOERROR);
+        let mut kept = held.clone();
+        kept.hold_until = None;
+        assert_eq!(lab.owner(name).await, Some(kept));
+    }
+    // A refresh by the owner is no new ownership, so it writes nothing.
+    lab.set_hold(back, past).await;
+    let revision = async || lab.zones.view(None).await.expect("view").revision();
+    let before = revision().await;
+    let refresh = Msg::default().add_a(back, 23);
+    assert_eq!(lab.gss(&owner, &refresh).await, NOERROR);
+    assert_eq!(revision().await, before);
+
+    drop(clock);
+    assert_eq!(lab.gss(&owner, &refresh).await, NOERROR);
+    assert_ne!(revision().await, before, "it owns the name anew");
+    assert_eq!(lab.gss(&other, &take).await, NOERROR, "the name is free");
+    assert_eq!(lab.owner(taken).await.expect("owner").sid, Some(sid(1002)));
 }
 
 /// DNS-28: an MIT principal (no PAC, no SID) owns by name; with `ownership = none` a zone
@@ -1745,6 +1838,87 @@ async fn dns_28_a_service_name_is_created_by_a_privileged_principal_only() {
     );
 }
 
+/// The locator records of the domain, which only a privileged account may change, are not
+/// taken by an NS or a DNAME at the label above them either: a client that looks for a
+/// controller still gets the controllers' answer, not a referral or a redirection.
+#[tokio::test]
+async fn an_ordinary_account_does_not_take_the_locator_records_from_above() {
+    let mut taken = Vec::new();
+    for (at, code) in [
+        ("_tcp.corp.example.test", 2),
+        ("_tcp.corp.example.test", 39),
+        ("_sites.corp.example.test", 2),
+    ] {
+        let lab = lab().await;
+        let dc = lab.who(
+            "dc01$@CORP.EXAMPLE.TEST",
+            Some(sid(1000)),
+            vec![sid(516)],
+            "192.0.2.2",
+        );
+        let alice = lab.who(
+            "pc01$@CORP.EXAMPLE.TEST",
+            Some(sid(1001)),
+            vec![sid(515)],
+            "192.0.2.21",
+        );
+        let locators = [
+            "_ldap._tcp.corp.example.test",
+            "_ldap._tcp.site._sites.corp.example.test",
+        ];
+        for ldap in locators {
+            assert_eq!(lab.gss(&dc, &Msg::default().add_srv(ldap)).await, NOERROR);
+        }
+        lab.indexed().await;
+        let before = locators.map(|ldap| lab.found(ldap));
+        let other = name("other.test").to_wire();
+        let got = lab
+            .gss(&alice, &Msg::default().rr(at, code, CLASS_IN, 60, &other))
+            .await;
+        lab.indexed().await;
+        let after = locators.map(|ldap| lab.found(ldap));
+        if got != REFUSED || before != after {
+            taken.push(format!(
+                "type {code} at {at}: {got:?}; {before:?} became {after:?}"
+            ));
+        }
+    }
+    assert!(taken.is_empty(), "taken: {taken:#?}");
+}
+
+/// In a zone with owners too, an account that is not privileged neither redirects nor
+/// delegates a name that nobody has, and a key does not write a wildcard: each answers a
+/// protected name below it.
+#[tokio::test]
+async fn an_ordinary_signer_neither_delegates_nor_writes_a_wildcard() {
+    let lab = lab().await;
+    let alice = lab.who(
+        "pc01$@CORP.EXAMPLE.TEST",
+        Some(sid(1001)),
+        vec![sid(515)],
+        "192.0.2.21",
+    );
+    let other = name("other.test").to_wire();
+    let mut taken = Vec::new();
+    for (at, code) in [
+        ("east.corp.example.test", 2),
+        ("west.corp.example.test", 39),
+    ] {
+        let msg = Msg::default().rr(at, code, CLASS_IN, 60, &other);
+        let got = lab.gss(&alice, &msg).await;
+        if got != REFUSED {
+            taken.push(format!("type {code} at {at} by an account: {got:?}"));
+        }
+    }
+    let wildcard = Msg::default().add_a("*.corp.example.test", 66);
+    let got = lab.tsig(&wildcard).await;
+    let stands = lab.rrset("*.corp.example.test", Rtype::A).await;
+    if got != REFUSED || stands.is_some() {
+        taken.push(format!("a wildcard by a key: {got:?}"));
+    }
+    assert!(taken.is_empty(), "taken: {taken:#?}");
+}
+
 /// DNS-28: a service name an unprivileged principal owns stays its own (an administrator
 /// gave it, or it was created before the rule); once released, neither the computer of
 /// that name nor another may claim it, and a privileged principal may.
@@ -2164,4 +2338,1574 @@ async fn a_frozen_name_takes_no_record_and_no_owner() {
         lab.rrset(frozen, Rtype::A).await.map(|rrset| rrset.origin),
         Some(Origin::Transfer)
     );
+}
+
+// Who may write, by an update, a record that answers for names other than its own.
+
+/// A lab behind a path of its own, whose audit sink and directory can be reached.
+struct Open {
+    lab: Lab,
+    directory: Arc<Directory>,
+    path: UpdatePath,
+    audit: Arc<Audit>,
+}
+
+/// [`lab_with`] with the zone's own list protecting `proxy`.
+async fn open(ownership: Ownership, profile: UpdateProfile) -> Open {
+    let lab = lab_with(ownership, profile).await;
+    let audit = Arc::new(Audit::default());
+    let directory = Arc::new(Directory::default());
+    let path = UpdatePath::with_settings(
+        lab.catalog.clone(),
+        Arc::clone(&directory),
+        Arc::clone(&lab.zones),
+        Arc::new(ProfileCell::new(profile)),
+        Arc::clone(&audit) as Arc<dyn TransferAudit>,
+        lab.stop.child_token(),
+        UpdateSettings::default(),
+    )
+    .with_gss(Arc::clone(&lab.tkey));
+    let open = Open {
+        lab,
+        directory,
+        path,
+        audit,
+    };
+    let proxy = |update: &mut UpdatePolicy| update.protected_labels = vec!["proxy".to_owned()];
+    open.bench().set_policy(proxy).await;
+    open
+}
+
+impl Open {
+    fn bench(&self) -> Bench<'_> {
+        Bench {
+            zones: &self.lab.zones,
+            zone: &self.lab.zone,
+            path: &self.path,
+            directory: &self.directory,
+            catalog: &self.lab.catalog,
+        }
+    }
+
+    /// Lets every address of 192.0.2.0/24 in, an unsigned client of one too.
+    async fn let_addresses_in(&self) {
+        let prefix = "192.0.2.0/24".parse().expect("prefix");
+        let lan = NewAcl {
+            name: "lan".to_owned(),
+            entries: vec![AclEntry::Prefix {
+                prefix,
+                deny: false,
+            }],
+            description: None,
+        };
+        let (lan, _) = self.lab.zones.create_acl(&cx(), lan).await.expect("acl");
+        self.lab.indexed().await;
+        let change = |update: &mut UpdatePolicy| {
+            update.allowed.push(lan.id);
+            update.require_tsig = false;
+        };
+        self.bench().set_policy(change).await;
+    }
+
+    fn keyed(&self) -> Sender {
+        Sender::signed("a key", Arc::clone(&self.lab.hmac), "192.0.2.200")
+    }
+
+    fn sender(&self, what: &'static str, account: &str, rid: u32, group: u32) -> Sender {
+        let principal = format!("{account}@CORP.EXAMPLE.TEST");
+        let from = "192.0.2.21";
+        let who = self
+            .lab
+            .who(&principal, Some(sid(rid)), vec![sid(group)], from);
+        Sender::signed(what, who.client, from)
+    }
+
+    /// A member computer, `PC01$`.
+    fn account(&self) -> Sender {
+        self.sender("an ordinary account", "pc01$", 1001, 515)
+    }
+
+    /// A member of `DnsUpdateProxy`.
+    fn proxy(&self) -> Sender {
+        self.sender("a DnsUpdateProxy member", "dhcp$", 1003, 1101)
+    }
+
+    /// A domain controller, whose group is privileged.
+    fn controller(&self) -> Sender {
+        self.sender("a privileged account", "dc01$", 1000, 516)
+    }
+}
+
+/// Without owners an ordinary account, and a member of `DnsUpdateProxy`, writes no protected
+/// name, wildcard, NS, DNAME or DS, new or a person's.
+#[tokio::test]
+async fn without_owners_an_account_writes_nothing_that_answers_for_other_names() {
+    let open = open(Ownership::None, UpdateProfile::Standard).await;
+    let mut wrong = Vec::new();
+    for by in [open.account(), open.proxy()] {
+        wrong.extend(open.bench().refuses(&by, &cases(ZONE)).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Without owners a privileged account writes each of them, a person's too, and no name gets
+/// an owner by it.
+#[tokio::test]
+async fn without_owners_a_privileged_account_writes_what_answers_for_other_names() {
+    let open = open(Ownership::None, UpdateProfile::Standard).await;
+    let by = open.controller();
+    let wrong = open.bench().does(&by, &cases(ZONE), None).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// With owners an unsigned client that the lists let in writes none of them either.
+#[tokio::test]
+async fn with_owners_an_unsigned_client_writes_nothing_that_answers_for_other_names() {
+    let open = open(Ownership::Windows, UpdateProfile::Lab).await;
+    open.let_addresses_in().await;
+    let by = Sender::unsigned("192.0.2.10");
+    let wrong = open.bench().refuses(&by, &cases(ZONE)).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// With owners a key writes none of them either, no wildcard, NS, DNAME or DS at a name that
+/// nobody owns: from above they answer for the names that a domain's sign-in uses.
+#[tokio::test]
+async fn with_owners_a_key_writes_nothing_that_answers_for_other_names() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let wrong = open.bench().refuses(&open.keyed(), &cases(ZONE)).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// With owners an ordinary account, and a member of `DnsUpdateProxy`, writes none of them:
+/// a free name is not enough for an NS, a DNAME or a DS.
+#[tokio::test]
+async fn with_owners_an_account_writes_nothing_that_answers_for_other_names() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let mut wrong = Vec::new();
+    for by in [open.account(), open.proxy()] {
+        wrong.extend(open.bench().refuses(&by, &cases(ZONE)).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The apex is a locator name: with owners an ordinary account, and a member of
+/// `DnsUpdateProxy`, is refused there also what the apex would ignore from another sender.
+#[tokio::test]
+async fn with_owners_an_account_is_refused_every_operation_at_the_apex() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let last = ns(&format!("ns1.{ZONE}"));
+    let before = open.bench().rows().await;
+    for by in [open.account(), open.proxy()] {
+        for (what, ops) in [
+            ("the NS set", Ops::default().delete_rrset(ZONE, Rtype::NS)),
+            ("its last NS", Ops::default().delete_record(ZONE, &last)),
+            ("the name", Ops::default().delete_name(ZONE)),
+        ] {
+            let got = open.bench().send(&by, &ops).await;
+            assert!(got.refused(), "{what} by {}: {got:?}", by.what);
+        }
+    }
+    assert!(open.bench().rows().await == before, "a row was written");
+}
+
+/// With owners a privileged account writes each of them, a person's too. It owns a protected
+/// name and a delegated one as it owns every name that it writes, a wildcard and the apex
+/// never.
+#[tokio::test]
+async fn with_owners_a_privileged_account_writes_what_answers_for_other_names() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let by = open.controller();
+    let owner = sid(1000);
+    let wrong = open.bench().does(&by, &cases(ZONE), Some(&owner)).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The owner of a name writes no NS there: not at its own computer's name, and not at a
+/// protected name that an administrator gave it, where it may write an address.
+#[tokio::test]
+async fn an_owner_does_not_delegate_its_own_name() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let (pc01, wpad) = (format!("pc01.{ZONE}"), format!("wpad.{ZONE}"));
+    let assignment = tenko_dns::zone::ownership::OwnerAssignment {
+        scope: ScopeName::DEFAULT,
+        name: name(&wpad),
+        principal: PrincipalName::parse("pc01$@CORP.EXAMPLE.TEST").expect("principal"),
+        sid: Some(sid(1001)),
+        expect: None,
+    };
+    let zones = &open.lab.zones;
+    zones
+        .assign_owner(&cx(), open.lab.zone.id, &assignment)
+        .await
+        .expect("assigned");
+    let by = open.account();
+    let mut wrong = Vec::new();
+    for at in [&pc01, &wpad] {
+        let got = open
+            .bench()
+            .send(&by, &Ops::default().add(at, &a(21)))
+            .await;
+        assert_eq!(got.rcode, 0, "an address at {at}: {got:?}");
+        let before = open.bench().rows().await;
+        let delegation = Ops::default().add(at, &ns("ns.other.test"));
+        let got = open.bench().send(&by, &delegation).await;
+        if !got.refused() || open.bench().rows().await != before {
+            wrong.push(format!("an NS at {at}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A key delegates no name of an account, and an administrator who releases the name gives it
+/// no right to that: the released name takes an address from the key, as every name that
+/// nobody owns, and no NS.
+#[tokio::test]
+async fn a_released_name_takes_an_address_from_a_key_and_no_delegation() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let branch = format!("branch.{ZONE}");
+    let address = Ops::default().add(&branch, &a(21));
+    let got = open.bench().send(&open.account(), &address).await;
+    assert_eq!(got.rcode, 0, "{got:?}");
+    let delegation = Ops::default().add(&branch, &ns("ns.other.test"));
+    let mut wrong = Vec::new();
+    for (released, reason) in [
+        (false, "is owned by"),
+        (true, "needs a privileged principal"),
+    ] {
+        if released {
+            let zones = &open.lab.zones;
+            zones
+                .release_owner(
+                    &cx(),
+                    open.lab.zone.id,
+                    &ScopeName::DEFAULT,
+                    &name(&branch),
+                    None,
+                )
+                .await
+                .expect("released");
+        }
+        let before = open.bench().rows().await;
+        let got = open.bench().send(&open.keyed(), &delegation).await;
+        let written = open.bench().rows().await != before;
+        if !got.refused() || !got.text.contains(reason) || written {
+            wrong.push(format!("an NS, released {released}: {got:?}"));
+        }
+    }
+    let address = Ops::default().add(&branch, &a(40));
+    let after = [(branch.as_str(), Rtype::A, vec![a(21), a(40)])];
+    let by = open.keyed();
+    let step = open.bench().step(&by, "an address", address, &after).await;
+    wrong.extend(step);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let set = open
+        .bench()
+        .set(&branch, Rtype::A)
+        .await
+        .expect("it stands");
+    assert_eq!(set.key, Some(name(KEY)));
+    assert_eq!(open.bench().owner(&branch).await, None);
+}
+
+/// Hardened keeps owners whatever `ownership` says, so an ordinary account is refused as in
+/// a zone with owners.
+#[tokio::test]
+async fn hardened_an_account_writes_nothing_that_answers_for_other_names() {
+    let open = open(Ownership::None, UpdateProfile::Hardened).await;
+    let wrong = open.bench().refuses(&open.account(), &cases(ZONE)).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A key is refused there too, although `ownership` says none.
+#[tokio::test]
+async fn hardened_a_key_writes_nothing_that_answers_for_other_names() {
+    let open = open(Ownership::None, UpdateProfile::Hardened).await;
+    let wrong = open.bench().refuses(&open.keyed(), &cases(ZONE)).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Nobody becomes the owner of a protected name or a wildcard by an update that changes
+/// nothing there: one message with an address at the sender's own name and a deletion of a
+/// type that the guarded name lacks is refused whole. The guarded name is a record without an
+/// owner, dynamic or imported; the sender is an ordinary account and `WPAD$`, the computer
+/// that could claim the imported one.
+#[tokio::test]
+async fn nobody_becomes_the_owner_of_a_guarded_name_by_an_update_that_changes_nothing() {
+    let mut wrong = Vec::new();
+    for (label, origin) in [
+        ("wpad", Origin::Dynamic),
+        ("wpad", Origin::Ad),
+        ("*", Origin::Dynamic),
+    ] {
+        for (account, rid) in [("pc01$", 1001), ("WPAD$", 1005)] {
+            let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+            let at = format!("{label}.{ZONE}");
+            open.bench().write(&at, Rtype::A, &[a(81)], origin).await;
+            let before = open.bench().rows().await;
+            let ops = Ops::default()
+                .add(&format!("desk.{ZONE}"), &a(21))
+                .delete_rrset(&at, Rtype::TXT);
+            let by = open.sender("an account", account, rid, 515);
+            let got = open.bench().send(&by, &ops).await;
+            if !got.refused() || open.bench().rows().await != before {
+                let owner = open.bench().owner(&at).await.map(|row| row.principal);
+                wrong.push(format!(
+                    "{at} ({origin:?}) by {account}: {got:?}, {owner:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each refusal of an account is audited once with its code, its principal, the name and,
+/// where the type is what is refused, the type.
+#[tokio::test]
+async fn each_refusal_of_the_guard_is_audited_once_with_its_code_and_its_principal() {
+    let open = open(Ownership::None, UpdateProfile::Standard).await;
+    let take = || std::mem::take(&mut *open.audit.0.lock().expect("audit"));
+    let mut wrong = Vec::new();
+    for by in [open.account(), open.proxy()] {
+        wrong.extend(open.bench().audits(&by, &cases(ZONE), take).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A controller whose group is privileged registers all its records, the NS at the apex too,
+/// in a zone with owners and in one without.
+#[tokio::test]
+async fn a_controller_registers_its_records_and_its_ns() {
+    let mut wrong = Vec::new();
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let open = open(ownership, UpdateProfile::Standard).await;
+        let mut records = registration(ZONE);
+        records.push(registered_ns(ZONE));
+        wrong.extend(open.bench().registers(&open.controller(), &records).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The zone without owners and without a privileged group: nobody is privileged there.
+async fn without_privileged_groups() -> Open {
+    let open = open(Ownership::None, UpdateProfile::Standard).await;
+    let change = |update: &mut UpdatePolicy| {
+        let kerberos = update.kerberos.as_mut().expect("Kerberos settings");
+        kerberos.privileged.clear();
+    };
+    open.bench().set_policy(change).await;
+    open
+}
+
+/// Where nobody is privileged a controller that signs still registers its addresses and its
+/// locator records.
+#[tokio::test]
+async fn a_controller_without_a_privileged_group_registers_its_records() {
+    let open = without_privileged_groups().await;
+    let by = open.controller();
+    let wrong = open.bench().registers(&by, &registration(ZONE)).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where nobody is privileged a controller that signs does not register its NS.
+#[tokio::test]
+async fn a_controller_without_a_privileged_group_registers_no_ns() {
+    let open = without_privileged_groups().await;
+    let before = open.bench().rows().await;
+    let (at, record) = registered_ns(ZONE);
+    let ops = Ops::default().add(&at, &record);
+    let got = open.bench().send(&open.controller(), &ops).await;
+    assert!(got.refused(), "{got:?}");
+    assert!(open.bench().rows().await == before, "a row was written");
+}
+
+/// What an ordinary account does today it still does, in a zone with owners and in one
+/// without: it adds, refreshes, changes and deletes the addresses of its own name and
+/// registers an SRV at a free name that is no locator. It owns the names only where the zone
+/// keeps owners. Without owners the lists alone decide over the rest: a locator record, an
+/// address at the apex and a person's address.
+#[tokio::test]
+async fn an_account_keeps_its_right_to_ordinary_records() {
+    let own = format!("pc01.{ZONE}");
+    let own = own.as_str();
+    let service = format!("_vlmcs._tcp.{ZONE}");
+    let (four, six) = (Rtype::A, Rtype::AAAA);
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let open = open(ownership, UpdateProfile::Standard).await;
+        let (bench, by) = (open.bench(), open.account());
+        let add = || Ops::default().add(own, &a(21)).add(own, &aaaa(21));
+        let both = [(own, four, vec![a(21)]), (own, six, vec![aaaa(21)])];
+        let mut wrong = Vec::new();
+        wrong.extend(bench.step(&by, "a new name", add(), &both).await);
+        let before = bench.rows().await;
+        wrong.extend(bench.step(&by, "a refresh", add(), &both).await);
+        assert!(bench.rows().await == before, "a refresh writes nothing");
+        let change = Ops::default().delete_rrset(own, four).add(own, &a(22));
+        let after = [(own, four, vec![a(22)]), (own, six, vec![aaaa(21)])];
+        wrong.extend(bench.step(&by, "a change", change, &after).await);
+        let records = [(service.clone(), registration(ZONE)[0].1.clone())];
+        wrong.extend(bench.registers(&by, &records).await);
+        for at in [own, &service] {
+            let owner = bench.owner(at).await.and_then(|row| row.sid);
+            let keeps = ownership == Ownership::Windows;
+            assert_eq!(owner, keeps.then(|| sid(1001)), "{at}, {ownership:?}");
+        }
+        let gone = [(own, four, Vec::new()), (own, six, Vec::new())];
+        let delete = Ops::default().delete_name(own);
+        wrong.extend(bench.step(&by, "a deletion", delete, &gone).await);
+        if ownership == Ownership::None {
+            let mut records = registration(ZONE);
+            records.push((format!("www.{ZONE}"), a(22)));
+            wrong.extend(bench.registers(&by, &records).await);
+            for (at, _) in &records {
+                assert_eq!(bench.owner(at).await, None, "{at}");
+            }
+        }
+        assert!(wrong.is_empty(), "{ownership:?}: {wrong:#?}");
+    }
+}
+
+/// Programs that hold a key keep their names beside the accounts, and own none. Only the one
+/// that writes a wildcard keeps nothing where the zone keeps owners: each message of it is
+/// refused whole, the mark at an ordinary name too.
+#[tokio::test]
+async fn programs_with_a_key_keep_their_names_beside_the_accounts() {
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let open = open(ownership, UpdateProfile::Standard).await;
+        let (bench, by) = (open.bench(), open.keyed());
+        let wrong = if ownership == Ownership::Windows {
+            let mut wrong = bench.refuses_ingress(&by).await;
+            wrong.extend(bench.tools(&by).await);
+            wrong
+        } else {
+            bench.programs(&by).await
+        };
+        assert!(wrong.is_empty(), "{ownership:?}: {wrong:#?}");
+    }
+}
+
+/// A DHCP server with a key gets no name for a device that calls itself `wpad`, with owners
+/// and without.
+#[tokio::test]
+async fn a_dhcp_server_with_a_key_gets_no_wpad_beside_the_accounts() {
+    let mut wrong = Vec::new();
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let open = open(ownership, UpdateProfile::Standard).await;
+        let before = open.bench().rows().await;
+        let ops = lease(&format!("wpad.{ZONE}"));
+        let got = open.bench().send(&open.keyed(), &ops).await;
+        if !got.refused() || open.bench().rows().await != before {
+            wrong.push(format!("{ownership:?}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where a person has a record at `wpad`, a DHCP server that signs as a controller writes no
+/// lease there with the condition of RFC 4703, that the name is free or holds the client's
+/// DHCID. One that sends no condition puts the device's address there all the same, and so does
+/// one that only asks that no DHCID stands there.
+#[tokio::test]
+async fn a_persons_record_stops_only_a_dhcp_server_with_the_rfc_4703_condition() {
+    let at = format!("wpad.{ZONE}");
+    let address = || Ops::default().add(&at, &a(40)).add(&at, &dhcid());
+    let forms = [
+        ("free", lease(&at), 6),
+        ("its own", address().needs_record(&at, &dhcid()), 8),
+        ("no DHCID", address().needs(&at, DHCID, CLASS_NONE), 0),
+        ("no condition", address(), 0),
+    ];
+    for ownership in [Ownership::Windows, Ownership::None] {
+        for (what, ops, rcode) in &forms {
+            let open = open(ownership, UpdateProfile::Standard).await;
+            let bench = open.bench();
+            bench
+                .write(&at, Rtype::TXT, &[txt("nobody")], Origin::Manual)
+                .await;
+            bench.indexed().await;
+            let before = bench.rows().await;
+            let got = bench.send(&open.controller(), ops).await;
+            assert_eq!(got.rcode, *rcode, "{ownership:?}, {what}: {got:?}");
+            let stopped = bench.rows().await == before;
+            assert_eq!(stopped, *rcode != 0, "{ownership:?}, {what}");
+            let served = bench.found(&at, Rtype::A).await == "an answer";
+            assert_eq!(served, *rcode == 0, "{ownership:?}, {what}");
+        }
+    }
+}
+
+/// A zone as an older version left it: an ordinary account wrote an NS at `_tcp` and owns the
+/// name, so the locator record below it is a referral.
+async fn with_a_taken_tcp() -> (Open, String) {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let (ldap, record) = registration(ZONE).swap_remove(0);
+    let manual = Origin::Manual;
+    open.bench()
+        .write(&ldap, Rtype::SRV, &[record], manual)
+        .await;
+    let taken = format!("_tcp.{ZONE}");
+    let server = [ns("ns.other.test")];
+    open.bench()
+        .write(&taken, Rtype::NS, &server, Origin::Dynamic)
+        .await;
+    let row = NameOwner {
+        sid: Some(sid(1001)),
+        principal: PrincipalName::parse("pc01$@CORP.EXAMPLE.TEST").expect("principal"),
+        since: Timestamp::now(),
+        hold_until: None,
+        how: OwnerSource::Created,
+    };
+    open.lab.put_owner(&taken, row).await;
+    open.lab.indexed().await;
+    assert_eq!(open.lab.found(&ldap), "a referral");
+    (open, taken)
+}
+
+/// What stands already stays: the account that wrote the NS neither deletes it nor its name,
+/// and writes an address beside it as at any name of its own. The locator record is a
+/// referral until somebody else removes the NS.
+#[tokio::test]
+async fn the_writer_of_a_delegation_does_not_delete_it() {
+    let (open, taken) = with_a_taken_tcp().await;
+    let (bench, by) = (open.bench(), open.account());
+    let before = bench.rows().await;
+    let mut wrong = Vec::new();
+    for (what, ops) in [
+        ("the NS set", Ops::default().delete_rrset(&taken, Rtype::NS)),
+        ("the name", Ops::default().delete_name(&taken)),
+    ] {
+        let got = bench.send(&by, &ops).await;
+        if !got.refused() || bench.rows().await != before {
+            wrong.push(format!("{what}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "deleted: {wrong:#?}");
+    let after = [(taken.as_str(), Rtype::A, vec![a(21)])];
+    let address = Ops::default().add(&taken, &a(21));
+    assert_eq!(bench.step(&by, "an address", address, &after).await, None);
+    open.lab.indexed().await;
+    let found = open.lab.found(&format!("_ldap._tcp.{ZONE}"));
+    assert_eq!(found, "a referral");
+}
+
+/// The way back: a privileged account deletes the NS by an update, or a person deletes it and
+/// takes it over, and the locator record is answered again.
+#[tokio::test]
+async fn a_controller_or_a_person_removes_a_delegation_that_an_account_wrote() {
+    for by_update in [true, false] {
+        let (open, taken) = with_a_taken_tcp().await;
+        if by_update {
+            let ops = Ops::default().delete_rrset(&taken, Rtype::NS);
+            let got = open.bench().send(&open.controller(), &ops).await;
+            assert_eq!(got.rcode, 0, "{got:?}");
+        } else {
+            let manual = Origin::Manual;
+            open.bench().write(&taken, Rtype::NS, &[], manual).await;
+        }
+        open.lab.indexed().await;
+        let found = open.lab.found(&format!("_ldap._tcp.{ZONE}"));
+        assert_eq!(found, "an answer", "by an update: {by_update}");
+    }
+}
+
+/// An owner row that stands from the time when the zone kept owners gives no right once it
+/// keeps none: the account that owned `wpad` neither refreshes, changes nor deletes it. The
+/// record is still there and the row stands unchanged.
+#[tokio::test]
+async fn a_left_over_owner_has_no_right_to_a_protected_name() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let (bench, by, wpad) = (open.bench(), open.account(), format!("wpad.{ZONE}"));
+    let assignment = tenko_dns::zone::ownership::OwnerAssignment {
+        scope: ScopeName::DEFAULT,
+        name: name(&wpad),
+        principal: PrincipalName::parse("pc01$@CORP.EXAMPLE.TEST").expect("principal"),
+        sid: Some(sid(1001)),
+        expect: None,
+    };
+    let zones = &open.lab.zones;
+    zones
+        .assign_owner(&cx(), open.lab.zone.id, &assignment)
+        .await
+        .expect("assigned");
+    let got = bench.send(&by, &Ops::default().add(&wpad, &a(21))).await;
+    assert_eq!(got.rcode, 0, "{got:?}");
+    let off = |update: &mut UpdatePolicy| {
+        let kerberos = update.kerberos.as_mut().expect("Kerberos settings");
+        kerberos.ownership = Ownership::None;
+    };
+    bench.set_policy(off).await;
+    let owner = bench.owner(&wpad).await.expect("the row is left over");
+    assert_eq!(owner.sid, Some(sid(1001)));
+    let mut wrong = Vec::new();
+    for (what, ops) in again(&wpad, &a(21)) {
+        let before = bench.rows().await;
+        let got = bench.send(&by, &ops).await;
+        if !got.refused() || bench.rows().await != before {
+            wrong.push(format!("{what}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(bench.owner(&wpad).await, Some(owner));
+    assert_eq!(bench.sets(&wpad).await.len(), 1, "it still stands");
+}
+
+// What a key may not write in a zone with owners, and what it still writes there.
+
+/// The names by which the computers of a domain find its controllers, the apex among them, two
+/// of them in the capitals that a program may send.
+const LOCATORS: [&str; 10] = [
+    "_ldap._tcp.corp.example.test",
+    "_ldap._tcp.site._sites.corp.example.test",
+    "_kerberos._udp.corp.example.test",
+    "_KPASSWD._tcp.corp.example.test",
+    "_gc._tcp.corp.example.test",
+    "_msdcs.corp.example.test",
+    "guid._msdcs.corp.example.test",
+    "DomainDnsZones.corp.example.test",
+    "forestdnszones.corp.example.test",
+    ZONE,
+];
+
+/// Who wrote the address that stands at a name before an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    Nobody,
+    Person,
+    Import,
+    /// The key itself, while the zone had no Kerberos settings.
+    Key,
+}
+
+/// Every update of the address `held` at `at`, and what a type holds after it: a second
+/// address, two other types, what [`again`] has, and a type that is not there.
+fn updates(at: &str, held: &RecordData) -> Vec<(&'static str, Ops, Rtype, Vec<RecordData>)> {
+    let srv = registration(ZONE)[0].1.clone();
+    let (second, mark) = (a(9), txt("mark"));
+    let mut all = vec![
+        (
+            "a second address",
+            Ops::default().add(at, &second),
+            Rtype::A,
+            vec![held.clone(), second],
+        ),
+        (
+            "a TXT",
+            Ops::default().add(at, &mark),
+            Rtype::TXT,
+            vec![mark],
+        ),
+        (
+            "an SRV",
+            Ops::default().add(at, &srv),
+            Rtype::SRV,
+            vec![srv],
+        ),
+        (
+            "a deletion of a type that is not there",
+            Ops::default().delete_rrset(at, Rtype::AAAA),
+            Rtype::A,
+            vec![held.clone()],
+        ),
+    ];
+    let after = [vec![held.clone()], vec![a(99)], vec![], vec![], vec![]];
+    for ((what, ops), after) in again(at, held).into_iter().zip(after) {
+        all.push((what, ops, Rtype::A, after));
+    }
+    all
+}
+
+impl Open {
+    fn refusals(&self) -> Vec<AuditDraft> {
+        std::mem::take(&mut *self.audit.0.lock().expect("audit"))
+    }
+
+    /// Changes the Kerberos settings of the zone, `None` for a zone without any.
+    async fn set_kerberos(&self, kerberos: Option<KerberosUpdate>) {
+        let change = |update: &mut UpdatePolicy| update.kerberos = kerberos;
+        self.bench().set_policy(change).await;
+    }
+
+    /// The Kerberos settings of the lab with this ownership.
+    fn kerberos(&self, ownership: Ownership) -> KerberosUpdate {
+        KerberosUpdate {
+            ownership,
+            ..self.lab.zone.update.kerberos.clone().expect("settings")
+        }
+    }
+
+    /// Leaves `held` at `at`, written by `wrote`, and nothing else but the NS set of the apex.
+    /// `owners` are the settings of a zone with owners, which it lacks while the key writes.
+    async fn leave(
+        &self,
+        at: &str,
+        held: &RecordData,
+        wrote: Wrote,
+        owners: Option<&KerberosUpdate>,
+    ) {
+        let bench = self.bench();
+        bench.clear(at).await;
+        let record = std::slice::from_ref(held);
+        match wrote {
+            Wrote::Nobody => {}
+            Wrote::Person => bench.write(at, Rtype::A, record, Origin::Manual).await,
+            Wrote::Import => bench.write(at, Rtype::A, record, Origin::Ad).await,
+            Wrote::Key => {
+                if owners.is_some() {
+                    self.set_kerberos(None).await;
+                }
+                let got = bench
+                    .send(&self.keyed(), &Ops::default().add(at, held))
+                    .await;
+                assert_eq!(got.rcode, 0, "{at}: {got:?}");
+                if owners.is_some() {
+                    self.set_kerberos(owners.cloned()).await;
+                }
+            }
+        }
+    }
+}
+
+/// With owners a key changes nothing at a name that a domain's sign-in uses, the apex among
+/// them: not where nothing stands, not a person's or an imported address, not one that it
+/// wrote itself before the zone kept owners, and not by an update that would change nothing.
+/// Each update is REFUSED, writes nothing and is audited once by the general code.
+#[tokio::test]
+async fn with_owners_a_key_changes_no_name_that_sign_in_uses() {
+    let mut wrong = Vec::new();
+    for (ownership, profile) in [
+        (Ownership::Windows, UpdateProfile::Standard),
+        (Ownership::Windows, UpdateProfile::Lab),
+        (Ownership::None, UpdateProfile::Hardened),
+    ] {
+        let open = open(ownership, profile).await;
+        let (bench, by, held) = (open.bench(), open.keyed(), a(81));
+        let kept = open.kerberos(ownership);
+        for at in LOCATORS {
+            let mut all: Vec<_> = updates(at, &held)
+                .into_iter()
+                .map(|(what, ops, ..)| (what, ops))
+                .collect();
+            if at == ZONE {
+                let last = ns(&format!("ns1.{ZONE}"));
+                all.push(("the NS set", Ops::default().delete_rrset(at, Rtype::NS)));
+                all.push(("its last NS", Ops::default().delete_record(at, &last)));
+            }
+            for wrote in [Wrote::Nobody, Wrote::Person, Wrote::Import, Wrote::Key] {
+                open.leave(at, &held, wrote, Some(&kept)).await;
+                let mut before = bench.rows().await;
+                for (what, ops) in &all {
+                    open.refusals();
+                    let got = bench.send(&by, ops).await;
+                    let drafts = open.refusals();
+                    let audited = audited_reason(&drafts, &by, "dns.update.refused", at);
+                    let written = bench.rows().await != before;
+                    if !got.refused() || written || audited.is_none() {
+                        wrong.push(format!(
+                            "{profile:?}: {what} at {at}, by {wrote:?} before: {got:?}, written \
+                             {written}, audited {audited:?}"
+                        ));
+                    }
+                    if written {
+                        open.leave(at, &held, wrote, Some(&kept)).await;
+                        before = bench.rows().await;
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Where the zone keeps no owners the lists alone decide over these names, for a key as for
+/// an account: every such update is done.
+#[tokio::test]
+async fn without_owners_a_key_changes_the_names_that_sign_in_uses() {
+    let open = open(Ownership::None, UpdateProfile::Standard).await;
+    let (bench, by, held) = (open.bench(), open.keyed(), a(81));
+    let mut wrong = Vec::new();
+    for at in LOCATORS {
+        for wrote in [Wrote::Person, Wrote::Import, Wrote::Key] {
+            for (what, ops, rtype, after) in updates(at, &held) {
+                open.leave(at, &held, wrote, None).await;
+                let after = [(at, rtype, after)];
+                wrong.extend(bench.step(&by, what, ops, &after).await);
+            }
+        }
+        assert_eq!(bench.owner(at).await, None, "{at}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each refusal of a key in a zone with owners is audited once: a protected name by its own
+/// code, all else by the general one, with the key, the name and, where the type is what is
+/// refused, the type. The apex is refused for its name.
+#[tokio::test]
+async fn with_owners_each_refusal_of_a_key_is_audited_once() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let mut all = cases(ZONE);
+    for case in &mut all {
+        case.by_name = case.at == ZONE;
+    }
+    let take = || open.refusals();
+    let wrong = open.bench().audits(&open.keyed(), &all, take).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a key keeps in a zone with owners: every name that no account owns and that sign-in
+/// does not use, also the label above the locator records, a service of another kind, a name
+/// below a wildcard or a protected label, a person's address and an imported one. Each stands
+/// with its name and gets no owner. A deletion of an NS that is not there is no delegation.
+#[tokio::test]
+async fn with_owners_a_key_keeps_the_ordinary_names() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let (bench, by) = (open.bench(), open.keyed());
+    let app = format!("app.{ZONE}");
+    let records = [
+        (app.clone(), a(30)),
+        (format!("_tcp.{ZONE}"), a(31)),
+        (
+            format!("_vlmcs._tcp.{ZONE}"),
+            registration(ZONE)[0].1.clone(),
+        ),
+        (format!("a-any.apps.{ZONE}"), txt("heritage=ingress")),
+        (format!("pc01.wpad.{ZONE}"), a(32)),
+        (format!("www.{ZONE}"), a(33)),
+        (format!("legacy.{ZONE}"), a(34)),
+    ];
+    let mut wrong = bench.registers(&by, &records).await;
+    for (at, _) in &records {
+        assert_eq!(bench.owner(at).await, None, "{at}");
+    }
+    let before = bench.rows().await;
+    for ops in [
+        Ops::default().delete_rrset(&app, Rtype::NS),
+        Ops::default().delete_record(&app, &ns("ns.other.test")),
+    ] {
+        wrong.extend(bench.step(&by, "a deletion of no NS", ops, &[]).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(bench.rows().await == before, "a row was written");
+}
+
+/// One wildcard refuses the whole message of a key, whether it stands first or last.
+#[tokio::test]
+async fn with_owners_a_wildcard_refuses_the_whole_message_of_a_key() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let bench = open.bench();
+    let (app, star) = (format!("app2.{ZONE}"), format!("*.apps.{ZONE}"));
+    let before = bench.rows().await;
+    let mut wrong = Vec::new();
+    for (what, ops) in [
+        ("last", Ops::default().add(&app, &a(30)).add(&star, &a(30))),
+        ("first", Ops::default().add(&star, &a(30)).add(&app, &a(30))),
+    ] {
+        let got = bench.send(&open.keyed(), &ops).await;
+        if !got.refused() || bench.rows().await != before {
+            wrong.push(format!("the wildcard {what}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The zone before it got Kerberos settings: a key wrote a wildcard, an NS at `branch`, a
+/// locator record and an address at the apex, in one message.
+async fn with_what_a_key_wrote_before() -> (Open, [(String, RecordData); 4]) {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    open.set_kerberos(None).await;
+    let records = [
+        (format!("*.apps.{ZONE}"), a(30)),
+        (format!("branch.{ZONE}"), ns("ns.other.test")),
+        registration(ZONE).swap_remove(0),
+        (ZONE.to_owned(), a(31)),
+    ];
+    let all = records
+        .iter()
+        .fold(Ops::default(), |ops, (at, record)| ops.add(at, record));
+    let got = open.bench().send(&open.keyed(), &all).await;
+    assert_eq!(got.rcode, 0, "{got:?}");
+    for (at, record) in &records {
+        let set = open.bench().set(at, record.rtype()).await;
+        assert_eq!(set.expect("it stands").key, Some(name(KEY)), "{at}");
+    }
+    (open, records)
+}
+
+/// Once the zone keeps owners a key has no right to what it wrote before: it neither
+/// refreshes nor deletes its wildcard, its NS, its locator record or its address at the apex.
+/// Each stands as it was.
+#[tokio::test]
+async fn what_a_key_wrote_before_the_zone_kept_owners_is_its_own_no_more() {
+    let (open, records) = with_what_a_key_wrote_before().await;
+    let kerberos = open.kerberos(Ownership::Windows);
+    open.set_kerberos(Some(kerberos)).await;
+    let (bench, by) = (open.bench(), open.keyed());
+    let before = bench.rows().await;
+    let mut wrong = Vec::new();
+    for (index, (at, record)) in records.iter().enumerate() {
+        let mut all = vec![
+            (
+                "a deletion of the record",
+                Ops::default().delete_record(at, record),
+            ),
+            (
+                "a deletion of the RRset",
+                Ops::default().delete_rrset(at, record.rtype()),
+            ),
+        ];
+        if index < 2 {
+            all.insert(0, ("the same again", Ops::default().add(at, record)));
+        }
+        for (what, ops) in all {
+            let got = bench.send(&by, &ops).await;
+            if !got.refused() || bench.rows().await != before {
+                wrong.push(format!("{what} at {at}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The right of a key follows the settings of the zone. While the zone keeps owners an
+/// account takes the unowned `branch` with an address beside the key's NS. With `ownership`
+/// none, and without Kerberos settings, the key changes and deletes what it wrote, also at
+/// `branch`, where the owner row that is left over gives the account nothing.
+#[tokio::test]
+async fn a_key_has_its_right_back_when_the_zone_keeps_no_owners() {
+    let (open, records) = with_what_a_key_wrote_before().await;
+    let kerberos = open.kerberos(Ownership::Windows);
+    open.set_kerberos(Some(kerberos)).await;
+    let (bench, by, account) = (open.bench(), open.keyed(), open.account());
+    let ((star, _), (branch, delegation)) = (&records[0], &records[1]);
+    let after = [
+        (branch.as_str(), Rtype::A, vec![a(21)]),
+        (branch.as_str(), Rtype::NS, vec![delegation.clone()]),
+    ];
+    let address = Ops::default().add(branch, &a(21));
+    let step = bench.step(&account, "an address", address, &after);
+    assert_eq!(step.await, None);
+    let owner = bench.owner(branch).await.expect("the account owns it");
+    assert_eq!(owner.sid, Some(sid(1001)));
+
+    let kerberos = open.kerberos(Ownership::None);
+    open.set_kerberos(Some(kerberos)).await;
+    let change = Ops::default()
+        .delete_rrset(star, Rtype::A)
+        .add(star, &a(32));
+    let after = [(star.as_str(), Rtype::A, vec![a(32)])];
+    let step = bench.step(&by, "a change of the wildcard", change, &after);
+    assert_eq!(step.await, None);
+
+    open.set_kerberos(None).await;
+    for (at, rtype) in [(star, Rtype::A), (branch, Rtype::NS)] {
+        let delete = Ops::default().delete_rrset(at, rtype);
+        let after = [(at.as_str(), rtype, Vec::new())];
+        assert_eq!(bench.step(&by, "a deletion", delete, &after).await, None);
+    }
+    assert_eq!(bench.owner(branch).await, Some(owner), "a row left over");
+}
+
+/// An owner row from the time when the zone kept owners stops a key only while one is live:
+/// with `ownership` none the key writes the name, but under Hardened, which keeps owners
+/// whatever that says, it is refused because the name is owned.
+#[tokio::test]
+async fn a_left_over_owner_stops_a_key_only_where_owners_are_kept() {
+    for (profile, live) in [
+        (UpdateProfile::Standard, false),
+        (UpdateProfile::Hardened, true),
+    ] {
+        let open = open(Ownership::Windows, profile).await;
+        let (bench, app) = (open.bench(), format!("app.{ZONE}"));
+        let address = Ops::default().add(&app, &a(21));
+        let got = bench.send(&open.account(), &address).await;
+        assert_eq!(got.rcode, 0, "{profile:?}: {got:?}");
+        let kerberos = open.kerberos(Ownership::None);
+        open.set_kerberos(Some(kerberos)).await;
+        assert!(bench.owner(&app).await.is_some(), "the row is left over");
+        let before = bench.rows().await;
+        let address = Ops::default().add(&app, &a(30));
+        let got = bench.send(&open.keyed(), &address).await;
+        if live {
+            assert!(got.refused(), "{got:?}");
+            assert!(got.text.contains("is owned by"), "{got:?}");
+            assert!(bench.rows().await == before, "a row was written");
+        } else {
+            assert_eq!(got.rcode, 0, "{got:?}");
+            let set = bench.set(&app, Rtype::A).await.expect("it stands");
+            assert_eq!(set.key, Some(name(KEY)));
+        }
+    }
+}
+
+/// What stays open: a controller's address that the import brought is an ordinary name until
+/// the controller registers it, so a key changes it. The controller writes its own back and
+/// owns the name, and the key is refused from then on. With the controller's label in the
+/// zone's list the key is refused from the start, by the code of a protected name.
+#[tokio::test]
+async fn a_key_changes_a_controllers_address_until_the_controller_registers_it() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let (bench, by, controller) = (open.bench(), open.keyed(), open.controller());
+    let listed = |update: &mut UpdatePolicy| update.protected_labels.push("dc02".to_owned());
+    bench.set_policy(listed).await;
+    let (dc01, dc02) = (format!("dc01.{ZONE}"), format!("dc02.{ZONE}"));
+    let to = |at: &str, last| Ops::default().delete_rrset(at, Rtype::A).add(at, &a(last));
+    for at in [&dc01, &dc02] {
+        bench.write(at, Rtype::A, &[a(2)], Origin::Ad).await;
+    }
+
+    let after = [(dc01.as_str(), Rtype::A, vec![a(66)])];
+    let step = bench.step(&by, "another address", to(&dc01, 66), &after);
+    assert_eq!(step.await, None);
+    assert_eq!(bench.owner(&dc01).await, None);
+
+    for (at, code, registers_first) in [
+        (&dc01, "dns.update.refused", true),
+        (&dc02, "dns.update.service_name", false),
+    ] {
+        let after = [(at.as_str(), Rtype::A, vec![a(2)])];
+        if registers_first {
+            let step = bench.step(&controller, "its own", to(at, 2), &after);
+            assert_eq!(step.await, None);
+            assert_eq!(bench.owner(at).await.expect("owned").sid, Some(sid(1000)));
+        }
+        open.refusals();
+        let before = bench.rows().await;
+        let got = bench.send(&by, &to(at, 66)).await;
+        let drafts = open.refusals();
+        assert!(got.refused(), "{at}: {got:?}");
+        assert!(bench.rows().await == before, "{at}: a row was written");
+        let reason = audited_reason(&drafts, &by, code, at).expect("one refusal by its code");
+        assert_eq!(reason.contains("is owned by"), registers_first, "{reason}");
+        if !registers_first {
+            let step = bench.step(&controller, "its own", to(at, 2), &after);
+            assert_eq!(step.await, None);
+            assert_eq!(bench.owner(at).await.expect("owned").sid, Some(sid(1000)));
+        }
+    }
+}
+
+impl Open {
+    /// A second primary zone, whose list lets the key in, with these Kerberos settings.
+    async fn beside(&self, apex: &str, kerberos: Option<KerberosUpdate>) -> Zone {
+        let server = name("ns1.corp.example.test");
+        let new = NewZone {
+            name: name(apex),
+            kind: ZoneKind::Primary,
+            tenant: None,
+            scopes: Vec::new(),
+            serial: SerialPolicy::Counter,
+            soa: SoaDefaults::new(server.clone(), name("hostmaster.corp.example.test")),
+            name_servers: vec![server],
+            transfer: tenko_core::dns::TransferPolicy::default(),
+            update: UpdatePolicy {
+                kerberos,
+                ..self.lab.zone.update.clone()
+            },
+            dnssec: tenko_core::dns::DnssecPolicy::default(),
+            source: None,
+            description: None,
+            reverse_of: None,
+            catalog: false,
+        };
+        let zones = &self.lab.zones;
+        let zone = zones.create(&cx(), new).await.expect("zone").zone;
+        self.directory
+            .load(zones, &mut HashMap::new())
+            .await
+            .expect("directory");
+        zone
+    }
+
+    /// The bench on another zone of the lab.
+    fn on<'a>(&'a self, zone: &'a Zone) -> Bench<'a> {
+        Bench {
+            zone,
+            ..self.bench()
+        }
+    }
+}
+
+const FOREST: &str = "_msdcs.corp.example.test";
+
+/// Every name of a zone whose own name starts with `_msdcs` is a locator: where that zone
+/// keeps owners a key writes none of them.
+#[tokio::test]
+async fn a_key_writes_no_name_of_a_forest_zone_with_owners() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let kerberos = open.kerberos(Ownership::Windows);
+    let zone = open.beside(FOREST, Some(kerberos)).await;
+    let bench = open.on(&zone);
+    let before = bench.rows().await;
+    let ops = Ops::default().add(&format!("pc07.{FOREST}"), &a(40));
+    let got = bench.send(&open.keyed(), &ops).await;
+    assert!(got.refused(), "{got:?}");
+    assert!(bench.rows().await == before, "a row was written");
+}
+
+/// What stays open: each zone counts by its own settings, so a key writes the names of such a
+/// zone without Kerberos settings, although the domain's zone keeps owners.
+#[tokio::test]
+async fn a_key_writes_the_names_of_a_forest_zone_without_settings() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let zone = open.beside(FOREST, None).await;
+    let records = [(format!("pc07.{FOREST}"), a(40))];
+    let wrong = open.on(&zone).registers(&open.keyed(), &records).await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+const APPS: &str = "apps.corp.example.test";
+
+/// The way out for a program that writes a wildcard or a delegation: a zone of its own below
+/// the domain's. The key writes there what it likes, and the domain's missing `wpad` still
+/// does not exist. What the domain's zone holds at those names is not answered from the
+/// moment that the new zone is served.
+#[tokio::test]
+async fn a_key_has_its_full_right_in_a_zone_of_its_own() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let (bench, by, shop) = (open.bench(), open.keyed(), format!("shop.{APPS}"));
+    let records = [(shop.clone(), a(30))];
+    assert_eq!(bench.registers(&by, &records).await, Vec::<String>::new());
+    assert_eq!(bench.found(&shop, Rtype::A).await, "an answer");
+    let zone = open.beside(APPS, None).await;
+    let own = open.on(&zone);
+    assert_eq!(own.found(&shop, Rtype::A).await, "no such name");
+    let records = [
+        (format!("*.{APPS}"), a(31)),
+        (APPS.to_owned(), a(32)),
+        (format!("b.{APPS}"), ns("ns.other.test")),
+    ];
+    assert_eq!(own.registers(&by, &records).await, Vec::<String>::new());
+    for (at, found) in [
+        (format!("x.{APPS}"), "an answer"),
+        (format!("x.b.{APPS}"), "a referral"),
+        (format!("wpad.{ZONE}"), "no such name"),
+    ] {
+        assert_eq!(own.found(&at, Rtype::A).await, found, "{at}");
+    }
+}
+
+/// The program's own zone gives its key nothing in the domain's: the same wildcard sent there
+/// is refused.
+#[tokio::test]
+async fn a_zone_of_its_own_gives_a_key_no_wildcard_in_the_zone_above() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    open.beside(APPS, None).await;
+    let bench = open.bench();
+    let before = bench.rows().await;
+    let ops = Ops::default().add(&format!("*.{APPS}"), &a(31));
+    let got = bench.send(&open.keyed(), &ops).await;
+    assert!(got.refused(), "{got:?}");
+    assert!(bench.rows().await == before, "a row was written");
+}
+
+/// What stays open for a client that comes from above: in a zone without owners over the
+/// domain's a key delegates the domain's name and redirects all below its own. This server
+/// answers the locator records from the domain's zone all the same.
+#[tokio::test]
+async fn a_key_in_the_zone_above_does_not_change_what_the_domains_zone_answers() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let (ldap, record) = registration(ZONE).swap_remove(0);
+    let bench = open.bench();
+    bench
+        .write(&ldap, Rtype::SRV, &[record], Origin::Manual)
+        .await;
+    let above = "example.test";
+    let zone = open.beside(above, None).await;
+    for (at, record) in [(ZONE, ns("ns.other.test")), (above, dname("other.test"))] {
+        let records = [(at.to_owned(), record)];
+        let wrong = open.on(&zone).registers(&open.keyed(), &records).await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(bench.found(&ldap, Rtype::SRV).await, "an answer", "{at}");
+    }
+}
+
+// A DHCP client that calls itself `*`.
+
+/// A lease at a wildcard is refused in every zone with Kerberos settings too, with owners and
+/// without, and to every signer: a DHCP server on a domain controller signs as the
+/// controller, which is privileged. All read the same reason.
+#[tokio::test]
+async fn no_lease_becomes_a_wildcard_beside_the_accounts() {
+    let mut wrong = Vec::new();
+    for (ownership, profile) in [
+        (Ownership::Windows, UpdateProfile::Standard),
+        (Ownership::None, UpdateProfile::Standard),
+        (Ownership::None, UpdateProfile::Hardened),
+    ] {
+        let open = open(ownership, profile).await;
+        let take = || open.refusals();
+        for by in [
+            open.keyed(),
+            open.account(),
+            open.proxy(),
+            open.controller(),
+        ] {
+            let found = open.bench().refuses_leases(&by, take).await;
+            wrong.extend(
+                found
+                    .iter()
+                    .map(|row| format!("{ownership:?}, {}: {row}", profile.name())),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// A zone as an older version left it: the lease of a device called `*` stands, an address
+/// and a DHCID, and answers a missing `wpad`. With owners, and by a controller; without, and
+/// by a key.
+async fn with_a_leased_wildcard(ownership: Ownership) -> (Open, Sender, String) {
+    let open = open(ownership, UpdateProfile::Standard).await;
+    let by = match ownership {
+        Ownership::Windows => open.controller(),
+        Ownership::None => open.keyed(),
+    };
+    let star = format!("*.{ZONE}");
+    lease_again(&open.bench(), &star).await;
+    (open, by, star)
+}
+
+/// Writes the lease of [`with_a_leased_wildcard`], also where it has changed.
+async fn lease_again(bench: &Bench<'_>, star: &str) {
+    bench.clear(star).await;
+    for record in [a(81), dhcid()] {
+        let rtype = record.rtype();
+        bench.write(star, rtype, &[record], Origin::Dynamic).await;
+    }
+    let wpad = format!("wpad.{ZONE}");
+    assert_eq!(bench.found(&wpad, Rtype::A).await, "an answer");
+}
+
+/// The server neither renews such a lease, moves it to another address nor removes it when it
+/// ends, whichever of its forms it sends (RFC 4703 section 5): each names the DHCID, and an
+/// update with one is refused at a wildcard. Both records stand as before and are answered.
+#[tokio::test]
+async fn a_dhcp_server_does_not_change_the_wildcard_of_an_older_lease() {
+    let mut wrong = Vec::new();
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let (open, by, star) = with_a_leased_wildcard(ownership).await;
+        let (bench, star) = (open.bench(), star.as_str());
+        let (any, address, none) = (Rtype(TYPE_ANY), Rtype::A, Ops::default);
+        let by_type = || none().needs(star, DHCID, CLASS_ANY);
+        let by_data = || none().needs_record(star, &dhcid());
+        let moves = |ops: Ops| {
+            ops.needs(star, any, CLASS_ANY)
+                .delete_rrset(star, address)
+                .add(star, &a(41))
+        };
+        for (what, ops) in [
+            ("a new address, the DHCID by its type", moves(by_type())),
+            ("a new address, the DHCID by its data", moves(by_data())),
+            ("the address deleted", by_data().delete_record(star, &a(81))),
+            (
+                "the address deleted, the DHCID by its type",
+                by_type().delete_rrset(star, address),
+            ),
+            (
+                "the name deleted",
+                by_data()
+                    .needs(star, Rtype::AAAA, CLASS_NONE)
+                    .delete_name(star),
+            ),
+            ("the DHCID deleted", none().delete_rrset(star, DHCID)),
+            (
+                "the record of the DHCID deleted",
+                none().delete_record(star, &dhcid()),
+            ),
+        ] {
+            let before = bench.rows().await;
+            let got = bench.send(&by, &ops).await;
+            let written = bench.rows().await != before;
+            if !got.refused() || !got.text.starts_with(NO_LEASE) || written {
+                wrong.push(format!("{ownership:?}, {what}: {got:?}"));
+            }
+            if written {
+                lease_again(&bench, star).await;
+            }
+        }
+        let wpad = format!("wpad.{ZONE}");
+        assert_eq!(bench.found(&wpad, Rtype::A).await, "an answer");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The prerequisites come first: a new lease meets the wildcard that stands and is answered
+/// YXDOMAIN, no refusal. And the way out: a deletion of the whole name without a mark of a
+/// DHCP server, by a sender that may write a wildcard, takes it off the air.
+#[tokio::test]
+async fn the_wildcard_of_an_older_lease_is_in_use_and_goes_by_its_name() {
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let (open, by, star) = with_a_leased_wildcard(ownership).await;
+        let bench = open.bench();
+        let before = bench.rows().await;
+        open.refusals();
+        let got = bench.send(&by, &lease(&star)).await;
+        assert_eq!(got.rcode, rcode::YXDOMAIN, "{ownership:?}: {got:?}");
+        assert!(open.refusals().is_empty(), "{ownership:?}: audited");
+        assert!(bench.rows().await == before, "a row was written");
+        let got = bench.send(&by, &Ops::default().delete_name(&star)).await;
+        assert_eq!(got.rcode, 0, "{ownership:?}: {got:?}");
+        assert!(bench.sets(&star).await.is_empty(), "{ownership:?}");
+        let wpad = format!("wpad.{ZONE}");
+        assert_eq!(bench.found(&wpad, Rtype::A).await, "no such name");
+    }
+}
+
+/// Sends as `by` what has no mark of a DHCP server at the wildcard that it writes: a mark at
+/// another name, a prerequisite at a wildcard that the update leaves alone, and at the
+/// wildcard itself another prerequisite or the older TXT mark. What is not done is returned.
+async fn without_a_mark(bench: &Bench<'_>, by: &Sender) -> Vec<String> {
+    let at = |label: &str| format!("{label}.{ZONE}");
+    let (star, apps) = (at("*"), at("*.apps"));
+    let (pc07, pc08, pc09) = (at("pc07"), at("pc08"), at("pc09"));
+    let (any, address, none) = (Rtype(TYPE_ANY), Rtype::A, Ops::default);
+    let mark = txt("31c0ffee");
+    let old = [a(81), mark.clone()];
+    let mut wrong = Vec::new();
+    for (what, stands, ops, name, after) in [
+        (
+            "a wildcard, if a device's name is free",
+            &old[..0],
+            none().needs(&pc07, any, CLASS_NONE).add(&star, &a(9)),
+            &star,
+            vec![a(9)],
+        ),
+        (
+            "a wildcard, if another is free",
+            &old[..0],
+            none().needs(&apps, any, CLASS_NONE).add(&star, &a(9)),
+            &star,
+            vec![a(9)],
+        ),
+        (
+            "a device's name, if a wildcard is free",
+            &old[..0],
+            none().needs(&apps, any, CLASS_NONE).add(&pc09, &a(9)),
+            &pc09,
+            vec![a(9)],
+        ),
+        (
+            "a device's name and DHCID, if a wildcard is free",
+            &old[..0],
+            none()
+                .needs(&apps, any, CLASS_NONE)
+                .add(&pc08, &a(9))
+                .add(&pc08, &dhcid()),
+            &pc08,
+            vec![a(9)],
+        ),
+        (
+            "a device's name, if a wildcard has no DHCID",
+            &old[..0],
+            none().needs(&star, DHCID, CLASS_NONE).add(&pc09, &a(9)),
+            &pc09,
+            vec![a(9)],
+        ),
+        (
+            "a second address, if the wildcard is in use",
+            &old[..1],
+            none().needs(&star, any, CLASS_ANY).add(&star, &a(9)),
+            &star,
+            vec![a(81), a(9)],
+        ),
+        (
+            "a second address, if the wildcard has no AAAA",
+            &old[..1],
+            none()
+                .needs(&star, Rtype::AAAA, CLASS_NONE)
+                .add(&star, &a(9)),
+            &star,
+            vec![a(81), a(9)],
+        ),
+        (
+            "a new address, if the TXT mark is the device's",
+            &old[..],
+            none()
+                .needs_record(&star, &mark)
+                .delete_rrset(&star, address)
+                .add(&star, &a(9)),
+            &star,
+            vec![a(9)],
+        ),
+        (
+            "no address, if the TXT mark is the device's",
+            &old[..],
+            none()
+                .needs_record(&star, &mark)
+                .delete_record(&star, &a(81)),
+            &star,
+            Vec::new(),
+        ),
+    ] {
+        for at in [&star, &apps, &pc07, &pc08, &pc09] {
+            bench.clear(at).await;
+        }
+        for record in stands {
+            let record = std::slice::from_ref(record);
+            let rtype = record[0].rtype();
+            bench.write(&star, rtype, record, Origin::Dynamic).await;
+        }
+        bench.indexed().await;
+        let after = [(name.as_str(), address, after)];
+        wrong.extend(bench.step(by, what, ops, &after).await);
+    }
+    wrong
+}
+
+/// A mark counts at the wildcard that is written and nowhere else, and what no DHCP server
+/// that marks its names sends is no lease: a sender that may write a wildcard is refused none
+/// of these. So the older TXT mark keeps its wildcard, which stays open.
+#[tokio::test]
+async fn a_wildcard_without_the_mark_of_a_dhcp_server_is_no_lease() {
+    let mut wrong = Vec::new();
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let open = open(ownership, UpdateProfile::Standard).await;
+        wrong.extend(without_a_mark(&open.bench(), &open.controller()).await);
+        if ownership == Ownership::None {
+            wrong.extend(without_a_mark(&open.bench(), &open.keyed()).await);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A server that asks nothing and marks the name with a TXT record, or not at all.
+fn unmarked(star: &str) -> Ops {
+    Ops::default().add(star, &a(9)).add(star, &txt("31c0ffee"))
+}
+
+/// What stays open: Tenko cannot tell such a server from a program, so its wildcard stands
+/// where its signer may write one, a key without owners and a privileged account with them.
+#[tokio::test]
+async fn a_server_that_marks_nothing_still_writes_a_wildcard() {
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let open = open(ownership, UpdateProfile::Standard).await;
+        let by = match ownership {
+            Ownership::Windows => open.controller(),
+            Ownership::None => open.keyed(),
+        };
+        let (bench, star) = (open.bench(), format!("*.{ZONE}"));
+        let after = [(star.as_str(), Rtype::A, vec![a(9)])];
+        let step = bench.step(&by, "a wildcard", unmarked(&star), &after);
+        assert_eq!(step.await, None, "{ownership:?}");
+    }
+}
+
+/// With owners a key writes no wildcard, whatever form its update has.
+#[tokio::test]
+async fn with_owners_a_server_with_a_key_that_marks_nothing_gets_no_wildcard() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let before = open.bench().rows().await;
+    let ops = unmarked(&format!("*.{ZONE}"));
+    let got = open.bench().send(&open.keyed(), &ops).await;
+    assert!(got.refused(), "{got:?}");
+    assert!(open.bench().rows().await == before, "a row was written");
+}
+
+// What a refused sender reads: the first 64 octets of the reason.
+
+/// A refusal starts with what its sender truly lacks in that zone. Where the zone keeps
+/// owners that is a privileged principal, for a key and for an account, and for a lease at a
+/// wildcard it is another form of the update, for a privileged account too.
+#[tokio::test]
+async fn with_owners_a_refused_signer_reads_first_what_it_needs() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let wildcard = Ops::default().add(&format!("*.apps.{ZONE}"), &a(9));
+    let delegation = Ops::default().add(&format!("branch.{ZONE}"), &ns("ns.other.test"));
+    let apex = Ops::default().add(ZONE, &a(9));
+    let leased = lease(&format!("*.{ZONE}"));
+    let mut wrong = Vec::new();
+    for (by, ops, read) in [
+        (
+            open.keyed(),
+            &wildcard,
+            "needs a privileged principal: wildcard *.apps.corp.example.test",
+        ),
+        (
+            open.account(),
+            &wildcard,
+            "needs a privileged principal: wildcard *.apps.corp.example.test",
+        ),
+        (
+            open.keyed(),
+            &delegation,
+            "needs a privileged principal: NS at branch.corp.example.test",
+        ),
+        (
+            open.account(),
+            &delegation,
+            "needs a privileged principal: NS at branch.corp.example.test",
+        ),
+        (
+            open.keyed(),
+            &apex,
+            "needs a privileged principal: locator name corp.example.test",
+        ),
+        (
+            open.controller(),
+            &leased,
+            "needs no DHCID and no \"name not in use\" at a wildcard: *.corp.ex",
+        ),
+    ] {
+        let got = open.bench().send(&by, ops).await;
+        if !got.refused() || got.text != read {
+            wrong.push(format!("{}: {got:?}, not {read:?}", by.what));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// No refusal in a zone with owners sends anybody for a TSIG key: it gives no right there.
+#[tokio::test]
+async fn with_owners_no_refusal_names_a_key_as_the_way_out() {
+    let open = open(Ownership::Windows, UpdateProfile::Lab).await;
+    open.let_addresses_in().await;
+    let bench = open.bench();
+    let mut all: Vec<_> = cases(ZONE)
+        .into_iter()
+        .filter(|case| case.what.starts_with("a new") || case.at == ZONE)
+        .map(|case| (case.what, case.ops))
+        .collect();
+    for at in LOCATORS {
+        let ops = Ops::default().add(at, &a(9));
+        all.push((format!("an A at {at}"), ops));
+    }
+    let mut wrong = Vec::new();
+    for by in [
+        Sender::unsigned("192.0.2.10"),
+        open.keyed(),
+        open.account(),
+        open.proxy(),
+    ] {
+        for (what, ops) in &all {
+            let got = bench.send(&by, ops).await;
+            // An unsigned client still writes a locator record.
+            if got.text.contains("TSIG") || !got.refused() && by.key.is_some() {
+                wrong.push(format!("{what} by {}: {got:?}", by.what));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Without owners a key has the right, so an account reads that it needs one, or to be
+/// privileged.
+#[tokio::test]
+async fn without_owners_a_refused_account_reads_that_a_key_would_do() {
+    let open = open(Ownership::None, UpdateProfile::Standard).await;
+    for (at, record, read) in [
+        (
+            format!("*.apps.{ZONE}"),
+            a(9),
+            "needs a TSIG key or a privileged principal: wildcard *.apps.corp",
+        ),
+        (
+            format!("branch.{ZONE}"),
+            ns("ns.other.test"),
+            "needs a TSIG key or a privileged principal: NS at branch.corp.ex",
+        ),
+    ] {
+        let ops = Ops::default().add(&at, &record);
+        let got = open.bench().send(&open.account(), &ops).await;
+        assert!(got.refused(), "{at}: {got:?}");
+        assert_eq!(got.text, read);
+    }
 }

@@ -138,7 +138,7 @@
         <segment><source>IPAM wrote this record, so the orphan rule removes it or proposes removing it.</source><target>IPAM skrev posten, så regeln för föräldralösa poster tar bort den eller föreslår att den tas bort.</target></segment>
       </unit>
       <unit id="ipam.reconcile.rule.manual_record">
-        <segment><source>Written by hand, so it stays as written.</source><target>Skriven för hand, så den står kvar som den är.</target></segment>
+        <segment><source>Static in Tenko, so it stays as written.</source><target>Statisk i Tenko, så den står kvar som den är.</target></segment>
       </unit>
       <unit id="ipam.reconcile.rule.forward_record">
         <segment><source>The forward record wins: the PTR record should follow it.</source><target>Den framåtriktade posten gäller: PTR-posten bör följa den.</target></segment>

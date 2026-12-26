@@ -427,6 +427,41 @@ async fn a_revoked_or_lapsed_lineage_takes_its_tokens() {
     );
 }
 
+/// A controller that started ahead of the last time it trusted may issue, and deletes
+/// nothing by its clock: a certificate that looks ended may have days left.
+#[tokio::test]
+async fn a_clock_that_started_ahead_takes_no_lineages_tokens() {
+    let fx = fixture().await;
+    let lapsing = Uuid::now_v7();
+    fx.put_cert(fx.account.id, lapsing, CertState::Current, 2)
+        .await;
+    fx.create(
+        fx.account.id,
+        TokenRequest {
+            name: "lapsing".to_owned(),
+            scopes: vec![TokenScope::Metrics],
+            lineage: Some(lapsing),
+            ..TokenRequest::default()
+        },
+    )
+    .await
+    .expect("bound");
+    fx.env.clock.advance(Duration::from_secs(3 * 86_400));
+    let sweep = async || {
+        let removed = fx
+            .certs
+            .remove_lapsed_tokens(fx.env.now())
+            .await
+            .expect("sweep");
+        (removed, fx.token_count(fx.account.id).await)
+    };
+    {
+        let _gap = tenko_core::clock::testing::hold_gap(3 * 86_400_000);
+        assert_eq!(sweep().await, (0, 1), "removed and left, while held");
+    }
+    assert_eq!(sweep().await, (1, 0), "removed and left, once trusted");
+}
+
 /// A controller whose copy is behind: its local reads see an old view, its reads at the
 /// leader see what holds.
 struct Behind {

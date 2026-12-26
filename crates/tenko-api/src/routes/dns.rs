@@ -40,6 +40,7 @@
 //! | `POST /dns/zones/{id}/transfer` | `dns.write` | Transfer a secondary zone now |
 //! | `POST /dns/zones/{id}/flip` | `dns.write`, a session | Flip a zone between secondary and primary in place |
 //! | `POST /dns/zones/{id}/release` | `dns.write` | Release the frozen names of a primary zone |
+//! | `POST /dns/zones/{id}/make-static` | `dns.write` | Make the open names of a primary zone static |
 //! | `GET /dns/views` | `dns.read` | List DNS views |
 //! | `POST /dns/views` | `dns.write` | Create a DNS view |
 //! | `GET /dns/views/{id}` | `dns.read` | Get a DNS view |
@@ -305,6 +306,7 @@ fn zone_routes() -> OpenApiRouter<AppState> {
         // WP14.0: the flip and the release.
         .routes(routes!(flip::flip_dns_zone))
         .routes(routes!(flip::release_dns_zone))
+        .routes(routes!(flip::make_dns_names_static))
 }
 
 #[inline(never)]

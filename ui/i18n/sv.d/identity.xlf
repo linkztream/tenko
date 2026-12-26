@@ -61,7 +61,7 @@
         <segment><source>The zone keeps no owners: give it Kerberos settings with the Windows ownership rules first.</source><target>Zonen håller inga ägare: ge den först Kerberos-inställningar med Windows ägarregler.</target></segment>
       </unit>
       <unit id="errors.dns.owner.protected">
-        <segment><source>This name keeps no owner: it is a locator name or a wildcard, which only privileged principals change.</source><target>Detta namn har ingen ägare: det är ett lokaliseringsnamn eller ett jokertecken, som bara privilegierade principaler ändrar.</target></segment>
+        <segment><source>This name keeps no owner: it is a locator name or a wildcard, or it holds a manual, IPAM or DHCP record. Of the accounts, only privileged principals change it.</source><target>Detta namn har ingen ägare: det är ett lokaliseringsnamn eller ett jokertecken, eller så har det en manuell post, en IPAM-post eller en DHCP-post. Av kontona är det bara privilegierade principaler som ändrar det.</target></segment>
       </unit>
       <unit id="errors.dns.owner.invalid">
         <segment><source>The owner is not valid for this zone.</source><target>Ägaren är inte giltig för denna zon.</target></segment>

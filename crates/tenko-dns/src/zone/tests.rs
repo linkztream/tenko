@@ -2167,7 +2167,11 @@ pub(super) struct Interloper {
 
 impl Interloper {
     /// Commits `other` just before the first batch that `arm` takes.
-    fn new(inner: &Arc<MemStore>, other: WriteBatch, arm: fn(&WriteBatch) -> bool) -> Arc<Self> {
+    pub(super) fn new(
+        inner: &Arc<MemStore>,
+        other: WriteBatch,
+        arm: fn(&WriteBatch) -> bool,
+    ) -> Arc<Self> {
         let store = Arc::clone(inner);
         Self::once(
             inner,
@@ -3495,4 +3499,45 @@ async fn a_dry_run_judges_the_revision_before_the_plan() {
         .await
         .expect_err("an old revision");
     assert_changed(&error, &key);
+}
+
+/// The act that makes open names static, with the idempotency key of an earlier write: the job
+/// engine answers with that write's job, so the act says that it wrote nothing.
+#[tokio::test]
+async fn an_act_with_a_used_idempotency_key_does_not_say_that_it_closed_the_names() {
+    use tenko_core::dns::ZoneMakeStatic;
+
+    let store = Arc::new(MemStore::default());
+    let service = service_with_engine(Arc::clone(&store) as Arc<dyn Store>);
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone
+        .id;
+    let open = Change {
+        origin: Origin::Ad,
+        ..a(WWW, &["192.0.2.80"])
+    };
+    service
+        .change_records(&keyed(), zone, &[open], false)
+        .await
+        .expect("the open name");
+    let list = ZoneMakeStatic {
+        dry_run: true,
+        ..ZoneMakeStatic::default()
+    };
+    let listed = service.make_static(&cx(), zone, &list).await.expect("list");
+    let act = ZoneMakeStatic {
+        approve: Some(listed.digest.clone()),
+        ..ZoneMakeStatic::default()
+    };
+    let at = store.status().revision;
+    let refused = service.make_static(&keyed(), zone, &act).await;
+    let refused = refused.expect_err("nothing was written");
+    assert!(refused.is(codes::ZONE_MAKE_STATIC_CHANGED), "{refused:?}");
+    assert_eq!(refused.coded().params["digest"], listed.digest);
+    assert_eq!(store.status().revision, at);
+    let written = service.make_static(&cx(), zone, &act).await;
+    assert_eq!(written.expect("another key").rrsets, 1);
 }

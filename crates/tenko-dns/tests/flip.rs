@@ -350,16 +350,16 @@ async fn the_ad_zones_flip_take_updates_release_and_flip_back() {
         "the serial continues from the copy's: {}",
         corp.serial
     );
-    // Sixty DHCP names with their A and DHCID records stay frozen; the controllers' records,
-    // the locators become `ad`; the apex SOA and NS are the operator's, and so is the address of
-    // the new name server `tenko1`.
+    // Sixty DHCP names with their A and DHCID records stay frozen; all else is static: the
+    // controllers' records, the locators, the operator's apex SOA and NS and the address of the
+    // new name server `tenko1`.
     assert_eq!(
         (
             count(&corp, Origin::Transfer),
             count(&corp, Origin::Ad),
             count(&corp, Origin::Manual)
         ),
-        (120, 16, 3)
+        (120, 0, 19)
     );
     let msdcs = lab.to_primary(MSDCS).await;
     assert_eq!(
@@ -368,24 +368,25 @@ async fn the_ad_zones_flip_take_updates_release_and_flip_back() {
             count(&msdcs, Origin::Ad),
             count(&msdcs, Origin::Manual)
         ),
-        (0, 11, 2)
+        (0, 0, 13)
     );
     let reverse = lab.to_primary(REVERSE).await;
     // The PTR records of the sixty DHCP names stay frozen, those of the controllers and the
-    // static host become `ad`.
+    // static host are static.
     assert_eq!(
         (
             count(&reverse, Origin::Transfer),
-            count(&reverse, Origin::Ad)
+            count(&reverse, Origin::Ad),
+            count(&reverse, Origin::Manual)
         ),
-        (60, 3)
+        (60, 0, 5)
     );
     for (owner, rtype, origin) in [
         ("laptop-01.corp.example.test", Rtype::A, Origin::Transfer),
         ("laptop-01.corp.example.test", DHCID, Origin::Transfer),
         ("old-laptop-02.corp.example.test", DHCID, Origin::Transfer),
-        ("dc1.corp.example.test", Rtype::A, Origin::Ad),
-        ("_ldap._tcp.corp.example.test", Rtype::SRV, Origin::Ad),
+        ("dc1.corp.example.test", Rtype::A, Origin::Manual),
+        ("_ldap._tcp.corp.example.test", Rtype::SRV, Origin::Manual),
         ("tenko1.corp.example.test", Rtype::A, Origin::Manual),
     ] {
         let rrset = lab.rrset(CORP, owner, rtype).await.expect(owner);
@@ -531,7 +532,7 @@ async fn the_ad_zones_flip_take_updates_release_and_flip_back() {
             count_origin(&after, Origin::Transfer),
             count_origin(&after, Origin::Manual)
         ),
-        (0, 62)
+        (0, 65)
     );
     let deleted = lab
         .zones
@@ -950,15 +951,15 @@ async fn a_flip_freezes_dhcp_names_only() {
         .await
         .expect("flip");
     for (owner, rtype, origin) in [
-        ("fwd.example.test", Rtype::A, Origin::Ad),
-        ("fwd.example.test", DHCID, Origin::Ad),
-        ("mixed.fwd.example.test", DHCID, Origin::Ad),
+        ("fwd.example.test", Rtype::A, Origin::Manual),
+        ("fwd.example.test", DHCID, Origin::Manual),
+        ("mixed.fwd.example.test", DHCID, Origin::Manual),
         ("pc.fwd.example.test", Rtype::A, Origin::Transfer),
         ("pc.fwd.example.test", DHCID, Origin::Transfer),
         ("ns1.fwd.example.test", Rtype::A, Origin::Manual),
-        ("dc1.fwd.example.test", Rtype::A, Origin::Ad),
-        ("dc1.fwd.example.test", DHCID, Origin::Ad),
-        ("dc2.fwd.example.test", Rtype::A, Origin::Ad),
+        ("dc1.fwd.example.test", Rtype::A, Origin::Manual),
+        ("dc1.fwd.example.test", DHCID, Origin::Manual),
+        ("dc2.fwd.example.test", Rtype::A, Origin::Manual),
     ] {
         assert_eq!(
             origin_of(&zones, &forward, owner, rtype).await,
@@ -987,7 +988,7 @@ async fn a_flip_freezes_dhcp_names_only() {
     );
     assert_eq!(
         origin_of(&zones, &reverse, "4.2.0.192.in-addr.arpa", Rtype::PTR).await,
-        Some(Origin::Ad)
+        Some(Origin::Manual)
     );
 }
 

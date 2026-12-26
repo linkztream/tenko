@@ -457,6 +457,175 @@ fn zones_records_and_zone_files() {
     server.stop().assert_graceful_shutdown();
 }
 
+/// `make-static` lists the names that an approved Windows import left open, and changes
+/// nothing: a token cannot, so without `--dry-run` the command names the web interface.
+#[test]
+fn the_open_names_of_a_zone_are_listed() {
+    let mut node = Node::new();
+    let mut server = node.start();
+    node.setup_and_login(&server);
+    node.client(&[
+        "dns",
+        "zone",
+        "create",
+        ZONE,
+        "--ns",
+        "ns1",
+        "--mname",
+        "ns1",
+        "--rname",
+        "hostmaster@example.test",
+    ])
+    .assert_code(0);
+    let file = node.root().join("windows.zone");
+    let text = "files 1200 IN A 192.0.2.80\npc01 [AGE:3660412] 1200 A 192.0.2.21\n";
+    fs::write(&file, text).expect("write the zone file");
+    let file = file.to_str().expect("UTF-8 path").to_owned();
+    let import = ["dns", "import", ZONE, &file, "--windows"];
+    let preview = node.client(&[&import[..], &["--dry-run", "--json"]].concat());
+    preview.assert_code(0);
+    let digest = preview.json()["claimable_digest"].clone();
+    let digest = digest.as_str().expect("a digest");
+    node.client(&[&import[..], &["--approve-claimable", digest]].concat())
+        .assert_code(0);
+
+    let act = ["dns", "zone", "make-static", ZONE];
+    let list = [&act[..], &["--dry-run"]].concat();
+    let listed = node.client(&list);
+    listed
+        .assert_code(0)
+        .assert_stdout_contains("pc01.example.test  A     1200  192.0.2.21  default")
+        .assert_stdout_contains(
+            "example.test: 1 record sets would become static and 0 would go to the owner of their name; 1 of these came from an approved Windows import",
+        )
+        .assert_stdout_contains(
+            "0 dynamic record sets at names without an owner would stay open; 0 record sets wait for a next round",
+        );
+    assert!(!listed.stdout.contains("files"), "{}", listed.stdout);
+    let json = node.client(&[&list[..], &["--json"]].concat());
+    json.assert_code(0);
+    assert_eq!(json.json()["sets"][0]["name"], "pc01.example.test");
+
+    node.client(&act)
+        .assert_code(2)
+        .assert_stderr_contains("Make names static on the zone's page in the web interface");
+    node.client(&[&list[..], &["--dynamic"]].concat())
+        .assert_code(5)
+        .assert_stderr_contains("error[dns.owner.off]");
+    assert_eq!(node.client(&list).stdout, listed.stdout, "nothing changed");
+    server.stop().assert_graceful_shutdown();
+}
+
+/// The records that answer for other names, as an update could write them before every zone
+/// guarded them.
+const GUARDED_FILE: &str = "\
+$ORIGIN example.test.
+$TTL 600
+@ IN SOA ns1.example.test. hostmaster.example.test. 1 3600 900 1209600 300
+@ IN NS ns1
+@ IN NS ns.other.test.
+ns1 IN A 192.0.2.53
+www IN A 192.0.2.80
+_tcp IN NS ns.other.test.
+branch IN DNAME other.test.
+signed IN NS ns1.signed
+signed IN DS 1 13 2 0707070707070707070707070707070707070707070707070707070707070707
+wpad IN A 192.0.2.66
+* IN A 192.0.2.66
+";
+
+/// What the changelog tells an administrator to search for and remove: by type, or by the
+/// start of the name where the name is what gives it away.
+#[test]
+fn records_that_answer_for_other_names_are_found_and_removed() {
+    let mut node = Node::new();
+    let mut server = node.start();
+    node.setup_and_login(&server);
+    let file = node.root().join("guarded.zone");
+    fs::write(&file, GUARDED_FILE).expect("write the zone file");
+    node.client(&[
+        "dns",
+        "zone",
+        "create",
+        ZONE,
+        "--kind",
+        "primary",
+        "--ns",
+        "ns1",
+        "--mname",
+        "ns1",
+        "--rname",
+        "hostmaster@example.test",
+    ])
+    .assert_code(0);
+    let file = file.to_str().expect("a path");
+    node.client(&["dns", "import", ZONE, file, "--replace"])
+        .assert_code(0);
+
+    let list = |by: &str, what: &str| {
+        record_lines(&node.client(&["dns", "record", "list", ZONE, by, what]))
+    };
+    assert_eq!(
+        list("--type", "NS"),
+        [
+            "example.test NS ns1.example.test",
+            "example.test NS ns.other.test",
+            "_tcp.example.test NS ns.other.test",
+            "signed.example.test NS ns1.signed.example.test",
+        ]
+    );
+    assert_eq!(
+        list("--type", "DNAME"),
+        ["branch.example.test DNAME other.test"]
+    );
+    let signed = list("--type", "DS");
+    assert!(
+        signed.len() == 1 && signed[0].starts_with("signed.example.test DS "),
+        "{signed:?}"
+    );
+    assert_eq!(list("--name", "wpad"), ["wpad.example.test A 192.0.2.66"]);
+    assert_eq!(list("--name", "*"), ["*.example.test A 192.0.2.66"]);
+
+    let own = "ns1.example.test";
+    node.client(&[
+        "dns",
+        "record",
+        "replace",
+        ZONE,
+        "@",
+        "NS",
+        own,
+        "--take-over",
+    ])
+    .assert_code(0);
+    for (name, rtype) in [
+        ("_tcp", "NS"),
+        ("branch", "DNAME"),
+        ("wpad", "A"),
+        ("*", "A"),
+    ] {
+        node.client(&["dns", "record", "delete", ZONE, name, rtype, "--take-over"])
+            .assert_code(0);
+    }
+    assert_eq!(
+        list("--type", "NS"),
+        [
+            "example.test NS ns1.example.test",
+            "signed.example.test NS ns1.signed.example.test",
+        ]
+    );
+    assert_eq!(list("--type", "DNAME"), [""; 0]);
+    assert_eq!(
+        list("--type", "A"),
+        [
+            "ns1.example.test A 192.0.2.53",
+            "www.example.test A 192.0.2.80",
+        ]
+    );
+
+    server.stop().assert_graceful_shutdown();
+}
+
 #[test]
 fn access_lists_and_keys() {
     let mut node = Node::new();

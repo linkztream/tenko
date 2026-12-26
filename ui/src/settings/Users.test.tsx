@@ -1,14 +1,21 @@
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it } from "vitest";
+import { api } from "../api/client";
 import { db } from "../api/mock/db";
 import { MOCK_USER_IDS } from "../api/mock/fixtures";
 import { axeViolations } from "../app/testing/axe";
+import { bridgeMockEvents } from "../audit/testkit";
 import { renderRoute } from "../app/testing/render";
 import { setSessionForTest } from "../auth/session";
 import Settings from "./Settings";
 import { SETTINGS_PATH, signInAs } from "./testkit";
 
-afterEach(() => setSessionForTest(null));
+let stopEvents: (() => void) | undefined;
+afterEach(() => {
+  stopEvents?.();
+  stopEvents = undefined;
+  setSessionForTest(null);
+});
 
 async function openUsers() {
   const view = renderRoute(Settings, { url: "/settings/users", path: SETTINGS_PATH });
@@ -144,6 +151,86 @@ describe("user administration", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save roles" }));
     expect(await within(dialog).findByText("At least one active administrator must remain.")).toBeTruthy();
     expect(db.users.find((u) => u.name === "alex")?.roles).toContain("admin");
+  });
+
+  // A dialog replaces what it showed when it was opened. A change of the user meanwhile, which
+  // the page behind it shows at once, makes its answer stale.
+  it.each([
+    [
+      "Change roles",
+      "Change roles",
+      (dialog: HTMLElement) => fireEvent.click(within(dialog).getByRole("checkbox", { name: /Operator/ })),
+      "Save roles",
+    ],
+    [
+      "Edit details",
+      "Edit details",
+      (dialog: HTMLElement) =>
+        fireEvent.input(within(dialog).getByLabelText("Display name"), { target: { value: "Sam Changed" } }),
+      "Save details",
+    ],
+    [
+      "Set a new password",
+      "Set a new password",
+      (dialog: HTMLElement) =>
+        fireEvent.input(within(dialog).getByLabelText("New password"), { target: { value: "correct horse battery 9" } }),
+      "Set password",
+    ],
+  ])("refuses %s after another administrator changed the user", async (action, title, fill, confirm) => {
+    await signInAs();
+    const sam = () => db.users.find((u) => u.name === "sam");
+    sam()?.roles.push("admin");
+    stopEvents = bridgeMockEvents();
+    await openDetail("sam");
+    const openDialog = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: action }));
+      return screen.findByRole("dialog", { name: title });
+    };
+    const answer = (dialog: HTMLElement) => {
+      fill(dialog);
+      fireEvent.click(within(dialog).getByRole("button", { name: confirm }));
+    };
+    const dialog = await openDialog();
+    await api.put("/api/v1/users/{id}/roles", {
+      path: { id: MOCK_USER_IDS.sam },
+      body: { roles: ["viewer"] },
+      ifMatch: sam()?.revision,
+    });
+    await screen.findByText("Roles decide what the account may do. Now: Viewer.");
+    const changed = structuredClone(sam());
+    answer(dialog);
+    const refused = await within(dialog).findByTestId("error-notice");
+    expect(refused.dataset.code).toBe("auth.conflict");
+    expect(refused.textContent).toBe("This user has changed since the dialog was opened. Close the dialog and open it again.");
+    // The dialog keeps the user it was opened with: it does not tell to try again in it.
+    expect(dialog.textContent).not.toContain("try again");
+    expect(sam()).toEqual(changed);
+    // Opened again, the dialog has the user as he is now.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    answer(await openDialog());
+    await waitFor(() => expect(sam()).not.toEqual(changed));
+    expect(sam()?.roles ?? []).not.toContain("admin");
+  });
+
+  // These two replace nothing that the dialog showed. The user's own acts, such as a sign-in with a
+  // code, move the row too, and must not keep an administrator from ending the user's access.
+  it.each([
+    ["Disable", "Disable sam?", "Disable sam", "Disabled sam"],
+    ["Delete user", "Delete sam?", "Delete sam", "Deleted sam"],
+  ])("carries out %s although the user changed under the open dialog", async (action, title, confirm, done) => {
+    await signInAs();
+    const sam = () => db.users.find((u) => u.name === "sam");
+    stopEvents = bridgeMockEvents();
+    await openDetail("sam");
+    fireEvent.click(await screen.findByRole("button", { name: action }));
+    const dialog = await screen.findByRole("dialog", { name: title });
+    const before = sam()?.revision;
+    await api.patch("/api/v1/users/{id}", { path: { id: MOCK_USER_IDS.sam }, body: { display_name: "Sam Moved" } });
+    await screen.findByRole("heading", { name: "Sam Moved" });
+    expect(sam()?.revision).not.toBe(before);
+    fireEvent.click(within(dialog).getByRole("button", { name: confirm }));
+    expect(await screen.findByText(done)).toBeTruthy();
+    expect(sam()?.disabled ?? true).toBe(true);
   });
 
   it("does not let you disable or delete your own account, and says why", async () => {

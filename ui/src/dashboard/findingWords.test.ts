@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { paths } from "../app/paths";
 import { setLocale } from "../i18n";
-import { findingAction, findingEvidence, findingGlyph, findingKindWord, findingSubject, type Finding, type FindingKind } from "./findingWords";
+import { findingAction, findingEvidence, findingGlyph, findingKindWord, findingSubject, humanDuration, type Finding, type FindingKind } from "./findingWords";
 
 afterEach(async () => {
   await setLocale("en");
@@ -178,20 +178,6 @@ describe("findingEvidence", () => {
     );
   });
 
-  it("words a clock hold with the size of the jump and the end of its wait", () => {
-    const params = { node: "ns1", reason: "jump", direction: "forward", jump_secs: "3600", until: "2026-10-14T13:00:00Z" };
-    const jumped = finding({ kind: "health", source: "health", code: "sys.clock.jumped", params });
-    expect(findingEvidence(jumped).text).toMatch(/^The clock of ns1 jumped forward by 1 hr\. Tenko trusts it again to judge what has expired by itself at .+, or at once when you confirm the clock\.$/);
-    const held = finding({ kind: "health", source: "health", code: "sys.clock.held", params: { ...params, reason: "start_gap", jump_secs: "172800" } });
-    expect(findingEvidence(held).text).toBe("ns1 was off for 2 days. Tenko trusts it again only when you confirm the clock. Check the host's time first.");
-    const expiry = finding({ kind: "health", source: "health", code: "sys.clock.held", params: { ...params, reason: "start_gap", jump_secs: "172800", stage: "expiry" } });
-    expect(findingEvidence(expiry).text).toBe("ns1 was off for 2 days. Tenko trusts it again to judge what has expired only when you confirm the clock. Check the host's time first.");
-    const issuing = finding({ kind: "health", source: "health", code: "sys.clock.held", params: { ...params, stage: "issuing" } });
-    expect(findingEvidence(issuing).text).toBe(
-      "The clock of ns1 jumped forward by 1 hr. Tenko trusts it again to judge what has expired, but not to issue what other machines check until you confirm the clock. Check the host's time first.",
-    );
-  });
-
   it("words a takeover finding by its code and case, and one without a case by its code", () => {
     const evidence = "dhcp1: push 2026-10-09T12:00:00Z seq 2, bindings not read";
     const window = finding({
@@ -326,6 +312,12 @@ describe("findingAction", () => {
     expect(status("jobs")?.href).toBe("/settings");
   });
 
+  it("leads from names without an owner to the dialog of their zone that makes them static", () => {
+    const params = { zone: "corp.example.test", zone_id: "z1", count: "8" };
+    const open = finding({ kind: "health", source: "health", area: "dns", action: "open_status", code: "dns.zone.unclaimed", params });
+    expect(findingAction(open)).toEqual({ label: "Make names static", href: "/dns/zones/z1?act=make-static" });
+  });
+
   it("confirms the clock of the node of both clock codes", () => {
     for (const code of ["sys.clock.jumped", "sys.clock.held"]) {
       const action = findingAction(finding({ kind: "health", source: "health", code, action: "confirm_clock", params: { node: "ns1", node_id: "7" } }));
@@ -335,5 +327,111 @@ describe("findingAction", () => {
 
   it("gives no action for a finding that names none", () => {
     expect(findingAction(finding({ kind: "scan_artifact", action: "none" }))).toBeNull();
+  });
+});
+
+describe("humanDuration", () => {
+  it("names durations as people say them", () => {
+    expect(humanDuration(40)).toBe("40 s");
+    expect(humanDuration(5 * 60 + 9)).toBe("5 min");
+    expect(humanDuration(17 * 3600 + 17 * 60)).toBe("17 h 17 min");
+    expect(humanDuration(3 * 86400 + 4 * 3600 + 59)).toBe("3 d 4 h");
+  });
+});
+
+// The finding of a held clock, as crates/tenko/src/serve/clock/tests/rows.rs tells the same
+// stories: the parameters of the server, and the words of the page.
+describe("a held clock", () => {
+  type Told = { cause: string; reason?: string; direction?: string; jump_secs: string; stage: string; until?: string };
+
+  const clockFinding = (told: Partial<Told>) =>
+    finding({
+      kind: "health",
+      source: "health",
+      code: told.until ? "sys.clock.jumped" : "sys.clock.held",
+      params: { node: "n1", node_id: "7", reason: "jump", direction: "forward", ...told },
+    });
+  const moment = (iso: string, locale: string, timeZone = "UTC") => new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short", timeZone }).format(new Date(iso));
+
+  const en = {
+    moved: (way: string, size: string) => `The clock of n1 moved ${way} by ${size} against the time n1 has run.`,
+    general: "The clock of n1 has not always agreed with the time n1 has run. A time when n1 was stopped, or ran without saving its state, counts as a difference.",
+    end: (until: string, all: boolean) =>
+      ` Tenko trusts it again to judge what has expired by itself once it shows ${until} in your time zone, or at once when you confirm the clock.${
+        all ? " Until you confirm the clock, Tenko creates no API token and accepts no approval of a takeover script." : ""
+      }`,
+    issuing: " Tenko trusts it again to judge what has expired, but creates no API token and accepts no approval of a takeover script until you confirm the clock. Check the host's time first.",
+    expiry: " Tenko trusts it again to judge what has expired only when you confirm the clock. Check the host's time first.",
+    all: " Tenko trusts it again only when you confirm the clock. Check the host's time first.",
+    unreadable: "n1 could not read its saved clock state. It does not trust its clock until a person has checked the host's time and confirmed it.",
+  };
+  const sv: typeof en = {
+    moved: (way, size) => `Klockan på n1 flyttades ${way} med ${size} jämfört med den tid som n1 har varit igång.`,
+    general: "Klockan på n1 har inte hela tiden stämt med den tid som n1 har varit igång. Tid då n1 var stoppad, eller var igång utan att spara sitt tillstånd, räknas som en skillnad.",
+    end: (until, all) =>
+      ` När klockan visar ${until} i din tidszon litar Tenko av sig själv på den igen för att avgöra vad som har gått ut, eller direkt när du bekräftar klockan.${
+        all ? " Tills du bekräftar klockan skapar Tenko inget API-token och godtar inget godkännande av ett övertagandeskript." : ""
+      }`,
+    issuing: " Tenko litar på den igen för att avgöra vad som har gått ut, men skapar inget API-token och godtar inget godkännande av ett övertagandeskript förrän du bekräftar klockan. Kontrollera värdens tid först.",
+    expiry: " Tenko litar på den igen för att avgöra vad som har gått ut först när du bekräftar klockan. Kontrollera värdens tid först.",
+    all: " Tenko litar på den igen först när du bekräftar klockan. Kontrollera värdens tid först.",
+    unreadable: "n1 kunde inte läsa sitt sparade klocktillstånd. Den litar inte på sin klocka förrän en person har kontrollerat värdens tid och bekräftat den.",
+  };
+
+  // Of the sixteen stories "off 14 h" and "v0.0.13 off 14 h, the new version" raise no finding.
+  const stories: [name: string, told: Told, forward: [en: string, sv: string], size?: string][] = [
+    ["+1 h", { cause: "stepped", jump_secs: "3600", stage: "all", until: "2023-11-15T00:14:21Z" }, ["forward", "framåt"], "1 h 0 min"],
+    ["+10 h, 1 min, -4 h", { cause: "stepped", jump_secs: "21600", stage: "all", until: "2023-11-15T14:14:21Z" }, ["forward", "framåt"], "6 h 0 min"],
+    ["+25 h, 1 s, -25 h", { cause: "general", jump_secs: "0", stage: "all" }, ["", ""]],
+    ["+25 h and back, 10 min, a confirm, a crash before the next look", { cause: "general", jump_secs: "2", stage: "all" }, ["", ""]],
+    ["+10 h, 10 min, a restart of 2 s, set right", { cause: "general", jump_secs: "2", stage: "all", until: "2023-11-15T08:14:25Z" }, ["", ""]],
+    ["+10 h waited out", { cause: "general", jump_secs: "36000", stage: "issuing" }, ["", ""]],
+    ["-1 h, 30 min, +1 h", { cause: "general", jump_secs: "0", stage: "expiry", until: "2023-11-14T23:44:22Z" }, ["", ""]],
+    ["+3 h waited out, -4 h, 10 min, +1 h", { cause: "stepped", direction: "back", jump_secs: "10800", stage: "expiry", until: "2023-11-15T02:25:23Z" }, ["back", "bakåt"], "3 h 0 min"],
+    ["off 14 h, 1 h, -3 h", { cause: "general", reason: "start_gap", jump_secs: "39600", stage: "all", until: "2023-11-15T23:14:20Z" }, ["", ""]],
+    ["off 30 h", { cause: "general", reason: "start_gap", jump_secs: "108000", stage: "expiry" }, ["", ""]],
+    ["the clock right, the disk full for 24 h 1 min, a restart", { cause: "general", reason: "start_gap", jump_secs: "86521", stage: "expiry" }, ["", ""]],
+    ["off 23 h 50 min, then a crash every 9 s", { cause: "general", reason: "start_gap", jump_secs: "86403", stage: "expiry" }, ["", ""]],
+    ["asleep for 3 h, the clock right", { cause: "stepped", jump_secs: "10800", stage: "all", until: "2023-11-15T04:14:21Z" }, ["forward", "framåt"], "3 h 0 min"],
+    ["the file cannot be read", { cause: "general", reason: "unreadable", jump_secs: "0", stage: "all" }, ["", ""]],
+  ];
+
+  it.each(stories)("says in English and in Swedish what is held and what ends it: %s", async (_name, told, way, size) => {
+    for (const [locale, words, direction] of [
+      ["en", en, way[0]],
+      ["sv", sv, way[1]],
+    ] as const) {
+      await setLocale(locale);
+      const what = size ? words.moved(direction, size) : words.general;
+      const next = told.until ? words.end(moment(told.until, locale), told.stage === "all") : words[told.stage as "issuing" | "expiry" | "all"];
+      expect(findingEvidence(clockFinding(told)).text).toBe(told.reason === "unreadable" ? words.unreadable : what + next);
+    }
+  });
+
+  it("claims no size for a server that sends no cause", () => {
+    expect(findingEvidence(clockFinding({ jump_secs: "3600", stage: "expiry" })).text).toBe(en.general + en.expiry);
+  });
+
+  it("writes the end of the wait in the time zone of the browser", async () => {
+    const until = "2023-11-15T00:14:21Z";
+    const there = moment(until, "en", "Etc/GMT+5");
+    expect(there).toContain("Nov 14, 2023");
+    // A browser five hours behind UTC, and the page read again in it: the formatters are kept.
+    const Formatter = Intl.DateTimeFormat;
+    class BehindUtc extends Formatter {
+      constructor(locale?: string, options?: Intl.DateTimeFormatOptions) {
+        super(locale, { timeZone: "Etc/GMT+5", ...options });
+      }
+    }
+    vi.stubGlobal("Intl", Object.create(Intl, { DateTimeFormat: { value: BehindUtc } }));
+    vi.resetModules();
+    try {
+      const page = await import("./findingWords");
+      const text = page.findingEvidence(clockFinding({ cause: "general", jump_secs: "0", stage: "expiry", until })).text;
+      expect(text).toBe(en.general + en.end(there, false));
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 });

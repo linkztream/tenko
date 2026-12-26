@@ -701,7 +701,8 @@ pub enum Ownership {
     /// groups may change any name, locator and manual names are protected.
     #[default]
     Windows,
-    /// No ownership: a zone behaves as before Slice 13.
+    /// No ownership: names have no owner; the rules for protected names, wildcards and
+    /// delegations still hold.
     None,
 }
 
@@ -921,7 +922,8 @@ impl NameOwner {
         }
     }
 
-    /// Whether the hold has passed at `now`: the name is new again.
+    /// Whether the hold has passed at `now`: the name is new again. A `now` of a clock that the
+    /// clock guard holds must not end one, so the DNS service passes the time of `holds_at`.
     pub fn hold_passed(&self, now: Timestamp) -> bool {
         self.hold_until.is_some_and(|until| now >= until)
     }

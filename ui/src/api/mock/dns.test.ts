@@ -300,7 +300,7 @@ describe("changeRecords", () => {
   it("moves the serial and the revision on a write", () => {
     const result = changeRecords(state, ctx, EX, wwwAdd, false);
     expect(result).toMatchObject({ dry_run: false, revision: rev, serial: 2026101702 });
-    expect(zoneOf(EX).soa_serial).toBe(2026101702);
+    expect(zoneOf(EX)).toMatchObject({ soa_serial: 2026101702, revision: 1 });
     expect(find(EX, "example.test", "SOA")?.records[0]).toMatchObject({ serial: 2026101702 });
   });
   it("adds a record without duplicating one that exists", () => {

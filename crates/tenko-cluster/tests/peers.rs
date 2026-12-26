@@ -2196,6 +2196,174 @@ async fn a_removal_that_cannot_revoke_changes_nothing() {
     lab.stop().await;
 }
 
+/// A source that answers one sample of its controller.
+struct OneSample(NodeId);
+
+impl tenko_cluster::metrics::MetricsSource for OneSample {
+    fn current(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Option<tenko_cluster::metrics::EncodedSample>> {
+        let sample = tenko_cluster::metrics::EncodedSample {
+            node: self.0,
+            at: tenko_core::Timestamp::UNIX_EPOCH,
+            encoding: tenko_cluster::metrics::SAMPLE_ENCODING.to_owned(),
+            payload: vec![0xa0],
+            closed: Vec::new(),
+        };
+        Box::pin(async { Some(sample) })
+    }
+}
+
+/// Whether `to` answers its metrics to the controller that dials through `from`, as the
+/// dashboard of a controller asks for them.
+async fn metrics_answered(from: &PeerNetwork, to: &Member) -> bool {
+    use tenko_cluster::metrics::{PeerReply, fetch};
+    match fetch(from, to.node(), tenko_core::testing::WAIT_LIMIT).await {
+        PeerReply::Sample(sample) => sample.node == to.node(),
+        PeerReply::Failed(detail) => {
+            eprintln!("member {}: {detail}", to.node());
+            false
+        }
+        PeerReply::Unsupported => panic!("member {} has no metrics", to.node()),
+    }
+}
+
+/// Checks that `member` refuses both calls of its `Metrics` service with `code` to `caller`,
+/// which presents `identity`.
+async fn metrics_refuse(lab: &Lab, caller: &str, identity: &Identity, member: &Member, code: &str) {
+    for path in [
+        "/tenko.cluster.v1.Metrics/Snapshot",
+        "/tenko.cluster.v1.Metrics/History",
+    ] {
+        let refused = call_path(lab, identity, member, path, &|_| {}).await;
+        assert_eq!(
+            code_of(&refused),
+            Some(code),
+            "{path} by {caller}, on member {}",
+            member.node()
+        );
+    }
+}
+
+/// The `Metrics` service answers every controller of its cluster: one that has enrolled and
+/// not joined yet, a learner that just joined, a voter, and a member that has no node record,
+/// a voter (the first controller of an installation that an earlier version set up) or a
+/// learner. Once a revocation names that voter's node id, it is refused, also with a
+/// certificate that no revocation names and while it is still in the Raft group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_answer_the_controllers_of_the_cluster_and_no_revoked_one() {
+    let lab = Lab::first(&no_change).await;
+    let first = Arc::clone(&lab.first);
+    first
+        .registry
+        .set_metrics_source(Arc::new(OneSample(first.node())));
+
+    let (node, chain, key, _) = lab.enroll_controller("controller-enrolled").await;
+    let enrolled = PeerNetwork::new(node, PeerTimings::default());
+    enrolled.set_tls(
+        tenko_cluster::mtls::client_config(lab.ca.root_der(), chain, &key).expect("config"),
+    );
+    enrolled.attach(&first.store);
+    enrolled.pin(first.node(), first.addr.to_string());
+    assert!(metrics_answered(&enrolled, &first).await, "not joined yet");
+
+    let second = lab.join("controller-two", &no_change).await;
+    second
+        .registry
+        .set_metrics_source(Arc::new(OneSample(second.node())));
+    assert!(
+        metrics_answered(second.peers.network(), &first).await,
+        "just joined"
+    );
+    wait_until_async(
+        "the learner has the first controller's record",
+        async || {
+            second
+                .registry
+                .record(first.node())
+                .await
+                .expect("read")
+                .is_some()
+        },
+    )
+    .await;
+    assert!(
+        metrics_answered(first.peers.network(), &second).await,
+        "a voter with a record"
+    );
+
+    let mut batch = WriteBatch::for_request(&system());
+    batch.delete_typed(&tenko_cluster::model::tables::NODES, &first.node().0);
+    batch.delete_typed(&tenko_cluster::model::tables::NODES, &second.node().0);
+    first.store.propose(batch).await.expect("write");
+    wait_until_async("the record is gone on the learner", async || {
+        second
+            .registry
+            .record(first.node())
+            .await
+            .expect("read")
+            .is_none()
+    })
+    .await;
+    assert!(
+        metrics_answered(first.peers.network(), &second).await,
+        "a voter without a record"
+    );
+    assert!(first.store.membership().learners.contains(&second.node()));
+    assert!(
+        metrics_answered(second.peers.network(), &first).await,
+        "a learner without a record"
+    );
+
+    revoke_certificate(&first, first.node(), &stray_certificate(&lab, first.node())).await;
+    wait_until_async("the revocation reaches the learner", async || {
+        second.registry.is_revoked_node(first.node())
+    })
+    .await;
+    assert!(second.store.membership().voters.contains(&first.node()));
+    let unknown = "cluster.node.unknown";
+    metrics_refuse(&lab, "a revoked voter", &first.identity, &second, unknown).await;
+    lab.stop().await;
+}
+
+/// A removal that stopped right after its first step, the revocation, is finished by the
+/// leader, also when the certificate of the removed controller had already ended (a dead
+/// controller that nobody renewed): the store alone names it as removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_finishes_the_removal_of_a_controller_whose_certificate_ended() {
+    let lab = Lab::three(&no_change).await;
+    let leader = lab.leader().await;
+    let target = lab
+        .members()
+        .into_iter()
+        .find(|member| member.node() != leader.node() && member.node() != NodeId(1))
+        .expect("a joined member that is not the leader");
+    let node = target.node();
+    let ended = tenko_cluster::ca::CertInfo::from_der(&target.identity.0[0])
+        .expect("info")
+        .not_after
+        .checked_add(Duration::from_secs(86_400))
+        .expect("a day after the certificate");
+    // The first step alone, as the removal writes it.
+    let cx = system().at(ended);
+    let view = leader
+        .store
+        .read(ReadConsistency::Linearizable)
+        .await
+        .expect("view");
+    let mut batch = WriteBatch::for_request(&cx);
+    tenko_cluster::registry::stage_revocation(view.as_ref(), &mut batch, &cx, node)
+        .expect("the revocation");
+    drop(view);
+    leader.store.propose(batch).await.expect("write");
+    wait_until_async("the leader finishes the removal", async || {
+        gone_from(&leader, node).await
+    })
+    .await;
+    assert!(leader.registry.is_revoked_node(node));
+    lab.stop().await;
+}
+
 /// A controller that is a member of the cluster is not revoked through the registry: it
 /// leaves through its removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2490,9 +2658,9 @@ async fn a_prune_that_loses_a_row_race_is_not_a_lost_office() {
 }
 
 /// A certificate of the installation's CA that the caller's node record does not hold (one
-/// minted with the CA's key) is refused on every call of the controller services, for an
-/// unused node id, for an enrolled controller and for a superseded one; a renewal in
-/// progress, whose record holds both certificates, is accepted with either.
+/// minted with the CA's key) is refused on every call of the controller services and of the
+/// `Metrics` service, for an unused node id, for an enrolled controller and for a superseded
+/// one; a renewal in progress, whose record holds both certificates, is accepted with either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_certificate_its_record_does_not_hold_is_refused_on_every_call() {
     // Twenty-day certificates are due for renewal at once.
@@ -2554,6 +2722,7 @@ async fn a_certificate_its_record_does_not_hold_is_refused_on_every_call() {
                 "Cluster calls with a minted certificate of {case}, on member {}",
                 target.node()
             );
+            metrics_refuse(&lab, case, &minted, &target, code).await;
         }
     }
 

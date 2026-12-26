@@ -234,6 +234,10 @@ pub mod codes {
     /// A flip or a release was asked of a catalog zone, which keeps its own rule (409).
     /// Params: `zone`.
     pub const ZONE_FLIP_CATALOG: &str = "dns.zone.flip.catalog";
+    /// The names to make static are not the ones the request approved, or an earlier request
+    /// used its idempotency key; nothing was written (409). Params: `id`, `digest` (of the
+    /// list as it is now).
+    pub const ZONE_MAKE_STATIC_CHANGED: &str = "dns.zone.make_static.changed";
 
     // WP10.0: the recursive resolver (recursion plan section 3.4).
     /// The trust anchor of the zone does not exist (404). Params: `zone`.
@@ -286,8 +290,8 @@ pub mod codes {
     /// The zone keeps no owners: it has no Kerberos settings, or its ownership is `none`
     /// (409).
     pub const OWNER_OFF: &str = "dns.owner.off";
-    /// The name keeps no owner: a locator name or a wildcard, which only privileged
-    /// principals change (409). Params: `name`.
+    /// The name keeps no owner: it is a locator name or a wildcard, or it holds a manual,
+    /// IPAM or DHCP record (409). Params: `name`.
     pub const OWNER_PROTECTED: &str = "dns.owner.protected";
     /// The owner given is invalid: a realm the zone does not accept, or a malformed
     /// principal or SID (400). Params: `field`, `reason`.
@@ -301,7 +305,7 @@ pub mod codes {
     pub const ACL_RUN_LIST: &str = "dns.acl.run_list";
 
     /// Every code of the namespace, for the contracts document and its test.
-    pub const ALL: [&str; 55] = [
+    pub const ALL: [&str; 56] = [
         ZONE_NOT_FOUND,
         ZONE_EXISTS,
         ZONE_INVALID,
@@ -348,6 +352,7 @@ pub mod codes {
         ZONE_FLIP_NOT_SECONDARY,
         ZONE_FLIP_NOT_PRIMARY,
         ZONE_FLIP_CATALOG,
+        ZONE_MAKE_STATIC_CHANGED,
         // WP13.0
         KRB_ACCOUNT_NOT_FOUND,
         KRB_ACCOUNT_EXISTS,
@@ -2665,6 +2670,8 @@ pub mod audit {
     /// The remaining frozen (`transfer`) names of a primary zone were released to `manual`
     /// or deleted, with the counts.
     pub const ZONE_RELEASE: AuditAction = AuditAction::from_static("dns.zone.release");
+    /// Names that an account could take were made static, with the counts and the names.
+    pub const ZONE_MAKE_STATIC: AuditAction = AuditAction::from_static("dns.zone.make_static");
     /// A takeover zone was compared with its run's domain controllers, with each one's state.
     pub const ZONE_COMPARE: AuditAction = AuditAction::from_static("dns.zone.compare");
     /// RRsets changed through the API or the UI (one batch).
@@ -2818,7 +2825,7 @@ pub mod audit {
         AuditAction::from_static("dns.transfer.exception_end");
 
     /// Every action of the module, for the contracts document and its test.
-    pub const ALL: [&AuditAction; 67] = [
+    pub const ALL: [&AuditAction; 68] = [
         &ZONE_CREATE,
         &ZONE_UPDATE,
         &ZONE_DELETE,
@@ -2826,6 +2833,7 @@ pub mod audit {
         // WP14.0
         &ZONE_FLIP,
         &ZONE_RELEASE,
+        &ZONE_MAKE_STATIC,
         &ZONE_COMPARE,
         &RECORD_CHANGE,
         &RECORD_IMPORT,
@@ -2982,11 +2990,11 @@ pub mod findings {
 /// `{"to": "primary", "soa": {...}, "ns": [...]}` or
 /// `{"to": "secondary", "primaries": [...]}`.
 ///
-/// A flip to primary keeps every record with its provenance: the A, AAAA and DHCID RRsets
-/// at a name that holds a DHCID RRset, and a PTR whose target is such a name, stay
-/// `transfer` (frozen for the takeover); the apex SOA and NS become the operator's values;
-/// every other RRset becomes `ad` (WT-Q9). A flip to secondary makes the next transfer
-/// replace every record with the copy's.
+/// A flip to primary keeps every record: the A, AAAA and DHCID RRsets at a name that holds
+/// a DHCID RRset, and a PTR whose target is such a name, stay `transfer` (frozen for the
+/// takeover); the apex SOA and NS become the operator's values; every other RRset becomes
+/// `manual`, a static record that no computer account can claim. A flip to secondary makes
+/// the next transfer replace every record with the copy's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "to", rename_all = "snake_case")]
 pub enum ZoneFlip {
@@ -3114,6 +3122,58 @@ pub struct ZoneReleaseReport {
     pub rrsets: u32,
     /// The revision that committed the change; none for a dry run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+
+/// `POST /dns/zones/{id}/make-static`: make the names static that a flip of 0.0.12 or
+/// 0.0.13, an approved Windows import or a released owner left open.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneMakeStatic {
+    /// List what would change and change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Also the `dynamic` RRsets at names without an owner.
+    #[serde(default)]
+    pub dynamic: bool,
+    /// The digest of the list that the write closes; a dry run needs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<String>,
+}
+
+/// One RRset that [`ZoneMakeStatic`] changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MadeStatic {
+    /// The RRset as it was read, before the change.
+    pub rrset: RrSet,
+    /// Its revision as it was read.
+    pub revision: Revision,
+    /// The owner that gets it; none for an RRset that becomes `manual`.
+    pub owner: Option<PrincipalName>,
+}
+
+/// What [`ZoneMakeStatic`] did, or would do. Every count is a number of RRsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneMakeStaticReport {
+    /// The zone.
+    pub zone: ZoneId,
+    /// Whether nothing was changed.
+    pub dry_run: bool,
+    /// The RRsets that become `manual`.
+    pub rrsets: u32,
+    /// The RRsets that become the `dynamic` ones of their name's owner.
+    pub to_owner: u32,
+    /// How many of both came from an approved Windows import.
+    pub imported: u32,
+    /// The `dynamic` RRsets at names without an owner that stay.
+    pub left: u32,
+    /// The open RRsets past one write, for the next one.
+    pub more: u32,
+    /// The digest of the list, for `approve`.
+    pub digest: String,
+    /// The RRsets that change.
+    pub sets: Vec<MadeStatic>,
+    /// The revision that committed the change; none when nothing was written.
     pub revision: Option<Revision>,
 }
 

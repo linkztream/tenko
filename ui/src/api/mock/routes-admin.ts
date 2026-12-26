@@ -61,10 +61,10 @@ function userOr404(id: string): MockUser {
   return user;
 }
 
-/** `If-Match` against the current revision: a different revision fails with 412. */
+/** `If-Match` against the current revision: as on the server a different one is 409 `auth.conflict`, here and for the settings. */
 function checkRevision(expected: number | "*" | null, actual: number): void {
   if (typeof expected === "number" && expected !== actual) {
-    fail("sys.store.precondition_failed", { params: { expected: String(expected), actual: String(actual) } });
+    fail("auth.conflict", { detail: "the object was changed concurrently; reload and retry" });
   }
 }
 
@@ -185,10 +185,10 @@ const updateUser = route("patch", "/api/v1/users/{id}", async (ctx) => {
   return ok(userInfoOf(user), etag(user.revision));
 });
 
+// The server reads no `If-Match` here: a deletion is made at any revision.
 const deleteUser = route("delete", "/api/v1/users/{id}", (ctx) => {
   const { user: caller } = requireAdmin();
   const user = userOr404(ctx.params.id);
-  checkRevision(ctx.ifMatch(), user.revision);
   if (caller.id === user.id) invalid("id", "you cannot delete your own account");
   if (isAdmin(user) && !user.break_glass && otherActiveAdmins(user.id).length === 0) {
     return fail("users.last_administrator");

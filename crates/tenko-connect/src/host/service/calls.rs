@@ -35,33 +35,21 @@ pub(super) fn fold_into_report(error: ConnectorError) -> Result<HealthReport, Co
     })
 }
 
-/// The refusal of a plan read at `read_at`: older than `max_age`, or of unknown age because
-/// the clock stepped back (`tenko_core::clock`), which can make a stale plan look fresh. A
-/// forward step only makes plans look older, so it is judged as usual.
+/// The refusal of a plan read at `read_at`: older than `max_age`, or of unknown age because the
+/// clock guard holds issuing (`tenko_core::clock`), since a step of the clock can make a stale
+/// plan look fresh. A start gap that holds destruction alone is judged as usual.
 pub(super) fn stale_plan(read_at: Timestamp, max_age: std::time::Duration) -> Option<HostError> {
-    let now = match tenko_core::clock::trusted_now() {
-        Ok(now) => now,
-        Err(held) if held.jump_ms < 0 => {
-            return Some(
-                ConnectorError::VerifyMismatch {
-                    diff: "the clock went back, so the plan's age is unknown; plan the change \
-                           again once the clock is trusted"
-                        .to_owned(),
-                }
-                .into(),
-            );
-        }
-        Err(_) => Timestamp::now(),
+    let diff = match tenko_core::clock::plausible_now() {
+        Err(_) => "the clock is held, so the plan's age is unknown; plan the change again once an \
+                   administrator has confirmed the clock"
+            .to_owned(),
+        Ok(now) if now.saturating_since(read_at) > max_age => format!(
+            "the plan is older than {} s; plan the change again",
+            max_age.as_secs()
+        ),
+        Ok(_) => return None,
     };
-    (now.saturating_since(read_at) > max_age).then(|| {
-        ConnectorError::VerifyMismatch {
-            diff: format!(
-                "the plan is older than {} s; plan the change again",
-                max_age.as_secs()
-            ),
-        }
-        .into()
-    })
+    Some(ConnectorError::VerifyMismatch { diff }.into())
 }
 
 pub(super) fn capability(
@@ -267,34 +255,53 @@ mod tests {
     }
 
     #[test]
-    fn a_step_back_of_the_clock_applies_no_plan_and_a_forward_hold_judges_as_usual() {
+    fn a_plan_is_refused_while_issuing_is_held_and_judged_by_its_age_otherwise() {
         use tenko_core::clock::{Held, Reason, Release, testing};
+        type Start = fn(Held) -> testing::Override;
         let max_age = std::time::Duration::from_secs(600);
         let read_at = Timestamp::now();
-        let hold_at = |reason, jump_ms| {
-            testing::hold(Held {
-                reason,
-                jump_ms,
-                since: read_at,
-                release: Release::Wait,
-                until: None,
-            })
-        };
-        let held = hold_at(Reason::Jump, -3_600_000);
-        let refusal = stale_plan(read_at, max_age).expect("a fresh plan is refused too");
-        assert!(
-            refusal.to_string().contains("the clock went back"),
-            "{refusal}"
-        );
-        drop(held);
-        for reason in [Reason::Jump, Reason::StartGap] {
-            let _held = hold_at(reason, 3_600_000);
-            assert!(stale_plan(read_at, max_age).is_none(), "{reason:?}");
-        }
-        assert!(stale_plan(read_at, max_age).is_none());
         let old = read_at
             .checked_sub(std::time::Duration::from_secs(601))
             .expect("time");
+        let hold = |reason, jump_ms| Held {
+            reason,
+            jump_ms,
+            since: read_at,
+            release: Release::Wait,
+            until: None,
+        };
+        // A jump either way, a clock found behind at a start, and issuing held alone.
+        let holds: [(&str, Start, Held); 5] = [
+            ("back", testing::hold, hold(Reason::Jump, -3_600_000)),
+            ("forward", testing::hold, hold(Reason::Jump, 3_600_000)),
+            ("behind", testing::hold, hold(Reason::StartGap, -3_600_000)),
+            (
+                "alone",
+                testing::hold_issuing,
+                hold(Reason::Jump, 3_600_000),
+            ),
+            ("returned", testing::hold_issuing, hold(Reason::Jump, 0)),
+        ];
+        for (name, start, held) in holds {
+            let _held = start(held);
+            let refusal = stale_plan(read_at, max_age).expect(name).to_string();
+            assert_eq!(
+                refusal,
+                "the clock is held, so the plan's age is unknown; plan the change again once an \
+                 administrator has confirmed the clock",
+                "{name}"
+            );
+        }
+        // Time stopped holds no issuing, so the age judges, as without a hold.
+        let gap = testing::hold(hold(Reason::StartGap, 3_600_000));
+        assert!(stale_plan(read_at, max_age).is_none());
         assert!(stale_plan(old, max_age).is_some());
+        drop(gap);
+        assert!(stale_plan(read_at, max_age).is_none());
+        let refusal = stale_plan(old, max_age).expect("old").to_string();
+        assert_eq!(
+            refusal,
+            "the plan is older than 600 s; plan the change again"
+        );
     }
 }

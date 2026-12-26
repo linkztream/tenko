@@ -700,3 +700,105 @@ async fn a_chunk_past_the_batch_limit_writes_in_batches() {
         scope_records(&service, &zone).await
     );
 }
+
+/// Row S7 of the act that makes open names static: `imported` counts the records that an
+/// approved Windows import left open, as the job engine writes them. It does not count the
+/// record of a flip in 0.0.13 or of a released owner, which a person's request wrote.
+#[tokio::test]
+async fn the_act_counts_the_open_names_of_an_approved_import() {
+    use tenko_core::dns::{
+        KerberosUpdate, PrincipalName, Realm, UpdatePolicy, ZoneMakeStatic, ZoneMakeStaticReport,
+    };
+
+    use crate::zone::ownership::OwnerAssignment;
+
+    let inner = Arc::new(MemStore::default());
+    let base = direct(&inner, None);
+    let zone = zone(&base).await;
+    let realm = Realm::new("EXAMPLE.TEST").expect("realm");
+    let kerberos = ZoneChange {
+        update: Some(UpdatePolicy {
+            kerberos: Some(KerberosUpdate::for_realm(realm)),
+            ..UpdatePolicy::default()
+        }),
+        ..ZoneChange::default()
+    };
+    base.update(&cx(), zone.id, kerberos, None)
+        .await
+        .expect("policy");
+    let store = Arc::clone(&inner) as Arc<dyn Store>;
+    let (service, engine, _runner) = engine_service(&inner, store, ZoneConfig::default()).await;
+    let person = RequestCtx::new(tenko_core::Principal::User {
+        id: tenko_core::UserId::generate(),
+        session: tenko_core::SessionId::generate(),
+        strength: tenko_core::AuthStrength::Password,
+        delegation: None,
+    });
+
+    let text = "files 1200 IN A 192.0.2.80
+pc01 [AGE:3660412] 1200 A 192.0.2.21
+pc02 [AGE:3660412] 1200 A 192.0.2.22
+";
+    let windows = |approval| ImportRequest {
+        dialect: Dialect::Windows,
+        claim: ClaimRequest {
+            approval,
+            ..ClaimRequest::default()
+        },
+        ..request(&zone, text.to_owned())
+    };
+    let preview = service.preview_import(&person, &windows(None)).await;
+    let digest = preview.expect("preview").claimable_digest.expect("digest");
+    let approval = Some(digest.parse().expect("the digest reads"));
+    let (job, _) = service
+        .start_import(&person, windows(approval))
+        .await
+        .expect("import");
+    let report = report_of(&finished(&engine, job).await).expect("report");
+    assert_eq!(report.claimable, 2, "{report:?}");
+
+    let written_by_hand = |owner: &str, origin| Change {
+        origin,
+        ..set_a(owner, "192.0.2.23")
+    };
+    let released = "pc03.example.test";
+    let others = [
+        written_by_hand("flipped.example.test", Origin::Ad),
+        written_by_hand(released, Origin::Dynamic),
+    ];
+    base.change_records(&person, zone.id, &others, false)
+        .await
+        .expect("the others");
+    let owner = OwnerAssignment {
+        scope: ScopeName::DEFAULT,
+        name: name(released),
+        principal: PrincipalName::parse("PC03$@EXAMPLE.TEST").expect("principal"),
+        sid: None,
+        expect: None,
+    };
+    base.assign_owner(&person, zone.id, &owner)
+        .await
+        .expect("owner");
+    base.release_owner(&person, zone.id, &owner.scope, &owner.name, None)
+        .await
+        .expect("release");
+
+    let counts = |report: &ZoneMakeStaticReport| (report.rrsets, report.imported);
+    let list = ZoneMakeStatic {
+        dry_run: true,
+        ..ZoneMakeStatic::default()
+    };
+    let listed = service.make_static(&person, zone.id, &list).await;
+    let listed = listed.expect("the list");
+    assert_eq!(counts(&listed), (4, 2), "{listed:?}");
+    let write = ZoneMakeStatic {
+        approve: Some(listed.digest),
+        ..ZoneMakeStatic::default()
+    };
+    let written = service.make_static(&person, zone.id, &write).await;
+    assert_eq!(counts(&written.expect("the write")), (4, 2));
+    for owner in ["pc01.example.test", "pc02.example.test", released] {
+        let held = rrsets_at(&service, &zone, owner).await;
+        assert_eq!(held[&Rtype::A].origin, Origin::Manual, "{owner}");
+    }
+}

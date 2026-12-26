@@ -23,7 +23,7 @@
 //! | utilization alarm, critical / warning | `utilization` | act / review | open prefix |
 //! | job with a step waiting for a person | `job_waiting` | act | open manual step |
 //! | view `conflict` (no open conflict proposal of the address) | `conflict` | act | resolve |
-//! | view `orphan` of a record written by hand | `orphaned_record` | review | delete record |
+//! | view `orphan` of a static record | `orphaned_record` | review | delete record |
 //! | view `ptr_mismatch` | `ptr_mismatch` | review | fix PTR |
 //! | view `ghost` | `ghost` | info; review after `ghost_review_after_secs` | none; decommission |
 //! | view `rogue` without an open proposal (decided) | `unknown_device` | info | none |

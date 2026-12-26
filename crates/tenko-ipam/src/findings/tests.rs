@@ -352,6 +352,13 @@ fn the_rows_of_the_view_get_their_severities_and_proposals_are_not_listed_twice(
         assert_eq!(derived.finding.source, FindingSource::Reconcile);
         assert!(derived.finding.id.starts_with("reconcile:"));
         assert_eq!(derived.finding.evidence.id, source.key);
+        // Not only a person writes a `manual` record: a zone file and a flip bring them too.
+        let summary = &derived.finding.summary;
+        assert_eq!(
+            summary.contains("are static in Tenko and no host holds the address"),
+            kind == ReconcileKind::Orphan,
+            "{summary}"
+        );
         assert_eq!(
             derived.covered_by_conflict.is_some(),
             kind == ReconcileKind::Conflict
@@ -497,6 +504,17 @@ fn a_health_condition_keeps_its_id_while_its_figures_change() {
             .collect(),
         level: FindingLevel::Act,
     };
+    let clock = |direction, jump_secs, until| {
+        item(
+            "sys.clock.jumped",
+            &[
+                ("stage", "expiry"),
+                ("direction", direction),
+                ("jump_secs", jump_secs),
+                ("until", until),
+            ],
+        )
+    };
     let now = at("2026-10-26T12:00:00Z");
     let later = now.checked_add(Duration::from_secs(60)).expect("time");
     for (first, second) in [
@@ -533,6 +551,10 @@ fn a_health_condition_keeps_its_id_while_its_figures_change() {
                 "sys.tls.certificate_expiry",
                 &[("state", "expiring"), ("days_left", "8")],
             ),
+        ),
+        (
+            clock("forward", "0", "2026-10-26T13:00:00Z"),
+            clock("back", "1", "2026-10-26T13:00:01Z"),
         ),
         (
             item("dns.gss.context_limit", &[("sources", "3")]),

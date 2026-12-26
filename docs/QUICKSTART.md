@@ -5,6 +5,9 @@ one link away (section 5). The node below is 192.0.2.10 in 192.0.2.0/24, the rou
 
 ## 1. Install
 
+Before step 1, make sure that the machine's clock is synchronized
+([how](../deploy/README.md#synchronize-the-hosts-clock-first)).
+
 1. Download the installer of the latest release on the box, as root.
 
    ```bash

@@ -53,7 +53,7 @@ use std::{
 
 use bytes::Bytes;
 use tenko_core::{
-    JobId, RequestCtx, Revision, TableName,
+    JobId, RequestCtx, Revision, TableName, Timestamp,
     dns::{
         DnsName, DnssecMode, NameOwner, NameOwnerKey, Origin, PrincipalName, Rdata, RecordData,
         RrSet, RrSetKey, Rtype, ScopeName, Zone, ZoneId, ZoneKind, codes,
@@ -70,7 +70,7 @@ use tenko_core::{
 use tenko_store::{Mutation, ReadView, ReadViewExt as _, Versioned, WriteBatch};
 
 use super::{
-    ZoneError, ZoneResult, ZoneService, journal,
+    ZoneError, ZoneResult, ZoneService, journal, ownership,
     records::{self, DHCID, Diff},
     stage_change, stage_put,
 };
@@ -202,6 +202,8 @@ struct Plan<'a> {
     job: JobId,
     push_seq: u64,
     stamp: Stamp,
+    /// The time the holds of the owners are judged by ([`ownership::holds_at`]).
+    holds_at: Timestamp,
     batch: &'a mut WriteBatch,
     diffs: BTreeMap<ZoneId, Vec<Diff>>,
     /// The names whose owner the chunk cleared.
@@ -315,7 +317,7 @@ impl Plan<'_> {
             .view
             .get_typed(&NAME_OWNERS, &owner_key(&set.set.key()))?;
         Ok(owner.is_some_and(|(owner, _)| {
-            !owner.hold_passed(self.stamp.at)
+            !owner.hold_passed(self.holds_at)
                 && set.set.principal.as_ref() != Some(&owner.principal)
                 && !self.writers.contains(&owner.principal)
         }))
@@ -545,6 +547,7 @@ impl ZoneService {
             job,
             push_seq,
             stamp: Stamp::new(cx.now, cx.principal.clone()),
+            holds_at: ownership::holds_at(cx.now),
             batch,
             diffs: BTreeMap::new(),
             owners: BTreeSet::new(),

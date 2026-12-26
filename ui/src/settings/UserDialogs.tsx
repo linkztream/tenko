@@ -3,6 +3,7 @@
 // dialog, in words, so the person can change the request or give up.
 import { createSignal, For, Show, untrack, type JSX } from "solid-js";
 import { api } from "../api/client";
+import { isApiError } from "../api/problem";
 import type { RoleInfo, RoleName, UserInfo } from "../api/types";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { ErrorNotice, Notice } from "../components/Notice";
@@ -10,6 +11,20 @@ import { toast } from "../components/toast";
 import { availableLocales, t } from "../i18n";
 import { FieldHelp, fieldMessages, fieldRefusal, ReloadedNote } from "./fields";
 import { session } from "../auth/session";
+
+/**
+ * The error of a dialog that keeps the user it was opened with. After any change of the user, also by
+ * a sign-in, every new try in it is refused, so it cannot say to try again.
+ */
+function DialogError(props: { error: unknown }) {
+  return (
+    <Show when={isApiError(props.error, "auth.conflict")} fallback={<ErrorNotice error={props.error} />}>
+      <Notice kind="bad" role="alert" testid="error-notice" code="auth.conflict">
+        {t("settings.users.error.changed")}
+      </Notice>
+    </Show>
+  );
+}
 
 /** A confirmation whose action can fail: busy while it runs, the error inside the dialog. */
 export function RunDialog(props: {
@@ -109,8 +124,7 @@ export function EditUserDialog(props: {
       <form class="dialog-form" onSubmit={(e) => void submit(e)} novalidate>
         <h2 class="dialog-title">{t("settings.users.edit.title")}</h2>
         <div class="dialog-body">
-          <ErrorNotice error={generalError()} />
-          <ReloadedNote error={generalError()} />
+          <DialogError error={generalError()} />
           <div class="field">
             <label for="ud-display">{t("settings.users.field.display_name")}</label>
             <input
@@ -182,6 +196,7 @@ export function RoleChoices(props: {
               <input
                 type="checkbox"
                 class="cb"
+                data-testid={`field-role-${r.name}`}
                 checked={props.value.includes(r.name)}
                 onChange={(e) => toggle(r.name, e.currentTarget.checked)}
               />
@@ -240,12 +255,11 @@ export function RolesDialog(props: {
   };
 
   return (
-    <Dialog label={t("settings.users.roles.title")} onClose={props.onClose} class="dialog wide">
+    <Dialog label={t("settings.users.roles.title")} onClose={props.onClose} class="dialog wide" testid="dialog-user-roles">
       <form class="dialog-form" onSubmit={(e) => void submit(e)} novalidate>
         <h2 class="dialog-title">{t("settings.users.roles.title")}</h2>
         <div class="dialog-body">
-          <ErrorNotice error={rolesRefusal() ? null : error()} />
-          <ReloadedNote error={error()} />
+          <DialogError error={rolesRefusal() ? null : error()} />
           <RoleChoices
             idPrefix="ur"
             roles={props.roles}
@@ -261,10 +275,10 @@ export function RolesDialog(props: {
           </Show>
         </div>
         <div class="dialog-actions">
-          <button type="button" class="btn ghost" onClick={() => props.onClose()}>
+          <button type="button" class="btn ghost" data-testid="form-cancel" onClick={() => props.onClose()}>
             {t("common.action.cancel")}
           </button>
-          <button type="submit" class="btn primary" disabled={busy() || unchanged() || value().length === 0}>
+          <button type="submit" class="btn primary" data-testid="form-submit" disabled={busy() || unchanged() || value().length === 0}>
             {t("settings.users.roles.submit")}
           </button>
         </div>
@@ -323,8 +337,7 @@ export function PasswordDialog(props: {
       <form class="dialog-form" onSubmit={(e) => void submit(e)} novalidate>
         <h2 class="dialog-title">{t("settings.users.password.title")}</h2>
         <div class="dialog-body">
-          <ErrorNotice error={generalError()} />
-          <ReloadedNote error={generalError()} />
+          <DialogError error={generalError()} />
           <p>{t("settings.users.password.lead", { name: props.user.name })}</p>
           <div class="field">
             <label for="up-password">{t("settings.users.field.new_password")}</label>

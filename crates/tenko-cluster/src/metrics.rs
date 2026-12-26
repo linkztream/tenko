@@ -19,9 +19,9 @@
 //! reports both as [`HistoryReply::Unsupported`].
 //!
 //! A caller must hold a controller certificate. When the caller has a node record (every
-//! controller that joined), the record must name the role and hold the certificate; the
-//! first controller's own certificate has none and is accepted on the TLS verification
-//! alone, as the `Raft` service accepts it.
+//! controller that joined), the record must name the role and hold the certificate; a
+//! controller without one is accepted only while it is a member of the callee's Raft group
+//! and no revocation names it, as the `Raft` service accepts it.
 
 use std::time::Duration;
 

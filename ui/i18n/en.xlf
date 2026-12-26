@@ -2035,6 +2035,9 @@
       <unit id="settings.users.error.display_required">
         <segment><source>Enter a display name.</source></segment>
       </unit>
+      <unit id="settings.users.error.changed">
+        <segment><source>This user has changed since the dialog was opened. Close the dialog and open it again.</source></segment>
+      </unit>
       <unit id="settings.users.error.password_required">
         <segment><source>Enter a password.</source></segment>
       </unit>
@@ -9680,7 +9683,7 @@
         <segment><source>Writes through this connector are switched off.</source></segment>
       </unit>
       <unit id="errors.connect.verify_mismatch">
-        <segment><source>The read-back of the network controller does not match the plan.</source></segment>
+        <segment><source>The change was not made or could not be confirmed: the plan is too old, Tenko does not trust its clock, or the network controller does not show what Tenko expects.</source></segment>
       </unit>
       <unit id="errors.connect.guardrail.protected_vlan">
         <segment><source>This VLAN is protected: Tenko or the controller is managed through it.</source></segment>

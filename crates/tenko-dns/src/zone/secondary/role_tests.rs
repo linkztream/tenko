@@ -587,7 +587,7 @@ async fn a_zone_flipped_to_primary_is_neither_transferred_into_nor_expired() {
         ..soa_key(&lab.zone)
     };
     let (www, _) = view.get_typed(&RRSETS, &www).expect("read").expect("kept");
-    assert_eq!(www.origin, Origin::Ad);
+    assert_eq!(www.origin, Origin::Manual);
     let (soa, _) = view
         .get_typed(&RRSETS, &soa_key(&lab.zone))
         .expect("read")

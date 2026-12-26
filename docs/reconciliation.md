@@ -614,7 +614,7 @@ An address's VRF comes from the fact when the source reports one (DHCP, probe ad
 |---|---|---|
 | `ghost` | an active address on an interface of a `reserved`, `static` or `dynamic` host that no current fact shows (neither the address nor the interface's MAC address anywhere), and that nothing has shown for longer than the default lease time of the enabled Tenko scope of its network (the server's when the scope sets none), or than the reconciler's orphan age (`orphan_after_secs`) where no Tenko scope serves it; only where DHCP or a probe could see it (a Tenko scope, or a probe scope that covers it, or no probe scope known) | `intent_managed` (intent, IPAM-16) for `reserved` and `static` hosts; `lease_dynamic` (the lease) for `dynamic` hosts |
 | `rogue` | a current lease or sighting inside a network of intent, at an address without intent, of a device whose MAC address no interface carries | `newest_sighting`: the newer of the lease and the scan; the row links the open discovered-host proposal (IPAM-15, `discovered_host/mac:<mac>` or `discovered_host/ip:<vrf>/<ip>`) |
-| `orphan` | a DNS record of an address that no host holds | `orphan_rule` (intent) for a record IPAM wrote, linking Phase 2's `dns_orphaned_record` proposal; `manual_record` (DNS) for a record written by hand, which stays as written |
+| `orphan` | a DNS record of an address that no host holds | `orphan_rule` (intent) for a record IPAM wrote, linking Phase 2's `dns_orphaned_record` proposal; `manual_record` (DNS) for a static record (origin `manual`: a person, a zone file or a flip to primary brought it), which stays as written |
 | `ptr_mismatch` | a PTR name that is not the address's DNS name of intent or, without one, not a name of its forward records | `intent_managed` when a managed host holds the DNS name; `forward_record` (DNS) otherwise |
 | `conflict` | two or more MAC addresses on one address across the leases and the sightings, unless they all belong to one host's interfaces, an address the `dhcp` role abandoned on a conflict (WP8.5), or a lease of a MAC address none of the host's interfaces carries at an active or planned address of a `reserved` host whose interface has a MAC address (another client at a reservation); a stopped guest's configured address is a dormant claim and no sighting here, and the facts of decommissioned hosts are left out (section 3.3.1) | `never_automatic`: no winner, never resolved automatically (IPAM-23) |
 
@@ -665,7 +665,7 @@ A finding is anything Tenko noticed that a person may need to decide on (U1 of t
 | Utilization alarm `critical` / `warning` | `utilization` | act / review | `open_prefix` | ipam |
 | Job with a step waiting for a person (a manual task, or the undo task of a rollback) | `job_waiting` | act | `open_manual_step` | jobs |
 | View row `conflict`, while no open conflict proposal is about its address | `conflict` | act | `resolve` | ipam |
-| View row `orphan` of a record written by hand (no proposal) | `orphaned_record` | review | `delete_record` | dns |
+| View row `orphan` of a static record (no proposal) | `orphaned_record` | review | `delete_record` | dns |
 | View row `ptr_mismatch` | `ptr_mismatch` | review | `fix_ptr` | dns |
 | View row `ghost` (intent wins, or the lease for a dynamic host) | `ghost` | info; review once unseen for `ghost_review_after_secs` | none; `decommission` | ipam |
 | View row `rogue` whose discovered-host proposal was decided | `unknown_device` | info | none | ipam |

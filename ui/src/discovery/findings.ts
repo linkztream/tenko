@@ -6,6 +6,7 @@
 // only maps it to a button or a link, and never infers an action from a kind.
 import type { components } from "../api/generated/schema";
 import { paths } from "../app/paths";
+import { dnsPaths } from "../dns/paths";
 import type { IconName } from "../components/Icon";
 import { formatDateTime, formatNumber, t } from "../i18n";
 import { RULE_TEXT, type WinRule } from "../ipam/reconcile/model";
@@ -152,14 +153,15 @@ function dateOf(text: string | undefined): string {
 /**
  * One line of evidence: the MACs of a conflict (in the data font), the proposal's rule in words,
  * the share of a network over its alarm, the step a job waits at, when a ghost was last seen, the
- * PTR record that disagrees, a disk short of room and what to free; for anything else the server's
- * summary.
+ * PTR record that disagrees, a disk short of room and what to free, the names of a zone without an
+ * owner; for anything else the server's summary.
  */
 export function evidenceOf(finding: Finding): { text: string; mono: boolean } {
   const params = finding.params ?? {};
   if (finding.kind === "conflict" && macsOf(finding).length > 1) return { text: macsOf(finding).join(" · "), mono: true };
   if (finding.source === "proposal") return { text: ruleText({ rule: finding.code, params, summary: finding.summary }), mono: false };
   if (finding.kind === "health" && DISK_CODES.includes(finding.code)) return { text: diskText(finding), mono: false };
+  if (finding.code === "dns.zone.unclaimed") return { text: t("discovery.findings.evidence.unclaimed", { count: Number(params.count), zone: params.zone ?? "" }), mono: false };
   switch (finding.kind) {
     case "utilization":
       return {
@@ -265,8 +267,11 @@ export function actionOf(finding: Finding): ActionPlan | null {
   }
 }
 
-/** Where a health condition is looked at: the page of its area. */
+/** Where a health condition is looked at: the page of its area, or where the one finding of a zone is ended. */
 function statusAction(finding: Finding): ActionPlan {
+  if (finding.code === "dns.zone.unclaimed" && finding.params?.zone_id) {
+    return { kind: "link", label: t("discovery.findings.action.make_static"), href: dnsPaths.zoneMakeStatic(finding.params.zone_id) };
+  }
   switch (finding.area) {
     case "nodes":
       return { kind: "link", label: t("discovery.findings.action.open_nodes"), href: paths.nodes() };

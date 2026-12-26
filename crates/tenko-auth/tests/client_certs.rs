@@ -1360,7 +1360,14 @@ async fn a_clock_that_may_not_issue_removes_no_certificate_and_prunes_no_code() 
         .await
         .expect("presented");
     let code = env.code_with(account.id, Some(60), None).await;
-    let _held = tenko_core::clock::testing::hold_jump(-86_400_000, t0());
+    // Set back and waited out, not confirmed: issuing alone is held.
+    let _held = tenko_core::clock::testing::hold_issuing(tenko_core::clock::Held {
+        reason: tenko_core::clock::Reason::Jump,
+        jump_ms: -86_400_000,
+        since: t0(),
+        release: tenko_core::clock::Release::Person,
+        until: None,
+    });
     env.certs
         .remove_lapsed_tokens(at(31, 0))
         .await
@@ -1370,4 +1377,32 @@ async fn a_clock_that_may_not_issue_removes_no_certificate_and_prunes_no_code() 
         .await;
     assert_eq!(env.certs.list(None).await.expect("list").len(), 2);
     assert_eq!(env.code_state(code.id).await, (CodeState::Pending, true));
+}
+
+#[tokio::test]
+async fn a_clock_that_started_ahead_removes_no_certificate_and_prunes_no_code() {
+    let env = Env::new();
+    let (account, current) = enrolled(&env).await;
+    let successor = renewed(renew_at(&env, at(21, 0), &current, &key(2)).await);
+    env.certs
+        .note_presented(&ctx(at(21, 1)), &successor)
+        .await
+        .expect("presented");
+    let code = env.code_with(account.id, Some(60), None).await;
+    let _gap = tenko_core::clock::testing::hold_gap(10 * 86_400_000);
+    env.certs
+        .remove_lapsed_tokens(at(31, 0))
+        .await
+        .expect("sweep");
+    env.certs
+        .prune_codes(&ctx(Timestamp(t0().0 + Duration::minutes(2))))
+        .await;
+    assert_eq!(
+        (
+            env.certs.list(None).await.expect("list").len(),
+            env.code_state(code.id).await
+        ),
+        (2, (CodeState::Pending, true)),
+        "the certificates and the code"
+    );
 }

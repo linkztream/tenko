@@ -82,10 +82,10 @@ export function fieldRefusal(err: unknown, field: string): string | undefined {
   return err.detail || fieldErrorMessage(fe);
 }
 
-/** After a refused change because someone else changed the same thing: the page has reloaded it. */
+/** After a refused change because the object had changed (users and security settings answer `auth.conflict`): the page has reloaded it. */
 export function ReloadedNote(props: { error: unknown }) {
   return (
-    <Show when={isApiError(props.error, "sys.store.precondition_failed")}>
+    <Show when={isApiError(props.error, "auth.conflict") || isApiError(props.error, "sys.store.precondition_failed")}>
       <p class="muted">{t("settings.reloaded")}</p>
     </Show>
   );

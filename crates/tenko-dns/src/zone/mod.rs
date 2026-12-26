@@ -264,6 +264,16 @@ fn origin_removed(zone: ZoneId, origin: Origin) -> CounterKey {
     CounterKey::with("dns.rrsets.removed", &(zone, origin_index(origin)))
 }
 
+/// The RRsets of one origin in a zone, from its counters.
+///
+/// # Errors
+///
+/// The store's error.
+pub(crate) fn origin_count(view: &dyn ReadView, zone: ZoneId, origin: Origin) -> ZoneResult<u64> {
+    let added = view.counter(&origin_added(zone, origin))?;
+    Ok(added.saturating_sub(view.counter(&origin_removed(zone, origin))?))
+}
+
 /// The version of the zone set: every zone create and delete bumps it (so that two creates
 /// of one name cannot both commit), and so do a change of a zone's scopes, kind or `served`
 /// and every NS RRset written ([`stage_put`], [`stage_delete`]). A batch that expects it was
@@ -763,9 +773,7 @@ impl ZoneService {
         let mut origins = Vec::new();
         let mut rrsets = 0u64;
         for origin in ORIGINS {
-            let added = view.counter(&origin_added(zone.id, origin))?;
-            let removed = view.counter(&origin_removed(zone.id, origin))?;
-            let count = added.saturating_sub(removed);
+            let count = origin_count(view, zone.id, origin)?;
             if count > 0 {
                 origins.push((origin, count));
                 rrsets += count;

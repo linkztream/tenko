@@ -5,8 +5,9 @@
 // (ui-plan section 2.6); the UI only maps it to a destination.
 import type { components } from "../api/generated/schema";
 import { paths } from "../app/paths";
+import { dnsPaths } from "../dns/paths";
 import type { IconName } from "../components/Icon";
-import { formatDateTime, formatDuration, formatNumber, t, tDynamic } from "../i18n";
+import { formatDateTime, formatNumber, t, tDynamic } from "../i18n";
 import { jobTitle } from "../jobs/words";
 import { DISK_CODES, diskText } from "../nodes/format";
 
@@ -110,10 +111,22 @@ export interface ClockNode {
   id: string;
 }
 
-/** The words of a clock hold: the jump as a duration and the end of its wait as a time. */
+/** A duration as people say it: "17 h 17 min", "3 d 4 h", "5 min", "40 s". */
+export function humanDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return t("dashboard.duration.days", { days: d, hours: h });
+  if (h > 0) return t("dashboard.duration.hours", { hours: h, minutes: m });
+  if (m > 0) return t("dashboard.duration.minutes", { minutes: m });
+  return t("dashboard.duration.seconds", { seconds: s });
+}
+
+/** The words of a clock hold: its cause, the jump as a duration and the end of its wait as a time. */
 function clockWords(params: Record<string, string>): Record<string, string> {
   if (params.jump_secs === undefined) return params;
-  return { stage: "all", ...params, magnitude: formatDuration(Number(params.jump_secs)), until: params.until ? formatDateTime(params.until) : "" };
+  return { stage: "all", cause: "general", ...params, magnitude: humanDuration(Number(params.jump_secs)), until: params.until ? formatDateTime(params.until) : "" };
 }
 
 /**
@@ -158,8 +171,11 @@ export function findingAction(finding: Finding): { label: string; href: string }
   }
 }
 
-/** Where a health condition is looked at: the page of its area. */
+/** Where a health condition is looked at: the page of its area, or where the one finding of a zone is ended. */
 function statusAction(finding: Finding): { label: string; href: string } {
+  if (finding.code === "dns.zone.unclaimed" && finding.params?.zone_id) {
+    return { label: t("dashboard.finding.action.make_static"), href: dnsPaths.zoneMakeStatic(finding.params.zone_id) };
+  }
   switch (finding.area) {
     case "nodes":
       return { label: t("dashboard.finding.action.open_nodes"), href: paths.nodes() };

@@ -815,7 +815,9 @@ describe("one group of jobs", () => {
     expect(item.dataset.state).toBe("rolled_back");
     expect(await within(item).findByText("cam-door")).toBeTruthy();
     expect(within(item).getByTestId("job-group-move-failed").textContent).toBe("move-failed");
-    expect(within(item).getByTestId("job-group-not-moved-reason").textContent).not.toBe("");
+    expect(within(item).getByTestId("job-group-not-moved-reason").textContent).toBe(
+      "A step failed. Detail from the server: No ARP or lease from 00:00:5e:00:53:2b within 5:00.",
+    );
     expect(within(item).getByTestId("job-group-not-moved-link").getAttribute("href")).toBe(`/jobs/${MOCK_JOB_IDS.moveRolledBack}`);
   });
 

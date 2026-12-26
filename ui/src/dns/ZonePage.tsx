@@ -1,10 +1,11 @@
 // One zone (/dns/zones/:id/:tab?): its name, kind and serving state and the serial it serves,
 // the actions (import a zone file, export one, delete the zone; flip a secondary zone to primary,
-// release the frozen names of a primary zone) and four tabs: the records,
+// release the frozen names or make the open names of a primary zone static, which the finding
+// about them opens with `?act=make-static`) and four tabs: the records,
 // the settings (SOA, apex NS, serial policy), the history and DNSSEC (WP6.3), and for a primary
 // zone the owners of its names (secure dynamic updates). The zone follows the `dns`
 // topic; a 501 of the API (WP4.2 not landed) or the module switched off shows the notice.
-import { A, useNavigate, useParams } from "@solidjs/router";
+import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, Show, Switch, untrack } from "solid-js";
 import { createLiveQuery, latest } from "../api/live";
 import { decodeSegment } from "../app/paths";
@@ -21,6 +22,7 @@ import { OwnersTab } from "./OwnersTab";
 import { RecordsTab } from "./RecordsTab";
 import { DeleteZoneDialog } from "./ZoneDialogs";
 import { FlipZoneDialog, mayFlip, mayRelease, ReleaseZoneDialog } from "./ZoneFlip";
+import { MakeStaticDialog, mayMakeStatic } from "./ZoneMakeStatic";
 import { DnssecTab } from "./dnssec/DnssecTab";
 import { HistoryTab, SettingsTab } from "./ZoneSettings";
 import { errorMessage } from "../api/problem";
@@ -33,14 +35,19 @@ export default function ZonePage() {
   // The route starts the page over for another zone (App.tsx), with no edits that wait for the zone before.
   const id = untrack(() => decodeSegment(params.id));
   const navigate = useNavigate();
+  const [search, setSearch] = useSearchParams<{ act?: string }>();
   const tab = (): ZoneTab => (TABS.includes(params.tab as ZoneTab) ? (params.tab as ZoneTab) : "records");
   const [deleting, setDeleting] = createSignal(false);
   const [exporting, setExporting] = createSignal(false);
-  const [acting, setActing] = createSignal<"flip" | "release" | null>(null);
+  const [acting, setActing] = createSignal<"flip" | "release" | "make-static" | null>(null);
 
   const query = createLiveQuery({
     topics: ["dns"],
-    relevant: (e) => [...e.objects, ...e.deleted].some((o) => o.kind === "zone" && o.id === id),
+    // The event of a write of records or owners names no object: it can be about this zone.
+    relevant: (e) => {
+      const named = [...e.objects, ...e.deleted];
+      return named.length === 0 || named.some((o) => o.kind === "zone" && o.id === id);
+    },
     fetch: async (signal) => {
       const zone = await getZone(id, signal);
       return { value: zone, revision: zone.revision };
@@ -49,11 +56,12 @@ export default function ZonePage() {
   // The zone last read stays while a later read fails: the records tab holds edits that nobody sent yet.
   const zone = createMemo<Zone | undefined>((last) => latest(query) ?? last);
   const [saved, setSaved] = createSignal<Zone | null>(null);
-  // A save answers the new zone before the event arrives; show it at once.
+  // A save answers the new zone before the event arrives; show it at once. At the same revision the zone that
+  // was read wins: records, their serial and their origins change without moving the zone's revision.
   const current = () => {
     const z = zone();
     const s = saved();
-    return s && z && s.id === z.id && s.revision >= z.revision ? s : z;
+    return s && z && s.id === z.id && s.revision > z.revision ? s : z;
   };
 
   const doExport = async (z: Zone) => {
@@ -118,6 +126,11 @@ export default function ZonePage() {
                       {t("dns.zone.release.action")}
                     </button>
                   </Show>
+                  <Show when={mayWriteDns() && mayMakeStatic(z())}>
+                    <button type="button" class="btn" data-testid="dns-zone-make-static" onClick={() => setActing("make-static")}>
+                      {t("dns.zone.make_static.action")}
+                    </button>
+                  </Show>
                   <Show when={mayWriteDns()}>
                     <button type="button" class="btn danger" data-testid="dns-zone-delete" onClick={() => setDeleting(true)}>
                       <Icon name="trash" />
@@ -177,6 +190,16 @@ export default function ZonePage() {
             </Show>
             <Show when={acting() === "release"}>
               <ReleaseZoneDialog zone={z()} onClose={() => setActing(null)} onDone={() => { setActing(null); query.refetch(); }} />
+            </Show>
+            <Show when={acting() === "make-static" || (search.act === "make-static" && mayWriteDns())}>
+              <MakeStaticDialog
+                zone={z()}
+                onClose={() => {
+                  setActing(null);
+                  if (search.act) setSearch({ act: undefined }, { replace: true });
+                }}
+                onWritten={() => query.refetch()}
+              />
             </Show>
             <Show when={deleting()}>
               <DeleteZoneDialog

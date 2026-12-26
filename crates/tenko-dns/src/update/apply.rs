@@ -7,6 +7,10 @@
 //! one `dns.update.apply` audit record per update that changed something. A write the
 //! store refuses fails them all (SERVFAIL); nothing is written then.
 //!
+//! The write expects what the plan rests on as it was read: the zone's row, every RRset it
+//! changes or a prerequisite names, and in a zone with owners the owner and every RRset of each
+//! name it decided on. When one of them changed meanwhile, the group is planned again.
+//!
 //! The update section, in order (3.4.2):
 //!
 //! - **Add** (the zone's class): the record joins its RRset with the update's TTL; a CNAME
@@ -35,6 +39,21 @@
 //! result breaks (a record set too large, a CNAME beside other data written another way)
 //! fails the update: SERVFAIL with the rule in the extended error, nothing of it written.
 //!
+//! **What answers for other names**, in every zone, with owners or without. A protected name
+//! ([`tenko_core::dns::UpdatePolicy::protects`]) is changed by a privileged principal and by
+//! its live owner only. A wildcard name, and the types NS, DNAME and DS at every name, are
+//! changed by a privileged principal only, and in a zone without owners by an update signed
+//! with a TSIG key too. Else the update is REFUSED, with `dns.update.service_name` for a
+//! protected name and `dns.update.refused` for the others. The name is checked before the
+//! first operation on it, so also one that would change nothing is refused; a type is checked
+//! where an operation adds to an RRset of it or deletes from one that stands.
+//!
+//! **A lease at a wildcard** is refused in every zone and to every signer, a privileged
+//! principal too, after the prerequisites and before the first operation: an update that
+//! changes a wildcard name and has, at that name, the prerequisite that the name is not in
+//! use, or a prerequisite or an operation of the type DHCID. A DHCP server sends that for a
+//! client's name (RFC 4703 section 5), and a client can call itself `*`.
+//!
 //! **Ownership** (identity plan section 3.6, DNS-28). In a zone whose ownership rules are on
 //! ([`super::policy::ownership_on`]) the planner decides, before the first operation of an
 //! update on a name, whether the update's signer may change that name, from the name's
@@ -42,8 +61,8 @@
 //!
 //! | The name | A GSS-TSIG principal may change it when | and then |
 //! |---|---|---|
-//! | A locator name (every name of an `_msdcs` zone or under `_msdcs`, a first label `_ldap`, `_kerberos`, `_kpasswd`, `_gc`, `DomainDnsZones` or `ForestDnsZones`, the apex) | it is privileged | no owner is kept |
-//! | A wildcard name (`*` first) | it is privileged | no owner is kept |
+//! | A locator name (every name of an `_msdcs` zone or under `_msdcs`, a first label `_ldap`, `_kerberos`, `_kpasswd`, `_gc`, `DomainDnsZones` or `ForestDnsZones`, the apex) | it is privileged; never an update signed with TSIG | no owner is kept |
+//! | A wildcard name (`*` first) | it is privileged; never an update signed with TSIG or unsigned | no owner is kept |
 //! | A service name (a first label the zone protects, [`tenko_core::dns::UpdatePolicy::protects`]: `wpad`, `isatap` and the others of [`tenko_core::dns::SERVICE_LABELS`], and the zone's `protected_labels`) without a live owner | it is privileged; never an update signed with TSIG or unsigned (`dns.update.service_name`) | it becomes the owner |
 //! | Owned, the hold not passed | it is the owner (by SID when the owner has one, else by name), or privileged | the owner stays; the hold starts when the last record goes and ends when a record comes back |
 //! | Unowned with a manual, IPAM or DHCP record | it is privileged | it becomes the owner |
@@ -57,11 +76,12 @@
 //! owner, its claimant, a `DnsUpdateProxy` member) changes no `manual`, `ipam` or `dhcp`
 //! RRset of it: those stay with privileged principals also beside the owner's records. An
 //! update signed with TSIG or unsigned takes no ownership and may not change a name that is
-//! owned and held, nor a service name without an owner; it removes an owner whose hold has
-//! passed. The owner rows are written in the same batch as the records, with their
-//! revisions expected, and the audit
-//! record carries the decision (`owner`, `privileged`, `claimed`, `proxy`) and the
-//! principal with its SID.
+//! owned and held, a service name without an owner, a wildcard name, or an RRset of the types
+//! NS, DNAME and DS; one signed with TSIG no locator name either. It removes an owner whose
+//! hold has passed. No hold passes while the clock guard holds the clock (OPS-09,
+//! [`crate::zone::ownership`]). The owner rows are written in the same batch as the records,
+//! with their revisions expected, and the audit record carries the decision (`owner`,
+//! `privileged`, `claimed`, `proxy`) and the principal with its SID.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -75,7 +95,7 @@ use tenko_core::{
     dns::{
         DnsName, NameOwner, NameOwnerKey, Origin, OwnerSource, Rdata, RecordData, RrSet, RrSetKey,
         Rtype, ScopeName, Zone, ZoneId, audit, check_apex, check_node, codes,
-        tables::{NAME_OWNERS, RRSETS},
+        tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::Stamp,
     timestamp::Timestamp,
@@ -92,7 +112,7 @@ use crate::zone::{
     JournalLimits, Planned, ZoneError, ZoneResult, ZoneService,
     import::claim::is_address_tree,
     node,
-    records::{self, Diff, origin_name},
+    records::{self, DHCID, Diff, origin_name},
     stage_change,
 };
 
@@ -147,7 +167,7 @@ struct OwnerState {
 }
 
 // WP13.4: the locator names are shared with the owner view (`zone::ownership`).
-use crate::zone::ownership::{is_locator, keeps_no_owner};
+use crate::zone::ownership::{holds_at, is_locator, keeps_no_owner};
 
 /// Whether `identity` is `owner`: by SID when the owner has one (a ticket without a PAC,
 /// which has none, never matches it), by the principal's name otherwise.
@@ -272,6 +292,8 @@ struct Planner<'v> {
     view: &'v dyn ReadView,
     zone: Zone,
     stamp: Stamp,
+    /// The time the holds of the owners are judged by ([`holds_at`]).
+    holds_at: Timestamp,
     nodes: BTreeMap<NodeKey, NodeState>,
     /// The RRsets the prerequisites read, with the revision the write expects.
     reads: BTreeMap<RrSetKey, Option<Revision>>,
@@ -367,6 +389,35 @@ fn frozen(name: &DnsName) -> Stop {
     ))
 }
 
+/// The wildcard name that `message` changes in the form of a DHCP server's update: with a
+/// prerequisite or an operation of the type DHCID there, or the prerequisite that the name is
+/// not in use (RFC 4703 section 5). A DHCP client chooses its name, `*` too, but not this form.
+fn leased_wildcard(message: &UpdateMessage) -> Option<&DnsName> {
+    let marked: BTreeSet<&DnsName> = message
+        .prerequisites
+        .iter()
+        .filter(|prerequisite| match prerequisite {
+            Prerequisite::NameNotInUse { .. } => true,
+            Prerequisite::NameInUse { .. } => false,
+            Prerequisite::Exists { rtype, .. }
+            | Prerequisite::Equals { rtype, .. }
+            | Prerequisite::NotExists { rtype, .. } => *rtype == DHCID,
+        })
+        .map(Prerequisite::name)
+        .collect();
+    let is_marked = |op: &Update| match op {
+        Update::Add { name, rtype, .. }
+        | Update::DeleteRrset { name, rtype }
+        | Update::DeleteRecord { name, rtype, .. } => *rtype == DHCID || marked.contains(name),
+        Update::DeleteName { name } => marked.contains(name),
+    };
+    message
+        .updates
+        .iter()
+        .find(|op| op.name().is_wildcard() && is_marked(op))
+        .map(Update::name)
+}
+
 impl Planner<'_> {
     fn load(&mut self, scope: &ScopeName, name: &DnsName) -> ZoneResult<()> {
         let key = (scope.clone(), name.clone());
@@ -425,13 +476,43 @@ impl Planner<'_> {
         }
     }
 
-    /// Whether the update may change `existing` (or create an RRset of `rtype` when none).
+    /// Notes in `reads` what [`Self::decide`] read at each name, so that the write expects it
+    /// unchanged. A write that adds an RRset moves the serial, which the batch expects; one
+    /// that only closes a name (`zone::flip::make_static`) does not.
+    fn note_decided(&self, reads: &mut BTreeMap<RrSetKey, Option<Revision>>) {
+        for (scope, name) in self.owners.keys() {
+            let Some(node) = self.nodes.get(&(scope.clone(), name.clone())) else {
+                continue;
+            };
+            for (rtype, (rrset, revision)) in &node.before {
+                if rrset.origin != Origin::Dnssec {
+                    let key = self.rrset_key(scope, name, *rtype);
+                    reads.entry(key).or_insert(Some(*revision));
+                }
+            }
+        }
+    }
+
+    /// Whether an update of `signer` may change `existing` (or create an RRset of `rtype` when
+    /// none).
     fn may_change(
         &self,
+        signer: &Signer,
         name: &DnsName,
         rtype: Rtype,
         existing: Option<&RrSet>,
     ) -> Result<(), Stop> {
+        // An NS answers for its own name and every name below it, a DNAME for every name
+        // below it, and a DS decides whether a signed delegation validates.
+        if matches!(rtype, Rtype::NS | Rtype::DNAME | Rtype::DS)
+            && !self.may_speak_for_others(signer)
+        {
+            // The answer cuts a reason at `MAX_EDE_TEXT`: what the sender needs comes first.
+            return Err(refused(format!(
+                "needs {}: {rtype} at {name}",
+                self.who_speaks_for_others()
+            )));
+        }
         if let Some(reason) =
             crate::dnssec::refused_change(&self.zone, rtype, existing.map(|rrset| rrset.origin))
         {
@@ -525,15 +606,55 @@ impl Planner<'_> {
             .is_some_and(|(identity, kerberos)| kerberos.is_privileged(&identity.groups))
     }
 
+    /// Whether `signer` may write what answers for names other than its own: a wildcard, a
+    /// delegation, a redirection. In a zone without owners every TSIG key that Tenko holds
+    /// may; this is the one place that makes a key an exception.
+    fn may_speak_for_others(&self, signer: &Signer) -> bool {
+        self.is_privileged(signer) || (!self.ownership && matches!(signer, Signer::Tsig(_)))
+    }
+
+    /// Whom [`Self::may_speak_for_others`] lets through, as a refusal says it.
+    fn who_speaks_for_others(&self) -> &'static str {
+        if self.ownership {
+            "a privileged principal"
+        } else {
+            "a TSIG key or a privileged principal"
+        }
+    }
+
+    /// Whether `signer` may change `name` at all, by the name alone and in every zone. `owned`:
+    /// the name has a live owner, and the ownership rules decide who changes it.
+    fn check_name(&self, signer: &Signer, name: &DnsName, owned: bool) -> Result<(), Stop> {
+        // A client finds its proxy (`wpad`) or another service by name alone, so a protected
+        // name without a live owner goes to a privileged principal only, whatever the
+        // type: whoever created the name would own it and could add the address next. An
+        // owner keeps its name; an administrator gives one by assignment.
+        if !owned && self.zone.update.protects(name) && !self.is_privileged(signer) {
+            return Err(Stop::Refused(
+                codes::UPDATE_SERVICE_NAME,
+                format!(
+                    "{name} is a protected name without an owner; only privileged principals change it"
+                ),
+            ));
+        }
+        // A wildcard answers for every name below its parent that does not exist.
+        if name.labels().next() == Some("*") && !self.may_speak_for_others(signer) {
+            return Err(refused(format!(
+                "needs {}: wildcard {name}",
+                self.who_speaks_for_others()
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether `signer` may change `name`, before the update's first operation on it.
     fn decide(&self, signer: &Signer, scope: &ScopeName, name: &DnsName) -> Result<Decision, Stop> {
         let key = (scope.clone(), name.clone());
-        let now = self.now();
         let live = self
             .owners
             .get(&key)
             .and_then(|state| state.after.as_ref())
-            .filter(|owner| !owner.hold_passed(now));
+            .filter(|owner| !owner.hold_passed(self.holds_at));
         let rrsets: Vec<&RrSet> = self
             .nodes
             .get(&key)
@@ -544,24 +665,17 @@ impl Planner<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        // A client finds its proxy (`wpad`) or another service by name alone, so a protected
-        // name without a live owner goes to a privileged principal only, whatever the
-        // type: whoever created the name would own it and could add the address next. An
-        // owner keeps its name; an administrator gives one by assignment.
-        if live.is_none() && self.zone.update.protects(name) && !self.is_privileged(signer) {
-            return Err(Stop::Refused(
-                codes::UPDATE_SERVICE_NAME,
-                format!(
-                    "{name} is a protected name without an owner; only privileged principals change it"
-                ),
-            ));
-        }
+        self.check_name(signer, name, live.is_some())?;
         let Signer::Gss(identity) = signer else {
             return match live {
                 Some(owner) => Err(refused(format!(
                     "{name} is owned by {}; an update signed with TSIG or unsigned does not change it",
                     owner.principal
                 ))),
+                // An unsigned update passes: a controller at a listed address may register so.
+                None if signer.key().is_some() && is_locator(&self.zone.name, name) => Err(
+                    refused(format!("needs a privileged principal: locator name {name}")),
+                ),
                 None => Ok(Decision::Unowned),
             };
         };
@@ -586,16 +700,9 @@ impl Planner<'_> {
                 )))
             };
         }
-        // A wildcard answers every name of the zone that does not exist: only a privileged
-        // principal writes one.
+        // `check_name` lets no principal but a privileged one come here with a wildcard name.
         if name.labels().next() == Some("*") {
-            return if privileged {
-                Ok(Decision::Privileged)
-            } else {
-                Err(refused(format!(
-                    "{name} is a wildcard name; only privileged principals change it"
-                )))
-            };
+            return Ok(Decision::Privileged);
         }
         if let Some(owner) = live {
             if owns(owner, identity) {
@@ -672,7 +779,10 @@ impl Planner<'_> {
             let Some(state) = self.owners.get_mut(key) else {
                 continue;
             };
-            let live = state.after.take().filter(|owner| !owner.hold_passed(now));
+            let live = state
+                .after
+                .take()
+                .filter(|owner| !owner.hold_passed(self.holds_at));
             state.after = match (owns_now, live, signer.gss()) {
                 (true, None, Some(identity)) if has_records => Some(NameOwner {
                     sid: identity.sid.clone(),
@@ -742,7 +852,7 @@ impl Planner<'_> {
                     return Ok(());
                 }
                 if let Some(existing) = next.get(rtype) {
-                    self.may_change(name, *rtype, Some(existing))?;
+                    self.may_change(&item.signer, name, *rtype, Some(existing))?;
                     next.remove(rtype);
                 }
             }
@@ -758,7 +868,7 @@ impl Planner<'_> {
                     if existing.origin == Origin::Dnssec {
                         continue;
                     }
-                    self.may_change(name, rtype, Some(existing))?;
+                    self.may_change(&item.signer, name, rtype, Some(existing))?;
                     next.remove(&rtype);
                 }
             }
@@ -772,7 +882,7 @@ impl Planner<'_> {
                 {
                     return Ok(());
                 }
-                self.may_change(name, *rtype, Some(existing))?;
+                self.may_change(&item.signer, name, *rtype, Some(existing))?;
                 let mut records = existing.rdata.clone();
                 records.retain(|held| held != rdata);
                 if records.is_empty() {
@@ -813,7 +923,7 @@ impl Planner<'_> {
             return Err(frozen(name));
         }
         let existing = next.get(&rtype);
-        self.may_change(name, rtype, existing)?;
+        self.may_change(&item.signer, name, rtype, existing)?;
         let records = match existing {
             Some(existing) if !matches!(rtype, Rtype::CNAME | Rtype::DNAME) => {
                 let mut records = existing.rdata.clone();
@@ -837,15 +947,19 @@ impl Planner<'_> {
         }
     }
 
-    /// Decides on `name` for the update of `item` once, before its first operation there.
+    /// Decides on `name` for the update of `item`, before its first operation there: by the
+    /// name alone in a zone without owners, where nothing is read for it.
     fn own(
         &mut self,
         item: &Item<'_>,
         name: &DnsName,
         decided: &mut BTreeMap<NodeKey, Decision>,
     ) -> Result<(), Stop> {
+        if !self.ownership {
+            return self.check_name(&item.signer, name, false);
+        }
         let key = (item.scope.clone(), name.clone());
-        if !self.ownership || decided.contains_key(&key) {
+        if decided.contains_key(&key) {
             return Ok(());
         }
         self.load(&item.scope, name)?;
@@ -916,6 +1030,14 @@ impl Planner<'_> {
         if let Err(unmet) = checked {
             return Ok(Outcome::Unmet(unmet));
         }
+        if let Some(name) = leased_wildcard(message) {
+            return Ok(Outcome::Refused(
+                codes::UPDATE_REFUSED,
+                format!(
+                    "needs no DHCID and no \"name not in use\" at a wildcard: {name}; a DHCP client gets no wildcard name"
+                ),
+            ));
+        }
         let mut undo = BTreeMap::new();
         // WP13.2: the ownership decision of each name, before its first operation.
         let mut decided: BTreeMap<NodeKey, Decision> = BTreeMap::new();
@@ -952,7 +1074,7 @@ impl Planner<'_> {
                     .owners
                     .get(key)
                     .and_then(|state| state.after.as_ref())
-                    .is_none_or(|owner| owner.hold_passed(now));
+                    .is_none_or(|owner| owner.hold_passed(self.holds_at));
             if let Some(node) = self.nodes.get_mut(key).filter(|_| !takes) {
                 for (rtype, old) in before {
                     if node
@@ -1165,6 +1287,7 @@ pub(crate) fn plan(
         view,
         zone: row.zone,
         stamp: Stamp::new(cx.now, cx.principal.clone()),
+        holds_at: holds_at(cx.now),
         nodes: BTreeMap::new(),
         reads: BTreeMap::new(),
         ownership,
@@ -1178,7 +1301,10 @@ pub(crate) fn plan(
         return Ok(Planned::nothing(outcomes));
     }
     let mut batch = WriteBatch::for_request(cx);
+    // The plan rests on the zone's settings, and their change moves no serial.
+    batch.expect_typed(&ZONES, &zone, Some(row.revision));
     let mut reads: BTreeMap<RrSetKey, Option<Revision>> = planner.reads.clone();
+    planner.note_decided(&mut reads);
     for item in &diff {
         reads.remove(&item.key);
         let revision = planner

@@ -215,6 +215,7 @@ export const apiOperations = [
   { id: "start_dns_key_rollover", method: "post", path: "/api/v1/dns/zones/{id}/dnssec/rollover", tags: ["dns"], summary: "Start a DNSSEC key rollover" },
   { id: "flip_dns_zone", method: "post", path: "/api/v1/dns/zones/{id}/flip", tags: ["dns"], summary: "Flip a zone between secondary and primary in place" },
   { id: "list_dns_zone_journal", method: "get", path: "/api/v1/dns/zones/{id}/journal", tags: ["dns"], summary: "List the serial steps of a zone scope" },
+  { id: "make_dns_names_static", method: "post", path: "/api/v1/dns/zones/{id}/make-static", tags: ["dns"], summary: "Make the open names of a primary zone static" },
   { id: "list_dns_zone_owners", method: "get", path: "/api/v1/dns/zones/{id}/owners", tags: ["dns"], summary: "List the owners of a zone's names" },
   { id: "assign_dns_zone_owner", method: "put", path: "/api/v1/dns/zones/{id}/owners/{name}", tags: ["dns"], summary: "Give a name of a zone an owner" },
   { id: "release_dns_zone_owner", method: "delete", path: "/api/v1/dns/zones/{id}/owners/{name}", tags: ["dns"], summary: "Release a name of a zone from its owner" },

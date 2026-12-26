@@ -3,12 +3,14 @@
 // secondary zone and a viewer see.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { api } from "../api/client";
 import { DNS_IDS } from "../api/mock/dns-model";
 import { server } from "../api/mock/node";
 import { dnsState } from "../api/mock/routes-dns";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
+import { bridgeMockEvents } from "../audit/testkit";
 import { signInAlex } from "../auth/account/testkit";
 import { signInWithRoles } from "../auth/scope-testkit";
 import { session, setSessionForTest } from "../auth/session";
@@ -107,6 +109,105 @@ describe("the update section of a primary zone", () => {
     fireEvent.click(within(form).getByTestId("form-submit"));
     expect(await screen.findByText("Settings of example.test saved")).toBeTruthy();
     expect(writes().filter((w) => w.method === "PATCH")[0]?.body).not.toHaveProperty("update");
+  });
+
+  it("does not bring back an access list that another administrator removed under the open tab", async () => {
+    onTestFinished(bridgeMockEvents());
+    const zone = () => dnsState().zones.find((z) => z.id === PRIMARY)!;
+    const removed = { allowed: [], require_tsig: true, may_replace_ipam: false };
+    zone().update = { ...removed, allowed: [DNS_IDS.acl.internal] };
+    const names = () => dnsState().rrsets.get(PRIMARY)?.find((s) => s.name === "example.test" && s.type === "NS")?.records;
+    const servers = structuredClone(names());
+    const writes = recordWrites();
+    const { view, form } = await settings(PRIMARY);
+    await within(form).findByTestId("update-allow");
+    const before = screen.getByTestId("zone-header-serial").dataset.key;
+    await api.patch("/api/v1/dns/zones/{id}", { path: { id: PRIMARY }, body: { update: removed }, ifMatch: zone().revision });
+    // The page has read the zone again; the form still shows what it was opened with.
+    await waitFor(() => expect(screen.getByTestId("zone-header-serial").dataset.key).not.toBe(before));
+    expect(within(form).getAllByTestId("update-allow")).toHaveLength(1);
+
+    fireEvent.click(input(form, "field-update.may_replace_ipam"));
+    fireEvent.input(input(form, "field-name_servers"), { target: { value: "ns7.example.test." } });
+    fireEvent.click(within(form).getByTestId("form-submit"));
+    const refused = await within(form).findByTestId("error-notice");
+    expect(refused.dataset.code).toBe("sys.store.precondition_failed");
+    expect(refused.textContent).toContain("Someone else changed this in the meantime. Reload and try again.");
+    expect(zone().update).toEqual(removed);
+    // The name servers of the same save are a second request, which a refusal of the first does not reach.
+    expect(writes().filter((w) => w.url.includes("/records/batch"))).toEqual([]);
+    expect(names()).toEqual(servers);
+
+    // What the message says works: the page loaded again shows the zone as it is, and saves.
+    view.unmount();
+    const { form: again } = await settings(PRIMARY);
+    expect(within(again).queryByTestId("update-allow")).toBeNull();
+    fireEvent.click(input(again, "field-update.may_replace_ipam"));
+    fireEvent.click(within(again).getByTestId("form-submit"));
+    await waitFor(() => expect(zone().update).toEqual({ ...removed, may_replace_ipam: true }));
+  });
+
+  it("saves again after its own save, which also wrote the name servers", async () => {
+    onTestFinished(bridgeMockEvents());
+    const zone = () => dnsState().zones.find((z) => z.id === PRIMARY)!;
+    const { form } = await settings(PRIMARY);
+    fireEvent.input(input(form, "field-name_servers"), { target: { value: "ns1.example.test., ns7.example.test." } });
+    fireEvent.click(input(form, "field-update.may_replace_ipam"));
+    fireEvent.click(within(form).getByTestId("form-submit"));
+    expect(await screen.findByText("Settings of example.test saved")).toBeTruthy();
+    fireEvent.click(input(form, "field-update.may_replace_ipam"));
+    fireEvent.click(within(form).getByTestId("form-submit"));
+    await waitFor(() => expect(zone().update?.may_replace_ipam).toBe(false));
+    expect(within(form).queryByTestId("error-notice")).toBeNull();
+  });
+
+  // A record write does not move the zone's revision, so the first request of the save passes here.
+  it("does not put back a name server that another administrator removed under the open tab", async () => {
+    onTestFinished(bridgeMockEvents());
+    const names = () => dnsState().rrsets.get(PRIMARY)?.find((s) => s.name === "example.test" && s.type === "NS")?.records.map((r) => (r.type === "NS" ? r.host : ""));
+    const write = (...hosts: string[]) =>
+      api.post("/api/v1/dns/zones/{id}/records/batch", {
+        path: { id: PRIMARY },
+        body: { changes: [{ op: "set", name: "example.test", type: "NS", ttl: 3600, records: hosts.map((host) => ({ type: "NS" as const, host })) }] },
+      });
+    await write("ns1.example.test", "false.example.test");
+    const { view, form } = await settings(PRIMARY);
+    expect(input(form, "field-name_servers").value).toBe("ns1.example.test, false.example.test");
+    await write("ns1.example.test");
+
+    fireEvent.click(input(form, "field-update.may_replace_ipam"));
+    fireEvent.input(input(form, "field-name_servers"), { target: { value: "ns1.example.test, false.example.test, ns3.example.test" } });
+    fireEvent.click(within(form).getByTestId("form-submit"));
+    const refused = await within(form).findByTestId("error-notice");
+    expect(refused.textContent).toBe(
+      "The name servers have changed since this form was opened, so this save left them as they are. The other settings were saved. Load the page again, then change the name servers.",
+    );
+    expect(names()).toEqual(["ns1.example.test"]);
+    expect(dnsState().zones.find((z) => z.id === PRIMARY)?.update?.may_replace_ipam).toBe(true);
+
+    // What the message says works.
+    view.unmount();
+    const { form: again } = await settings(PRIMARY);
+    expect(input(again, "field-name_servers").value).toBe("ns1.example.test");
+    fireEvent.input(input(again, "field-name_servers"), { target: { value: "ns1.example.test, ns3.example.test" } });
+    fireEvent.click(within(again).getByTestId("form-submit"));
+    await waitFor(() => expect(names()).toEqual(["ns1.example.test", "ns3.example.test"]));
+    expect(within(again).queryByTestId("error-notice")).toBeNull();
+  });
+
+  it("shows the name servers that it saved, and saves them again", async () => {
+    onTestFinished(bridgeMockEvents());
+    const names = () => dnsState().rrsets.get(PRIMARY)?.find((s) => s.name === "example.test" && s.type === "NS")?.records.map((r) => (r.type === "NS" ? r.host : ""));
+    const { form } = await settings(PRIMARY);
+    const field = input(form, "field-name_servers");
+    for (const [entered, host] of [["ns7", "ns7.example.test"], ["ns8", "ns8.example.test"]] as const) {
+      const before = field.value;
+      fireEvent.input(field, { target: { value: `${before}, ${entered}` } });
+      fireEvent.click(within(form).getByTestId("form-submit"));
+      await waitFor(() => expect(field.value).toBe(`${before}, ${host}`));
+    }
+    expect(names()).toEqual(["ns1.example.test", "ns7.example.test", "ns8.example.test"]);
+    expect(within(form).queryByTestId("error-notice")).toBeNull();
   });
 
   it("names the rule of the hardened and the lab profile beside the signature", async () => {

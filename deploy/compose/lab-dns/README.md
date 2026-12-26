@@ -179,6 +179,10 @@ The round prints one `PASS` or `FAIL` line per row and fails the smoke when a ro
 | `upd.badsig` | A wrong secret | `nsupdate -y` with the key's name and another secret: NOTAUTH (BADSIG), nothing is added |
 | `upd.origin` | What the update wrote | The records of the zone through the API: `host2` has the origin `dynamic` and the key's name |
 | `upd.ipam` | The origin rule | Deleting `cam.dyn.example.test A`, which IPAM manages, is REFUSED and the address stays |
+| `upd.protected` | A protected name (section 13.2) | A signed update of `wpad.dyn.example.test` is REFUSED and nothing is added |
+| `upd.lease` | No DHCP client gets a wildcard | `prereq nxdomain *.leased...` with an add there, where no wildcard stands: REFUSED, nothing is added |
+| `upd.wildcard` | A key's right in a zone without owners | A signed update adds `*.dyn.example.test A 192.0.2.87`, and `any.dyn.example.test` is answered with it. It runs after the rows that look for a missing name |
+| `upd.delegation` | The same for a delegation | A signed update adds an NS at `branch.dyn.example.test`; `host.branch.dyn.example.test` is answered with the referral |
 
 With `KEEP=1` the lab volume's `session.env` (`/work/session.env` in the client container) also holds `upd_key`, `upd_secret`, `upd_acl` and `upd_zone` for hand tests:
 

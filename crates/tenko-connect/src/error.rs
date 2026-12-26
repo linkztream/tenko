@@ -30,10 +30,11 @@ pub enum ConnectorError {
     /// The object does not exist on the system.
     #[error("the object does not exist on the system")]
     NotFound,
-    /// The plan is stale or the read-back after a write differs from the plan (CONN-08).
-    #[error("the read-back differs from the plan: {diff}")]
+    /// The plan is stale or the read-back after a write differs from the plan (CONN-08). The text
+    /// is the cause alone: a refused plan has no read-back to name.
+    #[error("{diff}")]
     VerifyMismatch {
-        /// What differs.
+        /// What stopped the change or what differs, as a whole sentence.
         diff: String,
     },
     /// A guardrail of the host refused the change (CONN-09).

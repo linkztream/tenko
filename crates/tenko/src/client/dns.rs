@@ -542,6 +542,9 @@ pub enum ZoneCommand {
     /// Release the frozen (transferred) names of a primary zone to manual records, or
     /// delete them.
     Release(ZoneReleaseArgs),
+    /// List the open names of a primary zone, which an account can take; the web interface
+    /// makes them static.
+    MakeStatic(ZoneMakeStaticArgs),
 }
 
 /// Subcommands of `tenko dns record`.
@@ -599,6 +602,7 @@ impl DnsCommand {
                 ZoneCommand::Update(a) => &a.client,
                 ZoneCommand::Flip(a) => &a.client,
                 ZoneCommand::Release(a) => &a.client,
+                ZoneCommand::MakeStatic(a) => &a.client,
             },
             Self::Record { action } => match action {
                 RecordCommand::List(a) => &a.client,
@@ -664,6 +668,7 @@ impl DnsCommand {
                 ZoneCommand::Delete(_) => "dns zone delete",
                 ZoneCommand::Flip(_) => "dns zone flip",
                 ZoneCommand::Release(_) => "dns zone release",
+                ZoneCommand::MakeStatic(_) => "dns zone make-static",
             },
             Self::Record { action } => match action {
                 RecordCommand::List(_) => "dns record list",
@@ -918,6 +923,24 @@ pub struct ZoneReleaseArgs {
     /// List what would change and change nothing.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// Arguments of `tenko dns zone make-static`.
+#[derive(Debug, Clone, Args)]
+pub struct ZoneMakeStaticArgs {
+    /// Connection options.
+    #[command(flatten)]
+    pub client: ClientOpts,
+    /// The zone: its identifier or its name.
+    #[arg(value_name = "ZONE")]
+    pub zone: String,
+    /// List the names and change nothing. Without it the command only says where to make them
+    /// static: that takes a person's recent sign-in.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Also list the dynamic records at names without an owner.
+    #[arg(long)]
+    pub dynamic: bool,
 }
 
 /// Arguments of `tenko dns zone update`.
@@ -1196,6 +1219,7 @@ pub async fn run(command: &DnsCommand) -> Result<Output, Failure> {
             // WP14.0
             ZoneCommand::Flip(args) => zone_flip(&target, args).await,
             ZoneCommand::Release(args) => zone_release(&target, args).await,
+            ZoneCommand::MakeStatic(args) => zone_make_static(&target, args).await,
         },
         DnsCommand::Record { action } => match action {
             RecordCommand::List(args) => record_list(&target, args).await,
@@ -1675,6 +1699,68 @@ async fn zone_release(target: &Target, args: &ZoneReleaseArgs) -> Result<Output,
     for name in names {
         let _ = writeln!(out, "  {name}");
     }
+    Ok(Output::text(out))
+}
+
+async fn zone_make_static(target: &Target, args: &ZoneMakeStaticArgs) -> Result<Output, Failure> {
+    if !args.dry_run {
+        return Err(usage(
+            "a token cannot make names static, since that takes a recent sign-in: use Make names static on the zone's page in the web interface, or --dry-run to list the names here",
+        ));
+    }
+    let client = target.connect().await?;
+    let zone = resolve_zone(&client, &args.zone).await?;
+    let answer: Value = client
+        .post(
+            &format!("{}/make-static", zone_path(&zone)),
+            &json!({ "dry_run": true, "dynamic": args.dynamic }),
+            Some(&key()),
+        )
+        .await?;
+    if target.json {
+        return Ok(Output::json(&answer));
+    }
+    let sets = answer.get("sets").and_then(Value::as_array);
+    let mut rows = Vec::new();
+    for rrset in sets.into_iter().flatten() {
+        let writer = match text(rrset, &["principal"]) {
+            "" => text(rrset, &["key"]),
+            principal => principal,
+        };
+        for data in present_all(rrset) {
+            rows.push(vec![
+                text(rrset, &["name"]).to_owned(),
+                text(rrset, &["type"]).to_owned(),
+                number(rrset, &["ttl"]),
+                data,
+                text(rrset, &["scope"]).to_owned(),
+                writer.to_owned(),
+                text(rrset, &["owner"]).to_owned(),
+            ]);
+        }
+    }
+    let mut out = String::new();
+    if !rows.is_empty() {
+        out = table(
+            &["NAME", "TYPE", "TTL", "DATA", "SCOPE", "WRITER", "OWNER"],
+            &rows,
+        );
+    }
+    let count = |field: &str| number(&answer, &[field]);
+    let _ = writeln!(
+        out,
+        "{}: {} record sets would become static and {} would go to the owner of their name; {} of these came from an approved Windows import",
+        text(&zone, &["name"]),
+        count("rrsets"),
+        count("to_owner"),
+        count("imported"),
+    );
+    let _ = writeln!(
+        out,
+        "{} dynamic record sets at names without an owner would stay open; {} record sets wait for a next round",
+        count("left"),
+        count("more"),
+    );
     Ok(Output::text(out))
 }
 
@@ -2615,12 +2701,22 @@ fn parse_entries(entries: &[String]) -> Result<Vec<Value>, Failure> {
         .collect()
 }
 
-/// An entry in the syntax of `--entry`.
+/// An entry in the syntax of `--entry`; one of a kind that `--entry` does not take, such as a
+/// Kerberos entry, is shown so that `--entry` refuses it.
 fn present_entry(entry: &Value) -> String {
     let base = match text(entry, &["kind"]) {
         "prefix" => text(entry, &["prefix"]).to_owned(),
         "key" => format!("key:{}", text(entry, &["name"])),
-        _ => "any".to_owned(),
+        "kerberos" => {
+            let mut shown = format!("kerberos:{}", text(entry, &["realm"]));
+            for part in ["principal", "from"] {
+                if let Some(value) = entry.get(part).and_then(Value::as_str) {
+                    let _ = write!(shown, ",{part}={value}");
+                }
+            }
+            shown
+        }
+        other => other.to_owned(),
     };
     if entry.get("deny").and_then(Value::as_bool) == Some(true) {
         format!("{base},deny")
@@ -3669,6 +3765,10 @@ mod tests {
                 &["zone", "delete", "example.test", "--if-match", "7"],
                 "dns zone delete",
             ),
+            (
+                &["zone", "make-static", "example.test", "--dry-run"],
+                "dns zone make-static",
+            ),
             (&["record", "list", "example.test"], "dns record list"),
             (
                 &["record", "add", "example.test", "www", "A", "192.0.2.1"],
@@ -3960,10 +4060,58 @@ mod tests {
         assert!(parse_entry("nonsense").is_err());
         assert!(parse_entry("any,maybe").is_err());
         assert!(parse_entry("key:").is_err());
-        assert_eq!(
-            present_entry(&json!({"kind": "key", "name": "k", "deny": true})),
-            "key:k,deny"
-        );
+    }
+
+    /// Every kind as it is: what is shown of the kinds that `--entry` takes gives the same
+    /// entry back, and what is shown of any other is refused there, so that a list written
+    /// back from its text never lets more in.
+    #[test]
+    fn acl_entries_are_shown_as_they_are() {
+        for (shown, entry) in [
+            (
+                "192.0.2.0/24",
+                json!({"kind": "prefix", "prefix": "192.0.2.0/24", "deny": false}),
+            ),
+            (
+                "2001:db8::/32,deny",
+                json!({"kind": "prefix", "prefix": "2001:db8::/32", "deny": true}),
+            ),
+            ("key:k", json!({"kind": "key", "name": "k", "deny": false})),
+            (
+                "key:k,deny",
+                json!({"kind": "key", "name": "k", "deny": true}),
+            ),
+            ("any", json!({"kind": "any", "deny": false})),
+            ("any,deny", json!({"kind": "any", "deny": true})),
+        ] {
+            assert_eq!(present_entry(&entry), shown);
+            assert_eq!(parse_entry(shown), Ok(entry), "{shown}");
+        }
+        for (shown, entry) in [
+            (
+                "kerberos:CORP.EXAMPLE.TEST",
+                json!({"kind": "kerberos", "realm": "CORP.EXAMPLE.TEST", "deny": false}),
+            ),
+            (
+                "kerberos:CORP.EXAMPLE.TEST,principal=dc01$",
+                json!({"kind": "kerberos", "realm": "CORP.EXAMPLE.TEST", "principal": "dc01$"}),
+            ),
+            (
+                "kerberos:CORP.EXAMPLE.TEST,from=192.0.2.0/24",
+                json!({"kind": "kerberos", "realm": "CORP.EXAMPLE.TEST", "from": "192.0.2.0/24"}),
+            ),
+            (
+                "kerberos:CORP.EXAMPLE.TEST,principal=*$,from=192.0.2.0/24,deny",
+                json!({"kind": "kerberos", "realm": "CORP.EXAMPLE.TEST", "principal": "*$",
+                    "from": "192.0.2.0/24", "deny": true}),
+            ),
+            // A kind of a newer server.
+            ("later", json!({"kind": "later", "deny": false})),
+        ] {
+            assert_eq!(present_entry(&entry), shown);
+            let refused = parse_entry(shown).expect_err(shown);
+            assert!(refused.contains(&format!("entry `{shown}`")), "{refused}");
+        }
     }
 
     #[test]

@@ -170,7 +170,7 @@ describe("the table", () => {
     await waitFor(() => expect(cell(row("192.0.2.150|rogue"), "os")).toBeTruthy());
     expect(within(row("192.0.2.150|rogue")).getByTestId("reconcile-os-guess").textContent).toBe("Windows 10 or 11 (or Server 2016 and later) (85 %)");
     expect(within(row("192.0.2.150|rogue")).getByTestId("reconcile-vendors").textContent).toContain("MSFT 5.0");
-    expect(within(row("192.0.2.78|orphan")).getByTestId("reconcile-rule").textContent).toBe("Written by hand, so it stays as written.");
+    expect(within(row("192.0.2.78|orphan")).getByTestId("reconcile-rule").textContent).toBe("Static in Tenko, so it stays as written.");
   });
 
   it("carries the default action of each row's finding", async () => {

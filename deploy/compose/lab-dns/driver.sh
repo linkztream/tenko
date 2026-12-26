@@ -644,6 +644,27 @@ update_ipam_refused() {
   out="$(signed_update "update delete cam.dyn.example.test A" || true)"
   grep -q "REFUSED" <<<"$out" && [[ "$(tenko_now cam.dyn.example.test)" == 192.0.2.90 ]]
 }
+update_protected_refused() {
+  local out
+  out="$(signed_update "update add wpad.dyn.example.test 60 IN A 192.0.2.85" || true)"
+  grep -q "REFUSED" <<<"$out" && [[ -z "$(tenko_now wpad.dyn.example.test)" ]]
+}
+# The form of a DHCP server's update (RFC 4703), at a wildcard that nothing stands at: where
+# one stands, the prerequisite answers YXDOMAIN first.
+update_lease_refused() {
+  local out
+  out="$(signed_update "prereq nxdomain *.leased.dyn.example.test
+update add *.leased.dyn.example.test 60 IN A 192.0.2.86" || true)"
+  grep -q "REFUSED" <<<"$out" && [[ -z "$(tenko_now pc.leased.dyn.example.test)" ]]
+}
+update_wildcard_ok() {
+  signed_update "update add *.dyn.example.test 60 IN A 192.0.2.87" >/dev/null &&
+    [[ "$(tenko_now any.dyn.example.test)" == 192.0.2.87 ]]
+}
+update_delegation_ok() {
+  signed_update "update add branch.dyn.example.test 60 IN NS ns.branch.example.net" >/dev/null &&
+    grep -Eq "^branch\.dyn\.example\.test\..*NS[[:space:]]+ns\.branch\.example\.net\.$" <<<"$(ask host.branch.dyn.example.test A +norecurse)"
+}
 
 # lab_setup <round>: the first-run setup through the API under the Lab profile, once per
 # run; the session cookie signs the later requests in.
@@ -702,6 +723,12 @@ update() {
   else
     row upd.ipam "IPAM did not write cam.dyn.example.test" false
   fi
+  # What answers for other names, in a zone that keeps no owners. The wildcard comes after the
+  # rows that look for a missing name.
+  row upd.protected "a signed update of the protected name wpad is refused (REFUSED)" update_protected_refused
+  row upd.lease "a wildcard in the form of a DHCP server's update (prereq nxdomain) is refused (REFUSED)" update_lease_refused
+  row upd.wildcard "a signed update adds a wildcard; a missing name is answered by it" update_wildcard_ok
+  row upd.delegation "a signed update adds an NS at branch; a name below it is answered with a referral" update_delegation_ok
   ((rows_failed == 0)) || fail "update: $rows_failed row(s) failed"
 }
 

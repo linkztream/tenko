@@ -5,7 +5,7 @@
 //!
 //! | The reverse name | The PTR goes |
 //! |---|---|
-//! | in a primary or secondary zone, holding a CNAME whose one target is the address's name in the RFC 2317 zone that answers that target and holds the address (any origin: the engine follows any, and a takeover flip leaves `ad`) | to that block zone, when it is a primary |
+//! | in a primary or secondary zone, holding a CNAME whose one target is the address's name in the RFC 2317 zone that answers that target and holds the address (any origin: the engine follows any) | to that block zone, when it is a primary |
 //! | in a primary zone, holding no CNAME | there |
 //! | in a secondary zone without that CNAME | nowhere: `NotPrimary` |
 //! | below an NS set or a DNAME of the zone, or at another CNAME | nowhere: `Cut`, `Alias` |

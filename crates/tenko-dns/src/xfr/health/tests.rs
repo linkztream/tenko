@@ -311,3 +311,106 @@ async fn one_profile_exception_finding_per_run() {
         && f.params["rule"] == "tsig"
         && f.params["zone"] == mixed.name.to_string()));
 }
+
+/// Row Z1. Each primary zone with `ad` records is one finding with the number of its record
+/// sets, whatever the zone's settings and the profile are: without Kerberos settings, with
+/// them, and in a zone that is not served. A secondary zone and a zone whose records have
+/// other origins are none.
+#[tokio::test]
+async fn a_primary_zone_with_records_without_an_owner_is_a_finding() {
+    use tenko_core::{
+        Principal, SystemComponent, Timestamp,
+        dns::{KerberosUpdate, Origin, Rdata, Realm, RecordData, RrSet, Rtype, ScopeName},
+    };
+    use tenko_store::{MemStore, ReadConsistency, Store, WriteBatch};
+
+    let open = zone("open.example.test");
+    let mut secure = zone("secure.example.test");
+    let realm = Realm::new("EXAMPLE.TEST").expect("realm");
+    secure.update.kerberos = Some(KerberosUpdate::for_realm(realm));
+    let mut unserved = zone("unserved.example.test");
+    unserved.served = false;
+    let mut copy = zone("copy.example.test");
+    copy.kind = ZoneKind::Secondary;
+    let closed = zone("closed.example.test");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dns), Timestamp::now());
+    for zone in [&open, &secure, &unserved, &copy, &closed] {
+        batch.put_typed(&ZONES, &zone.id, zone).expect("encode");
+    }
+    let rows = [
+        // Two sets at one name, and one with two records: three sets.
+        (&open, "a", Rtype::A, 1, Origin::Ad),
+        (&open, "a", Rtype::AAAA, 1, Origin::Ad),
+        (&open, "b", Rtype::A, 2, Origin::Ad),
+        (&open, "c", Rtype::A, 1, Origin::Manual),
+        (&secure, "a", Rtype::A, 1, Origin::Ad),
+        (&secure, "b", Rtype::A, 1, Origin::Ad),
+        (&unserved, "a", Rtype::A, 1, Origin::Ad),
+        (&unserved, "b", Rtype::A, 1, Origin::Ad),
+        (&copy, "a", Rtype::A, 1, Origin::Ad),
+        (&closed, "a", Rtype::A, 1, Origin::Manual),
+        (&closed, "b", Rtype::A, 1, Origin::Dynamic),
+        (&closed, "c", Rtype::A, 1, Origin::Ipam),
+        (&closed, "d", Rtype::A, 1, Origin::Dhcp),
+        (&closed, "e", Rtype::A, 1, Origin::Transfer),
+    ];
+    for (zone, label, rtype, records, origin) in rows {
+        let data = (1..=records).map(|last: u8| {
+            Rdata::from_data(&match rtype {
+                Rtype::A => RecordData::A {
+                    address: [192, 0, 2, last].into(),
+                },
+                _ => RecordData::Aaaa {
+                    address: [0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(last)].into(),
+                },
+            })
+        });
+        let rrset = RrSet {
+            zone: zone.id,
+            scope: ScopeName::DEFAULT,
+            name: name(&format!("{label}.{}", zone.name)),
+            rtype,
+            ttl: 300,
+            rdata: data.collect(),
+            origin,
+            key: None,
+            principal: None,
+            updated: zone.updated.clone(),
+        };
+        crate::zone::stage_put(&mut batch, None, &rrset).expect("stage");
+    }
+    let store = MemStore::default();
+    store.propose(batch).await.expect("commit");
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    for profile in [UpdateProfile::Standard, UpdateProfile::Hardened] {
+        let mut found = all(view.as_ref(), profile, &Site::default()).expect("findings");
+        found.retain(|finding| finding.code == "dns.zone.unclaimed");
+        found.sort_by_key(|finding| finding.params["zone"].clone());
+        let params: Vec<_> = found
+            .iter()
+            .map(|finding| {
+                let param = |key: &str| finding.params[key].clone();
+                (param("zone"), param("zone_id"), param("count"))
+            })
+            .collect();
+        let expected = [(&open, "3"), (&secure, "2"), (&unserved, "2")]
+            .map(|(zone, count)| (zone.name.to_string(), zone.id.to_string(), count.to_owned()));
+        assert_eq!(params, expected, "{profile:?}");
+        for finding in &found {
+            let count = &finding.params["count"];
+            let start = format!(
+                "{count} record sets of {} came without an owner: by a flip in 0.0.12 or 0.0.13, an approved Windows import, or a released owner.",
+                finding.params["zone"]
+            );
+            let detail = &finding.detail;
+            assert!(detail.starts_with(&start), "{detail}");
+            for part in [
+                "A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership",
+                "are not open. Make names static closes them.",
+                "After an import or a release, let the computers register first: in a zone that takes secure updates with the Windows ownership rules, a static name refuses them.",
+            ] {
+                assert!(detail.contains(part), "{detail}");
+            }
+        }
+    }
+}

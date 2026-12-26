@@ -27,7 +27,9 @@
 #      a replay and an NTLM-only offer; then the rows of E46 that a Samba controller can
 #      exercise: the controller owns its host name, a domain administrator changes a name
 #      it does not own, a Windows zone file's dynamic record is claimed by its own host
-#      and its static record is not, the owner view, a release and a reassignment;
+#      and its static record is not, the owner view, a release and a reassignment; then who
+#      writes what answers for other names (docs/dns.md section 13.2): a user, an
+#      administrator, the controller again and a TSIG key;
 #   7. tears everything down (containers, volumes, network, work directory), also when a
 #      step fails, after printing the logs of the services. KEEP=1 leaves the lab running.
 #
@@ -155,6 +157,9 @@ random_password >"$work/secrets/bob"
 # file) and SRV01$ (a static one).
 random_password >"$work/secrets/wsbob"
 random_password >"$work/secrets/srv01"
+# The TSIG key of a program, for the rows of what a key may write in the domain's zone.
+app_key=app.lab.example.test
+app_secret="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
 head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' >"$work/secrets/kek"
 chmod 0444 "$work/secrets/"*
 cat >"$work/secrets/krb5.conf" <<'KRB5'
@@ -277,7 +282,9 @@ fi
 
 # --- 5. the zones ----------------------------------------------------------------------
 step "the zones"
-api POST /dns/acls "{\"name\": \"ad-lab\", \"entries\": [{\"kind\": \"kerberos\", \"realm\": \"$realm\"}]}" >/dev/null ||
+api POST /dns/keys "{\"name\": \"$app_key\", \"secret\": \"$app_secret\"}" >/dev/null ||
+  fail "the TSIG key ($api_status: $api_body)"
+api POST /dns/acls "{\"name\": \"ad-lab\", \"entries\": [{\"kind\": \"kerberos\", \"realm\": \"$realm\"}, {\"kind\": \"key\", \"name\": \"$app_key\"}]}" >/dev/null ||
   fail "the access list ($api_status: $api_body)"
 acl="$(json_field "d['id']" <<<"$api_body")"
 kerberos="{\"realms\": [\"$realm\"], \"ownership\": \"windows\", \"privileged\": [\"$dc_sid\", \"$admins_sid\"]}"
@@ -439,3 +446,41 @@ row own.claim "WSBOB\$ claims its own imported name and owns it (claimed)" host_
 row own.static "SRV01\$ cannot claim its static record" static_not_claimed
 row own.release "a released name is not open to another principal" releases
 row own.assign "the name reassigned to bob with his SID: bob changes it and owns it (assigned)" reassigns
+
+# --- 8. what answers for other names (docs/dns.md section 13.2) --------------------------
+step "the rows of what answers for other names"
+# key_update <commands>: an update signed with the program's TSIG key.
+key_update() { nsupdate_g "server $tenko_ip
+$1" -y "hmac-sha256:$app_key:$app_secret"; }
+key_refused() { grep -q REFUSED <<<"$(key_update "$1" || true)"; }
+locator_answers() { grep -q "dc01.lab.example.test" <<<"$(dig_short _ldap._tcp.lab.example.test SRV)"; }
+
+user_cannot_delegate() {
+  kinit_as alice && refused_update "update add _tcp.lab.example.test 60 IN NS ns.rogue.example.net." && locator_answers
+}
+admin_writes_the_apex_ns() {
+  kinit_admin && nsupdate_g "update add lab.example.test 3600 IN NS ns2.lab.example.test." -g >/dev/null &&
+    grep -q "ns2.lab.example.test" <<<"$(dig_short lab.example.test NS)"
+}
+key_writes_no_sign_in_name() {
+  key_refused "update add _ldap._tcp.lab.example.test 600 IN SRV 0 100 389 rogue.lab.example.test." &&
+    key_refused "update add lab.example.test 600 IN A 198.51.100.69" &&
+    locator_answers && ! grep -q "rogue" <<<"$(dig_short _ldap._tcp.lab.example.test SRV)" &&
+    ! grep -q 198.51.100.69 <<<"$(dig_short lab.example.test A)"
+}
+key_answers_for_no_other_name() {
+  key_refused "update add *.lab.example.test 60 IN A 198.51.100.70" &&
+    key_refused "update add _tcp.lab.example.test 60 IN NS ns.rogue.example.net." &&
+    [[ -z "$(dig_short any.lab.example.test A)" ]] && locator_answers
+}
+key_writes_an_ordinary_name() {
+  key_update "update add app.lab.example.test 60 IN A 198.51.100.71" >/dev/null &&
+    [[ "$(dig_short app.lab.example.test A)" == 198.51.100.71 ]]
+}
+
+row own.delegate "a user cannot delegate _tcp; _ldap._tcp still answers" user_cannot_delegate
+row own.admin_ns "the domain administrator adds an NS at the apex" admin_writes_the_apex_ns
+row own.dc_again "the controller's samba_dnsupdate registers its records again" dc_registers
+row own.key_sign_in "a TSIG key that the zone's list names writes no locator record and no address at the apex" key_writes_no_sign_in_name
+row own.key_others "the key writes no wildcard and no NS" key_answers_for_no_other_name
+row own.key_ordinary "the key writes an ordinary name (app)" key_writes_an_ordinary_name

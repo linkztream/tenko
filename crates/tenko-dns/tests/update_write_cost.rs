@@ -14,6 +14,9 @@
 //! rows and the bytes fail above a cap written here: the value measured on 2026-10-30 when
 //! the cap was set plus a margin of 25 %, so a change that costs store work per update has
 //! to raise the cap in the same commit, visibly.
+//!
+//! What one update reads and expects is counted by table, exactly: a margin would hide one
+//! row. A zone without owners never pays for the owner of a name.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -21,13 +24,14 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
+use bytes::Bytes;
 use tenko_core::{
-    JobId, RequestCtx, SystemComponent,
+    CounterKey, JobId, RequestCtx, Revision, SystemComponent, TableName,
     audit::AuditDraft,
     dns::{
-        AclEntry, Denial, DnsName, DnssecAlgorithm, DnssecMode, DnssecPolicy, Origin,
-        QueryTransport, RecordData, Rtype, ScopeName, SerialPolicy, SoaDefaults, UpdatePolicy,
-        ZoneId, ZoneKind,
+        AclEntry, Denial, DnsName, DnssecAlgorithm, DnssecMode, DnssecPolicy, KerberosUpdate,
+        Origin, QueryTransport, Realm, RecordData, Rtype, ScopeName, SerialPolicy, SoaDefaults,
+        TsigAlgorithm, UpdatePolicy, ZoneId, ZoneKind,
     },
 };
 use tenko_dns::{
@@ -35,23 +39,27 @@ use tenko_dns::{
     dnssec::{Signer, SignerConfig, Trigger, rollover},
     respond::Conn,
     store_feed,
+    tsig::{Signer as KeySigner, TsigKey},
     update::{
         UpdatePath, UpdateSettings,
-        message::{CLASS_IN, CLASS_NONE, push_record, rcode, write_request},
+        message::{CLASS_IN, CLASS_NONE, TYPE_ANY, push_record, rcode, write_request},
         policy::{ProfileCell, UpdateProfile},
     },
-    wire,
+    wire::{self, MAX_MESSAGE_LEN},
     xfr::{Directory, TransferAudit},
     zone::{
         DirectJobs, ImportStaging, NewZone, ZoneChange, ZoneConfig, ZoneJobs, ZoneService,
         acl::NewAcl,
+        encoding::base64_decode,
+        keys::NewKey,
         records::{Change, Op},
     },
 };
 use tenko_jobs::{Job, JobError, JobSpec};
 use tenko_store::{
-    ChangeStream, Committed, DerivedIndex, Leadership, MemStore, MemStoreConfig, Mutation,
-    ReadConsistency, ReadView, Store, StoreError, StoreStatus, WatchFilter, WriteBatch,
+    ChangeStream, Committed, DerivedIndex, KeyRange, Leadership, MemStore, MemStoreConfig,
+    Mutation, Precondition, ReadConsistency, ReadView, Store, StoreError, StoreStatus, Versioned,
+    WatchFilter, WriteBatch,
 };
 use tenko_vault::MemVault;
 use tokio_util::sync::CancellationToken;
@@ -98,6 +106,8 @@ fn cx() -> RequestCtx {
 
 /// What one proposed batch carried.
 struct BatchStat {
+    /// Preconditions by table (a counter under `counter:<name>`).
+    expects: BTreeMap<String, usize>,
     /// Mutations by table (a counter bump under `bump:<name>`).
     tables: BTreeMap<String, usize>,
     /// Key and value octets by table.
@@ -112,6 +122,51 @@ struct BatchStat {
 struct Recording {
     inner: Arc<MemStore>,
     batches: Mutex<Vec<BatchStat>>,
+    /// Reads of every view handed out, by table: `get:<table>` and `scan:<table>`.
+    reads: Reads,
+}
+
+type Reads = Arc<Mutex<BTreeMap<String, usize>>>;
+
+/// A view that counts what is read through it.
+struct CountingView {
+    inner: Arc<dyn ReadView>,
+    reads: Reads,
+}
+
+impl CountingView {
+    fn count(&self, how: &str, table: &TableName) {
+        let mut reads = self.reads.lock().expect("reads");
+        *reads
+            .entry(format!("{how}:{}", table.as_str()))
+            .or_insert(0) += 1;
+    }
+}
+
+impl ReadView for CountingView {
+    fn revision(&self) -> Revision {
+        self.inner.revision()
+    }
+
+    fn get(&self, table: &TableName, key: &[u8]) -> Result<Option<Versioned>, StoreError> {
+        self.count("get", table);
+        self.inner.get(table, key)
+    }
+
+    fn scan(
+        &self,
+        table: &TableName,
+        range: KeyRange,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<(Bytes, Versioned)>, StoreError> {
+        self.count("scan", table);
+        self.inner.scan(table, range, limit, reverse)
+    }
+
+    fn counter(&self, counter: &CounterKey) -> Result<u64, StoreError> {
+        self.inner.counter(counter)
+    }
 }
 
 impl Recording {
@@ -119,6 +174,7 @@ impl Recording {
         Arc::new(Self {
             inner: Arc::new(MemStore::new(MemStoreConfig::default())),
             batches: Mutex::new(Vec::new()),
+            reads: Reads::default(),
         })
     }
 
@@ -144,7 +200,18 @@ impl Store for Recording {
             *tables.entry(table.clone()).or_insert(0) += 1;
             *table_octets.entry(table).or_insert(0) += octets;
         }
+        let mut expects = BTreeMap::new();
+        for precondition in &batch.preconditions {
+            let what = match precondition {
+                Precondition::Version { table, .. } => table.as_str().to_owned(),
+                Precondition::Counter { counter, .. } => {
+                    format!("counter:{}", counter.name().as_str())
+                }
+            };
+            *expects.entry(what).or_insert(0) += 1;
+        }
         let stat = BatchStat {
+            expects,
             tables,
             table_octets,
             rows: batch.mutations.len(),
@@ -160,12 +227,15 @@ impl Store for Recording {
     }
 
     async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
-        self.inner.read(consistency).await
+        Ok(Arc::new(CountingView {
+            inner: self.inner.read(consistency).await?,
+            reads: Arc::clone(&self.reads),
+        }))
     }
 
     fn watch(
         &self,
-        from: Option<tenko_core::Revision>,
+        from: Option<Revision>,
         filter: WatchFilter,
     ) -> Result<ChangeStream, StoreError> {
         self.inner.watch(from, filter)
@@ -305,6 +375,7 @@ struct Lab {
     zones: Arc<ZoneService>,
     signer: Arc<Signer>,
     path: UpdatePath,
+    directory: Arc<Directory>,
     zone: ZoneId,
     stop: CancellationToken,
     /// Keeps the catalog alive for the index the update path waits for.
@@ -460,7 +531,7 @@ async fn warm_lab(with_dnssec: bool) -> Lab {
         .expect("directory");
     let path = UpdatePath::with_settings(
         catalog.clone(),
-        directory,
+        Arc::clone(&directory),
         Arc::clone(&zones),
         Arc::new(ProfileCell::new(UpdateProfile::Standard)),
         Arc::new(Refusals) as Arc<dyn TransferAudit>,
@@ -473,6 +544,7 @@ async fn warm_lab(with_dnssec: bool) -> Lab {
         zones,
         signer,
         path,
+        directory,
         zone,
         stop,
         _catalog: catalog,
@@ -483,6 +555,12 @@ impl Lab {
     /// Sends one update that adds (`add`) or deletes the A record `owner` -> `data`; the
     /// answer must be NOERROR.
     async fn dynamic(&self, owner: &str, data: [u8; 4], add: bool) {
+        let rcode = self.send(owner, data, add).await;
+        assert_eq!(rcode, rcode::NOERROR, "the update applies");
+    }
+
+    /// Sends the same update; the RCODE of the answer.
+    async fn send(&self, owner: &str, data: [u8; 4], add: bool) -> u16 {
         let (class, ttl) = if add {
             (CLASS_IN, 120)
         } else {
@@ -498,18 +576,67 @@ impl Lab {
             (0, &[]),
             (1, &update),
         );
+        self.answer(&message).await
+    }
+
+    /// The RCODE of the path's answer to `message`.
+    async fn answer(&self, message: &[u8]) -> u16 {
         let conn = Conn {
             client: SocketAddr::new("192.0.2.10".parse().expect("address"), 40_000),
             local: "192.0.2.53:53".parse().expect("local"),
             transport: QueryTransport::Udp,
         };
-        let answer = self.path.answer(&message, &conn).await.expect("an answer");
+        let answer = self.path.answer(message, &conn).await.expect("an answer");
         let header = wire::parse_header(&answer).expect("header");
-        assert_eq!(
-            u16::from(header.rcode),
-            rcode::NOERROR,
-            "the update applies"
+        u16::from(header.rcode)
+    }
+
+    /// A lease at the wildcard of the zone, signed with a key that Tenko holds: an address and
+    /// a DHCID, and `free` for the prerequisite that the name is not in use.
+    async fn lease_at_the_wildcard(&self, free: bool) -> Vec<u8> {
+        let new = NewKey {
+            name: name("dhcp.example.test"),
+            algorithm: TsigAlgorithm::HmacSha256,
+            secret: None,
+            description: None,
+        };
+        let created = self.zones.create_key(&cx(), new).await.expect("key");
+        let secret = base64_decode(created.secret.as_str()).expect("base64");
+        self.directory
+            .load(&self.zones, &mut HashMap::new())
+            .await
+            .expect("directory");
+        let star = name("*.example.test").to_wire();
+        let (mut needs, mut update, mut message) = (Vec::new(), Vec::new(), Vec::new());
+        push_record(&mut needs, &star, TYPE_ANY, CLASS_NONE, 0, &[]);
+        push_record(&mut update, &star, 1, CLASS_IN, 120, &[192, 0, 2, 9]);
+        push_record(
+            &mut update,
+            &star,
+            49,
+            CLASS_IN,
+            120,
+            &[0, 1, 1, 7, 7, 7, 7],
         );
+        write_request(
+            &mut message,
+            0x2136,
+            &name(ZONE).to_wire(),
+            if free { (1, &needs) } else { (0, &[]) },
+            (2, &update),
+        );
+        let key = TsigKey::new(
+            &name("dhcp.example.test"),
+            TsigAlgorithm::HmacSha256,
+            &secret,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let mut by = KeySigner::request(Arc::new(key));
+        assert!(by.sign(&mut message, now, 0, &[], MAX_MESSAGE_LEN));
+        message
     }
 
     /// The incremental signing pass for the changed `owner` and the apex SOA.
@@ -608,4 +735,189 @@ async fn a_zone_edit_in_a_signed_zone_stays_within_its_caps() {
         CAP_SIGNED_EDIT_ROWS,
         CAP_SIGNED_EDIT_BYTES,
     );
+}
+
+/// What one update did in the store: its reads by table, and the preconditions and the rows
+/// of each batch by table.
+#[derive(Debug, PartialEq)]
+struct Touched {
+    reads: BTreeMap<String, usize>,
+    expects: Vec<BTreeMap<String, usize>>,
+    writes: Vec<BTreeMap<String, usize>>,
+}
+
+/// One of each.
+fn one_of(names: &[&str]) -> BTreeMap<String, usize> {
+    names.iter().map(|name| ((*name).to_owned(), 1)).collect()
+}
+
+/// Adds the A record `owner` by an update: the RCODE of the answer, and what it did.
+async fn add_counted(lab: &Lab, owner: &str) -> (u16, Touched) {
+    counted(lab, owner, lab.send(owner, [192, 0, 2, 9], true)).await
+}
+
+/// The RCODE of `update`, and what it did.
+async fn counted(lab: &Lab, what: &str, update: impl Future<Output = u16>) -> (u16, Touched) {
+    let reads = || {
+        let mut reads = lab.recording.reads.lock().expect("reads");
+        std::mem::take(&mut *reads)
+    };
+    reads();
+    lab.recording.take();
+    let rcode = update.await;
+    let batches = lab.recording.take();
+    let touched = Touched {
+        reads: reads(),
+        expects: batches.iter().map(|batch| batch.expects.clone()).collect(),
+        writes: batches.iter().map(|batch| batch.tables.clone()).collect(),
+    };
+    eprintln!("WRITE COST dns add {what}: rcode {rcode} {touched:?}");
+    (rcode, touched)
+}
+
+/// The counts of 2026-12-25: the zone, the name's RRsets, the SOA and the journal, and never an
+/// owner. The write expects the zone's row, so that settings which change on the way are asked
+/// again; what stands at the name decides nothing here, so only what changes is expected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_reads_and_expects_no_owner_in_a_zone_without_owners() {
+    let lab = warm_lab(false).await;
+    let (rcode, touched) = add_counted(&lab, "new.example.test").await;
+    let two_rrsets = |names: &[&str]| {
+        let mut counts = one_of(names);
+        counts.insert("dns.rrsets".to_owned(), 2);
+        counts
+    };
+    let expected = Touched {
+        reads: one_of(&[
+            "get:dns.zones",
+            "scan:dns.rrsets",
+            "get:dns.rrsets",
+            "scan:dns.journal",
+            "get:dns.journal_bytes",
+        ]),
+        expects: vec![two_rrsets(&[
+            "dns.zones",
+            "dns.journal",
+            "dns.journal_bytes",
+        ])],
+        writes: vec![two_rrsets(&[
+            "bump:dns.journal.appended",
+            "bump:dns.rrsets.added",
+            "dns.journal",
+            "dns.journal_bytes",
+        ])],
+    };
+    assert_eq!((rcode, touched), (rcode::NOERROR, expected));
+}
+
+/// In a zone with owners the RRsets at a name and its owner decide who changes it, so the
+/// write expects each of them, also the one that it leaves alone (the IPv6 address here). It
+/// costs no read more, and no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_expects_all_that_its_decision_read_in_a_zone_with_owners() {
+    let lab = warm_lab(false).await;
+    let mut update = {
+        let view = lab.zones.view(None).await.expect("view");
+        let row = ZoneService::zone(view.as_ref(), lab.zone).expect("zone");
+        row.zone.update
+    };
+    let realm = Realm::new("CORP.EXAMPLE.TEST").expect("realm");
+    update.kerberos = Some(KerberosUpdate::for_realm(realm));
+    let change = ZoneChange {
+        update: Some(update),
+        ..ZoneChange::default()
+    };
+    lab.zones
+        .update(&cx(), lab.zone, change, None)
+        .await
+        .expect("settings");
+    let beside = Change {
+        rtype: Rtype::AAAA,
+        ..set(
+            "h007.example.test",
+            vec![RecordData::Aaaa {
+                address: "2001:db8::7".parse().expect("address"),
+            }],
+            Origin::Manual,
+        )
+    };
+    lab.zones
+        .change_records(&cx(), lab.zone, &[beside], false)
+        .await
+        .expect("records");
+    lab.directory
+        .load(&lab.zones, &mut HashMap::new())
+        .await
+        .expect("directory");
+    let (rcode, touched) = add_counted(&lab, "h007.example.test").await;
+    let rrsets = |count: usize, names: &[&str]| {
+        let mut counts = one_of(names);
+        counts.insert("dns.rrsets".to_owned(), count);
+        counts
+    };
+    let expected = Touched {
+        reads: one_of(&[
+            "get:dns.zones",
+            "scan:dns.rrsets",
+            "get:dns.name_owners",
+            "get:dns.rrsets",
+            "scan:dns.journal",
+            "get:dns.journal_bytes",
+        ]),
+        expects: vec![rrsets(
+            3,
+            &[
+                "dns.zones",
+                "dns.name_owners",
+                "dns.journal",
+                "dns.journal_bytes",
+            ],
+        )],
+        writes: vec![rrsets(
+            2,
+            &[
+                "bump:dns.journal.appended",
+                "bump:dns.rrsets.added",
+                "bump:dns.rrsets.removed",
+                "dns.journal",
+                "dns.journal_bytes",
+            ],
+        )],
+    };
+    assert_eq!((rcode, touched), (rcode::NOERROR, expected));
+}
+
+/// A name that is refused whatever stands there costs the read of its zone alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_name_is_not_read_in_a_zone_without_owners() {
+    let lab = warm_lab(false).await;
+    for owner in ["wpad.example.test", "*.example.test"] {
+        let (rcode, touched) = add_counted(&lab, owner).await;
+        let expected = Touched {
+            reads: one_of(&["get:dns.zones"]),
+            expects: Vec::new(),
+            writes: Vec::new(),
+        };
+        assert_eq!((rcode, touched), (rcode::REFUSED, expected), "{owner}");
+    }
+}
+
+/// A lease at a wildcard is refused before its name is looked at, so it costs the zone and the
+/// one read that its own prerequisite asks for. By a key: an unsigned one is refused anyway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_lease_at_a_wildcard_costs_its_prerequisite_alone() {
+    for (free, reads) in [
+        (true, one_of(&["get:dns.zones", "scan:dns.rrsets"])),
+        (false, one_of(&["get:dns.zones"])),
+    ] {
+        let lab = warm_lab(false).await;
+        let message = lab.lease_at_the_wildcard(free).await;
+        let got = counted(&lab, "a lease at *", lab.answer(&message)).await;
+        let expected = Touched {
+            reads,
+            expects: Vec::new(),
+            writes: Vec::new(),
+        };
+        assert_eq!(got, (rcode::REFUSED, expected), "asked if free: {free}");
+    }
 }

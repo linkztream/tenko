@@ -324,10 +324,11 @@ impl ClientCerts {
 
     /// Deletes the secrets of expired codes and the records of codes past
     /// [`CODE_KEPT_SECS`]; best effort, after a code is created and from the hourly sweep of
-    /// the integration alarms. Nothing while the clock guard holds issuing
-    /// ([`tenko_core::clock::plausible_now`]), as [`ClientCerts::remove_lapsed_tokens`].
+    /// the integration alarms. Nothing while the clock guard holds the clock, for destruction
+    /// or for issuing, as [`ClientCerts::remove_lapsed_tokens`].
     pub async fn prune_codes(&self, ctx: &RequestCtx) {
-        if tenko_core::clock::plausible_now().is_err() {
+        if tenko_core::clock::trusted_now().is_err() || tenko_core::clock::plausible_now().is_err()
+        {
             return;
         }
         let Ok(view) = self.view().await else { return };

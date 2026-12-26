@@ -24,7 +24,7 @@ import { groupLabel, kindRank, manualOf, needsPerson } from "./model";
 import { undoLine } from "./L2Step";
 import { JobStateChip } from "./StateChip";
 import { firstHost, TargetLabel } from "./Target";
-import { cancelRolledBack, codedErrorText, jobStateClass, jobStateWord, problemText, stepName, taskText } from "./words";
+import { cancelRolledBack, codedErrorDetail, codedErrorText, jobStateClass, jobStateWord, problemText, stepName, taskText } from "./words";
 import "./jobs.css";
 
 /** Jobs read at the same time while the tasks of a group load. */
@@ -278,6 +278,14 @@ export function GroupPanel(props: {
                     </Show>
                     <p class="help" data-testid="job-group-not-moved-reason">
                       {job.error ? codedErrorText(job.error) : t("jobs.group.not_moved.no_reason")}
+                      <Show when={job.error && codedErrorDetail(job.error)}>
+                        {(detail) => (
+                          <>
+                            {" "}
+                            <span class="muted">{t("jobs.problem.detail", { detail: detail() })}</span>
+                          </>
+                        )}
+                      </Show>
                     </p>
                   </div>
                   <A class="mono check-job" href={paths.job(job.id)} data-testid="job-group-not-moved-link">

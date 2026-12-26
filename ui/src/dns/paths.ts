@@ -9,6 +9,8 @@ export type ZoneTab = "records" | "owners" | "settings" | "history" | "dnssec";
 export const dnsPaths = {
   zones: (q?: string) => (q ? `/dns?q=${encodeURIComponent(q)}` : "/dns"),
   zone: (id: string, tab?: ZoneTab) => (tab && tab !== "records" ? `/dns/zones/${seg(id)}/${tab}` : `/dns/zones/${seg(id)}`),
+  /** The page of a zone with the dialog that makes its open names static. */
+  zoneMakeStatic: (id: string) => `/dns/zones/${seg(id)}?act=make-static`,
   zoneImport: (id: string) => `/dns/import/${seg(id)}`,
   acls: () => "/dns/acls",
   keys: () => "/dns/keys",

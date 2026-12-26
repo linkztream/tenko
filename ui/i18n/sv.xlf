@@ -2035,6 +2035,9 @@
       <unit id="settings.users.error.display_required">
         <segment><source>Enter a display name.</source><target>Ange ett visningsnamn.</target></segment>
       </unit>
+      <unit id="settings.users.error.changed">
+        <segment><source>This user has changed since the dialog was opened. Close the dialog and open it again.</source><target>Användaren har ändrats sedan dialogen öppnades. Stäng dialogen och öppna den igen.</target></segment>
+      </unit>
       <unit id="settings.users.error.password_required">
         <segment><source>Enter a password.</source><target>Ange ett lösenord.</target></segment>
       </unit>
@@ -9680,7 +9683,7 @@
         <segment><source>Writes through this connector are switched off.</source><target>Skrivningar genom den här kopplingen är avstängda.</target></segment>
       </unit>
       <unit id="errors.connect.verify_mismatch">
-        <segment><source>The read-back of the network controller does not match the plan.</source><target>Återläsningen från nätverkskontrollern stämmer inte med planen.</target></segment>
+        <segment><source>The change was not made or could not be confirmed: the plan is too old, Tenko does not trust its clock, or the network controller does not show what Tenko expects.</source><target>Ändringen gjordes inte eller kunde inte bekräftas: planen är för gammal, Tenko litar inte på sin klocka eller nätverkskontrollern visar inte det som Tenko väntar sig.</target></segment>
       </unit>
       <unit id="errors.connect.guardrail.protected_vlan">
         <segment><source>This VLAN is protected: Tenko or the controller is managed through it.</source><target>VLAN:et är skyddat: Tenko eller kontrollern hanteras genom det.</target></segment>

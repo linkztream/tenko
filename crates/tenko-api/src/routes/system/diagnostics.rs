@@ -503,6 +503,8 @@ mod tests {
         assert_eq!(severity_of("dns.role.not_serving"), FindingSeverity::Error);
         assert_eq!(severity_of("dns.role.lagging"), FindingSeverity::Warning);
         assert_eq!(severity_of("dhcp.role.lagging"), FindingSeverity::Warning);
+        // Names without an owner are to review: only a person knows which are meant to be.
+        assert_eq!(severity_of("dns.zone.unclaimed"), FindingSeverity::Warning);
         // A local stop that cannot be trusted keeps both data-plane roles off.
         assert_eq!(severity_of(LOCAL_STOP_UNREADABLE), FindingSeverity::Error);
         assert_eq!(severity_of(STOPPED_LOCALLY), FindingSeverity::Warning);

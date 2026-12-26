@@ -13,6 +13,7 @@ import { dnssecState, dnsState } from "../../api/mock/routes-dns";
 import type { JobDetail } from "../../api/types";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
+import { bridgeMockEvents } from "../../audit/testkit";
 import { signInAlex } from "../../auth/account/testkit";
 import { signInWithRoles } from "../../auth/scope-testkit";
 import { setSessionForTest } from "../../auth/session";
@@ -328,6 +329,35 @@ describe("the DNSSEC tab", () => {
     expect(screen.queryByTestId("dnssec-ds")).toBeNull();
     const keys = await screen.findAllByTestId("dnssec-key");
     expect(keys.every((k) => k.dataset.state === "retired")).toBe(true);
+  });
+
+  it("does not write back the policy that another administrator changed under the open tab", async () => {
+    onTestFinished(bridgeMockEvents());
+    const view = open();
+    await waitFor(() => expect(screen.getByTestId("dnssec-mode").textContent).toBe("Not signed"));
+    const stored = await api.get("/api/v1/dns/zones/{id}", { path: { id: ZONE } });
+    await savePolicy(stored, { mode: "online" });
+    await waitFor(() => expect(screen.getByTestId("dnssec-mode").textContent).toBe("Signed by Tenko"));
+    const mode = (name: string) => screen.getByTestId(`dnssec-mode-${name}`) as HTMLInputElement;
+    expect(mode("off").checked).toBe(true);
+    fireEvent.click(screen.getByTestId("dnssec-save"));
+    const refused = await screen.findByTestId("error-notice");
+    expect(refused.dataset.code).toBe("sys.store.precondition_failed");
+    expect(refused.textContent).toContain("Someone else changed this in the meantime. Reload and try again.");
+    expect(zone()?.dnssec?.mode).toBe("online");
+
+    // What the message says works: the page loaded again shows the policy as it is, and saves.
+    view.unmount();
+    open();
+    await waitFor(() => expect(mode("online").checked).toBe(true));
+    fireEvent.click(mode("off"));
+    fireEvent.click(screen.getByTestId("dnssec-save"));
+    await waitFor(() => expect(zone()?.dnssec?.mode).toBe("off"));
+    // The form goes on from its own save, once that is answered.
+    await waitFor(() => expect((screen.getByTestId("dnssec-save") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(mode("online"));
+    fireEvent.click(screen.getByTestId("dnssec-save"));
+    await waitFor(() => expect(zone()?.dnssec?.mode).toBe("online"));
   });
 
   it("lets a viewer read the state and offers no controls", async () => {

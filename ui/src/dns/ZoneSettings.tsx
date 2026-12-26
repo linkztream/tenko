@@ -1,6 +1,7 @@
 // The settings and history tabs of the zone page. Settings: the SOA values, the serial policy,
 // the description and, for a stub, secondary or forward zone, the servers of `source` (one PATCH
-// with the zone's revision) and the NS RRset of the apex (one batch change), saved together.
+// with the zone's revision) and the NS RRset of the apex (one batch change with its own revision), saved
+// one after the other.
 // WP6.1 adds the zone transfers (every kind but stub and forward): who may transfer the zone,
 // the NOTIFY targets, TSIG and XoT, the catalog flag, and for a secondary zone its primaries as
 // rows and the transfer state with "Transfer now"; a secondary zone keeps its SOA and name
@@ -11,7 +12,7 @@
 // whether updates may replace what IPAM manages, and the profile's rule beside them.
 import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, Index, onCleanup, onMount, Show, untrack } from "solid-js";
-import { ApiError, errorMessage } from "../api/problem";
+import { ApiError, errorMessage, isApiError } from "../api/problem";
 import { Icon } from "../components/Icon";
 import { ErrorNotice, Notice } from "../components/Notice";
 import { toast } from "../components/toast";
@@ -803,7 +804,9 @@ function UpdateSection(props: { draft: UpdateDraft; errors: Record<string, strin
 }
 
 export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }) {
-  const zone = untrack(() => props.zone);
+  // The zone the form shows: a save compares with it and sends its revision, so a change made meanwhile by another person answers 412.
+  const [shown, setShown] = createSignal(untrack(() => props.zone));
+  const zone = untrack(shown);
   const readOnly = () => !mayWriteDns();
   // WP6.1: a secondary zone takes its SOA and name servers from the primary (shown, never sent);
   // a stub and a forward zone have no transfers.
@@ -826,14 +829,15 @@ export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }
   const [policy, setPolicy] = createSignal<SerialPolicy>(serialPolicy(zone));
   const [description, setDescription] = createSignal(zone.description ?? "");
   // The servers a stub zone asks for its NS set (or a secondary zone transfers from), as typed.
-  const sourceBefore = (zone.source?.primaries ?? []).map((p) => upstreamText({ address: p.address, port: p.port || null })).join(", ");
-  const [source, setSource] = createSignal(sourceBefore);
+  const sourceBefore = () => (shown().source?.primaries ?? []).map((p) => upstreamText({ address: p.address, port: p.port || null })).join(", ");
+  const [source, setSource] = createSignal(untrack(sourceBefore));
   const [errors, setErrors] = createSignal<Record<string, string>>({});
   const [error, setError] = createSignal<unknown>();
   const [busy, setBusy] = createSignal(false);
 
-  // The NS RRset of the apex, edited as a list of host names.
-  const [apexNs] = createResource(() => listRecords(zone.id, { name: zone.name, type: "NS" }).then((sets) => sets.find((s) => s.name === zone.name && s.type === "NS")));
+  // The NS RRset of the apex as the form shows it, edited as a list of host names. A write of records does
+  // not move the zone's revision, so a save sends the one of this set too, and shows the set that it wrote.
+  const [apexNs, { mutate: showNs }] = createResource(() => listRecords(zone.id, { name: zone.name, type: "NS" }).then((sets) => sets.find((s) => s.name === zone.name && s.type === "NS")));
   const [servers, setServers] = createSignal<string | null>(null);
   const serverText = createMemo(() => servers() ?? (apexNs.latest?.records ?? []).map((r) => (r.type === "NS" ? absoluteName(r.host) : "")).join(", "));
 
@@ -848,7 +852,7 @@ export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }
       for (const key of SOA_NUMBERS) if (parseTtl(numbers()[key]) === null) e[`soa.${key}`] = t("dns.check.number");
       if (hosts.length === 0 || hosts.some((h) => !validName(h))) e.name_servers = t("dns.settings.ns_required");
     }
-    const servers = textSource ? sourceServers(source(), zone.source?.primaries ?? []) : [];
+    const servers = textSource ? sourceServers(source(), shown().source?.primaries ?? []) : [];
     if (textSource && servers === null) e.source = t("dns.settings.source_invalid");
     else if (textSource && servers?.length === 0) e.source = t("dns.zone.create.primaries_required");
     Object.assign(e, draft.check(secondary, transferable));
@@ -870,20 +874,24 @@ export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }
       };
       const text = description().trim() || null;
       const patch: ZonePatch = secondary ? { description: text } : { soa, serial: policy(), description: text };
-      if (textSource && servers && source() !== sourceBefore) patch.source = { primaries: servers };
+      if (textSource && servers && source() !== sourceBefore()) patch.source = { primaries: servers };
       draft.fill(patch, secondary, transferable);
       if (updatable) updateDraft.fill(patch);
-      let saved = await updateZone(props.zone, patch);
+      let saved = await updateZone(shown(), patch);
+      setShown(saved);
       draft.rebase(saved);
       updateDraft.rebase(saved);
       const before = (apexNs.latest?.records ?? []).map((r) => (r.type === "NS" ? r.host : "")).sort().join(",");
       if (!secondary && [...hosts].sort().join(",") !== before) {
         const result = await changeRecords(
           zone.id,
-          [{ op: "set", name: zone.name, type: "NS", ttl: apexNs.latest?.ttl ?? soa.ttl ?? null, records: hosts.map((host) => ({ type: "NS", host })) }],
+          [{ op: "set", name: zone.name, type: "NS", ttl: apexNs.latest?.ttl ?? soa.ttl ?? null, records: hosts.map((host) => ({ type: "NS", host })), expect_revision: apexNs.latest?.revision ?? 0 }],
           false,
-        );
+        ).catch((err: unknown) => {
+          throw isApiError(err, "dns.record.changed") ? new ApiError({ status: 409, code: "dns.record.changed.name_servers", title: "", detail: "" }) : err;
+        });
         if (typeof result.serial === "number") saved = { ...saved, soa_serial: result.serial };
+        showNs((shownNs) => result.changes[0]?.after ?? shownNs);
         setServers(null);
       }
       toast({ kind: "ok", title: t("dns.settings.saved", { name: zone.name }) });

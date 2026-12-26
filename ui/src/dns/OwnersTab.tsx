@@ -164,7 +164,9 @@ function AssignDialog(props: { zone: Zone; owner?: NameOwner | undefined; onClos
 type Dialogs = { kind: "assign" } | { kind: "reassign"; owner: NameOwner } | { kind: "release"; owner: NameOwner };
 
 export function OwnersTab(props: { zone: Zone }) {
-  const zoneName = () => props.zone.name;
+  // Every write of records brings a new object of the zone, which must not start the list again.
+  const zoneName = createMemo(() => props.zone.name);
+  const zoneId = createMemo(() => props.zone.id);
   const [nameText, setNameText] = createSignal("");
   const [name, setName] = createSignal("");
   const [ownerText, setOwnerText] = createSignal("");
@@ -180,15 +182,15 @@ export function OwnersTab(props: { zone: Zone }) {
     timers[key] = setTimeout(() => set(text.trim()), 200);
   };
 
-  const keeps = () => keepsOwners(props.zone);
+  const keeps = createMemo(() => keepsOwners(props.zone));
   const source = createListSource<NameOwner>({
     path: OWNERS_PATH as PathsWith<"get">,
-    pathParams: () => ({ id: props.zone.id }),
+    pathParams: () => ({ id: zoneId() }),
     query: () => ({ name: name() ? canonical(qualify(name(), zoneName())) : undefined, owner: owner() || undefined }),
     rowId: (o) => `${o.scope}/${o.name}`,
     enabled: keeps,
     topics: ["dns"],
-    relevant: (e) => e.objects.some((o) => o.kind === "zone" && o.id === props.zone.id),
+    relevant: (e) => e.objects.some((o) => o.kind === "zone" && o.id === zoneId()),
   });
   const written = () => {
     setDialog(null);

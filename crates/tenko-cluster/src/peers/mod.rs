@@ -409,8 +409,10 @@ impl Peers {
     }
 
     /// Hands over the node registry (the `nodes` start step): joins, membership changes
-    /// and key transfers need it.
+    /// and key transfers need it, and it needs the Raft group's members for the callers of
+    /// the `Metrics` service.
     pub fn attach_registry(&self, registry: Arc<NodeRegistry>) {
+        registry.set_raft(self.store().clone());
         self.network()
             .set_revocations(registry.revocations(), registry.revoked_node_set());
         let _ = self.inner.registry.set(registry);
@@ -626,10 +628,7 @@ impl Peers {
                 {
                     pinned
                 } else {
-                    let membership = self.store().membership();
-                    self.store().applied_index().is_some()
-                        && (membership.voters.contains(&node)
-                            || membership.learners.contains(&node))
+                    in_group(self.store(), node)
                 };
                 if accepted {
                     return Ok(None);
@@ -2380,9 +2379,21 @@ const LEAVE: &str = "leave";
 /// The last step of a removal: the member record.
 const RECORD: &str = "record";
 
+/// Whether `node` is a voter or a learner of the Raft group as `store` knows it; a store that
+/// has applied nothing knows nobody.
+pub(crate) fn in_group(store: &RaftStore, node: NodeId) -> bool {
+    let membership = store.membership();
+    store.applied_index().is_some()
+        && (membership.voters.contains(&node) || membership.learners.contains(&node))
+}
+
 /// Whether the store revokes the certificate `serial` or the node `node`: a row of
 /// `cluster.revocations` names either.
-fn revoked_in(view: &dyn ReadView, node: NodeId, serial: &str) -> Result<bool, ClusterError> {
+pub(crate) fn revoked_in(
+    view: &dyn ReadView,
+    node: NodeId,
+    serial: &str,
+) -> Result<bool, ClusterError> {
     if view
         .get_typed(&tables::REVOCATIONS, &serial.to_owned())?
         .is_some()

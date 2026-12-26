@@ -294,22 +294,22 @@ describe("the security page", () => {
     expect(session()?.banner.weaker_than_home).toBe(false);
   });
 
-  it("shows the precondition message when the settings changed in the meantime, and works after the reload", async () => {
+  it("says that it has loaded the settings again when they changed in the meantime, and works after the reload", async () => {
     await signInAs();
     await openPage();
     const dialog = await openEditor("MFA requirement");
     // Someone else saved the settings after this page read them.
     db.settingsRevision += 5;
+    db.settings.unconfirmed_pin_days = 29;
     fireEvent.change(within(dialog).getByLabelText("MFA requirement"), { target: { value: "everyone" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save setting" }));
     const alert = await within(dialog).findByRole("alert");
-    expect(alert.textContent).toContain("Someone else changed this in the meantime. Reload and try again.");
+    expect(alert.dataset.code).toBe("auth.conflict");
     expect(db.settings.mfa).toBe("administrators");
     expect(within(dialog).getByText("The latest version has been loaded. Check it and try again.")).toBeTruthy();
 
-    // The page reads the settings again, so the next try carries the new revision. Wait for
-    // the reload to finish (the row shows the reloaded data) before trying once more.
-    await new Promise((r) => setTimeout(r, 50));
+    // The page reads the settings again, so the next try carries the new revision.
+    await waitFor(() => expect((screen.getByTestId("field-unconfirmed_pin_days") as HTMLInputElement).value).toBe("29"));
     fireEvent.click(within(dialog).getByRole("button", { name: "Save setting" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(db.settings.mfa).toBe("everyone");

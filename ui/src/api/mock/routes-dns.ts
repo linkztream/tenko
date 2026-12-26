@@ -18,7 +18,9 @@
 // here, with a state per zone kept beside the DNS state. The flip of a zone and the release of
 // its frozen names (docs/dns.md sections 10.6 and 10.7), in short: a flip to primary keeps the
 // A, AAAA and DHCID RRsets of the names with a DHCID frozen (`transfer`) and makes the other
-// transferred RRsets `ad`; the release makes the frozen ones `manual` or deletes them.
+// transferred RRsets `manual`; the release makes the frozen ones `manual` or deletes them. The act
+// that makes open names static changes what the list it approves holds, as the server does, but
+// takes every open RRset in one write.
 // DNSSEC (WP6.3): the signing state of a zone and the key rollover, kept in this file.
 import { http, type HttpHandler } from "msw";
 import { encodeImportReport, type TransferStatus } from "../../dns/api";
@@ -43,6 +45,7 @@ import {
   findZone,
   importZoneFile,
   listOwners,
+  ownerProtected,
   releaseOwner,
   listRecords,
   listZones,
@@ -70,6 +73,7 @@ import {
   uploadList,
   type ResolverState,
 } from "./dns-resolver-model";
+import { claimDigest } from "./dns-claimable";
 // WP6.4
 import { checkZoneScopes, createView, deleteView, findView, listViews, seedViews, updateView, viewsUsingAcl, type ViewsState } from "./dns-views-model";
 import { LIST_FILE_PATH } from "../../dns/api";
@@ -362,7 +366,8 @@ const flips = [
       if (toPrimary) {
         const dhcp = new Set(sets.filter((set) => set.type === "DHCID").map((set) => set.name));
         for (const set of sets) {
-          if (set.origin === "transfer" && !(dhcp.has(set.name) && ["A", "AAAA", "DHCID"].includes(set.type))) set.origin = "ad";
+          if (!["transfer", "ad", "dynamic"].includes(set.origin)) continue;
+          set.origin = dhcp.has(set.name) && ["A", "AAAA", "DHCID"].includes(set.type) ? "transfer" : "manual";
         }
       }
       zone.kind = toPrimary ? "primary" : "secondary";
@@ -391,6 +396,34 @@ const flips = [
       else for (const set of frozen) set.origin = "manual";
       zone.origins = originsOf(state.rrsets.get(zone.id) ?? []);
       write("dns.zone.release", [zoneRef(zone.id)], "dns.zone.changed", ["dns.rrsets"]);
+      return ok({ ...report, revision: db.revision }) as never;
+    });
+  }),
+  route("post", "/api/v1/dns/zones/{id}/make-static", async (ctx) => {
+    const body = (await ctx.body()) as components["schemas"]["ZoneMakeStatic"];
+    return guard("dns.write", () => {
+      if (!body.dry_run && !body.approve) throw new DnsFailure(400, "dns.zone.invalid", { field: "approve" });
+      const zone = findZone(state, ctx.params.id);
+      if (zone.catalog) throw new DnsFailure(409, "dns.zone.flip.catalog", { zone: zone.name });
+      if (zone.kind !== "primary") throw new DnsFailure(409, "dns.zone.flip.not_primary", { zone: zone.name, kind: zone.kind });
+      const kerberos = zone.update?.kerberos != null;
+      if (body.dynamic && !kerberos) throw new DnsFailure(409, "dns.owner.off");
+      const owners = new Map((kerberos ? listOwners(state, zone.id, {}) : []).filter((o) => !o.hold_until).map((o) => [o.name, o.principal]));
+      const all = state.rrsets.get(zone.id) ?? [];
+      const dhcid = new Set(all.filter((set) => set.type === "DHCID").map((set) => set.name));
+      const unowned = all.filter((set) => set.origin === "dynamic" && !owners.has(set.name) && !ownerProtected(zone, set.name));
+      const closed = body.dynamic ? unowned.filter((set) => !dhcid.has(set.name)) : [];
+      const open = all.filter((set) => set.origin === "ad" || closed.includes(set));
+      const sets = open.map((set) => ({ ...set, ...(owners.has(set.name) ? { owner: owners.get(set.name) } : {}) }));
+      const owned = sets.filter((set) => set.owner).length;
+      const digest = claimDigest(zone.id, JSON.stringify([!!body.dynamic, sets.map((s) => [s.scope, s.name, s.type, s.ttl, s.records, s.owner])]), []);
+      const report = { zone: zone.id, dry_run: !!body.dry_run, rrsets: sets.length - owned, to_owner: owned, imported: 0, left: unowned.length - closed.length, more: 0, digest, sets };
+      if (body.dry_run) return ok(report) as never;
+      if (body.approve !== digest) throw new DnsFailure(409, "dns.zone.make_static.changed", { id: zone.id, digest });
+      if (open.length === 0) return ok(report) as never;
+      for (const set of open) set.origin = owners.has(set.name) ? "dynamic" : "manual";
+      zone.origins = originsOf(all);
+      write("dns.zone.make_static", [zoneRef(zone.id)], "dns.zone.changed", ["dns.rrsets"]);
       return ok({ ...report, revision: db.revision }) as never;
     });
   }),

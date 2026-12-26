@@ -4,14 +4,17 @@
 //! A flip to primary turns a secondary zone into a primary zone in one change set: the
 //! row takes the kind `primary`, the operator's SOA values and no source, the apex NS set
 //! becomes the operator's, the SOA continues from the copy's serial with one journal entry,
-//! and every other RRset stays with an origin that says where it came from:
+//! and every other RRset stays, frozen or static:
 //!
 //! | The copy's RRset | Origin after the flip |
 //! |---|---|
 //! | A, AAAA and DHCID at a name below the apex that holds a DHCID RRset and nothing but A, AAAA and DHCID (a DHCP name); a PTR with a target that is a DHCP name of a zone of the same tenant Tenko holds | `transfer` (frozen until a takeover adopts it or [`ZoneService::release`] releases it) |
-//! | A and AAAA at a name of the new NS set | `manual` |
-//! | Every other RRset of origin `transfer` | `ad` |
-//! | An RRset of another origin (a zone flipped back before its next transfer) | unchanged |
+//! | Every other RRset of origin `transfer`, and the A and AAAA at a name of the new NS set | `manual` |
+//! | An RRset of origin `ad` or `dynamic` (a zone flipped back before its next transfer) | as one of origin `transfer`, without its key and its principal |
+//! | An RRset of another origin (the same) | unchanged |
+//!
+//! A transfer does not say who owns a name, so a flip gives none to an account: `ad` would
+//! open the name to the computer account that is called like it.
 //!
 //! The transfer service stops refreshing the zone with the same commit: every batch of a
 //! refresh expects the zone row as the refresh read it before it fetched, so a refresh
@@ -33,8 +36,10 @@
 //! kind (`dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`), a zone with scopes
 //! besides `default` (transfers fill that scope only) and a zone past the bounds of one
 //! change set ([`FLIP_MAX`], [`FLIP_MAX_RECORDS`], [`FLIP_MAX_BYTES`]); both are audited
-//! as `dns.zone.flip`. The plan runs on a blocking thread, and a node runs one flip or
-//! release at a time ([`FLIP_BUSY`]).
+//! as `dns.zone.flip`. The plan runs on a blocking thread, and a node runs one flip,
+//! release or act that makes names static ([`make_static`]) at a time ([`FLIP_BUSY`]).
+
+mod make_static;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,13 +66,13 @@ use crate::xfr::access::run_exception;
 use super::{
     JournalLimits, Planned, ZoneError, ZoneResult, ZoneService, internal_nothing_written,
     kind_name, node, ns_rrset, origin_index, ownership,
-    records::{self, Diff, origin_name},
+    records::{self, DHCID, Diff, origin_name},
     rrset_range,
     secondary::MEMBER_OF,
     stage_delete, stage_put,
 };
 
-/// The most RRsets a flip changes, or a release acts on: one change set, as a transfer
+/// The most RRsets a flip changes, or a release or [`ZoneService::make_static`] acts on: one change set, as a transfer
 /// writes one ([`super::secondary::CHUNK`]).
 pub const FLIP_MAX: usize = super::secondary::CHUNK;
 
@@ -79,13 +84,12 @@ pub const FLIP_MAX_RECORDS: usize = 50_000;
 /// batch takes, so that the change set written from them fits with its journal entry.
 pub const FLIP_MAX_BYTES: usize = 8 << 20;
 
-/// The code of a flip or a release while another one runs on the node, or of a dry run
-/// while [`DRY_RUNS`] run (429).
+/// The code of a flip, a release or [`ZoneService::make_static`] while another one runs on
+/// the node, or of a dry run while [`DRY_RUNS`] run (429).
 pub const FLIP_BUSY: &str = "dns.zone.flip.busy";
 
-/// The dry runs of a release a node plans at once, beside its one flip or release: two, so
-/// that a dry run neither waits for a flip nor holds one back, and canceled ones cannot pile
-/// up beyond two plans.
+/// The dry runs a node plans at once, beside its one write: two, so that a dry run neither
+/// waits for a flip nor holds one back, and canceled ones cannot pile up beyond two plans.
 pub const DRY_RUNS: usize = 2;
 
 /// RRsets read per store read. One: a stored RRset is bounded only by the store batch that
@@ -93,9 +97,6 @@ pub const DRY_RUNS: usize = 2;
 /// could hold many times [`FLIP_MAX_BYTES`] before its bytes are counted; read one at a
 /// time, a plan holds at most the bound plus one RRset.
 const PAGE: usize = 1;
-
-/// The DHCID record type (RFC 4701).
-const DHCID: Rtype = Rtype(49);
 
 /// A stored RRset with its revision.
 type Stored = (RrSet, Revision);
@@ -120,7 +121,7 @@ fn check_kind(zone: &Zone, from: ZoneKind) -> ZoneResult<()> {
     } else {
         (
             codes::ZONE_FLIP_NOT_PRIMARY,
-            "only a primary zone flips to secondary or releases frozen names",
+            "only a primary zone flips to secondary, releases frozen names or makes names static",
         )
     };
     Err(
@@ -130,15 +131,13 @@ fn check_kind(zone: &Zone, from: ZoneKind) -> ZoneResult<()> {
     )
 }
 
-/// The RRsets of a zone that `keep` takes, page by page, refused past the bounds; the scan
-/// ends once it holds `want` of them.
-pub(crate) fn scan(
+/// Reads the RRsets of a zone in the order of their keys, page by page, and gives each to
+/// `visit` with its key and the bytes the store holds of it, until `visit` answers `false`.
+fn each(
     view: &dyn ReadView,
     zone: ZoneId,
-    keep: impl Fn(&RrSet) -> bool,
-    want: usize,
-) -> ZoneResult<Vec<Stored>> {
-    let (mut out, mut records, mut bytes) = (Vec::new(), 0usize, 0usize);
+    mut visit: impl FnMut(&[u8], usize, RrSet, Revision) -> ZoneResult<bool>,
+) -> ZoneResult<()> {
     let mut cursor = None;
     loop {
         let mut range = rrset_range(zone, None, None);
@@ -148,14 +147,32 @@ pub(crate) fn scan(
         let rows = view.scan(RRSETS.name(), range, PAGE, false)?;
         let last = rows.len() < PAGE;
         for (key, versioned) in rows {
-            cursor = Some(key);
-            let rrset: RrSet = RRSETS.decode(&versioned.value)?;
-            if !keep(&rrset) {
-                continue;
+            let rrset = RRSETS.decode(&versioned.value)?;
+            if !visit(&key, versioned.value.len(), rrset, versioned.revision)? {
+                return Ok(());
             }
+            cursor = Some(key);
+        }
+        if last {
+            return Ok(());
+        }
+    }
+}
+
+/// The RRsets of a zone that `keep` takes, refused past the bounds; the scan ends once it
+/// holds `want` of them.
+pub(crate) fn scan(
+    view: &dyn ReadView,
+    zone: ZoneId,
+    keep: impl Fn(&RrSet) -> bool,
+    want: usize,
+) -> ZoneResult<Vec<Stored>> {
+    let (mut out, mut records, mut bytes) = (Vec::new(), 0usize, 0usize);
+    each(view, zone, |_, stored, rrset, revision| {
+        if keep(&rrset) {
             records += rrset.rdata.len();
-            bytes += versioned.value.len();
-            out.push((rrset, versioned.revision));
+            bytes += stored;
+            out.push((rrset, revision));
             if out.len() > FLIP_MAX || records > FLIP_MAX_RECORDS || bytes > FLIP_MAX_BYTES {
                 return Err(ZoneError::zone_invalid(
                     "rrsets",
@@ -165,10 +182,9 @@ pub(crate) fn scan(
                 ));
             }
         }
-        if last || out.len() >= want {
-            return Ok(out);
-        }
-    }
+        Ok(out.len() < want)
+    })?;
+    Ok(out)
 }
 
 /// The DHCP names of a copy of the zone `apex`: below the apex, with a DHCID RRset and
@@ -361,7 +377,12 @@ fn to_primary(
             }
             continue;
         }
-        if rrset.origin != Origin::Transfer {
+        // An earlier flip leaves `ad` and `dynamic` RRsets when the zone went back and no
+        // transfer has replaced them; their owners went with the flip back.
+        if !matches!(
+            rrset.origin,
+            Origin::Transfer | Origin::Ad | Origin::Dynamic
+        ) {
             counts.add(rrset.origin);
             continue;
         }
@@ -369,26 +390,30 @@ fn to_primary(
             Rtype::A | Rtype::AAAA if ns.contains(&rrset.name) => Origin::Manual,
             Rtype::A | Rtype::AAAA | DHCID if own.contains(&rrset.name) => Origin::Transfer,
             Rtype::PTR => {
-                let mut frozen = false;
+                let mut origin = Origin::Manual;
                 for data in rrset.records()? {
                     if let RecordData::Ptr { target } = data
                         && targets.dhcp(&target)?
                     {
-                        frozen = true;
+                        origin = Origin::Transfer;
                         break;
                     }
                 }
-                if frozen { Origin::Transfer } else { Origin::Ad }
+                origin
             }
-            _ => Origin::Ad,
+            _ => Origin::Manual,
         };
         counts.add(origin);
         if origin == rrset.origin {
             continue;
         }
-        let mut next = rrset.clone();
-        next.origin = origin;
-        next.updated = stamp.clone();
+        let next = RrSet {
+            origin,
+            key: None,
+            principal: None,
+            updated: stamp.clone(),
+            ..rrset.clone()
+        };
         stage_put(batch, Some((rrset, *revision)), &next)?;
     }
     stage_put(batch, old_ns, &new_ns)?;
@@ -621,8 +646,8 @@ fn plan_release(
     ))
 }
 
-/// The plans of flips and releases a node runs: one flip or release that writes, and up to
-/// [`DRY_RUNS`] dry runs beside it. A plan holds its permit itself, so a request that ends
+/// The plans of flips, releases and [`ZoneService::make_static`] a node runs: one that writes,
+/// and up to [`DRY_RUNS`] dry runs beside it. A plan holds its permit itself, so a request that ends
 /// (a client gone, a timeout) frees it only when its plan has ended too.
 pub(crate) struct Permits {
     writes: Arc<Semaphore>,
@@ -649,7 +674,7 @@ impl Permits {
             ZoneError::new(
                 FLIP_BUSY,
                 429,
-                "a flip or a release of a zone runs on this node; start this one when it has ended",
+                "a flip or a release of a zone, or an act that makes its names static, runs on this node; start this one when it has ended",
             )
         })?;
         Ok(Arc::new(permit))
@@ -764,7 +789,10 @@ mod tests {
 
     use tenko_core::{
         SystemComponent, TableName,
-        dns::{DnssecPolicy, SerialPolicy, SoaDefaults, TransferPolicy, UpdatePolicy},
+        dns::{
+            DnssecPolicy, NameOwner, OwnerSource, PrincipalName, Rdata, SerialPolicy, SoaDefaults,
+            TransferPolicy, UpdatePolicy, ZoneMakeStatic, tables::NAME_OWNERS,
+        },
     };
     use tenko_store::{
         ChangeStream, Committed, DerivedIndex, Leadership, MemStore, ReadConsistency, Store,
@@ -772,7 +800,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::zone::NewZone;
+    use crate::zone::{NewZone, tests::Interloper};
 
     /// A store whose reads of a zone row wait, while armed, until the test lets them go.
     struct Held {
@@ -928,6 +956,186 @@ mod tests {
             .await
             .expect("a write beside the dry runs");
         drop(held);
+    }
+
+    /// Row S11 of the act that makes open names static: its write is refused while a flip, a
+    /// release or another act writes; its dry run is not.
+    #[tokio::test]
+    async fn the_act_is_refused_while_another_plan_writes() {
+        let zones = ZoneService::with_direct_jobs(
+            Arc::new(MemStore::default()),
+            None,
+            super::super::ZoneConfig::default(),
+        );
+        let id = primary(&zones).await;
+        let write = zones.flips.take(false).expect("the write runs");
+        let list = ZoneMakeStatic {
+            dry_run: true,
+            ..ZoneMakeStatic::default()
+        };
+        let listed = zones.make_static(&cx(), id, &list).await;
+        let act = ZoneMakeStatic {
+            approve: Some(listed.expect("a dry run beside the write").digest),
+            ..ZoneMakeStatic::default()
+        };
+        let busy = zones.make_static(&cx(), id, &act).await;
+        let busy = busy.expect_err("a second write waits");
+        assert!(busy.is(FLIP_BUSY), "{busy:?}");
+        assert_eq!(busy.coded().status, 429);
+        drop(write);
+        zones
+            .make_static(&cx(), id, &act)
+            .await
+            .expect("the write once the other has ended");
+    }
+
+    /// An open record set at `label` of the zone, as an old flip left it.
+    fn open(label: &str, data: Vec<RecordData>) -> records::Change {
+        records::Change {
+            op: records::Op::Set,
+            scope: ScopeName::DEFAULT,
+            name: name(&format!("{label}.example.test")),
+            rtype: data[0].rtype(),
+            ttl: Some(1_200),
+            records: data,
+            take_over: false,
+            origin: Origin::Ad,
+        }
+    }
+
+    fn a(last: u8) -> Vec<RecordData> {
+        vec![RecordData::A {
+            address: [192, 0, 2, last].into(),
+        }]
+    }
+
+    /// Row S8 of the act that makes open names static: just before the commit the namesake
+    /// takes a listed name with another type, which leaves the listed set as it was. The write
+    /// is refused with the digest of the list as it is then, and writes nothing.
+    #[tokio::test]
+    async fn a_name_taken_just_before_the_commit_refuses_the_approved_list() {
+        let store = Arc::new(MemStore::default());
+        let shared = Arc::clone(&store) as Arc<dyn Store>;
+        let zones =
+            ZoneService::with_direct_jobs(shared, None, super::super::ZoneConfig::default());
+        let id = primary(&zones).await;
+        let files = open("files", a(80));
+        zones
+            .change_records(&cx(), id, std::slice::from_ref(&files), false)
+            .await
+            .expect("the open name");
+        let list = ZoneMakeStatic {
+            dry_run: true,
+            ..ZoneMakeStatic::default()
+        };
+        let listed = zones.make_static(&cx(), id, &list).await.expect("the list");
+        assert_eq!((listed.rrsets, listed.to_owner), (1, 0));
+
+        // What the update path writes for a claim: the new set and the name's owner.
+        let now = cx();
+        let ipv6 = RecordData::Aaaa {
+            address: "2001:db8::66".parse().expect("address"),
+        };
+        let taken = RrSet {
+            zone: id,
+            scope: ScopeName::DEFAULT,
+            name: files.name,
+            rtype: Rtype::AAAA,
+            ttl: 1_200,
+            rdata: vec![Rdata::from_data(&ipv6)],
+            origin: Origin::Dynamic,
+            key: None,
+            principal: None,
+            updated: Stamp::new(now.now, now.principal.clone()),
+        };
+        let owner = NameOwner {
+            sid: None,
+            principal: PrincipalName::parse("FILES$@EXAMPLE.TEST").expect("principal"),
+            since: now.now,
+            hold_until: None,
+            how: OwnerSource::Claimed,
+        };
+        let key = ownership::owner_key(id, &taken.scope, &taken.name);
+        let mut claim = WriteBatch::for_request(&now);
+        stage_put(&mut claim, None, &taken).expect("the new set");
+        claim
+            .put_typed(&NAME_OWNERS, &key, &owner)
+            .expect("the owner");
+        let interloper = Interloper::new(&store, claim, |batch| !batch.audit.is_empty());
+        let raced = ZoneService::with_direct_jobs(
+            interloper as Arc<dyn Store>,
+            None,
+            super::super::ZoneConfig::default(),
+        );
+        let before = store.status().revision;
+        let act = ZoneMakeStatic {
+            approve: Some(listed.digest),
+            ..ZoneMakeStatic::default()
+        };
+        let refused = raced.make_static(&cx(), id, &act).await;
+        let refused = refused.expect_err("another list");
+        assert!(refused.is(codes::ZONE_MAKE_STATIC_CHANGED), "{refused:?}");
+        assert_eq!(refused.coded().status, 409);
+        let claimed = Revision(before.0 + 1);
+        assert_eq!(
+            store.status().revision,
+            claimed,
+            "the claim alone is written"
+        );
+        let now = zones.make_static(&cx(), id, &list).await.expect("the list");
+        assert_eq!(refused.coded().params.get("digest"), Some(&now.digest));
+        assert_eq!((now.rrsets, now.to_owner), (0, 1));
+    }
+
+    /// Row S9 of the act, the bound of the store's batch: a write takes as many of the first
+    /// sets as one batch holds, also when their keys weigh more than their data, and the next
+    /// one takes the rest.
+    #[tokio::test]
+    async fn a_write_that_makes_names_static_fits_the_stores_batch() {
+        let limits = tenko_store::CoalescerConfig {
+            max_batch_bytes: 64 * 1024,
+            ..tenko_store::CoalescerConfig::default()
+        };
+        let store = MemStore::new(tenko_store::MemStoreConfig {
+            coalescer: limits,
+            ..tenko_store::MemStoreConfig::default()
+        });
+        let zones = ZoneService::with_direct_jobs(
+            Arc::new(store),
+            None,
+            super::super::ZoneConfig::default(),
+        );
+        let id = primary(&zones).await;
+        let long = ["n", "a", "m"].map(|label| label.repeat(60)).join(".");
+        let sets: Vec<records::Change> = (0..200)
+            .map(|host| open(&format!("h{host:03}.{long}"), a(1)))
+            .collect();
+        for chunk in sets.chunks(20) {
+            zones
+                .change_records(&cx(), id, chunk, false)
+                .await
+                .expect("the open names");
+        }
+        let mut left = sets.len();
+        let mut rounds = 0;
+        while left > 0 {
+            let list = ZoneMakeStatic {
+                dry_run: true,
+                ..ZoneMakeStatic::default()
+            };
+            let listed = zones.make_static(&cx(), id, &list).await.expect("the list");
+            assert_eq!(listed.sets.len() + listed.more as usize, left);
+            let act = ZoneMakeStatic {
+                approve: Some(listed.digest),
+                ..ZoneMakeStatic::default()
+            };
+            let written = zones.make_static(&cx(), id, &act).await;
+            let written = written.expect("a write that the store takes");
+            assert!(!written.sets.is_empty(), "a write closes something");
+            left -= written.sets.len();
+            rounds += 1;
+        }
+        assert!((3..20).contains(&rounds), "{rounds} rounds");
     }
 
     /// A request that ends while its plan runs (a client gone) keeps its permit until the

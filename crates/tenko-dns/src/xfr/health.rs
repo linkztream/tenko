@@ -1,6 +1,6 @@
-//! The health findings of the transfer and update settings (TGL-10, DNS-09): what
-//! `GET /system/status` warns about, computed from the zones and access lists at the time
-//! of the request under the security profile in force.
+//! The health findings of the transfer and update settings (TGL-10, DNS-09) and of the names
+//! an account may take: what `GET /system/status` warns about, computed from the zones and
+//! access lists at the time of the request under the security profile in force.
 //!
 //! | Code | When |
 //! |---|---|
@@ -8,6 +8,7 @@
 //! | `dns.transfer.weaker_than_profile` | Home, Standard and Lab: a zone transfers without TSIG (`require_tsig` off) although its lists allow transfers. Information: the zone's setting applies, and the Hardened profile would refuse those transfers |
 //! | `dns.transfer.profile_exception` | Hardened: a takeover run's domain controllers transfer the run's served zones without TSIG, the named exception of [`access::run_exception`]; one per run's list, naming the list, the run, the zones and the addresses, and those outside the site, whose plain TCP transfers are refused. Such a zone raises no `profile_refuses` for `tsig`, nor for `xot` while the run's list is its only one |
 //! | `dns.acl.deny_wins` | A `deny` entry of one of a zone's transfer or update access lists overrides an allowing entry of another list of the same zone: a client both match was let in before "deny wins" and is refused now. A warning: the operator looks once. It stands while such an overlap exists; there is no acknowledgment, so it goes when the lists no longer hold an allow that a deny overrides |
+//! | `dns.zone.unclaimed` | A primary zone holds RRsets of the origin `ad`, which came without an owner: a flip to primary in 0.0.12 or 0.0.13, an approved Windows import or a released owner left them, and the computer account that is called like the name may take it. Whatever the zone's settings are; it goes when [`crate::zone::ZoneService::make_static`] closed them or the computers registered |
 //!
 //! Every finding names the zone; the access-list finding also names the field
 //! (`transfer` or `update`), the deny entry and its list, and the allowing entry and its
@@ -16,13 +17,16 @@
 use std::collections::BTreeMap;
 
 use tenko_core::dns::{
-    self, Acl, AclEntry, Zone, ZoneKind,
+    self, Acl, AclEntry, Origin, Zone, ZoneKind,
     tables::{ACLS, ZONES},
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
 use super::access;
-use crate::{update::policy::UpdateProfile, zone::ZoneResult};
+use crate::{
+    update::policy::UpdateProfile,
+    zone::{ZoneResult, origin_count},
+};
 
 /// Hardened refuses what the zone's settings would allow.
 pub const PROFILE_REFUSES: &str = "dns.transfer.profile_refuses";
@@ -35,6 +39,9 @@ pub const DENY_WINS: &str = "dns.acl.deny_wins";
 
 /// Hardened: a takeover run's domain controllers transfer the run's zones without TSIG.
 pub const PROFILE_EXCEPTION: &str = "dns.transfer.profile_exception";
+
+/// A primary zone holds names that came without an owner.
+pub const UNCLAIMED: &str = "dns.zone.unclaimed";
 
 /// One finding, naming the zone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,6 +367,23 @@ fn deny_wins(zone: &Zone, field: &str, lists: &[&Acl]) -> Option<Finding> {
     ))
 }
 
+/// The finding of a primary zone with RRsets of the origin `ad`.
+fn unclaimed(view: &dyn ReadView, zone: &Zone) -> ZoneResult<Option<Finding>> {
+    if zone.kind != ZoneKind::Primary {
+        return Ok(None);
+    }
+    let count = origin_count(view, zone.id, Origin::Ad)?;
+    Ok((count > 0).then(|| finding(
+        UNCLAIMED,
+        zone,
+        format!(
+            "{count} record sets of {} came without an owner: by a flip in 0.0.12 or 0.0.13, an approved Windows import, or a released owner. A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership; locator names (`_ldap`, `_msdcs`) are not open. Make names static closes them. After an import or a release, let the computers register first: in a zone that takes secure updates with the Windows ownership rules, a static name refuses them.",
+            zone.name
+        ),
+        &[("zone_id", zone.id.to_string()), ("count", count.to_string())],
+    )))
+}
+
 /// The findings of every zone of `view` under `profile` and the site `site`.
 ///
 /// # Errors
@@ -380,6 +404,7 @@ pub fn all(
     let mut runs: BTreeMap<dns::AclId, Vec<Zone>> = BTreeMap::new();
     for (_, zone, _) in view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)? {
         out.extend(findings(&zone, |id| acls.get(&id), profile, site));
+        out.extend(unclaimed(view, &zone)?);
         if let Some(id) = access::run_exception(&zone).filter(|_| hardened && zone.served) {
             runs.entry(id).or_default().push(zone);
         }

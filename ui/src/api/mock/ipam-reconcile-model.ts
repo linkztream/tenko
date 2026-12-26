@@ -83,7 +83,7 @@ export function seedRows(ids: ReconcileIds, now = Date.now()): ReconcileRow[] {
       rule_id: "orphan_rule",
       rule: "IPAM wrote the record; the orphan rule removes or proposes it",
     },
-    // The same finding for a record written by hand: it stays.
+    // The same finding for a static record: it stays.
     {
       ...base,
       key: "192.0.2.78|orphan",
@@ -94,7 +94,7 @@ export function seedRows(ids: ReconcileIds, now = Date.now()): ReconcileRow[] {
       vendors: [],
       winner: "dns",
       rule_id: "manual_record",
-      rule: "written by hand, it stays as written",
+      rule: "static in Tenko, it stays as written",
     },
     // A lease and a scan without intent, with the OS of the DHCP fingerprint and a proposal.
     {

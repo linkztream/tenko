@@ -1,6 +1,6 @@
 # ADR 0040: Root's command for the local stop of a role
 
-- Status: Proposed
+- Status: Proposed (a change of items 2 and 3 proposed in ADR 0042)
 - Date: 2026-11-30
 - Amends: [ADR 0023](0023-no-root-after-installation.md) (the files the installer writes as root in threat-model property 1, I3, I5, item 3, and the implementation state for an administrator working as root)
 

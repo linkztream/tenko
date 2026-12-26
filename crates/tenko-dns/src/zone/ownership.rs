@@ -12,17 +12,18 @@
 //! | [`ZoneService::assign_owner`] | Gives a name an owner (a principal of one of the zone's realms, with its SID when known), replacing the one it had; a name without records is held for the new owner for the zone's owner hold; a name holding a manual, IPAM or DHCP record is refused, since only privileged principals change those |
 //! | [`ZoneService::import_owners`] | The owner field of MIG-06: owners a migration adapter read from the source (the owner SID of each Windows `dnsNode`), written as `imported` |
 //!
-//! Locator names and wildcard names never keep an owner (only privileged principals change
-//! them), so none of these calls gives them one. Each change is one batch with its audit
-//! record (`dns.owner.assign`, `dns.owner.release`) and expects the rows it read, like every
-//! write of the zone service. None of this changes what the zone serves, so the serial and
-//! the journal stay as they are.
+//! Locator names and wildcard names never keep an owner (of the accounts, only privileged
+//! principals change them), so none of these calls gives them one. Each change is one batch
+//! with its audit record (`dns.owner.assign`, `dns.owner.release`) and expects the rows it
+//! read, like every write of the zone service. None of this changes what the zone serves, so
+//! the serial and the journal stay as they are.
 
 use std::time::Duration;
 
 use tenko_core::{
     ObjectRef, RequestCtx, Revision,
     audit::AuditDraft,
+    clock,
     codec::key::encode_key,
     dns::{
         DnsName, NameOwner, NameOwnerKey, Origin, OwnerSource, PrincipalName, RrSet, ScopeName,
@@ -56,11 +57,12 @@ pub const MAX_IMPORTED_OWNERS: usize = 1_000;
 /// the whole table in one request.
 pub const MAX_SCANNED_PER_PAGE: usize = 10_000;
 
-/// Whether `name` is a locator name of `zone`, which only privileged principals change and
-/// which keeps no owner: the apex (its A and AAAA records locate the domain), every name of
-/// a zone whose apex starts with `_msdcs` and every name with a label `_msdcs` (the
-/// forest-wide locator records, `gc._msdcs` among them), and every name whose first label
-/// is one of [`LOCATOR_LABELS`] (the site forms such as `_ldap._tcp.<site>._sites` too).
+/// Whether `name` is a locator name of `zone`, which keeps no owner and which, of the
+/// accounts, only privileged principals change: the apex (its A and AAAA records locate the
+/// domain), every name of a zone whose apex starts with `_msdcs` and every name with a label
+/// `_msdcs` (the forest-wide locator records, `gc._msdcs` among them), and every name whose
+/// first label is one of [`LOCATOR_LABELS`] (the site forms such as
+/// `_ldap._tcp.<site>._sites` too).
 pub fn is_locator(zone: &DnsName, name: &DnsName) -> bool {
     if name == zone {
         return true;
@@ -204,7 +206,7 @@ pub struct OwnersImported {
     pub skipped: usize,
 }
 
-fn owner_off(zone: &Zone) -> ZoneError {
+pub(super) fn owner_off(zone: &Zone) -> ZoneError {
     ZoneError::new(
         codes::OWNER_OFF,
         409,
@@ -219,7 +221,7 @@ fn protected(name: &DnsName) -> ZoneError {
     ZoneError::new(
         codes::OWNER_PROTECTED,
         409,
-        format!("{name} keeps no owner: only privileged principals change it"),
+        format!("{name} keeps no owner: it is a locator name or a wildcard"),
     )
     .param("name", name.to_string())
 }
@@ -295,7 +297,7 @@ fn check_target(
     Ok(())
 }
 
-fn owner_key(zone: ZoneId, scope: &ScopeName, name: &DnsName) -> NameOwnerKey {
+pub(super) fn owner_key(zone: ZoneId, scope: &ScopeName, name: &DnsName) -> NameOwnerKey {
     NameOwnerKey {
         zone,
         scope: scope.clone(),
@@ -319,6 +321,13 @@ fn hold_from(zone: &Zone, now: Timestamp) -> Timestamp {
         .map_or(0, |kerberos| kerberos.owner_hold_days);
     now.checked_add(Duration::from_secs(u64::from(days) * 86_400))
         .unwrap_or(now)
+}
+
+/// The time that a plan at `now` judges the holds of the owners by, read once for the plan. The
+/// end of a hold takes the name from its owner, so while the clock guard holds the clock
+/// (OPS-09) this is the epoch, at which no hold has passed.
+pub(crate) fn holds_at(now: Timestamp) -> Timestamp {
+    clock::trusted_now().map_or(Timestamp::UNIX_EPOCH, |_| now)
 }
 
 impl ZoneService {

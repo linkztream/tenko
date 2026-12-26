@@ -7,7 +7,7 @@ This file is generated. It lists every Phase 4 requirement of `docs/REQUIREMENTS
 - Regenerate: `node scripts/requirement-trace.mjs --phase 4`
 - Check that the committed file is current: `node scripts/requirement-trace.mjs --phase 4 --check`
 
-39 Phase 4 requirements; 6 named by at least one test, 33 not; 0 named by no test, measurement or document.
+39 Phase 4 requirements; 7 named by at least one test, 32 not; 0 named by no test, measurement or document.
 
 ## Requirements
 
@@ -19,7 +19,7 @@ This file is generated. It lists every Phase 4 requirement of `docs/REQUIREMENTS
 | CONN-12 | Should | - | - | `docs/ARCHITECTURE.md`<br>`docs/MIGRATION.md`<br>`docs/ROADMAP.md`<br>`docs/adr/0005-ipam-intent-hub.md`<br>`docs/adr/0034-zone-flip-and-adoption.md`<br>and 3 more |
 | CONN-13 | Should | - | - | `docs/ARCHITECTURE.md`<br>`docs/CONFORMANCE.md`<br>`docs/MIGRATION.md`<br>`docs/ROADMAP.md`<br>`docs/adr/0005-ipam-intent-hub.md`<br>and 7 more |
 | CONN-22 | Should | - | - | `docs/ROADMAP.md`<br>`docs/plans/public-dns-plan.md` |
-| DNS-28 | Must | `crates/tenko-api/src/routes/dns/kerberos.rs::dns_28_every_route_checks_its_scope_first`<br>`crates/tenko-api/src/routes/dns/kerberos.rs::dns_28_the_account_routes_over_http`<br>`crates/tenko-api/src/routes/dns/owners.rs::dns_28_a_cursor_outside_the_zone_is_refused`<br>`crates/tenko-api/src/routes/dns/owners.rs::dns_28_a_zone_without_kerberos_keeps_no_owners`<br>`crates/tenko-api/src/routes/dns/owners.rs::dns_28_the_owner_routes_check_the_zone_scope_first`<br>and 96 more | - | `crates/tenko-api/src/routes/dns/kerberos.rs`<br>`crates/tenko-api/src/routes/dns/owners.rs`<br>`crates/tenko-dns/src/tkey/mod.rs`<br>`crates/tenko-dns/src/tsig.rs`<br>`crates/tenko-dns/src/update/apply.rs`<br>and 24 more |
+| DNS-28 | Must | `crates/tenko-api/src/routes/dns/kerberos.rs::dns_28_every_route_checks_its_scope_first`<br>`crates/tenko-api/src/routes/dns/kerberos.rs::dns_28_the_account_routes_over_http`<br>`crates/tenko-api/src/routes/dns/owners.rs::dns_28_a_cursor_outside_the_zone_is_refused`<br>`crates/tenko-api/src/routes/dns/owners.rs::dns_28_a_zone_without_kerberos_keeps_no_owners`<br>`crates/tenko-api/src/routes/dns/owners.rs::dns_28_the_owner_routes_check_the_zone_scope_first`<br>and 97 more | - | `crates/tenko-api/src/routes/dns/kerberos.rs`<br>`crates/tenko-api/src/routes/dns/owners.rs`<br>`crates/tenko-dns/src/tkey/mod.rs`<br>`crates/tenko-dns/src/tsig.rs`<br>`crates/tenko-dns/src/update/apply.rs`<br>and 24 more |
 | DNS-29 | Must | - | - | `docs/CONFORMANCE.md`<br>`docs/MIGRATION.md`<br>`docs/ROADMAP.md`<br>`docs/active-directory.md`<br>`docs/adr/0034-zone-flip-and-adoption.md`<br>and 7 more |
 | DNS-30 | Must | - | - | `docs/CONFORMANCE.md`<br>`docs/MIGRATION.md`<br>`docs/ROADMAP.md`<br>`docs/active-directory.md`<br>`docs/plans/identity-plan.md`<br>and 3 more |
 | DNS-31 | Must | - | - | `docs/CONFORMANCE.md`<br>`docs/plans/phase-2-exit.md`<br>`docs/plans/phase-2-plan.md` |
@@ -37,7 +37,7 @@ This file is generated. It lists every Phase 4 requirement of `docs/REQUIREMENTS
 | MIG-01 | Must | - | - | `crates/tenko-api/src/routes/migrate.rs`<br>`crates/tenko-connect/src/migration.rs`<br>`crates/tenko-core/src/ir.rs`<br>`crates/tenko-core/src/ir/mirror.rs`<br>`crates/tenko-core/src/migrate.rs`<br>and 11 more |
 | MIG-02 | Must | - | - | `docs/MIGRATION.md`<br>`docs/ROADMAP.md`<br>`docs/adr/0006-connector-architecture.md`<br>`docs/dns.md`<br>`docs/plans/windows-takeover-plan.md` |
 | MIG-03 | Must | - | - | `docs/ARCHITECTURE.md`<br>`docs/MIGRATION.md`<br>`docs/ROADMAP.md`<br>`docs/adr/0006-connector-architecture.md`<br>`docs/plans/windows-takeover-plan.md` |
-| MIG-04 | Must | - | - | `crates/tenko-api/src/routes/dns/flip.rs`<br>`crates/tenko-api/src/routes/migrate.rs`<br>`crates/tenko-core/src/migrate.rs`<br>`crates/tenko-dns/src/zone/compare.rs`<br>`crates/tenko-dns/src/zone/flip.rs`<br>and 5 more |
+| MIG-04 | Must | `crates/tenko-dns/tests/flip_static_names.rs` | - | `crates/tenko-api/src/routes/dns/flip.rs`<br>`crates/tenko-api/src/routes/migrate.rs`<br>`crates/tenko-core/src/migrate.rs`<br>`crates/tenko-dns/src/zone/compare.rs`<br>`crates/tenko-dns/src/zone/flip.rs`<br>and 5 more |
 | MIG-05 | Must | - | - | `docs/MIGRATION.md`<br>`docs/ROADMAP.md`<br>`docs/adr/0006-connector-architecture.md`<br>`docs/plans/windows-takeover-plan.md` |
 | MIG-06 | Must | `crates/tenko-dns/tests/gss_update.rs`<br>`crates/tenko-dns/tests/gss_update.rs::dns_28_e46_the_remaining_rows` | - | `crates/tenko-api/src/routes/dns/owners.rs`<br>`crates/tenko-core/src/dns.rs`<br>`crates/tenko-core/src/dns/identity.rs`<br>`crates/tenko-dns/src/zone/ownership.rs`<br>`docs/MIGRATION.md`<br>and 5 more |
 | MIG-07 | Must | `crates/tenko-dns/src/zone/zonefile/tests.rs::mig_07_a_malformed_mark_and_a_mark_outside_the_dialect`<br>`crates/tenko-dns/src/zone/zonefile/tests.rs::mig_07_the_aging_mark_of_a_windows_file`<br>`crates/tenko-dns/src/zone/zonefile/tests.rs::mig_07_wins_records_are_losses_and_wins_as_data_is_data`<br>`crates/tenko-dns/tests/import_claimable.rs` | - | `crates/tenko-dns/src/zone/import.rs`<br>`crates/tenko-dns/src/zone/import/claim.rs`<br>`crates/tenko-dns/src/zone/zonefile.rs`<br>`docs/MIGRATION.md`<br>`docs/ROADMAP.md`<br>and 3 more |
@@ -102,7 +102,6 @@ This file is generated. It lists every Phase 4 requirement of `docs/REQUIREMENTS
 - MIG-01 (Must)
 - MIG-02 (Must)
 - MIG-03 (Must)
-- MIG-04 (Must)
 - MIG-05 (Must)
 - MIG-08 (Must)
 - MIG-09 (Must)

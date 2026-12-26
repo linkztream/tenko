@@ -36,6 +36,7 @@
 .dns-claim-paging { display: flex; align-items: center; gap: var(--sp-4); margin: 0; }
 
 .dialog.dns-dialog { width: min(720px, calc(100vw - 32px)); }
+.dns-dialog .dns-claim-list { max-block-size: 16rem; }
 .dns-diff td { vertical-align: top; }
 .tag.dns-diff-add { background: var(--ok-wash); color: var(--ok-ink); }
 .tag.dns-diff-change { background: var(--accent-wash); color: var(--accent); }

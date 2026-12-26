@@ -1302,6 +1302,10 @@
         <notes><note category="description">What the audit action dns.zone.release is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Release the frozen names of a zone</source></segment>
       </unit>
+      <unit id="audit.action.dns.zone.make_static">
+        <notes><note category="description">What the audit action dns.zone.make_static is called in the audit log, on a record page and on the dashboard.</note></notes>
+        <segment><source>Make the open names of a zone static</source></segment>
+      </unit>
       <unit id="audit.action.dns.zone.compare">
         <notes><note category="description">What the audit action dns.zone.compare is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Compare a takeover zone with its domain controllers</source></segment>

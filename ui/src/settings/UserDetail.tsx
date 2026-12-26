@@ -2,7 +2,7 @@
 // that ends access or cannot be undone is confirmed by a button that names the action and
 // the account; every result is a toast with the same verb.
 import { A, useNavigate } from "@solidjs/router";
-import { createEffect, createSignal, For, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, For, Show, untrack, type JSX } from "solid-js";
 import { api } from "../api/client";
 import { createLiveQuery, latest } from "../api/live";
 import { fetchAll } from "../api/paginate";
@@ -81,7 +81,7 @@ export default function UserDetail(props: { id: string }) {
 
   const setUser = (user: UserInfo) => setCurrent((d) => (d ? { ...d, user } : d));
   const stale = (err: unknown) => {
-    if (isApiError(err, "sys.store.precondition_failed")) live.refetch();
+    if (isApiError(err, "auth.conflict")) live.refetch();
   };
 
   /** Runs an action that has no dialog; the error shows above the actions. */
@@ -139,6 +139,13 @@ export default function UserDetail(props: { id: string }) {
           const user = () => data().user;
           const own = () => user().id === mine();
           const name = () => user().name;
+          // The user as the open dialog was opened with. The roles, the details and the password go
+          // out with its revision, so the server refuses them after any later change of the user.
+          const [opened, setOpened] = createSignal(untrack(user));
+          const open = (which: Dialog) => {
+            setOpened(user());
+            setDialog(which);
+          };
 
           const enable = () =>
             direct("enable", async () => {
@@ -161,9 +168,10 @@ export default function UserDetail(props: { id: string }) {
           const runDisable = async () => {
             setUser(
               await api.patch("/api/v1/users/{id}", {
-                path: { id: user().id },
+                path: { id: opened().id },
                 body: { disabled: true },
-                ifMatch: user().revision,
+                // No If-Match: it replaces nothing that the person saw, and the user's own acts, which
+                // move the revision, must not keep an administrator from this.
               }),
             );
             toast({ kind: "ok", title: t("settings.users.disabled", { name: name() }) });
@@ -202,7 +210,7 @@ export default function UserDetail(props: { id: string }) {
           };
 
           const runDelete = async () => {
-            await api.delete("/api/v1/users/{id}", { path: { id: user().id }, ifMatch: user().revision });
+            await api.delete("/api/v1/users/{id}", { path: { id: opened().id }, ifMatch: opened().revision });
             toast({ kind: "ok", title: t("settings.users.deleted", { name: name() }) });
             navigate(paths.settings("users"));
           };
@@ -271,7 +279,7 @@ export default function UserDetail(props: { id: string }) {
                   <ActionRow
                     title={t("settings.users.action.details")}
                     action={
-                      <button type="button" class="btn" onClick={() => setDialog("edit")}>
+                      <button type="button" class="btn" onClick={() => open("edit")}>
                         {t("settings.users.action.edit")}
                       </button>
                     }
@@ -282,7 +290,7 @@ export default function UserDetail(props: { id: string }) {
                   <ActionRow
                     title={t("settings.users.col.roles")}
                     action={
-                      <button type="button" class="btn" disabled={user().break_glass} onClick={() => setDialog("roles")}>
+                      <button type="button" class="btn" disabled={user().break_glass} data-testid="user-roles" onClick={() => open("roles")}>
                         {t("settings.users.action.roles")}
                       </button>
                     }
@@ -316,7 +324,7 @@ export default function UserDetail(props: { id: string }) {
                       <Show
                         when={user().disabled}
                         fallback={
-                          <button type="button" class="btn danger" disabled={own()} onClick={() => setDialog("disable")}>
+                          <button type="button" class="btn danger" disabled={own()} data-testid="user-disable" onClick={() => open("disable")}>
                             {t("settings.users.action.disable")}
                           </button>
                         }
@@ -354,7 +362,7 @@ export default function UserDetail(props: { id: string }) {
                   <ActionRow
                     title={t("settings.users.field.password")}
                     action={
-                      <button type="button" class="btn" disabled={user().break_glass} onClick={() => setDialog("password")}>
+                      <button type="button" class="btn" disabled={user().break_glass} onClick={() => open("password")}>
                         {t("settings.users.action.password")}
                       </button>
                     }
@@ -383,7 +391,7 @@ export default function UserDetail(props: { id: string }) {
                   <ActionRow
                     title={t("settings.users.action.remove")}
                     action={
-                      <button type="button" class="btn danger" disabled={own()} onClick={() => setDialog("delete")}>
+                      <button type="button" class="btn danger" disabled={own()} data-testid="user-delete" onClick={() => open("delete")}>
                         {t("settings.users.action.delete")}
                       </button>
                     }
@@ -435,11 +443,11 @@ export default function UserDetail(props: { id: string }) {
               </Show>
 
               <Show when={dialog() === "edit"}>
-                <EditUserDialog user={user()} onSaved={setUser} onStale={stale} onClose={() => setDialog(undefined)} />
+                <EditUserDialog user={opened()} onSaved={setUser} onStale={stale} onClose={() => setDialog(undefined)} />
               </Show>
               <Show when={dialog() === "roles"}>
                 <RolesDialog
-                  user={user()}
+                  user={opened()}
                   roles={data().roles}
                   onSaved={setUser}
                   onStale={stale}
@@ -447,7 +455,7 @@ export default function UserDetail(props: { id: string }) {
                 />
               </Show>
               <Show when={dialog() === "password"}>
-                <PasswordDialog user={user()} onSaved={setUser} onStale={stale} onClose={() => setDialog(undefined)} />
+                <PasswordDialog user={opened()} onSaved={setUser} onStale={stale} onClose={() => setDialog(undefined)} />
               </Show>
 
               <Show when={dialog() === "disable"}>

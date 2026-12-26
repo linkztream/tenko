@@ -119,8 +119,12 @@
         <segment><source>The PTR record names {ptr}</source></segment>
       </unit>
       <unit id="discovery.findings.evidence.orphan">
-        <notes><note category="description">Evidence line of an orphaned DNS record written by hand; {names} are its names.</note></notes>
-        <segment><source>{names} written by hand, and no host holds the address</source></segment>
+        <notes><note category="description">Evidence line of an orphaned static DNS record; {names} are its names.</note></notes>
+        <segment><source>Static in Tenko, and no host holds the address: {names}</source></segment>
+      </unit>
+      <unit id="discovery.findings.evidence.unclaimed">
+        <notes><note category="description">Evidence line of the finding dns.zone.unclaimed: a primary zone holds record sets without an owner (docs/dns.md section 10.14): their number and the zone.</note></notes>
+        <segment><source>{count, plural, one {# record set of {zone} came} other {# record sets of {zone} came}} without an owner: by a flip in 0.0.12 or 0.0.13, an approved Windows import, or a released owner. A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership; locator names (_ldap, _msdcs) are not open. Make names static closes them. After an import or a release, let the computers register first: in a zone that takes secure updates with the Windows ownership rules, a static name refuses them.</source></segment>
       </unit>
       <unit id="discovery.findings.evidence.rogue_decided">
         <notes><note category="description">Evidence line of an unknown device whose proposal was decided; {macs} are its MAC addresses or none.</note></notes>
@@ -167,7 +171,7 @@
         <segment><source>Delete the record</source></segment>
       </unit>
       <unit id="discovery.findings.action.open_record">
-        <notes><note category="description">Default action of an orphaned DNS record written by hand: searches for the name, whose zone holds the record.</note></notes>
+        <notes><note category="description">Default action of an orphaned static DNS record: searches for the name, whose zone holds the record.</note></notes>
         <segment><source>Open the record</source></segment>
       </unit>
       <unit id="discovery.findings.action.fix_ptr">
@@ -201,6 +205,10 @@
       <unit id="discovery.findings.action.open_dns">
         <notes><note category="description">Default action of a health condition of DNS.</note></notes>
         <segment><source>Open DNS</source></segment>
+      </unit>
+      <unit id="discovery.findings.action.make_static">
+        <notes><note category="description">Default action of the finding about names without an owner: opens the zone's page with the dialog.</note></notes>
+        <segment><source>Make names static</source></segment>
       </unit>
       <unit id="discovery.findings.action.open_dhcp">
         <notes><note category="description">Default action of a health condition of DHCP.</note></notes>

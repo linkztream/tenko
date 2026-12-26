@@ -15,9 +15,9 @@
 //!
 //! # Revocation
 //!
-//! [`NodeRegistry::revoke`] removes the node and adds the serial of every certificate it
-//! was issued and that has not expired to `cluster.revocations` and to the
-//! [`RevocationSet`] the TLS verifier of the cluport checks; the node's sessions get a
+//! [`NodeRegistry::revoke`] removes the node and adds the serial of every certificate its
+//! record names, also one that looks expired, to `cluster.revocations` and to the
+//! [`RevocationSet`] the TLS verifier of the cluster port checks; the node's sessions get a
 //! revocation directive and its connections close.
 //!
 //! # Writes
@@ -440,6 +440,7 @@ pub struct NodeRegistry {
     timings: Mutex<Timings>,
     refusals: Arc<Mutex<Refusals>>,
     metrics: OnceLock<Arc<dyn crate::metrics::MetricsSource>>,
+    raft: OnceLock<tenko_store::raft::RaftStore>,
 }
 
 impl std::fmt::Debug for NodeRegistry {
@@ -489,6 +490,7 @@ impl NodeRegistry {
             timings: Mutex::new(Timings::default()),
             refusals: Arc::new(Mutex::new(Refusals::default())),
             metrics: OnceLock::new(),
+            raft: OnceLock::new(),
         })
     }
 
@@ -502,6 +504,28 @@ impl NodeRegistry {
     /// The source of `Metrics.Snapshot`, once set.
     pub fn metrics_source(&self) -> Option<&Arc<dyn crate::metrics::MetricsSource>> {
         self.metrics.get()
+    }
+
+    /// Hands the registry the Raft store, whose members [`Self::member_without_record`] reads.
+    pub(crate) fn set_raft(&self, store: tenko_store::raft::RaftStore) {
+        let _ = self.raft.set(store);
+    }
+
+    /// Whether a controller that has no node record here is still one of this controller's
+    /// cluster: a member of its Raft group (never without one) that no revocation names, by
+    /// its node id or by `serial`. The node id decides for a certificate that its record no
+    /// longer held at the removal, which no revocation names.
+    pub(crate) async fn member_without_record(
+        &self,
+        node: NodeId,
+        serial: &str,
+    ) -> Result<bool, ClusterError> {
+        let view = self.store.read(ReadConsistency::Local).await?;
+        Ok(!crate::peers::revoked_in(view.as_ref(), node, serial)?
+            && self
+                .raft
+                .get()
+                .is_some_and(|store| crate::peers::in_group(store, node)))
     }
 
     /// Hands the registry the node-sync services (configuration, commands, node secrets)
@@ -667,8 +691,9 @@ impl NodeRegistry {
     /// and the certificate rows and vault keys that a revoked node still has, and cuts a
     /// node record that names more than two certificates back to the newest and the one
     /// that ends last beside it. Returns how many rows went or were cut back. No revocation
-    /// goes while the clock guard holds issuing ([`tenko_core::clock::plausible_now`]), and
-    /// no token while it holds the clock ([`tenko_core::clock::trusted_now`]).
+    /// goes while the clock guard holds the clock, for destruction
+    /// ([`tenko_core::clock::trusted_now`]) or for issuing
+    /// ([`tenko_core::clock::plausible_now`]), and no token while it holds destruction.
     ///
     /// # Errors
     ///
@@ -696,13 +721,13 @@ impl NodeRegistry {
         }
         let mut removed = 0;
         // A revocation removed on a fast clock would let its certificate in once the clock is
-        // set back, so revocations wait while issuing is held, the rest while the clock is.
+        // set back, so revocations wait while either is held, the rest while destruction is.
         let plausible = tenko_core::clock::plausible_now().is_ok();
         let trusted = tenko_core::clock::trusted_now().is_ok();
         for (serial, revocation, revision) in
             view.scan_typed(&tables::REVOCATIONS, KeyRange::all(), usize::MAX, false)?
         {
-            if plausible && revocation.not_after <= now && !revocation.controller {
+            if plausible && trusted && revocation.not_after <= now && !revocation.controller {
                 batch.expect_typed(&tables::REVOCATIONS, &serial, Some(revision));
                 batch.delete_typed(&tables::REVOCATIONS, &serial);
                 removed += 1;
@@ -2952,28 +2977,26 @@ fn revocation(
     let mut serials = Vec::new();
     batch.delete_typed(&tables::NODES, &node.0);
     batch.delete_typed(&tables::NODE_NAMES, &record.name.to_lowercase());
-    // While the clock guard holds issuing, a certificate that looks ended is revoked too: the
-    // clock may be fast.
-    let held = tenko_core::clock::plausible_now().is_err();
+    // A certificate that looks ended gets its row too, whatever the clock: this time may be
+    // wrong, and a controller's row is the only lasting mark of its removal
+    // (`revoked_nodes`). The prune takes the other rows away.
     for cert in &record.serials {
         let until = if cert.serial == record.certificate.serial {
             cert.not_after
         } else {
             cert.not_after.max(newest)
         };
-        if held || until > cx.now {
-            batch.put_typed(
-                &tables::REVOCATIONS,
-                &cert.serial,
-                &Revocation {
-                    node,
-                    revoked_at: cx.now,
-                    not_after: until,
-                    controller: record.roles.contains(&Role::Controller),
-                },
-            )?;
-            serials.push(cert.serial.clone());
-        }
+        batch.put_typed(
+            &tables::REVOCATIONS,
+            &cert.serial,
+            &Revocation {
+                node,
+                revoked_at: cx.now,
+                not_after: until,
+                controller: record.roles.contains(&Role::Controller),
+            },
+        )?;
+        serials.push(cert.serial.clone());
     }
     stage_certificate_removal(view, batch, cx, node)?;
     Ok((record, serials))
@@ -3629,23 +3652,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_certificate_that_looks_ended_is_revoked_while_issuing_is_held() {
+    async fn a_clock_that_started_ahead_prunes_no_revocation() {
         let (store, registry) = mem_registry().await;
+        let cx = RequestCtx::system(SystemComponent::Cluster);
+        let mut batch = WriteBatch::for_request(&cx);
+        batch
+            .put_typed(
+                &tables::REVOCATIONS,
+                &"ended".to_owned(),
+                &Revocation {
+                    node: NodeId(1002),
+                    revoked_at: cx.now,
+                    not_after: cx.now,
+                    controller: false,
+                },
+            )
+            .expect("revocation");
+        store.propose(batch).await.expect("write");
+        let far = cx
+            .now
+            .checked_add(Duration::from_secs(86_400))
+            .expect("a time");
+        {
+            let _gap = tenko_core::clock::testing::hold_gap(86_400_000);
+            assert_eq!(registry.prune(far).await.expect("prune"), 0, "while held");
+        }
+        assert_eq!(registry.prune(far).await.expect("prune"), 1, "once trusted");
+    }
+
+    /// The revocation is the lasting mark that a controller was removed: it is written on a
+    /// trusted clock too when the controller's certificate has ended.
+    #[tokio::test]
+    async fn a_removed_controller_is_marked_when_its_certificate_has_ended() {
+        let (store, registry) = mem_registry().await;
+        let node = NodeId(1002);
         let mut cx = RequestCtx::system(SystemComponent::Cluster);
+        record_node(&store, node, Role::Controller).await;
         cx.now = cx
             .now
             .checked_add(Duration::from_secs(2 * 86_400))
             .expect("a time");
-        for node in [NodeId(1002), NodeId(1003)] {
+        let revoked = registry.revoke(&cx, node).await.expect("revoked");
+        let view = store.read(ReadConsistency::Local).await.expect("view");
+        assert_eq!(
+            (revoked.len(), revoked_nodes(view.as_ref()).expect("nodes")),
+            (1, HashSet::from([node])),
+            "its serials and the removed nodes"
+        );
+        drop(view);
+        assert_eq!(registry.prune(cx.now).await.expect("prune"), 0, "kept");
+    }
+
+    /// A removal revokes every certificate of the node, whatever the clock says of its end:
+    /// only the prune takes a row away, once the certificate has ended on a trusted clock.
+    #[tokio::test]
+    async fn a_certificate_that_looks_ended_is_revoked_until_the_prune_finds_it_ended() {
+        let (store, registry) = mem_registry().await;
+        let mut cx = RequestCtx::system(SystemComponent::Cluster);
+        let right = cx.now;
+        cx.now = cx
+            .now
+            .checked_add(Duration::from_secs(2 * 86_400))
+            .expect("a time");
+        for node in [NodeId(1002), NodeId(1003), NodeId(1004)] {
             record_node(&store, node, Role::Dns).await;
         }
-        let held = {
+        {
             let _back = set_back();
-            registry.revoke(&cx, NodeId(1002)).await.expect("revoked")
-        };
-        assert_eq!(held.len(), 1, "a revocation row while held");
-        let trusted = registry.revoke(&cx, NodeId(1003)).await.expect("revoked");
-        assert!(trusted.is_empty(), "none for an ended certificate");
+            let revoked = registry.revoke(&cx, NodeId(1002)).await.expect("revoked");
+            assert_eq!(revoked.len(), 1, "a row while issuing is held");
+        }
+        {
+            let _gap = tenko_core::clock::testing::hold_gap(2 * 86_400_000);
+            let revoked = registry.revoke(&cx, NodeId(1003)).await.expect("revoked");
+            assert_eq!(revoked.len(), 1, "a row after a start ahead");
+        }
+        let revoked = registry.revoke(&cx, NodeId(1004)).await.expect("revoked");
+        assert_eq!(revoked.len(), 1, "a row on a trusted clock");
+        assert_eq!(
+            registry.prune(right).await.expect("prune"),
+            0,
+            "kept when the clock was wrong and is set right: the certificates have not ended"
+        );
+        assert_eq!(registry.prune(cx.now).await.expect("prune"), 3, "ended");
     }
 
     #[tokio::test]

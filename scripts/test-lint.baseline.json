@@ -1227,7 +1227,6 @@
     {"rule":"deadline","file":"ui/src/secrets/SecretsRoutes.test.tsx","scope":"the secrets page under Settings > is reached from the settings navigation, and leads back to the other settings pages","text":"findByTestId timeout: 5000"},
     {"rule":"deadline","file":"ui/src/secrets/SecretsRoutes.test.tsx","scope":"the secrets page under Settings > lets an operator in, without the settings navigation, while the other settings pages stay closed","text":"findByTestId timeout: 5000"},
     {"rule":"deadline","file":"ui/src/secrets/SecretsRoutes.test.tsx","scope":"the secrets page under Settings > opens one secret at /settings/secrets/:id","text":"findByTestId timeout: 5000"},
-    {"rule":"sleep","file":"ui/src/settings/SecurityPage.test.tsx","scope":"the security page > shows the precondition message when the settings changed in the meantime, and works after the reload","text":"new Promise((r) => setTimeout(r, 50))"},
     {"rule":"deadline","file":"ui/src/settings/SettingsPages.test.tsx","scope":"the settings sub-pages > is accessible","text":"findByTestId timeout: 5000"},
     {"rule":"deadline","file":"ui/src/settings/SettingsPages.test.tsx","scope":"the settings sub-pages > is reached through the tabs, and the tabs lead back to the generic pages","text":"findByTestId timeout: 5000"},
     {"rule":"deadline","file":"ui/src/settings/SettingsPages.test.tsx","scope":"the settings sub-pages > keeps the pages closed to ${role}","text":"findByText timeout: 5000"},

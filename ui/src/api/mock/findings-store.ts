@@ -191,7 +191,7 @@ function ofViewRow(row: ViewRow, conflicts: ReadonlySet<string>, now: number): M
       kind = "orphaned_record";
       severity = "review";
       action = "delete_record";
-      summary = `the DNS records ${names} of ${row.address} were written by hand and no host holds the address`;
+      summary = `the DNS records ${names} of ${row.address} are static in Tenko and no host holds the address`;
       break;
     }
     case "ptr_mismatch": {

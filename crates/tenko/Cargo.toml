@@ -123,6 +123,8 @@ tenko-core = { workspace = true, features = ["testing"] }
 # The in-process cluster fixtures and the memory vault of the leader supervisor tests.
 tenko-store = { workspace = true, features = ["raft", "testing"] }
 tenko-vault = { workspace = true, features = ["testing"] }
+# The paused time of the clock guard's tests (`serve/clock/tests/rows.rs`).
+tokio = { workspace = true, features = ["test-util"] }
 # The DoT and DoH clients of tests/acceptance_dns_tls.rs.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 

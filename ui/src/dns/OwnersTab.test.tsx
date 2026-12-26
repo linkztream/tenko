@@ -2,12 +2,15 @@
 // of a zone that keeps none, Release with its explanation, Reassign with the row's revision,
 // "Assign a name", the refusals of the server, Swedish, and what a viewer sees.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { api } from "../api/client";
 import type { components } from "../api/generated/schema";
 import { DNS_IDS } from "../api/mock/dns-model";
+import { server } from "../api/mock/node";
 import { dnsState } from "../api/mock/routes-dns";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
+import { bridgeMockEvents } from "../audit/testkit";
 import { signInAlex } from "../auth/account/testkit";
 import { signInWithRoles } from "../auth/scope-testkit";
 import { setSessionForTest } from "../auth/session";
@@ -74,6 +77,27 @@ describe("the owners of a zone", () => {
     // In DNS order: the labels compared from the root down, so print.lab comes before pc07.
     expect(rows("dns-owners").map((x) => x.dataset.key)).toEqual(["print.lab", "pc07", "pc08"]);
     expect(await axeViolations(view.container)).toEqual([]);
+  });
+
+  it("keeps its rows while records are written, which the header follows", async () => {
+    onTestFinished(bridgeMockEvents());
+    givenOwners(SEED());
+    await open();
+    fireEvent.input(screen.getByTestId("filter-name"), { target: { value: "pc07" } });
+    await waitFor(() => expect(rows("dns-owners")).toHaveLength(1));
+    const reads: string[] = [];
+    const seen = ({ request }: { request: Request }) => void reads.push(new URL(request.url).pathname.split("/").at(-1) ?? "");
+    server.events.on("request:start", seen);
+    onTestFinished(() => server.events.removeListener("request:start", seen));
+    // Twice: what the first write started has been sent when the second is answered.
+    for (const address of ["192.0.2.91", "192.0.2.92"]) {
+      const { serial } = await api.post("/api/v1/dns/zones/{id}/records/batch", {
+        path: { id: PRIMARY },
+        body: { changes: [{ op: "add", name: "mail.example.test", type: "A", records: [{ type: "A", address }] }] },
+      });
+      await waitFor(() => expect(screen.getByTestId("zone-header-serial").dataset.key).toBe(String(serial)));
+    }
+    expect(reads).toEqual(["batch", PRIMARY, "batch", PRIMARY]);
   });
 
   it("filters by the name and its subtree, and by the owner", async () => {

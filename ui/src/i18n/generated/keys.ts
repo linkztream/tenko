@@ -564,6 +564,7 @@ export type MessageKey =
   | "audit.action.dns.zone.delete"
   | "audit.action.dns.zone.export"
   | "audit.action.dns.zone.flip"
+  | "audit.action.dns.zone.make_static"
   | "audit.action.dns.zone.release"
   | "audit.action.dns.zone.transfer_in"
   | "audit.action.dns.zone.transfer_out"
@@ -1636,6 +1637,7 @@ export type MessageKey =
   | "dashboard.duration.seconds"
   | "dashboard.finding.action.confirm_clock"
   | "dashboard.finding.action.decommission"
+  | "dashboard.finding.action.make_static"
   | "dashboard.finding.action.open_connectors"
   | "dashboard.finding.action.open_dhcp"
   | "dashboard.finding.action.open_dns"
@@ -2822,6 +2824,7 @@ export type MessageKey =
   | "discovery.findings.action.fix_ptr"
   | "discovery.findings.action.host_gone"
   | "discovery.findings.action.ignore"
+  | "discovery.findings.action.make_static"
   | "discovery.findings.action.open"
   | "discovery.findings.action.open_connectors"
   | "discovery.findings.action.open_dhcp"
@@ -2854,6 +2857,7 @@ export type MessageKey =
   | "discovery.findings.evidence.orphan"
   | "discovery.findings.evidence.ptr"
   | "discovery.findings.evidence.rogue_decided"
+  | "discovery.findings.evidence.unclaimed"
   | "discovery.findings.evidence.utilization"
   | "discovery.findings.evidence.utilization_bare"
   | "discovery.findings.facts.act"
@@ -4454,6 +4458,29 @@ export type MessageKey =
   | "dns.zone.flip.done"
   | "dns.zone.flip.submit"
   | "dns.zone.flip.title"
+  | "dns.zone.make_static.action"
+  | "dns.zone.make_static.becomes"
+  | "dns.zone.make_static.body"
+  | "dns.zone.make_static.changed"
+  | "dns.zone.make_static.confirm"
+  | "dns.zone.make_static.count"
+  | "dns.zone.make_static.done"
+  | "dns.zone.make_static.done_owner"
+  | "dns.zone.make_static.dynamic"
+  | "dns.zone.make_static.dynamic_help"
+  | "dns.zone.make_static.gone"
+  | "dns.zone.make_static.left"
+  | "dns.zone.make_static.list"
+  | "dns.zone.make_static.more"
+  | "dns.zone.make_static.new"
+  | "dns.zone.make_static.next"
+  | "dns.zone.make_static.owners"
+  | "dns.zone.make_static.refused"
+  | "dns.zone.make_static.show_all"
+  | "dns.zone.make_static.shown"
+  | "dns.zone.make_static.static"
+  | "dns.zone.make_static.title"
+  | "dns.zone.make_static.writer"
   | "dns.zone.not_served"
   | "dns.zone.not_served_hint"
   | "dns.zone.release.action"
@@ -4695,6 +4722,7 @@ export type MessageKey =
   | "errors.dns.owner.protected"
   | "errors.dns.record.changed"
   | "errors.dns.record.changed.field"
+  | "errors.dns.record.changed.name_servers"
   | "errors.dns.record.conflict"
   | "errors.dns.record.exists"
   | "errors.dns.record.invalid"
@@ -4710,6 +4738,7 @@ export type MessageKey =
   | "errors.dns.view.not_found"
   | "errors.dns.zone.exists"
   | "errors.dns.zone.invalid"
+  | "errors.dns.zone.make_static.changed"
   | "errors.dns.zone.not_found"
   | "errors.dns.zone.run_list"
   | "errors.dns.zone.secondary"
@@ -7767,6 +7796,7 @@ export type MessageKey =
   | "settings.users.edit.submit"
   | "settings.users.edit.title"
   | "settings.users.enabled"
+  | "settings.users.error.changed"
   | "settings.users.error.display_required"
   | "settings.users.error.name_length"
   | "settings.users.error.name_required"
@@ -9106,8 +9136,8 @@ export interface MessageArgs {
   "dashboard.finding.health.migrate.takeover.both_silent.unknown": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.window": { deadline: string | number; evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.not_stopped": { evidence: string | number; mirrors: string | number };
-  "dashboard.finding.health.sys.clock.held": { direction: string; magnitude: string | number; node: string | number; reason: string; stage: string };
-  "dashboard.finding.health.sys.clock.jumped": { direction: string; magnitude: string | number; node: string | number; until: string | number };
+  "dashboard.finding.health.sys.clock.held": { cause: string; direction: string; magnitude: string | number; node: string | number; reason: string; stage: string };
+  "dashboard.finding.health.sys.clock.jumped": { cause: string; direction: string; magnitude: string | number; node: string | number; stage: string; until: string | number };
   "dashboard.finding.health.sys.update.installer_repair": { command: string | number; version: string | number };
   "dashboard.health.alarms_critical": { count: string | number };
   "dashboard.health.connectors_more": { count: string | number; names: string | number };
@@ -9381,6 +9411,7 @@ export interface MessageArgs {
   "discovery.findings.evidence.orphan": { names: string | number };
   "discovery.findings.evidence.ptr": { ptr: string | number };
   "discovery.findings.evidence.rogue_decided": { macs: string };
+  "discovery.findings.evidence.unclaimed": { count: number; zone: string | number };
   "discovery.findings.evidence.utilization": { percent: string | number; threshold: string | number };
   "discovery.findings.evidence.utilization_bare": { percent: string | number };
   "discovery.findings.facts.act": { count: number };
@@ -9649,6 +9680,16 @@ export interface MessageArgs {
   "dns.zone.delete.title": { name: string | number };
   "dns.zone.flip.done": { name: string | number; serial: string | number };
   "dns.zone.flip.title": { name: string | number };
+  "dns.zone.make_static.count": { count: number; rrsets: string | number; to_owner: string | number };
+  "dns.zone.make_static.done": { count: number; name: string | number };
+  "dns.zone.make_static.done_owner": { count: number };
+  "dns.zone.make_static.gone": { names: string | number };
+  "dns.zone.make_static.left": { count: number };
+  "dns.zone.make_static.more": { count: number };
+  "dns.zone.make_static.owners": { owner: string | number };
+  "dns.zone.make_static.refused": { count: number };
+  "dns.zone.make_static.shown": { shown: string | number; total: string | number };
+  "dns.zone.make_static.title": { name: string | number };
   "dns.zone.release.body": { count: number; names: string | number };
   "dns.zone.release.deleted": { name: string | number };
   "dns.zone.release.done": { name: string | number };
@@ -11146,6 +11187,7 @@ export const messageKeys: readonly MessageKey[] = [
   "audit.action.dns.zone.delete",
   "audit.action.dns.zone.export",
   "audit.action.dns.zone.flip",
+  "audit.action.dns.zone.make_static",
   "audit.action.dns.zone.release",
   "audit.action.dns.zone.transfer_in",
   "audit.action.dns.zone.transfer_out",
@@ -12218,6 +12260,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.duration.seconds",
   "dashboard.finding.action.confirm_clock",
   "dashboard.finding.action.decommission",
+  "dashboard.finding.action.make_static",
   "dashboard.finding.action.open_connectors",
   "dashboard.finding.action.open_dhcp",
   "dashboard.finding.action.open_dns",
@@ -13404,6 +13447,7 @@ export const messageKeys: readonly MessageKey[] = [
   "discovery.findings.action.fix_ptr",
   "discovery.findings.action.host_gone",
   "discovery.findings.action.ignore",
+  "discovery.findings.action.make_static",
   "discovery.findings.action.open",
   "discovery.findings.action.open_connectors",
   "discovery.findings.action.open_dhcp",
@@ -13436,6 +13480,7 @@ export const messageKeys: readonly MessageKey[] = [
   "discovery.findings.evidence.orphan",
   "discovery.findings.evidence.ptr",
   "discovery.findings.evidence.rogue_decided",
+  "discovery.findings.evidence.unclaimed",
   "discovery.findings.evidence.utilization",
   "discovery.findings.evidence.utilization_bare",
   "discovery.findings.facts.act",
@@ -15036,6 +15081,29 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.zone.flip.done",
   "dns.zone.flip.submit",
   "dns.zone.flip.title",
+  "dns.zone.make_static.action",
+  "dns.zone.make_static.becomes",
+  "dns.zone.make_static.body",
+  "dns.zone.make_static.changed",
+  "dns.zone.make_static.confirm",
+  "dns.zone.make_static.count",
+  "dns.zone.make_static.done",
+  "dns.zone.make_static.done_owner",
+  "dns.zone.make_static.dynamic",
+  "dns.zone.make_static.dynamic_help",
+  "dns.zone.make_static.gone",
+  "dns.zone.make_static.left",
+  "dns.zone.make_static.list",
+  "dns.zone.make_static.more",
+  "dns.zone.make_static.new",
+  "dns.zone.make_static.next",
+  "dns.zone.make_static.owners",
+  "dns.zone.make_static.refused",
+  "dns.zone.make_static.show_all",
+  "dns.zone.make_static.shown",
+  "dns.zone.make_static.static",
+  "dns.zone.make_static.title",
+  "dns.zone.make_static.writer",
   "dns.zone.not_served",
   "dns.zone.not_served_hint",
   "dns.zone.release.action",
@@ -15277,6 +15345,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dns.owner.protected",
   "errors.dns.record.changed",
   "errors.dns.record.changed.field",
+  "errors.dns.record.changed.name_servers",
   "errors.dns.record.conflict",
   "errors.dns.record.exists",
   "errors.dns.record.invalid",
@@ -15292,6 +15361,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dns.view.not_found",
   "errors.dns.zone.exists",
   "errors.dns.zone.invalid",
+  "errors.dns.zone.make_static.changed",
   "errors.dns.zone.not_found",
   "errors.dns.zone.run_list",
   "errors.dns.zone.secondary",
@@ -18349,6 +18419,7 @@ export const messageKeys: readonly MessageKey[] = [
   "settings.users.edit.submit",
   "settings.users.edit.title",
   "settings.users.enabled",
+  "settings.users.error.changed",
   "settings.users.error.display_required",
   "settings.users.error.name_length",
   "settings.users.error.name_required",

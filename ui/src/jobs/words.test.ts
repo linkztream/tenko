@@ -488,6 +488,19 @@ describe("errors", () => {
     expect(codedErrorDetail(unknown)).toBeUndefined();
   });
 
+  it("blames no read-back for a change of the network controller that the clock stopped", async () => {
+    const detail = "the clock is held, so the plan's age is unknown; plan the change again once an administrator has confirmed the clock";
+    const error = { code: "connect.verify_mismatch", status: 409, title: "t", detail };
+    expect(codedErrorText(error)).toBe(
+      "The change was not made or could not be confirmed: the plan is too old, Tenko does not trust its clock, or the network controller does not show what Tenko expects.",
+    );
+    expect(codedErrorDetail(error)).toBe(detail);
+    await setLocale("sv");
+    expect(codedErrorText(error)).toBe(
+      "Ändringen gjordes inte eller kunde inte bekräftas: planen är för gammal, Tenko litar inte på sin klocka eller nätverkskontrollern visar inte det som Tenko väntar sig.",
+    );
+  });
+
   it("passes numeric parameters as numbers", () => {
     const error = { code: "jobs.note.too_long", status: 400, title: "t", detail: "d", params: { max: "4096" } };
     expect(codedErrorText(error)).toBe("The note is too long. It can have at most 4,096 bytes.");

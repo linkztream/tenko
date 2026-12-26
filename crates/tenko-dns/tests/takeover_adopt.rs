@@ -11,6 +11,7 @@ use std::{
 
 use tenko_core::{
     JobId, Principal, RequestCtx, SystemComponent, Timestamp,
+    clock::testing,
     dns::{
         DnsName, DnssecMode, NameOwner, NameOwnerKey, Origin, OwnerSource, PrincipalName, Rdata,
         RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy, SoaDefaults, TextBytes,
@@ -1148,6 +1149,28 @@ async fn an_owner_that_wrote_the_name_is_a_dhcp_writer_or_is_past_its_hold_lets_
         3,
         "each owner with its image"
     );
+}
+
+/// OPS-09: while the clock guard holds the clock no hold has passed, so the name is still its
+/// owner's.
+#[tokio::test]
+async fn an_owner_past_its_hold_keeps_the_name_while_the_clock_is_held() {
+    let lab = Lab::new().await;
+    lab.frozen(73, "expired").await;
+    let past: Timestamp = "2026-01-01T00:00:00Z".parse().expect("time");
+    let other = Some("pc99$@LAN.EXAMPLE.TEST");
+    lab.own("expired", "pc73$@LAN.EXAMPLE.TEST", other, Some(past))
+        .await;
+    let before = lab.snapshot().await;
+    let expired = || [lease(73, "expired")];
+
+    let clock = testing::hold_jump(15 * 86_400_000, past);
+    let owned = named(Forward::Skipped(skip::OWNED_OTHER), None);
+    assert_eq!(lab.adopt(&expired()).await, [owned]);
+    assert_eq!(lab.snapshot().await, before, "nothing written");
+    drop(clock);
+    let adopted = named(Forward::Adopted, Some(ptr_name(73)));
+    assert_eq!(lab.adopt(&expired()).await, [adopted]);
 }
 
 #[tokio::test]

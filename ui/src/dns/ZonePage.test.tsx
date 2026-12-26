@@ -5,7 +5,8 @@
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { getResponse, http, HttpResponse } from "msw";
 import { createSignal, Show } from "solid-js";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { api } from "../api/client";
 import { DNS_IDS } from "../api/mock/dns-model";
 import { commit, db } from "../api/mock/db";
 import { hold, server } from "../api/mock/node";
@@ -315,6 +316,35 @@ describe("the record grid", () => {
     fireEvent.click(within(await screen.findByTestId("dialog-rrset-delete")).getByTestId("confirm-ok"));
     await waitFor(() => expect(setOf("ftp.example.test", "CNAME")).toBeUndefined());
     await waitFor(() => expect(rows("dns-records").map((r) => r.dataset.key)).not.toContain("ftp/CNAME/0"));
+  });
+
+  it("finds a DNAME and a DS that an update wrote by type, and deletes the DS once it is taken over", async () => {
+    const written = { ...sets()[0]!, origin: "dynamic" as const };
+    sets().push(
+      { ...written, name: "branch.example.test", type: "DNAME", records: [{ type: "DNAME", target: "other.test" }] },
+      { ...written, name: "signed.example.test", type: "DS", records: [{ type: "DS", key_tag: 1, algorithm: 13, digest_type: 2, digest: "07".repeat(32) }] },
+    );
+    const writes = recordWrites();
+    open();
+    await waitFor(() => expect(rows("dns-records").length).toBe(16));
+    const only = async (type: string, keys: string[]) => {
+      fireEvent.change(screen.getByTestId("filter-type"), { target: { value: type } });
+      await waitFor(() => expect(rows("dns-records").map((r) => r.dataset.key)).toEqual(keys));
+    };
+    await only("DNAME", ["branch/DNAME/0"]);
+    await only("DS", ["signed/DS/0"]);
+    const signed = () => row("dns-records", "signed/DS/0");
+    expect(await rowActions(signed())).toEqual(["takeover"]);
+    await rowAction(signed(), "takeover");
+    fireEvent.click(within(await screen.findByTestId("dialog-take-over")).getByTestId("confirm-ok"));
+    await within(signed()).findByTestId("rrset-taken-over");
+    fireEvent.click(within(signed()).getByRole("button", { name: /^Actions for/ }));
+    fireEvent.click(await screen.findByText("Delete the RRset"));
+    fireEvent.click(within(await screen.findByTestId("dialog-rrset-delete")).getByTestId("confirm-ok"));
+    await waitFor(() => expect(setOf("signed.example.test", "DS")).toBeUndefined());
+    expect(batches(writes)[0]?.body).toEqual({
+      changes: [{ op: "delete", name: "signed.example.test", type: "DS", take_over: true, expect_revision: written.revision }],
+    });
   });
 
   it("offers a viewer no change at all", async () => {
@@ -2639,5 +2669,219 @@ describe("the flip and the release", () => {
     await waitFor(() => expect(screen.queryByTestId("dialog-zone-release")).toBeNull());
     expect(writes().filter((w) => w.url.includes("/release")).map((w) => w.body)).toEqual([{ dry_run: true }, { delete: true }]);
     expect(setOf("www.example.test", "A")).toBeUndefined();
+  });
+});
+
+describe("making the open names static", () => {
+  const URL = `/api/v1/dns/zones/${ZONE}/make-static`;
+  const realm = "CORP.EXAMPLE.TEST";
+  const page = (url = `/dns/zones/${ZONE}`) => renderRoute(ZonePage, { url, path: "/dns/zones/:id/:tab?" });
+  const calls = (writes: ReturnType<typeof recordWrites>) => writes().filter((w) => w.url.includes("/make-static")).map((w) => w.body);
+  const text = (testid: string) => screen.getByTestId(testid).textContent;
+
+  /** Gives records of the zone another origin, with the counts that the page reads. */
+  function given(origins: Record<string, "ad" | "dynamic">, kerberos = false) {
+    for (const [key, origin] of Object.entries(origins)) {
+      const [name = "", type = ""] = key.split("/");
+      const set = setOf(`${name}.example.test`, type);
+      if (!set) throw new Error(`no ${key}`);
+      set.origin = origin;
+    }
+    const zone = dnsState().zones.find((z) => z.id === ZONE);
+    if (!zone) throw new Error("no zone");
+    const counts = new Map<string, number>();
+    for (const set of sets()) counts.set(set.origin, (counts.get(set.origin) ?? 0) + 1);
+    zone.origins = [...counts].map(([origin, rrsets]) => ({ origin, rrsets })) as typeof zone.origins;
+    if (kerberos) zone.update = { ...zone.update, kerberos: { realms: [realm], privileged: [], owner_hold_days: 14 } } as typeof zone.update;
+  }
+
+  const dialog = async () => {
+    const el = await screen.findByTestId("dialog-make-static");
+    await waitFor(() => expect(within(el).getByTestId("make-static-count")).toBeTruthy());
+    return within(el);
+  };
+
+  it("lists the open names, says what follows, and approves exactly that list", async () => {
+    given({ "www/A": "ad", "ns1/A": "ad" });
+    const writes = recordWrites();
+    const view = page();
+    fireEvent.click(await screen.findByTestId("dns-zone-make-static"));
+    const d = await dialog();
+    expect(d.getAllByTestId("make-static-row").map((r) => r.dataset.key)).toEqual(["default/ns1.example.test/A", "default/www.example.test/A"]);
+    expect(d.getAllByTestId("make-static-row")[1]?.textContent).toContain("192.0.2.80, 192.0.2.81");
+    expect(text("make-static-count")).toBe("2 record sets change: 2 become static, 0 go to the owner of their name.");
+    expect(text("make-static-refused")).toBe(
+      "In a zone that takes secure updates with the Windows ownership rules, a computer is refused at a static name, its own too. That includes names that you approved in a Windows import (none of these record sets) and names that you released from their owner. Let those computers register first. In every other zone, whoever the access lists allow can still change a static name. An update without a signature or signed with a key, when they allow it, can do so in any zone.",
+    );
+    expect(text("make-static-left")).toBe("No dynamic record set stays open at a name without an owner.");
+    expect(d.queryByTestId("make-static-dynamic")).toBeNull();
+    expect(await axeViolations(view.container)).toEqual([]);
+    fireEvent.click(d.getByTestId("confirm-ok"));
+    expect((await screen.findByTestId("make-static-written")).textContent).toContain("2 record sets of example.test are static now.");
+    const sent = calls(writes) as { approve?: string }[];
+    expect(sent).toEqual([{ dry_run: true, dynamic: false }, { dynamic: false, approve: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+    expect(setOf("www.example.test", "A")?.origin).toBe("manual");
+    await waitFor(() => expect(screen.queryByTestId("dns-zone-make-static")).toBeNull());
+    fireEvent.click(d.getByTestId("confirm-cancel"));
+    expect(screen.queryByTestId("dialog-make-static")).toBeNull();
+  });
+
+  // Records, releases and this act do not move the zone's revision: the answer of a save has the same one
+  // as every later read.
+  it("comes and goes with the records after the settings were saved on the page", async () => {
+    onTestFinished(bridgeMockEvents());
+    page(`/dns/zones/${ZONE}/settings`);
+    const form = await screen.findByTestId("zone-settings");
+    await waitFor(() => expect((within(form).getByTestId("field-name_servers") as HTMLInputElement).value).not.toBe(""));
+    fireEvent.input(within(form).getByTestId("field-description"), { target: { value: "Home" } });
+    fireEvent.click(within(form).getByTestId("form-submit"));
+    await screen.findByText("Settings of example.test saved");
+    const header = () => screen.getByTestId("zone-header-serial").dataset.key;
+    const zone = () => dnsState().zones.find((z) => z.id === ZONE);
+    await waitFor(() => expect(header()).toBe(String(zone()?.soa_serial)));
+    expect(screen.queryByTestId("dns-zone-make-static")).toBeNull();
+    const saved = zone()?.revision;
+    const write = (address: string) =>
+      api.post("/api/v1/dns/zones/{id}/records/batch", { path: { id: ZONE }, body: { changes: [{ op: "add", name: "mail.example.test", type: "A", records: [a(address)] }] } });
+
+    given({ "www/A": "ad" });
+    await write("192.0.2.91");
+    await screen.findByTestId("dns-zone-make-static");
+    await waitFor(() => expect(header()).toBe(String(zone()?.soa_serial)));
+
+    another({ origin: "manual" });
+    await write("192.0.2.92");
+    await waitFor(() => expect(screen.queryByTestId("dns-zone-make-static")).toBeNull());
+    await waitFor(() => expect(header()).toBe(String(zone()?.soa_serial)));
+    expect(zone()?.revision).toBe(saved);
+  });
+
+  it("offers the act at dynamic records alone only in a zone that keeps owners", async () => {
+    given({ "www/A": "dynamic" });
+    page();
+    await loaded();
+    expect(screen.queryByTestId("dns-zone-make-static")).toBeNull();
+  });
+
+  it("closes dynamic records only with the box, and says before and after what stays open", async () => {
+    given({ "www/A": "dynamic", "ns1/A": "ad" }, true);
+    const www = setOf("www.example.test", "A");
+    if (www) sets().push({ ...www, name: "phone.example.test" }, { ...www, name: "phone.example.test", type: "DHCID" });
+    const writes = recordWrites();
+    page();
+    fireEvent.click(await screen.findByTestId("dns-zone-make-static"));
+    const d = await dialog();
+    expect(text("make-static-left")).toBe("3 dynamic record sets stay open at names without an owner.");
+    const box = d.getByTestId("make-static-dynamic") as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(document.getElementById(box.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
+      "Any computer account can take such a name when the zone takes secure updates. The records come from a zone that was flipped to primary more than once, from updates without a signature or signed with a key, from a DHCP server in DnsUpdateProxy, or from updates while the zone had no ownership rules. With the Windows ownership rules, a DHCP server that signs with its Windows account is refused at the names that this closes. One that signs with a key, or does not sign, is not refused: it writes its names again, and then they are open again. A name with a DHCID record is never closed.",
+    );
+    fireEvent.click(box);
+    await waitFor(() => expect(d.getAllByTestId("make-static-row").map((r) => r.dataset.key)).toEqual(["default/ns1.example.test/A", "default/www.example.test/A"]));
+    expect(text("make-static-left")).toBe("2 dynamic record sets stay open at names without an owner.");
+    fireEvent.click(d.getByTestId("confirm-ok"));
+    await screen.findByTestId("make-static-written");
+    expect(text("make-static-left")).toBe("2 dynamic record sets stay open at names without an owner.");
+    expect(calls(writes)).toMatchObject([{ dynamic: false }, { dry_run: true, dynamic: true }, { dynamic: true }]);
+    // The button stays, since dynamic records stand in a zone that keeps owners.
+    expect(screen.getByTestId("dns-zone-make-static")).toBeTruthy();
+  });
+
+  it("says that the list is empty and not the zone while dynamic records stay open", async () => {
+    given({ "www/A": "dynamic", "ns1/A": "dynamic" }, true);
+    page();
+    fireEvent.click(await screen.findByTestId("dns-zone-make-static"));
+    const d = await dialog();
+    expect((d.getByTestId("make-static-dynamic") as HTMLInputElement).checked).toBe(false);
+    expect(text("make-static-count")).toBe("This list is empty.");
+    expect(text("make-static-left")).toBe("2 dynamic record sets stay open at names without an owner.");
+    expect((d.getByTestId("confirm-ok") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows the owner that gets a record set", async () => {
+    given({ "www/A": "ad" }, true);
+    dnsState().owners.set(ZONE, [{ scope: "default", name: "www.example.test", principal: `WWW$@${realm}`, since: "2026-10-01T08:00:00Z", how: "claimed", revision: 1 }]);
+    page();
+    fireEvent.click(await screen.findByTestId("dns-zone-make-static"));
+    const d = await dialog();
+    expect(d.getByTestId("make-static-row").textContent).toContain(`Owned by WWW$@${realm}`);
+    fireEvent.click(d.getByTestId("confirm-ok"));
+    expect((await screen.findByTestId("make-static-written")).textContent).toContain("1 record set went to the owner of its name.");
+    expect(setOf("www.example.test", "A")?.origin).toBe("dynamic");
+  });
+
+  it("does not write a list that changed: it shows the new one with the changes first and marked", async () => {
+    given({ "www/A": "ad", "ns1/A": "ad", "nas/A": "ad" });
+    page();
+    fireEvent.click(await screen.findByTestId("dns-zone-make-static"));
+    const d = await dialog();
+    const www = setOf("www.example.test", "A");
+    if (www) www.records = [{ type: "A", address: "192.0.2.66" }];
+    const nas = setOf("nas.example.test", "A");
+    if (nas) nas.origin = "manual";
+    fireEvent.click(d.getByTestId("confirm-ok"));
+    expect((await screen.findByTestId("make-static-changed")).textContent).toContain("nothing was written");
+    await waitFor(() => expect(text("make-static-gone")).toBe("No longer in the list: nas A."));
+    const marked = d.getAllByTestId("make-static-row").map((r) => [r.dataset.key, r.dataset.new]);
+    expect(marked).toEqual([
+      ["default/www.example.test/A", "true"],
+      ["default/ns1.example.test/A", undefined],
+    ]);
+    expect(www?.origin).toBe("ad");
+    fireEvent.click(d.getByTestId("confirm-ok"));
+    await screen.findByTestId("make-static-written");
+    expect(www?.origin).toBe("manual");
+  });
+
+  it("confirms nothing without a list, and shows why there is none", async () => {
+    given({ "www/A": "ad" });
+    server.use(http.post(`*${URL}`, () => HttpResponse.json({ type: "about:blank", title: "Busy", status: 429, code: "dns.zone.flip.busy", detail: "a flip runs" }, { status: 429, headers: { "content-type": "application/problem+json" } })));
+    page();
+    fireEvent.click(await screen.findByTestId("dns-zone-make-static"));
+    const el = within(await screen.findByTestId("dialog-make-static"));
+    expect((await el.findByTestId("error-notice")).dataset.code).toBe("dns.zone.flip.busy");
+    expect((el.getByTestId("confirm-ok") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows a long list whole before it can be confirmed, and goes on with the next one", async () => {
+    given({ "www/A": "ad" });
+    const base = setOf("www.example.test", "A");
+    const many = Array.from({ length: 1001 }, (_, i) => ({ ...base, name: `h${i}.example.test`, principal: `H${i}$@${realm}` }));
+    const report = { zone: ZONE, rrsets: 1001, to_owner: 0, imported: 4, left: 0, more: 7, digest: "aa".repeat(32), sets: many };
+    server.use(http.post(`*${URL}`, async ({ request }) => HttpResponse.json({ ...report, dry_run: ((await request.json()) as { dry_run?: boolean }).dry_run === true })));
+    page();
+    fireEvent.click(await screen.findByTestId("dns-zone-make-static"));
+    const d = await dialog();
+    expect(d.getAllByTestId("make-static-row")).toHaveLength(1000);
+    expect(d.getAllByTestId("make-static-row")[0]?.textContent).toContain(`H0$@${realm}`);
+    expect(text("make-static-refused")).toContain("(4 of these record sets)");
+    expect(text("make-static-more")).toContain("7 more record sets are open");
+    const ok = () => d.getByTestId("confirm-ok") as HTMLButtonElement;
+    expect(ok().disabled).toBe(true);
+    fireEvent.click(d.getByTestId("make-static-all"));
+    expect(d.getAllByTestId("make-static-row")).toHaveLength(1001);
+    expect(ok().disabled).toBe(false);
+    fireEvent.click(ok());
+    expect((await screen.findByTestId("make-static-written")).textContent).toContain("7 more record sets are open");
+    fireEvent.click(d.getByTestId("make-static-next"));
+    await waitFor(() => expect(d.getAllByTestId("make-static-row")).toHaveLength(1000));
+  });
+
+  it("opens with the dialog from the finding, for a person who may write", async () => {
+    given({ "www/A": "ad" });
+    page(`/dns/zones/${ZONE}?act=make-static`);
+    const d = await dialog();
+    fireEvent.click(d.getByTestId("confirm-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("dialog-make-static")).toBeNull());
+  });
+
+  it("offers nothing to a reader", async () => {
+    given({ "www/A": "ad" });
+    await signInWithRoles(["viewer"]);
+    page(`/dns/zones/${ZONE}?act=make-static`);
+    await loaded();
+    expect(screen.queryByTestId("dns-zone-make-static")).toBeNull();
+    expect(screen.queryByTestId("dialog-make-static")).toBeNull();
   });
 });

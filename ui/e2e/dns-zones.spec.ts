@@ -4,7 +4,7 @@
 // against the real server while it answers the DNS routes with 501 (until WP4.2 lands).
 // WP6.2 adds the dynamic update section of the settings tab.
 //
-// EVERY SCENARIO BUT THE LAST AND THE ONE OF THE EDITS IN PLACE FAKES THE DNS ROUTES
+// EVERY SCENARIO BUT THE LAST AND THE TWO THAT SAY "real zone routes" FAKES THE DNS ROUTES
 // (support/dns-mock.ts, which says why): the views are proven against the declared contract with
 // the mock service; the rest of the API (setup, sign-in, the shell, events) is the real server.
 
@@ -280,6 +280,56 @@ test("edits the SOA values and the name servers on the settings tab", async ({ p
   ]);
   await page.getByTestId("zone-tab-history").click();
   await expect(page.getByTestId("zone-serial")).toHaveText(String(fake.zone("example.test")?.soa_serial));
+});
+
+// No fake: what the server answers to a stale set of name servers, and that a write of records does not
+// move the zone's revision, are the point here.
+test("puts back no name server that somebody removed, and follows the serial after a save (real zone routes)", async ({ page, api, signedIn }) => {
+  void signedIn;
+  const { id } = await api.post<{ id: string }>("/dns/zones", {
+    name: "example.test",
+    kind: "primary",
+    serial: "counter",
+    soa: { mname: "ns1.example.test", rname: "hostmaster.example.test" },
+    name_servers: ["ns1.example.test", "false.example.test"],
+  });
+  const write = (name: string, type: string, ...records: object[]) =>
+    api.post<{ serial: number }>(`/dns/zones/${id}/records/batch`, { changes: [{ op: "set", name, type, ttl: 300, records: records.map((r) => ({ type, ...r })) }] });
+  const hosts = async () => {
+    const list = await api.get<{ items: { records: { host: string }[] }[] }>(`/dns/zones/${id}/records`, { type: "NS" });
+    return list.items.flatMap((s) => s.records.map((r) => r.host)).sort();
+  };
+  await page.goto(`/dns/zones/${id}/settings`);
+  const form = page.getByTestId("zone-settings");
+  const servers = form.getByTestId("field-name_servers");
+  await expect(servers).toHaveValue(/false\.example\.test/);
+  await write("example.test", "NS", { host: "ns1.example.test" });
+  await servers.fill("ns1, false, ns3");
+  await form.getByTestId("field-description").fill("Home");
+  await form.getByTestId("form-submit").click();
+  await expect(form.getByTestId("error-notice")).toHaveAttribute("data-code", "dns.record.changed.name_servers");
+  expect(await hosts()).toEqual(["ns1.example.test"]);
+  expect((await api.get<{ description: string }>(`/dns/zones/${id}`)).description).toBe("Home");
+
+  // Load the page again, as the message says; then two saves of the name servers in a row.
+  await page.reload();
+  await expect(servers).toHaveValue("ns1.example.test");
+  await servers.fill("ns1, ns3");
+  await form.getByTestId("form-submit").click();
+  await expect(servers).toHaveValue("ns1.example.test, ns3.example.test");
+  await servers.fill("ns1, ns3, ns4");
+  await form.getByTestId("form-submit").click();
+  await expect(servers).toHaveValue("ns1.example.test, ns3.example.test, ns4.example.test");
+  await expect(form.getByTestId("error-notice")).toHaveCount(0);
+  expect(await hosts()).toEqual(["ns1.example.test", "ns3.example.test", "ns4.example.test"]);
+
+  // Records that change after the save move the serial of the header, not the zone's revision.
+  await form.getByTestId("field-description").fill("The home zone");
+  await form.getByTestId("form-submit").click();
+  await expect.poll(async () => (await api.get<{ description: string }>(`/dns/zones/${id}`)).description).toBe("The home zone");
+  await expect(form.getByTestId("form-submit")).toBeEnabled();
+  const { serial } = await write("www.example.test", "A", { address: "192.0.2.80" });
+  await expect(page.getByTestId("zone-header-serial")).toHaveAttribute("data-key", String(serial));
 });
 
 // WP6.1: who may transfer the zone and who is notified, saved in the one PATCH of the settings tab.

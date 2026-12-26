@@ -36,6 +36,7 @@ fn saved(ago: Duration, jump_ms: i64, destroy: bool) -> Saved {
             issue: true,
             forward_ms: 0,
             forward_from: None,
+            owed_ms: None,
         }),
     }
 }

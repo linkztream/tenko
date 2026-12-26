@@ -25,7 +25,7 @@ import { alex, db, signInAlex } from "../auth/account/testkit";
 import { authState, establish } from "../auth/session";
 import { setLocale } from "../i18n";
 import { writeQuery } from "../ipam/plan/describe";
-import Dashboard, { humanDuration } from "./Dashboard";
+import Dashboard from "./Dashboard";
 
 type FindingCounts = components["schemas"]["FindingCounts"];
 
@@ -137,13 +137,6 @@ describe("the header", () => {
     const facts = await screen.findByTestId("dashboard-facts");
     await waitFor(() => expect(facts.textContent).toMatch(/^tenko1 · up 3 h \d+ min · 180 of 512 GiB free · store 12\.6 MB · \d/));
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Dashboard");
-  });
-
-  it("names durations as people say them", () => {
-    expect(humanDuration(40)).toBe("40 s");
-    expect(humanDuration(5 * 60 + 9)).toBe("5 min");
-    expect(humanDuration(17 * 3600 + 17 * 60)).toBe("17 h 17 min");
-    expect(humanDuration(3 * 86400 + 4 * 3600 + 59)).toBe("3 d 4 h");
   });
 
   it("starts the quick actions: claim an address asks for the network first, N does the same, new prefix opens the form, import links to the wizard", async () => {

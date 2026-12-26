@@ -186,9 +186,13 @@ function bump(state: DnsState, ctx: DnsContext, zone: DnsZone, revision: number)
     sets.push(rrset(ctx, revision, zone.name, "SOA", soaTtl(zone), [soaData(zone)]));
     sets.sort(compareSets);
   }
+  refreshCounts(state, zone);
+}
+
+/** A write of the zone's own row. The records are no part of it: their writes leave its revision, as on the server. */
+function writeRow(ctx: DnsContext, zone: DnsZone, revision: number): void {
   zone.revision = revision;
   zone.updated = stamp(ctx);
-  refreshCounts(state, zone);
 }
 
 function rrset(ctx: DnsContext, revision: number, name: string, type: string, ttl: number, records: RecordData[], origin: S["Origin"] = "manual"): DnsRrSet {
@@ -444,7 +448,9 @@ export function updateZone(state: DnsState, ctx: DnsContext, id: string, body: R
     checkKerberos(update.kerberos);
     (zone as { update?: S["DnsUpdatePolicy"] }).update = update;
   }
-  bump(state, ctx, zone, ctx.nextRevision());
+  const revision = ctx.nextRevision();
+  bump(state, ctx, zone, revision);
+  writeRow(ctx, zone, revision);
   refreshUse(state);
   return zone;
 }
@@ -730,7 +736,7 @@ export function changeRecords(
   if (written === undefined) return { changes: diffs, dry_run: dryRun, revision: null, serial: null };
   state.rrsets.set(zone.id, after);
   bump(state, ctx, zone, written);
-  return { changes: diffs, dry_run: false, revision: zone.revision, serial: zone.soa_serial };
+  return { changes: diffs, dry_run: false, revision: written, serial: zone.soa_serial };
 }
 
 function diffSets(before: readonly DnsRrSet[], after: readonly DnsRrSet[]): S["RecordDiff"][] {
@@ -1025,6 +1031,7 @@ export function importZoneFile(
   for (const set of kept) set.revision ??= revision;
   state.rrsets.set(zone.id, kept.sort(compareSets));
   bump(state, ctx, zone, revision);
+  writeRow(ctx, zone, revision);
   return { ...report, revision: zone.revision, serial: zone.soa_serial };
 }
 

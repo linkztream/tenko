@@ -22,10 +22,11 @@ fn unavailable() -> Status {
 }
 
 impl ClusterService {
-    /// Admits a caller of the `Metrics` service: a controller, and when it has a node record
-    /// (every controller that joined), one whose record names the role and holds the
-    /// certificate; the first controller's own certificate has none (the TLS handshake
-    /// verified it).
+    /// Admits a caller of the `Metrics` service: a controller whose node record names the role
+    /// and holds the certificate, or one without a record (the first controller of an earlier
+    /// version, or one whose record this member has not replicated yet) that is a member of
+    /// this controller's Raft group and that no revocation names
+    /// ([`NodeRegistry::member_without_record`](crate::registry::NodeRegistry)).
     async fn admit_controller<T>(&self, request: &Request<T>) -> Result<(), Status> {
         let peer = peer_of(request)?;
         let node = peer.identity.node;
@@ -38,25 +39,38 @@ impl ClusterService {
                 ),
             )));
         }
-        if let Some((record, _)) = self
-            .registry
-            .record(node)
-            .await
-            .map_err(|error| status_of(&error))?
-            && (!record.roles.contains(&Role::Controller)
-                || !record.holds(
-                    &peer.identity.serial,
-                    &peer.identity.sha256,
-                    Timestamp::now(),
-                ))
-        {
-            return Err(status_of(&ClusterError::new(
+        let failed = |error| status_of(&error);
+        let refusal = match self.registry.record(node).await.map_err(failed)? {
+            Some((record, _))
+                if record.roles.contains(&Role::Controller)
+                    && record.holds(
+                        &peer.identity.serial,
+                        &peer.identity.sha256,
+                        Timestamp::now(),
+                    ) =>
+            {
+                return Ok(());
+            }
+            Some(_) => ClusterError::new(
                 "cluster.node.certificate_unknown",
                 403,
                 "the certificate is not one this controller was issued, or it expired",
-            )));
-        }
-        Ok(())
+            ),
+            None if self
+                .registry
+                .member_without_record(node, &peer.identity.serial)
+                .await
+                .map_err(failed)? =>
+            {
+                return Ok(());
+            }
+            None => ClusterError::new(
+                "cluster.node.unknown",
+                403,
+                format!("controller {node} is not or no longer a member of this cluster"),
+            ),
+        };
+        Err(status_of(&refusal))
     }
 }
 

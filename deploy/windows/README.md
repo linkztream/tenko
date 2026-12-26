@@ -544,6 +544,12 @@ What the running service writes:
   `debug`, `trace` and `off`. `off` disables the sink; the two lifecycle lines are still
   written. Lower levels than `warn` can fill the Application log quickly. `log.level`
   decides which events exist at all, so `event_log = "debug"` needs `log.level = "debug"`.
+  At the default the Event Log shows that a hold of the clock began, but not that it ended,
+  and it shows nothing of a start gap that ends by itself while new API tokens are not held.
+  The state now is, on a controller, the finding in the web UI, which such a start gap does
+  not raise; and on every node, when `log.level` takes info lines, the last line about the
+  clock in the log file (`<data_dir>\logs\tenko.log`, or `log.file`; when it has none, the
+  newest rotated file that has one). Every start of the service writes such a line.
 - A failure before the file log is open, as an Error. This is the case that the file log
   cannot show: a configuration that stopped being valid after the install, or a log
   directory that cannot be written. The SCM shows the exit status, and the Event Log says

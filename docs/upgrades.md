@@ -1373,6 +1373,30 @@ the same on every platform:
   (OPS-02).
 - This procedure is for one node. A controller cluster is upgraded one member at a time, as
   in section 7.7.
+- Update only while the clock is not held (the findings `sys.clock.jumped` and
+  `sys.clock.held`; on a node without the controller role, the log). Check the host's time and
+  confirm the clock, or let the wait end. A node without the controller role has no confirm:
+  on Linux, root ends a hold that needs a person as [cluster.md](cluster.md) section 12.8
+  says; on Windows this version offers no way to end one, so update anyway: the hold stays
+  over the update. When an update fails and switches back by itself, nobody can do this
+  first. A node that is updated in a hold counts the time it ran since it last trusted the
+  clock once more; if that passes a day, the hold then needs a person. A hold that needs a
+  person stays so, unless the clock was set back during it.
+- Before you go back to version 0.0.13 or older, close the access lists for dynamic updates
+  and see that no takeover waits for its way back. Section 7.6, **Back to 0.0.13 or older**,
+  says how and why.
+- Before you go back to version 0.0.13 or older while the finding `sys.clock.held` stands,
+  check the host's time and confirm the clock. Versions 0.0.12 and 0.0.13 keep a hold for a
+  person when they start, and wait at least as long as was left. They cannot read a hold with
+  the reason `unreadable` and start with a trusted clock: confirm such a hold first. Let a
+  wait end first too, because they can keep another client's address for a shorter time. On a
+  node without the controller role, root ends the hold first on Linux; on Windows, set the
+  host's time right before you go back.
+- Versions before 0.0.12 have no clock guard and leave `clock.json` in the data directory
+  untouched. After a time on such a version, the next start of a newer one counts that time
+  as time stopped, although the node ran. The node waits as long before it expires leases
+  and removes old records, and its log says so; over a day, a finding shows it and a person
+  must confirm the clock.
 - Do not upgrade or downgrade while a DHCP takeover window is open (MIGRATION.md): the
   window's notice was checked by the running version, and its jobs wait on this node. Cancel
   the window first (`POST /api/v1/jobs/{id}/cancel` for each of its jobs, or the takeover
@@ -1697,7 +1721,15 @@ The marker line is `tenko-data-format N`. The log of the new version has the lin
 | The format was raised | The previous binary refuses the directory (`upgrade.format_newer`, exit status 3). Switch back and restore the store from `upgrade-backups/<name>/store` or from your own backup. Changes made after the upgrade are lost. On a member of a controller cluster do not restore a copy (below). |
 | The new version never became ready and the service manager gave up | Clear the failure state of the service manager first (section 9.7), then as above. |
 
+**Back to 0.0.13 or older.** Do this before you switch back:
+
+- Close the access lists for dynamic updates, as step 1 of section 7.8 says. The older versions let in again what 0.0.14 refuses ([dns.md](dns.md) section 13.2): in the zone of a Windows domain, every account that the lists let in can send whoever asks for the domain's Kerberos servers to a server of its own. Keep the lists closed while the old version runs. If an update switches back by itself (section 8.6), close them at once.
+- Flip no zone to primary while the old version runs. A flip of 0.0.12 or 0.0.13 leaves names open to the accounts that are called like them. If you did, do step 4 of section 7.8 for that zone when 0.0.14 runs again ([dns.md](dns.md) section 10.15).
+- Go back only when no job of kind `migrate.takeover`, `migrate.takeover.revert` or `migrate.takeover.restore` is open. After a revert that failed or was canceled and left the scopes off, finish the way back of the takeover first: the older version does not show that no server answers there (section 4.1).
+
 **A local stop.** A version from before the local stop of a role ([cluster.md](cluster.md) section 13.6) does not read `/etc/tenko/local-stop`, or `local-stop` beside `tenko.toml` on Windows: after a rollback to such a version, and after the switch back of an update to it (section 8.6), a role root, or an administrator on Windows, stopped on the machine runs again. While the previous version is such a version, keep a node whose role must stay off down with `systemctl stop tenko` (on Windows `Stop-Service tenko`) instead of rolling back.
+
+**A held clock.** The clock guard's file, `<data dir>/clock.json`, has one field that versions 0.0.12 and 0.0.13 do not know: `owed_ms`, the wait that is left in milliseconds (48 hours when only a person ends the hold). While what expires is held, `last_trusted_at` in the file is the time of the write minus that wait, so those versions wait at least as long as was left and keep a hold for a person when they start; they drop the field at their next write. The file is written at each change of a hold, every 10 seconds in a wait that ends by itself, and every minute otherwise. A version before 0.0.12 has no clock guard: it holds nothing, whatever the file says. After a rollback to 0.0.12 or 0.0.13, and after the switch back of an update to one of them (section 8.6), a hold with the reason `unreadable` is gone: the node starts with a trusted clock. Before a rollback, set the host's time right and confirm the clock. After a switch back, which happens without you, compare the host's time with another clock. If it is wrong, stop the service (`systemctl stop tenko`, on Windows `Stop-Service tenko`), set the time right and start the service. Then confirm the clock if Tenko asks for it. A node without the controller role has no confirm, and it shows a hold only in its log: section 7.1 says what to do there before a rollback, and [cluster.md](cluster.md) section 12.8 how a hold that needs a person ends there.
 
 **Controller cluster.** Putting a store copy back is for a single controller only. Never put
 `upgrade-backups/<name>/store`, or any other copy, back on one member of a cluster
@@ -1823,6 +1855,44 @@ is done, and `pending` disappears when the migration has been committed; `stored
   the backup are lost.
 
 This is why a backup before the last voter is upgraded is recommended.
+
+### 7.8 The update to 0.0.14: zones that take dynamic updates
+
+The notice of 0.0.14 has this in short ([CHANGELOG.md](../CHANGELOG.md), Action required).
+
+**Seven steps, in this order. Steps 2 and 7 are for everybody, step 4 for whoever flipped a zone to primary in 0.0.12 or 0.0.13, with access lists or without.** The others are for you if the settings of a zone name an access list for updates, or did before; none does by default. Worst is the zone of a Windows domain with secure updates in 0.0.12 (its release candidates too) or 0.0.13: any account of the domain could send whoever asks for the domain's Kerberos servers to a server of its own. In a zone that 0.0.12 (from rc.8) or 0.0.13 flipped to primary, an account could also take the name that it is called like: `FILES$` could take `files`, which a person made. The update stops the first, not the second (a flipped zone stays open until you have done step 4), removes nothing that was written, and refuses some updates that worked until now. In the steps, a **protected name** starts with `wpad`, `isatap`, `autodiscover`, `lyncdiscover`, `enterpriseregistration`, `enterpriseenrollment` or a label of your own (**Protected names** in the zone's settings). A **sign-in name** starts with `_ldap`, `_kerberos`, `_kpasswd`, `_gc`, `DomainDnsZones` or `ForestDnsZones`, or stands at or below `_msdcs`. A zone **keeps owners** when it accepts secure updates (GSS-TSIG), and has the Windows ownership rules or the profile is Hardened: in practice the zones of a Windows domain.
+
+1. **Now, before the update: let only your domain controllers, and programs that you trust, change names.** Each zone's settings, reverse zones too, name its access lists under **Dynamic updates**. Change the lists on the page (DNS, Access lists): the command line cannot write a Kerberos line and shows one as `any`. Note each line that you take out, for step 6. Let one person do this: a settings page that was open before can write the old lists back, after the update too until it is loaded again. What stands is answered meanwhile, and Tenko's own DHCP goes on. In a flipped zone you can find and take back names as soon as the lists are closed (`docs/dns.md` section 10.15).
+   - If a list serves anything else, make a new one for updates. **Used by** names the zones of a list, but not whether their transfers use it too: look at the transfer settings of each.
+   - Take out `any` and each address that is not a domain controller's. Keep a `key` line only for a program that you trust with the whole zone, and read step 5 for it before you update. Where a zone asks for no signature, every key that Tenko holds counts, from an address in the list. A list may end up empty: it lets nobody in.
+   - In the zone of a Windows domain, put one line for each controller in place of the line for the whole realm: `kerberos CORP.EXAMPLE.TEST principal dc01$`. Do not write `dc*$`: a user may create a computer account with such a name. If every controller signs its updates, take their addresses out too and switch on **Require a TSIG key for updates** (the Lab profile never asks for a signature: there only the lists protect you).
+   - Among the **Privileged groups** of such a zone must stand the group of the domain controllers (RID 516), also with the ownership rule `none`, and that of administrators who send signed updates themselves (`nsupdate -g`), for example Domain Admins (RID 512). Without them you write by hand, in Tenko, what step 5 refuses to every other account, and the sign-in names too. In any case write the NS records of a Samba controller by hand if it serves DNS itself and sends unsigned updates.
+   - One way stays open: a Windows DHCP server on a domain controller signs as that controller until it has DNS credentials of its own. The closed lists let it in, and a device behind it can take a free name, `wpad` or `*` among them. So do not wait with the update.
+2. **The update of every controller, for everybody: only while the clock is not held** (the findings `sys.clock.held` and `sys.clock.jumped`). Check the host's time and confirm the clock, or let the wait end.
+   - A node without the controller role shows a hold in its log and has no confirm. On Linux, root ends a hold that needs a person as `docs/cluster.md` section 12.8 says. On Windows this version offers no way to end one, so update anyway: the hold stays over the update. `docs/upgrades.md` section 7.1 says what an update in a hold does.
+   - After the update, a node that cannot read its `<data dir>/clock.json` is in a hold that needs a person: until it ends, the node keeps what has expired, creates no API token and accepts no approval of a takeover script. On Windows nobody may delete that file by hand.
+3. **When every controller runs this version, first of all: find and remove what was written.** Look in every primary zone, also one that takes no updates now or came from Windows: on the page (Records), or with `tenko dns record list ZONE` (`--scope NAME` for other scopes, which the page does not show). Judge a record by what it says, not by its origin.
+   - The types `NS`, `DNAME` and `DS` (`--type NS`). The NS set at the top (`@`) must name your servers only; every other NS must be a delegation that you know, with its server's right address. Keep an NS of the origin `ipam` (Tenko writes it in reverse zones for blocks smaller than a /24), and in a Windows domain's zone one at `_msdcs` or at a child domain that names the servers of that zone. If the names of the child domain stand in this zone itself, an NS or a DNAME at that domain's name, or at a name between it and the zone, is false.
+   - The protected names and `*` (**Name starts with**, or `--name wpad` and `--name '*'`), at `*` a DHCID or TXT too. If a device got such a name through a DHCP server, rename the device first and then remove the record: otherwise its next lease writes it again. The record stays when the lease ends.
+   - In the zone of a Windows domain and in its `_msdcs` zone, the whole list: a search for `_msdcs` does not find `gc._msdcs`. Every address, alias and SRV record at the top and at the sign-in names must lead to a controller of yours, and each controller's own address must be right. With `--json` you see the `key` of a program that wrote a record last. The **Owners** tab names the account that took any other name. If that is wrong, write the right record (**Take over** alone writes none), then release the name there: until then the account can add to it.
+   - Remove what is false with **Take over**, if the page offers it, and **Delete the RRset**, or with `tenko dns record delete ZONE NAME TYPE --take-over` (one record of a set: `remove`, DATA after TYPE), name and type as the list shows them (a DS or a DHCID, shown as `TYPE49`, on the page only). Replace the set at the top: `tenko dns record replace ZONE @ NS ns1.example.test --ttl 3600 --take-over`. A name of the origin `transfer`: `docs/dns.md` section 10.7 first. If you deleted a controller's record, let the controller register it again: `nltest /dsregdns` and `ipconfig /registerdns` there. Then flush the caches of other resolvers and clients, which keep the false answer until its TTL ends.
+4. **Then close each zone that 0.0.12 (from rc.8) or 0.0.13 flipped to primary**, reverse zones too, also one flipped back and forward again. The audit log has such a flip as `dns.zone.flip`. One that is secondary now has nothing to close: correct its names at its primary.
+   - Read `docs/dns.md` section 10.15 first.
+   - In Discovery, type `dns.zone.unclaimed` in the filter, open the finding of that zone and the list behind **Make names static**. Save the list with the command of that section, then confirm it. In a zone that takes secure updates with the Windows ownership rules, a computer is then refused at a static name, its own too. So do not confirm it for a zone that was only imported from Windows, which the finding names while computers that you approved have not registered.
+   - If the zone took secure updates since, names may have been taken. No finding shows it, and an owner called like the name proves nothing: the section says how to find and take back such names, which caches to flush and passwords to change, and what a zone flipped back or twice needs. The first five of its seven signs must be true before step 6.
+5. **Decide for each DHCP server, device and program that is refused from now on.** A refused message changes none of its names, also when it only deletes such a record or sends it again. You see nothing before the next change, so act now.
+   - A device behind a DHCP server that calls itself by a protected name or `*`: the server is refused that name, but for the two cases that follow. Rename the device, and look in the server's log if other names stop too.
+   - **Still open after the update: a DHCP server that signs as a domain controller, or with another privileged account, can write a protected name for a device.** A device that calls itself `wpad` then hands out the proxy settings of your network. So look for protected names that you did not give out, now and from time to time, and treat them as in step 3 (`docs/dns.md` section 13.2).
+   - **Also still open:** a server that neither marks its names with a DHCID nor asks whether they are free writes `*`, with a key in a zone that keeps no owners or with a privileged account in any zone. Let it drop `*` from its clients' names.
+   - A server that registers its own address under a label of your own list is now refused in a zone without owners too, unsigned or with its account: write its record in Tenko, or take the label out of the list. In a zone whose own name starts with a protected label only you or a privileged account change the top.
+   - A program (DNS as code, the ingress of a cluster, a certificate tool, a script) is refused a protected name that its account does not own; a wildcard, an NS, a DNAME or a DS without a TSIG key, and in a zone that keeps owners with a key too; and there, with a key, also the sign-in names and the top. Never put its account among the privileged groups: it could then change every name of the domain. Choose for each such record, by the steps in `docs/dns.md` section 13.9:
+     1. **A TSIG key**, for a wildcard, an NS, a DNAME or a DS in a zone that keeps no owners. Only for a program that you trust with the whole zone.
+     2. **You keep the record**: the only way for a protected name, and in a zone that keeps owners for the sign-in names, the top, and the NS and DS of a delegation. Make it yours (`tenko dns record replace corp.example.test '*.apps' A 192.0.2.80 --ttl 300 --take-over`), release the name if the program's account owns it (step 3), and tell the program to leave it alone. Do not just take it out of its file: many programs then try to delete it, and are refused each time.
+     3. **A zone of its own**, for a wildcard, a DNAME, or delegations below a name that the program has for itself, in a zone that keeps owners: `apps.corp.example.test` for `*.apps`. Every other program that writes at `apps` or below moves too, such as a certificate tool. Never give that zone the name of a delegation, a computer or a sign-in record.
+     4. **A script** that writes a wildcard with `prereq nxdomain` is refused in every zone: leave the condition out.
+   - A key in the zone of a Windows domain still changes the address of a controller that has not registered it itself: `docs/active-directory.md` section 4, "A program in the domain's zone".
+6. **Put the access lists back.** The lines that you noted in step 1 can return, the realm's line too: without it no other computer of the domain registers. Never put back `any` or a client network in the zone of a Windows domain: an unsigned computer there still changes the sign-in names. The line of a program returns when you have done step 5 for it. In a zone that keeps owners any account can take a name that a key writes (`docs/dns.md` section 13.9).
+7. **Before you go back to 0.0.12 or 0.0.13, for everybody.** Those versions let in again what this one refuses, so close the access lists first, as in step 1, and flip no zone while they run (`docs/upgrades.md` section 7.6). Then confirm a held clock or let its wait end. A node without the controller role has no confirm: on Linux, root ends the hold first; on Windows, set the host's time right before you go back (`docs/upgrades.md` section 7.1).
 
 ## 8 Updates from the UI
 
@@ -1994,6 +2064,8 @@ A switch back points `current` at the previous version and `previous` at the fai
 records the state `rolled_back` and the reason, and stops with exit status 12 so that the
 service manager starts the previous version. When the watchdog fires, it asks for a graceful
 stop and ends the process with status 12 itself if that has not finished within 45 seconds.
+The previous version may not know why the clock was held: check the host's time after a
+switch back (section 7.6, "A held clock").
 
 If the new version had migrated the store, it took a copy first (section 3.4) and wrote its
 path into the attempt record. The record then asks the previous version to restore the

@@ -57,7 +57,7 @@ export default function SecurityPage() {
       return next;
     } catch (err) {
       // Someone else changed the settings: read them again so the next try has the new revision.
-      if (isApiError(err, "sys.store.precondition_failed")) live.refetch();
+      if (isApiError(err, "auth.conflict")) live.refetch();
       throw err;
     }
   };

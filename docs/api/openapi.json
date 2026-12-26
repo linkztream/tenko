@@ -17467,7 +17467,7 @@
           "dns"
         ],
         "summary": "Flip a zone between secondary and primary in place",
-        "description": "Scope: `dns.write`, an interactive session that signed in within five minutes. `{\"to\": \"primary\", \"soa\": {...}, \"ns\": [...]}` turns a secondary zone into a primary zone: the transfer service stops refreshing it, the SOA `mname` and `rname` and the apex NS set become the given values, the serial continues from the copy's, and the records stay with their provenance (the A, AAAA and DHCID RRsets of a name that holds a DHCID RRset and nothing but A, AAAA and DHCID, and the PTR records pointing at such names in a zone of the same tenant, stay `transfer`, frozen for the takeover; every other RRset of the copy becomes `ad`, WT-Q9). `{\"to\": \"secondary\", \"primaries\": [...]}` turns a primary zone back into a secondary of the named primaries: the next transfer replaces every record, whatever its serial, and the owners of its names are removed; a primary's address passes the egress policy of server-side fetches and a key needs `dns.keys`. One change set per zone of at most 20,000 RRsets, 50,000 records and 8 MiB, only a zone with the scope `default` alone, and one flip or release at a time on a node; audited as `dns.zone.flip` with the RRsets by origin. A catalog zone is refused. A takeover script's delegated session (ADR 0038) flips a zone its run created once a person started the run's window, in a plan whose operations hold `flip`, with only the body the plan implies: `{\"to\": \"primary\", \"soa\": {\"mname\": \"<node_name>.<domain>\", \"rname\": \"hostmaster.<domain>\"}, \"ns\": [\"<node_name>.<domain>\"]}` or `{\"to\": \"secondary\", \"primaries\": [{\"address\": <the PDC emulator's first address>}]}`. Its flip to primary writes in the same change set the access list `takeover-<run id>`, one host prefix per address of the plan's domain controllers (created when absent and audited as `dns.acl.create`), and the zone's `transfer`: that list allowed, each address notified, `require_tsig` false; the audit record names the list in `transfer`. Its flip to secondary sets `served` false, so that the session may delete the zone.",
+        "description": "Scope: `dns.write`, an interactive session that signed in within five minutes. `{\"to\": \"primary\", \"soa\": {...}, \"ns\": [...]}` turns a secondary zone into a primary zone: the transfer service stops refreshing it, the SOA `mname` and `rname` and the apex NS set become the given values, the serial continues from the copy's, and the records stay (the A, AAAA and DHCID RRsets of a name that holds a DHCID RRset and nothing but A, AAAA and DHCID, and the PTR records pointing at such names in a zone of the same tenant, stay `transfer`, frozen for the takeover; every other RRset of the copy becomes `manual`, a static record, which in a zone that takes secure updates with name ownership a computer that registers its own name cannot change; `ad` and `dynamic` RRsets that an earlier flip left are judged the same way, and `manual`, `ipam` and `dhcp` ones stay). `{\"to\": \"secondary\", \"primaries\": [...]}` turns a primary zone back into a secondary of the named primaries: the next transfer replaces every record, whatever its serial, and the owners of its names are removed; a primary's address passes the egress policy of server-side fetches and a key needs `dns.keys`. One change set per zone of at most 20,000 RRsets, 50,000 records and 8 MiB, only a zone with the scope `default` alone, and one flip or release at a time on a node; audited as `dns.zone.flip` with the RRsets by origin. A catalog zone is refused. A takeover script's delegated session (ADR 0038) flips a zone its run created once a person started the run's window, in a plan whose operations hold `flip`, with only the body the plan implies: `{\"to\": \"primary\", \"soa\": {\"mname\": \"<node_name>.<domain>\", \"rname\": \"hostmaster.<domain>\"}, \"ns\": [\"<node_name>.<domain>\"]}` or `{\"to\": \"secondary\", \"primaries\": [{\"address\": <the PDC emulator's first address>}]}`. Its flip to primary writes in the same change set the access list `takeover-<run id>`, one host prefix per address of the plan's domain controllers (created when absent and audited as `dns.acl.create`), and the zone's `transfer`: that list allowed, each address notified, `require_tsig` false; the audit record names the list in `transfer`. Its flip to secondary sets `served` false, so that the session may delete the zone.",
         "operationId": "flip_dns_zone",
         "parameters": [
           {
@@ -17552,7 +17552,7 @@
             }
           },
           "429": {
-            "description": "A flip or a release runs on this node (`dns.zone.flip.busy`)",
+            "description": "A flip, a release or an act that makes names static runs on this node (`dns.zone.flip.busy`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -17660,6 +17660,109 @@
           },
           "404": {
             "description": "No such zone (`dns.zone.not_found`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dns/zones/{id}/make-static": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Make the open names of a primary zone static",
+        "description": "Scope: `dns.write`, and for anything but a dry run an interactive session that signed in within five minutes. An RRset with the origin `ad` came without an owner (a flip to primary in 0.0.12 or 0.0.13, an approved Windows import, a released owner), and in a zone that takes secure updates with name ownership the computer account that is called like its name can take it. The write changes every such RRset in every scope: at a name with an owner it becomes `dynamic`, the owner's; at every other name `manual`, which in such a zone a computer account changes only as a privileged principal. An owner whose hold runs or has ended counts as none. With `dynamic`, for a zone with Kerberos settings, the `dynamic` RRsets at names without an owner become `manual` too, except at a name that holds a DHCID. `left` counts the `dynamic` ones that stay open; those at locator and wildcard names, which keep no owner, are not counted. TTL, data, serial and all other RRsets stay. `dry_run` lists in `sets` what would change, with its `digest`; the write names that digest in `approve` and closes exactly that list, or writes nothing. One write takes at most the first 20,000 RRsets, 50,000 records and 8 MiB, and what the store takes in one batch; `more` counts the rest for the next one. One flip, release or write of this act runs at a time on a node. Audited as `dns.zone.make_static` with the counts, the digest and the first 100 names.",
+        "operationId": "make_dns_names_static",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Zone identifier (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ZoneMakeStatic"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The RRsets that were (or, in a dry run, would be) changed, as they were before, and the counts; `sets` is empty and there is no `revision` when there was nothing to change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneMakeStaticResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is malformed or has a field the server does not know (`sys.invalid_request`), or a write has no `approve` (`dns.zone.invalid`, field `approve`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The principal lacks the scope `dns.write`, or a token was used for more than a dry run (`auth.forbidden`), or the sign-in is older than five minutes (`auth.step_up_required`); a takeover script's delegated session (`auth.delegation.refused`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such zone (`dns.zone.not_found`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The list is not the approved one: an RRset, or the owner of a name, changed since the dry run, or an earlier request used the `Idempotency-Key` (`dns.zone.make_static.changed`, `params.digest` the digest of the list as it is now); the zone is not a primary zone, or is a catalog zone (`dns.zone.flip.not_primary`, `dns.zone.flip.catalog`); `dynamic` in a zone without Kerberos settings (`dns.owner.off`). Nothing is written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A flip, a release or a write of this act runs on this node (`dns.zone.flip.busy`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -18578,7 +18681,7 @@
             }
           },
           "429": {
-            "description": "A flip or a release runs on this node (`dns.zone.flip.busy`)",
+            "description": "A flip, a release or an act that makes names static runs on this node (`dns.zone.flip.busy`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -63242,6 +63345,42 @@
         "type": "string",
         "description": "MAC address pattern, `*` for any octet (`00:00:5e:00:53:*`)"
       },
+      "MadeStaticItem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RrSetItem",
+            "description": "The RRset as the zone's record list shows it."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PrincipalName",
+                    "description": "The owner of the name, who gets the RRset as a `dynamic` one; absent for an RRset that\nbecomes `manual`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "principal": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PrincipalName",
+                    "description": "The Kerberos account that wrote it last, when a signed update did."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "description": "An RRset that `POST /dns/zones/{id}/make-static` changes, as it was before."
+      },
       "Manifest": {
         "type": "object",
         "description": "A plugin manifest.",
@@ -95244,7 +95383,7 @@
             }
           }
         ],
-        "description": "`POST /dns/zones/{id}/flip`: turn a secondary zone into a primary zone in place, or a\nprimary zone back into a secondary of the named primaries (WP14.0 declares it; WP14.2\nbuilds it). The body carries `to` and the values of the target kind:\n`{\"to\": \"primary\", \"soa\": {...}, \"ns\": [...]}` or\n`{\"to\": \"secondary\", \"primaries\": [...]}`.\n\nA flip to primary keeps every record with its provenance: the A, AAAA and DHCID RRsets\nat a name that holds a DHCID RRset, and a PTR whose target is such a name, stay\n`transfer` (frozen for the takeover); the apex SOA and NS become the operator's values;\nevery other RRset becomes `ad` (WT-Q9). A flip to secondary makes the next transfer\nreplace every record with the copy's."
+        "description": "`POST /dns/zones/{id}/flip`: turn a secondary zone into a primary zone in place, or a\nprimary zone back into a secondary of the named primaries (WP14.0 declares it; WP14.2\nbuilds it). The body carries `to` and the values of the target kind:\n`{\"to\": \"primary\", \"soa\": {...}, \"ns\": [...]}` or\n`{\"to\": \"secondary\", \"primaries\": [...]}`.\n\nA flip to primary keeps every record: the A, AAAA and DHCID RRsets at a name that holds\na DHCID RRset, and a PTR whose target is such a name, stay `transfer` (frozen for the\ntakeover); the apex SOA and NS become the operator's values; every other RRset becomes\n`manual`, a static record that no computer account can claim. A flip to secondary makes\nthe next transfer replace every record with the copy's."
       },
       "ZoneFlipReport": {
         "type": "object",
@@ -95340,6 +95479,105 @@
           "forward",
           "rpz"
         ]
+      },
+      "ZoneMakeStatic": {
+        "type": "object",
+        "description": "`POST /dns/zones/{id}/make-static`: make the names static that a flip of 0.0.12 or\n0.0.13, an approved Windows import or a released owner left open.",
+        "properties": {
+          "approve": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The digest of the list that the write closes; a dry run needs none."
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "List what would change and change nothing."
+          },
+          "dynamic": {
+            "type": "boolean",
+            "description": "Also the `dynamic` RRsets at names without an owner."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ZoneMakeStaticResult": {
+        "type": "object",
+        "description": "The answer of `POST /dns/zones/{id}/make-static`. Every count is a number of RRsets.",
+        "required": [
+          "zone",
+          "dry_run",
+          "rrsets",
+          "to_owner",
+          "imported",
+          "left",
+          "more",
+          "digest",
+          "sets"
+        ],
+        "properties": {
+          "digest": {
+            "type": "string",
+            "description": "The digest of the list, for `approve`."
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Whether nothing was changed."
+          },
+          "imported": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many of `rrsets` and `to_owner` together an approved Windows import wrote.",
+            "minimum": 0
+          },
+          "left": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The `dynamic` RRsets at names without an owner that stay open.",
+            "minimum": 0
+          },
+          "more": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The RRsets past what one write takes: read the list again after it.",
+            "minimum": 0
+          },
+          "revision": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Revision",
+                "description": "The revision that committed the change; absent when nothing was written."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rrsets": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The RRsets that become `manual`.",
+            "minimum": 0
+          },
+          "sets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MadeStaticItem"
+            },
+            "description": "The RRsets that change, in the order of their scopes and names."
+          },
+          "to_owner": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The RRsets that become the `dynamic` ones of their name's owner.",
+            "minimum": 0
+          },
+          "zone": {
+            "$ref": "#/components/schemas/ZoneId",
+            "description": "The zone."
+          }
+        }
       },
       "ZonePatch": {
         "type": "object",
