@@ -4,6 +4,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+## [0.0.14] - 2026-12-27
+
 ### Added
 
 - **Make names static** closes the names of a primary zone that an account can take because they came without an owner (`docs/dns.md` section 10.7): the button on a zone's page, `POST /api/v1/dns/zones/{id}/make-static`, and `tenko dns zone make-static ZONE --dry-run` for the list. A dry run lists each open RRset with its data, the account that wrote it last and the owner that gets it, with a digest. The write names that digest in `approve` and closes exactly that list; when a name changed since, it writes nothing and answers 409 `dns.zone.make_static.changed`. The box for `dynamic` records adds those at names without an owner. The dry run needs `dns.write`, the write also a session that signed in within five minutes. Audited as `dns.zone.make_static`. The new finding `dns.zone.unclaimed`, to review, names each primary zone with such records and opens the dialog.
