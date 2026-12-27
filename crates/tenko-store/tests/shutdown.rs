@@ -163,16 +163,33 @@ fn a_stop_that_was_cut_off_at_a_task_is_finished_by_the_next() {
 }
 
 /// A task that does not end (a hung disk or log output) does not hold the stop for good: the
-/// stop ends and says so.
+/// stop ends and says so, first when it goes on without the task: a service manager may end
+/// the process before the error.
 #[test]
 fn a_stop_that_waits_for_a_task_in_vain_says_so() {
     let (log, release) = HoldingLog::new(MAINTENANCE);
     log.run(async {
         let dir = TempDir::new("shutdown-hung-task");
         let store = log.hold_a_task(&dir).await;
+        // The stop runs on this thread, which is none of the runtime's own.
+        let said = dir.path().join("stop.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(fs::File::create(&said).expect("the log of the stop"))
+            .finish();
+        let guard = subscriber.set_default();
         let stopped = tokio::time::timeout(Duration::from_secs(60), store.shutdown()).await;
-        // Before the assertion: a runtime waits for its threads, also in a failed test.
+        drop(guard);
+        // Before the assertions: a runtime waits for its threads, also in a failed test.
         drop(release);
+        let said = fs::read_to_string(said).expect("the log of the stop");
+        let (before, _) = said
+            .split_once("the store's files were not released")
+            .expect("the error");
+        assert!(
+            before.contains("a task of the store has not ended"),
+            "{said}"
+        );
         assert!(
             matches!(
                 &stopped,

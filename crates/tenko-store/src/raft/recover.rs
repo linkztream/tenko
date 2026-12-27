@@ -259,30 +259,10 @@ pub async fn replay(kept: &Path, work: &Path) -> Result<Replayed, StoreError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        sync::{Mutex, PoisonError},
-    };
-
     use tenko_core::testing::TempDir;
 
     use super::*;
     use crate::raft::{RaftStore, RaftStoreConfig};
-
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Logged {
-        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
-            let mut logged = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            logged.extend_from_slice(line);
-            Ok(line.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     /// The drop of a copy whose files stay held says so at the end of its wait.
     #[tokio::test]
@@ -296,15 +276,13 @@ mod tests {
 
         let copy = inspect(dir.path()).await.expect("inspect");
         let held = copy.sm.clone();
-        let logged = Logged::default();
-        let writer = logged.clone();
+        let logged = dir.path().join("drop.log");
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
+            .with_writer(std::fs::File::create(&logged).expect("the log"))
             .finish();
         tracing::subscriber::with_default(subscriber, || drop(copy));
         drop(held);
-        let logged = logged.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let logged = String::from_utf8_lossy(&logged);
+        let logged = std::fs::read_to_string(logged).expect("the log");
         assert!(logged.contains("still held"), "{logged:?}");
     }
 }

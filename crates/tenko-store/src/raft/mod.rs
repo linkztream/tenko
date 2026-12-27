@@ -1647,6 +1647,12 @@ impl RaftStore {
     /// Read views still held by callers keep `sm.redb` open until they drop. Every call waits
     /// for the one stop and gets its answer.
     ///
+    /// The waits have limits of their own, one after the other: the write timeout (60 s by
+    /// default) for the queue, at most 5 s for its last answers, 10 s for the store's own
+    /// tasks and 10 s for the files. A task that does not end costs 20 s, with a warning in
+    /// the log after the first 10; all of them together 85 s. The end of Raft, the final
+    /// checkpoint and the end of the log writer come on top and have no limit.
+    ///
     /// # Errors
     ///
     /// Returns the storage error of the final checkpoint, or one that says that the files are
@@ -1682,7 +1688,11 @@ impl RaftStore {
         // Before the leadership ends, which a task may still publish. `released` waits again
         // for one that does not end in time, and says so.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while abort_unfinished(&inner.tasks) > 0 && Instant::now() < deadline {
+        while abort_unfinished(&inner.tasks) > 0 {
+            if Instant::now() >= deadline {
+                tracing::warn!("a task of the store has not ended within 10 s; the stop goes on");
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         inner.shutdown.store(true, Ordering::SeqCst);
