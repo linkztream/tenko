@@ -556,6 +556,8 @@ struct Inner {
     queue: Mutex<Option<mpsc::Sender<Queued>>>,
     shutdown: Arc<AtomicBool>,
     closed: AtomicBool,
+    /// The one stop of the store and its answer, for every caller of `shutdown`.
+    stop: tokio::sync::OnceCell<Result<(), StoreError>>,
     fsync: Option<FsyncProbe>,
     disk_bytes: AtomicU64,
     log_bytes: AtomicU64,
@@ -568,6 +570,7 @@ struct Inner {
     confirmer: Arc<Confirmer>,
     /// Who leads, from the metrics (`Store::leadership`).
     leadership: Arc<LeadershipState>,
+    /// The coalescer first, then every other task of the store.
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The coalescer's permits of entries in flight ([`coalescer::answered`]).
     inflight: Arc<tokio::sync::Semaphore>,
@@ -907,6 +910,7 @@ impl RaftStore {
             queue: Mutex::new(Some(queue)),
             shutdown: Arc::new(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
+            stop: tokio::sync::OnceCell::new(),
             fsync,
             disk_bytes: AtomicU64::new(0),
             log_bytes: AtomicU64::new(0),
@@ -1633,21 +1637,28 @@ impl RaftStore {
 
     /// Stops the store cleanly: refuses new proposals, lets queued entries finish, stops
     /// Raft, makes the state durable and closes both databases once every internal handle
-    /// is gone. Read views still held by callers keep `sm.redb` open until they drop.
+    /// is gone: the directory can be opened again once the caller dropped its own handles.
+    /// Read views still held by callers keep `sm.redb` open until they drop. Every call waits
+    /// for the one stop and gets its answer.
     ///
     /// # Errors
     ///
-    /// Returns the storage error of the final checkpoint.
+    /// Returns the storage error of the final checkpoint, or one that says that the files are
+    /// still held after 10 s (a change stream the caller keeps, a task that does not end).
     pub async fn shutdown(&self) -> Result<(), StoreError> {
+        self.inner.stop.get_or_init(|| self.stop()).await.clone()
+    }
+
+    async fn stop(&self) -> Result<(), StoreError> {
         let inner = &self.inner;
-        if inner.closed.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
+        inner.closed.store(true, Ordering::SeqCst);
         // Close the queue: the coalescer proposes what is queued and ends.
         drop(lock(&inner.queue).take());
-        let coalescer = lock(&inner.tasks).drain(..).collect::<Vec<_>>();
-        let mut handles = coalescer.into_iter();
-        if let Some(mut coalescer) = handles.next() {
+        let coalescer = {
+            let mut tasks = lock(&inner.tasks);
+            (!tasks.is_empty()).then(|| tasks.remove(0))
+        };
+        if let Some(mut coalescer) = coalescer {
             if tokio::time::timeout(inner.config.write_timeout, &mut coalescer)
                 .await
                 .is_err()
@@ -1665,8 +1676,14 @@ impl RaftStore {
             )
             .await;
         }
-        for task in handles {
+        // An aborted task holds the store, and with it both files, until it has ended; the
+        // maintenance task can start a compaction before it does.
+        loop {
+            let Some(task) = lock(&inner.tasks).pop() else {
+                break;
+            };
             task.abort();
+            let _ = task.await;
         }
         inner.shutdown.store(true, Ordering::SeqCst);
         inner.leadership.close();
@@ -1674,16 +1691,11 @@ impl RaftStore {
         let sm = inner.sm.clone();
         let checkpoint = tokio::task::spawn_blocking(move || sm.checkpoint())
             .await
-            .map_err(|error| StoreError::Storage(error.to_string()))?;
+            .unwrap_or_else(|error| Err(StoreError::Storage(error.to_string())));
         inner.sm.wake_all();
         inner.log.shutdown();
-        // openraft's state machine worker and replication tasks release their handles
-        // shortly after the core stops.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while (inner.sm.handles() > 1 || inner.log.handles() > 1) && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        checkpoint
+        let released = released(&inner.log, &inner.sm).await;
+        checkpoint.and(released)
     }
 }
 
@@ -1713,10 +1725,28 @@ async fn release(raft: Raft, log: &LogStore, sm: &StateMachine) {
     let _ = raft.shutdown().await;
     drop(raft);
     log.shutdown();
+    // Logged there; the caller answers why the start failed.
+    let _ = released(log, sm).await;
+}
+
+/// Waits until only the caller holds the two databases: openraft's state machine worker and
+/// replication tasks release their handles shortly after the core stops.
+async fn released(log: &LogStore, sm: &StateMachine) -> Result<(), StoreError> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while (sm.handles() > 1 || log.handles() > 1) && Instant::now() < deadline {
+    while sm.handles() > 1 || log.handles() > 1 {
+        if Instant::now() >= deadline {
+            let error = StoreError::Storage(format!(
+                "the store stopped, but its files are still held after 10 s (state: {}, log: {}); \
+                 its directory cannot be opened again until they are released",
+                sm.handles() - 1,
+                log.handles() - 1
+            ));
+            tracing::error!(%error, "the store's files were not released");
+            return Err(error);
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    Ok(())
 }
 
 /// Whether `node` is the only voter of the effective membership `raft` knows (possibly not
@@ -2341,7 +2371,8 @@ impl Inner {
         {
             *compacted = true;
             let inner = Arc::clone(self);
-            tokio::spawn(async move { inner.compact().await });
+            let task = tokio::spawn(async move { inner.compact().await });
+            lock(&self.tasks).push(task);
         }
     }
 

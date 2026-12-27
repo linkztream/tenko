@@ -1,0 +1,173 @@
+//! The promise of `RaftStore::shutdown`: when it returns and the caller has dropped its own
+//! handles, the directory can be opened again, whatever the store's own tasks were doing; and
+//! a stop that could not reach that says so.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use futures::poll;
+use tenko_core::testing::{TempDir, wait_until_async_within};
+use tenko_store::{
+    Store, StoreError, WatchFilter,
+    raft::{RaftStore, RaftStoreConfig},
+    test_hooks::FREE_BYTES,
+};
+
+fn data(dir: &TempDir) -> PathBuf {
+    dir.path().join("store")
+}
+
+async fn open(dir: &Path) -> Result<RaftStore, StoreError> {
+    let mut config = RaftStoreConfig::new(dir);
+    config.fsync_probe_samples = 0;
+    RaftStore::open(config).await
+}
+
+/// A log that holds the thread which writes a line with `text`, inside the task that logs
+/// it, until the sender of `held` is dropped.
+#[derive(Clone)]
+struct HoldingLog {
+    text: &'static str,
+    reached: Arc<AtomicBool>,
+    held: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl io::Write for HoldingLog {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        if String::from_utf8_lossy(line).contains(self.text) {
+            self.reached.store(true, Ordering::SeqCst);
+            // Ends with an error once the sender is gone.
+            let _ = self.held.lock().expect("the hold").recv();
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stops a store while the task of its own that logs `text` is in the middle of its work,
+/// drops the store and opens the directory again.
+async fn reopens_after_a_stop_during(text: &'static str) {
+    let dir = TempDir::new("shutdown-task");
+    let (release, held) = mpsc::channel();
+    let log = HoldingLog {
+        text,
+        reached: Arc::default(),
+        held: Arc::new(Mutex::new(held)),
+    };
+    let reached = Arc::clone(&log.reached);
+    // For every thread: the task runs on a worker of the runtime.
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || log.clone())
+            .finish(),
+    )
+    .expect("the only subscriber of this process");
+
+    let store = open(&data(&dir)).await.expect("open");
+    let margin = store.safety().expect("safety").reserve_bytes / 2 * 3;
+    fs::write(data(&dir).join(FREE_BYTES), margin.to_string()).expect("the free space");
+    // A compaction follows ten seconds of a short disk.
+    wait_until_async_within("the task logs", Duration::from_secs(60), async || {
+        reached.load(Ordering::SeqCst)
+    })
+    .await;
+
+    let mut stop = {
+        let store = store.clone();
+        tokio::spawn(async move { store.shutdown().await })
+    };
+    // test-lint: allow deadline a stop that waits for the task passes on any machine; only one that returns without it fails
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut stop).await;
+    let mut release = Some(release);
+    let stopped = match early {
+        Ok(stopped) => stopped,
+        Err(_waits_for_the_task) => {
+            release = None;
+            stop.await
+        }
+    };
+    drop(store);
+    let again = open(&data(&dir)).await;
+    // Before the assertions: a runtime waits for its threads, also in a failed test.
+    drop(release);
+    stopped.expect("the stop").expect("a clean stop");
+    let again = again.expect("the directory opens again");
+    again.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_a_maintenance_round_releases_the_directory() {
+    reopens_after_a_stop_during("the store's disk is short of room").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_a_compaction_releases_the_directory() {
+    reopens_after_a_stop_during("was compacted under disk pressure").await;
+}
+
+/// On one thread nothing of the first stop has run when the second begins.
+#[tokio::test]
+async fn a_second_stop_waits_for_the_first() {
+    let dir = TempDir::new("shutdown-second");
+    let store = open(&data(&dir)).await.expect("open");
+    {
+        let mut first = std::pin::pin!(store.shutdown());
+        assert!(poll!(&mut first).is_pending(), "the first stop has begun");
+        let mut second = std::pin::pin!(store.shutdown());
+        assert!(
+            poll!(&mut second).is_pending(),
+            "the second stop returned while the store was still open"
+        );
+        let (first, second) = tokio::join!(first, second);
+        first.expect("the first stop");
+        second.expect("the second stop");
+    }
+    drop(store);
+    let again = open(&data(&dir)).await.expect("the directory opens again");
+    again.shutdown().await.expect("shutdown");
+}
+
+/// A stop whose caller gave up (a timeout around it) is finished by the next one.
+#[tokio::test]
+async fn a_stop_that_was_cut_off_is_finished_by_the_next() {
+    let dir = TempDir::new("shutdown-cut-off");
+    let store = open(&data(&dir)).await.expect("open");
+    {
+        let mut first = std::pin::pin!(store.shutdown());
+        assert!(poll!(&mut first).is_pending(), "the first stop has begun");
+    }
+    store.shutdown().await.expect("the next stop");
+    drop(store);
+    let again = open(&data(&dir)).await.expect("the directory opens again");
+    again.shutdown().await.expect("shutdown");
+}
+
+/// A change stream the caller keeps holds the state file; the stop says so at the end of
+/// its wait instead of answering that all is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_that_cannot_release_the_files_says_so() {
+    let dir = TempDir::new("shutdown-held");
+    let store = open(&data(&dir)).await.expect("open");
+    let changes = store.watch(None, WatchFilter::all()).expect("a watch");
+    let stopped = store.shutdown().await;
+    assert!(
+        matches!(&stopped, Err(StoreError::Storage(message)) if message.contains("still held")),
+        "{stopped:?}"
+    );
+    drop(changes);
+    drop(store);
+    let again = open(&data(&dir)).await.expect("the directory opens again");
+    again.shutdown().await.expect("shutdown");
+}

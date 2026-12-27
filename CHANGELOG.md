@@ -4,6 +4,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Fixed
+
+- A restore of a good backup on a busy machine no longer ends with "Database already open. Cannot acquire lock.". A store that stopped did not wait for its own maintenance task, which could hold the files for a moment longer than the stop. The stop now waits for the store's own tasks. When the files are still held ten seconds after that, the stop says so in the log and answers an error, and a restore reports an error of that stop; both were silent.
+
 ## [0.0.14] - 2026-12-27
 
 ### Added
