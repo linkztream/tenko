@@ -169,9 +169,11 @@ impl Drop for OfflineCopy {
         self.log.shutdown();
         self.sm.wake_all();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while (self.log.handles() > 1 || self.sm.handles() > 1)
-            && std::time::Instant::now() < deadline
-        {
+        while self.log.handles() > 1 || self.sm.handles() > 1 {
+            if std::time::Instant::now() >= deadline {
+                tracing::error!("the files of a closed store are still held after 10 s");
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
@@ -253,4 +255,56 @@ pub async fn replay(kept: &Path, work: &Path) -> Result<Replayed, StoreError> {
         meta: built.meta,
         tail,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        sync::{Mutex, PoisonError},
+    };
+
+    use tenko_core::testing::TempDir;
+
+    use super::*;
+    use crate::raft::{RaftStore, RaftStoreConfig};
+
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Logged {
+        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+            let mut logged = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            logged.extend_from_slice(line);
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The drop of a copy whose files stay held says so at the end of its wait.
+    #[tokio::test]
+    async fn a_copy_that_cannot_release_its_files_says_so() {
+        let dir = TempDir::new("offline-copy-held");
+        let mut config = RaftStoreConfig::new(dir.path());
+        config.fsync_probe_samples = 0;
+        let store = RaftStore::open(config).await.expect("open");
+        store.shutdown().await.expect("shutdown");
+        drop(store);
+
+        let copy = inspect(dir.path()).await.expect("inspect");
+        let held = copy.sm.clone();
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || drop(copy));
+        drop(held);
+        let logged = logged.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let logged = String::from_utf8_lossy(&logged);
+        assert!(logged.contains("still held"), "{logged:?}");
+    }
 }
