@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use tenko_core::{AuditSeq, NodeId, Revision, Timestamp};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 /// Body of `GET /health` (liveness): the process answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -22,6 +22,26 @@ pub struct Readiness {
     pub status: String,
     /// Store revision the node has applied.
     pub revision: Revision,
+}
+
+/// Query of `GET /health/ready`. An unknown parameter is refused: a mistyped check must not
+/// answer ready.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+pub struct ReadyQuery {
+    /// Also ask whether this role could answer a request on this node now.
+    #[param(inline)]
+    pub role: Option<ReadyRole>,
+}
+
+/// The roles `GET /health/ready` can be asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyRole {
+    /// The DHCP role: it runs, a listener is bound, a scope is served and a new lease could
+    /// be stored.
+    Dhcp,
 }
 
 /// Body of `GET /system/status`.

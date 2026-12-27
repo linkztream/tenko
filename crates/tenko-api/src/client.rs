@@ -55,7 +55,7 @@ use crate::{
     dto::{
         Page,
         audit::{AuditQuery, AuditVerifyReport},
-        system::{Health, Readiness, SystemStatus},
+        system::{Health, Readiness, ReadyQuery, ReadyRole, SystemStatus},
     },
     problem::{PROBLEM_JSON, ProblemDetails},
 };
@@ -405,6 +405,17 @@ impl Client {
     /// [`ClientError`]: see the type.
     pub async fn ready(&self) -> Result<Readiness, ClientError> {
         self.get("/health/ready").await
+    }
+
+    /// `GET /health/ready?role=dhcp`: like [`Client::ready`], and the node could answer a DHCP
+    /// request now. A server of 0.0.14 or earlier does not know the question and answers ready.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`]: see the type.
+    pub async fn dhcp_ready(&self) -> Result<Readiness, ClientError> {
+        let role = Some(ReadyRole::Dhcp);
+        self.get_query("/health/ready", &ReadyQuery { role }).await
     }
 
     /// `GET /system/status`: version, store, TLS and warnings of the node.

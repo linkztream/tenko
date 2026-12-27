@@ -43,7 +43,7 @@ use std::sync::{Arc, atomic::Ordering};
 
 use axum::{
     Extension, Json,
-    extract::State,
+    extract::{Query, State, rejection::QueryRejection},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -66,7 +66,8 @@ use uuid::Uuid;
 use crate::{
     dto::system::{
         DataFormatStatus, Health, HostStatus, LeaderServiceState, LeaderStatus, MetricsStatus,
-        NodeStatus, Readiness, StatusWarning, StoreDiskView, StoreSummary, SystemStatus, UiStatus,
+        NodeStatus, Readiness, ReadyQuery, ReadyRole, StatusWarning, StoreDiskView, StoreSummary,
+        SystemStatus, UiStatus,
     },
     extract::Ctx,
     problem::{ApiError, ProblemDetails, codes},
@@ -874,13 +875,21 @@ async fn health(running: Option<Extension<RunningVersion>>) -> Json<Health> {
     tag = "system",
     operation_id = "ready",
     summary = "Readiness probe",
+    params(ReadyQuery),
     responses(
-        (status = 200, description = "The node serves requests", body = Readiness),
-        (status = 503, description = "Not ready: starting, catching up or shutting down", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 200, description = "The node serves requests; with `role=dhcp` it could also answer a DHCP request now", body = Readiness),
+        (status = 400, description = "Another role or another query parameter (`sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = "Not ready (`sys.not_ready`, the cause in `params.reason`): `starting`, `shutting_down`, `store_stopped`, `store_unavailable`; with `role=dhcp` also `dhcp_not_running`, `dhcp_no_listener`, `dhcp_no_scope`, `dhcp_lagging`, `dhcp_store_refused`, `store_read_only` and `store_disk_reserve`", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security()
 )]
-async fn ready(State(state): State<AppState>) -> Result<Json<Readiness>, ApiError> {
+async fn ready(
+    State(state): State<AppState>,
+    dhcp: Option<Extension<super::dhcp::DhcpNodeSlot>>,
+    query: Result<Query<ReadyQuery>, QueryRejection>,
+) -> Result<Json<Readiness>, ApiError> {
+    let Query(query) = query
+        .map_err(|rejection| ApiError::new(codes::INVALID_QUERY, 400, rejection.body_text()))?;
     let not_ready = |reason: &str| {
         ApiError::new(
             codes::NOT_READY,
@@ -903,10 +912,44 @@ async fn ready(State(state): State<AppState>) -> Result<Json<Readiness>, ApiErro
         .read(ReadConsistency::Local)
         .await
         .map_err(|_| not_ready("store_unavailable"))?;
+    if query.role == Some(ReadyRole::Dhcp) {
+        let role = dhcp.and_then(|Extension(slot)| slot.status());
+        if let Some(reason) = dhcp_unready(&state, role.as_ref()) {
+            return Err(not_ready(reason));
+        }
+    }
     Ok(Json(Readiness {
         status: "ready".to_owned(),
         revision: view.revision(),
     }))
+}
+
+/// Why this node could not answer a DHCP request now; none while it could. `role` is the
+/// report the health rows come from ([`dhcp_role_warnings`]), none while no dhcp role runs.
+fn dhcp_unready(
+    state: &AppState,
+    role: Option<&tenko_dhcp::role::DhcpStatus>,
+) -> Option<&'static str> {
+    let Some(role) = role else {
+        return Some("dhcp_not_running");
+    };
+    let served =
+        (role.leases_v4() && role.scopes > 0) || (!role.listeners6.is_empty() && role.scopes6 > 0);
+    // The role learns of a store that takes no write from a client's request; ask before it.
+    // A new lease is a new row, which the disk guard refuses below the margin already.
+    let read_only = !state.store.status().quorum.accepts_writes();
+    let safety = state.store.safety();
+    let low_disk = safety.is_some_and(|safety| safety.pressure != Pressure::Normal);
+    [
+        (!role.serving, "dhcp_no_listener"),
+        (!served, "dhcp_no_scope"),
+        (role.lagging.is_some(), "dhcp_lagging"),
+        (!role.accepting, "dhcp_store_refused"),
+        (read_only, "store_read_only"),
+        (low_disk, "store_disk_reserve"),
+    ]
+    .into_iter()
+    .find_map(|(fails, reason)| fails.then_some(reason))
 }
 
 #[allow(
@@ -2030,5 +2073,280 @@ mod tests {
         let status = bench.get("/system/status").await;
         let warnings = status.with_code("warnings", StoreError::CODEC);
         assert_eq!(warnings.len(), 1, "{}", status.body);
+    }
+
+    // `GET /health/ready?role=dhcp`: whether this node could answer a DHCP request now.
+
+    use tenko_dhcp::{
+        role::{CommandResult, DhcpNode, DhcpStatus, Lagging},
+        server::ListenerInfo,
+        v4::engine::ListenMode,
+        v6::server::Listener6Info,
+    };
+
+    /// A dhcp role with this report.
+    struct Reports(DhcpStatus);
+
+    #[async_trait::async_trait]
+    impl DhcpNode for Reports {
+        fn node(&self) -> tenko_core::NodeId {
+            self.0.node
+        }
+
+        fn status(&self) -> DhcpStatus {
+            self.0.clone()
+        }
+
+        async fn execute(&self, kind: &str, _: &[u8]) -> CommandResult {
+            panic!("the probe runs no command, not {kind}")
+        }
+    }
+
+    /// The report of a role that serves two DHCPv4 scopes on one listener.
+    fn serving() -> DhcpStatus {
+        use tenko_core::dhcp::BindingState::{
+            Abandoned, Active, Backup, Expired, Free, Released, Reset,
+        };
+        let none =
+            [Free, Active, Expired, Released, Abandoned, Reset, Backup].map(|state| (state, 0));
+        DhcpStatus {
+            node: tenko_core::NodeId(7),
+            serving: true,
+            accepting: true,
+            refusal: None,
+            derived: None,
+            probe: false,
+            probe_expected: false,
+            listeners: vec![ListenerInfo {
+                address: "192.0.2.10:67".parse().expect("address"),
+                mode: ListenMode::Direct,
+                interface: Some("eth0".to_owned()),
+                workers: 1,
+                link_layer: true,
+            }],
+            scopes: 2,
+            leases: none,
+            last_commit: None,
+            revision: tenko_core::Revision(40),
+            lag: 0,
+            started: Timestamp::UNIX_EPOCH,
+            installs: 0,
+            proxies: Vec::new(),
+            listeners6: Vec::new(),
+            scopes6: 0,
+            leases6: none,
+            ra: tenko_dhcp::ra::RaReport::default(),
+            server_duid: None,
+            relays: tenko_dhcp::relay::RelayReport::default(),
+            limits: tenko_dhcp::limits::LimitReport::default(),
+            lagging: None,
+        }
+    }
+
+    /// What `/health/ready` with `query` answers on a node whose dhcp role reports `role`,
+    /// to a caller without credentials.
+    async fn ready_with(
+        bench: &Bench,
+        role: Option<DhcpStatus>,
+        query: &str,
+    ) -> (u16, serde_json::Value) {
+        let slot = crate::routes::dhcp::DhcpNodeSlot::default();
+        if let Some(status) = role {
+            slot.set(Arc::new(Reports(status)));
+        }
+        let request = Request::get(format!("/api/v1/health/ready{query}"))
+            .body(Body::empty())
+            .expect("request");
+        let response = crate::api(bench.state.clone())
+            .0
+            .layer(Extension(slot))
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&body).expect("JSON"))
+    }
+
+    /// The whole of what a 503 says beside its fixed members: the reason.
+    #[track_caller]
+    fn assert_unready((status, body): (u16, serde_json::Value), reason: &str) {
+        assert_eq!(status, 503, "{reason}: {body}");
+        assert_eq!(body["code"], codes::NOT_READY, "{body}");
+        assert_eq!(
+            body["params"],
+            serde_json::json!({ "reason": reason }),
+            "{body}"
+        );
+        assert_eq!(
+            body["detail"],
+            format!("the node is not ready: {reason}"),
+            "nothing about the node: {body}"
+        );
+    }
+
+    /// The probe of the load balancer, the image and the installer does not look at DHCP.
+    #[tokio::test(start_paused = true)]
+    async fn the_bare_probe_answers_the_same_whatever_the_dhcp_role_does() {
+        let bench = Bench::new().await;
+        let ready = serde_json::json!({
+            "status": "ready",
+            "revision": bench.state.store().status().revision,
+        });
+        let stopped = DhcpStatus {
+            serving: false,
+            listeners: Vec::new(),
+            ..serving()
+        };
+        for role in [None, Some(stopped), Some(serving())] {
+            assert_eq!(ready_with(&bench, role, "").await, (200, ready.clone()));
+        }
+        // A node that serves DHCP gives the same answer to both.
+        let served = ready_with(&bench, Some(serving()), "?role=dhcp").await;
+        assert_eq!(served, (200, ready));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_dhcp_probe_names_what_keeps_the_role_from_answering() {
+        let bench = Bench::new().await;
+        assert_unready(
+            ready_with(&bench, None, "?role=dhcp").await,
+            "dhcp_not_running",
+        );
+        let v6 = Listener6Info {
+            address: "[2001:db8::10]:547".parse().expect("address"),
+            mode: ListenMode::Relay,
+            interface: None,
+            workers: 1,
+        };
+        let cases = [
+            (
+                "dhcp_no_listener",
+                DhcpStatus {
+                    serving: false,
+                    listeners: Vec::new(),
+                    ..serving()
+                },
+            ),
+            (
+                "dhcp_no_scope",
+                DhcpStatus {
+                    scopes: 0,
+                    ..serving()
+                },
+            ),
+            // A scope of the family that no listener answers is not served.
+            (
+                "dhcp_no_scope",
+                DhcpStatus {
+                    scopes: 0,
+                    scopes6: 1,
+                    ..serving()
+                },
+            ),
+            (
+                "dhcp_no_scope",
+                DhcpStatus {
+                    listeners: Vec::new(),
+                    listeners6: vec![v6.clone()],
+                    ..serving()
+                },
+            ),
+            (
+                "dhcp_lagging",
+                DhcpStatus {
+                    lagging: Some(Lagging {
+                        behind_secs: 61,
+                        scopes: Vec::new(),
+                        networks: Vec::new(),
+                    }),
+                    ..serving()
+                },
+            ),
+            (
+                "dhcp_store_refused",
+                DhcpStatus {
+                    accepting: false,
+                    ..serving()
+                },
+            ),
+        ];
+        for (reason, role) in cases {
+            assert_unready(ready_with(&bench, Some(role), "?role=dhcp").await, reason);
+        }
+        let only_v6 = DhcpStatus {
+            listeners: Vec::new(),
+            scopes: 0,
+            listeners6: vec![v6],
+            scopes6: 1,
+            ..serving()
+        };
+        assert_eq!(ready_with(&bench, Some(only_v6), "?role=dhcp").await.0, 200);
+    }
+
+    /// The store takes no new lease before the role has met a refusal: without a quorum, and
+    /// below the margin already, not only below the reserve. A node that is starting says so.
+    #[tokio::test(start_paused = true)]
+    async fn the_dhcp_probe_names_a_store_that_takes_no_new_lease() {
+        let bench = Bench::new().await;
+        for (pressure, ready) in [
+            (Pressure::Normal, true),
+            (Pressure::Margin, false),
+            (Pressure::Reserve, false),
+        ] {
+            bench.rig.report(StoreSafety {
+                free_bytes: 10,
+                reserve_bytes: 100,
+                margin_bytes: 200,
+                pressure,
+                compacting: false,
+                snapshotting: false,
+                snapshot_failed: false,
+                stopped: None,
+                restartable: false,
+                free_unknown: false,
+                running_secs: 0,
+            });
+            let answer = ready_with(&bench, Some(serving()), "?role=dhcp").await;
+            if ready {
+                assert_eq!(answer.0, 200, "{pressure:?}: {}", answer.1);
+            } else {
+                assert_unready(answer, "store_disk_reserve");
+            }
+            assert_eq!(ready_with(&bench, Some(serving()), "").await.0, 200);
+        }
+
+        bench.rig.has_quorum(tenko_store::QuorumState::Electing {
+            since: Timestamp::UNIX_EPOCH,
+        });
+        assert_unready(
+            ready_with(&bench, Some(serving()), "?role=dhcp").await,
+            "store_read_only",
+        );
+        assert_eq!(ready_with(&bench, Some(serving()), "").await.0, 200);
+
+        bench.state.set_ready(false);
+        for query in ["", "?role=dhcp"] {
+            assert_unready(ready_with(&bench, Some(serving()), query).await, "starting");
+        }
+    }
+
+    /// A mistyped check must not stay green: neither the value nor the name is guessed.
+    #[tokio::test(start_paused = true)]
+    async fn the_probe_refuses_a_role_it_does_not_know() {
+        let bench = Bench::new().await;
+        for query in [
+            "?role=dns",
+            "?role=DHCP",
+            "?role=",
+            "?role=dhcp&role=dhcp",
+            "?roles=dhcp",
+        ] {
+            let (status, body) = ready_with(&bench, Some(serving()), query).await;
+            assert_eq!(status, 400, "{query}: {body}");
+            assert_eq!(body["code"], codes::INVALID_QUERY, "{query}: {body}");
+        }
     }
 }

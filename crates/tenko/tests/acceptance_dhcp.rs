@@ -17,6 +17,8 @@
 //!   address again, and the table holds every lease.
 //! - A release through the API ends the binding, and the history shows it.
 //! - A node with the role and no listener says so in the health view.
+//! - `GET /health/ready?role=dhcp` and `tenko health --role dhcp`, which a watcher outside
+//!   Tenko asks, follow the scope and the role; the bare probe does not.
 //!
 //! On Windows the listener is the one shared UDP socket of the workers; on Linux the
 //! workers have a socket each with `SO_REUSEPORT` (`docs/dhcp.md` section 10).
@@ -29,7 +31,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use serve_support::{Node, api::Api, wait_for_setup_token};
+use serve_support::{Node, api::Api, put_stop, wait_for_setup_token};
 use tenko_core::testing::{FreePort, free_port, wait_until};
 use tenko_dhcp::v4::{Message, MessageType};
 
@@ -387,4 +389,92 @@ fn a_dhcp_role_without_a_listener_says_so() {
     api.get(&format!("/nodes/{}/dhcp", node_id + 7)).expect(404);
     let mut server = server;
     server.stop().assert_graceful_shutdown();
+}
+
+/// Why the node says that it cannot answer a DHCP request; none while it says that it can.
+#[track_caller]
+fn dhcp_unready(watcher: &Api) -> Option<String> {
+    let reply = watcher.get("/health/ready?role=dhcp");
+    if reply.status == 200 {
+        return None;
+    }
+    let problem = reply.expect(503);
+    assert_eq!(problem["code"], "sys.not_ready", "{problem}");
+    Some(problem["params"]["reason"].as_str()?.to_owned())
+}
+
+/// What a watcher without an account reads while the scope is switched on and off, and after
+/// the stop on the machine: `tenko dhcp shutdown` writes the stop file and restarts the
+/// service. The bare probe, which load balancers and the installer read, stays ready.
+#[test]
+fn the_dhcp_probe_follows_the_scope_and_the_stop_and_the_bare_probe_does_not() {
+    let port = free_port().release();
+    let mut node = Node::new()
+        .with_args(&["--roles", "controller,dhcp"])
+        .with_config(&format!(
+            "[dhcp]\nlisten = [{{ address = \"127.0.0.1\", mode = \"relay\" }}]\nport = {port}\n\
+             workers = 1\n"
+        ));
+    let mut server = node.start();
+    server
+        .wait_stdout_line(Duration::from_secs(30), |text| {
+            text.starts_with("dhcp role answering on")
+        })
+        .unwrap_or_else(|| panic!("no dhcp line\n{}", server.diagnostics()));
+    let mut api = Api::new(&node);
+    api.setup(&wait_for_setup_token(&server));
+    let watcher = api.anonymous();
+    assert_eq!(dhcp_unready(&watcher).as_deref(), Some("dhcp_no_scope"));
+
+    let prefix = api
+        .post("/prefixes", &json!({ "cidr": "192.0.2.0/24" }))
+        .expect(201)["item"]["id"]
+        .as_str()
+        .expect("a prefix id")
+        .to_owned();
+    api.post(
+        &format!("/prefixes/{prefix}/ranges"),
+        &json!({ "first": "192.0.2.100", "last": "192.0.2.199", "role": "dhcp_pool" }),
+    )
+    .expect(201);
+    api.post("/dhcp/scopes", &json!({ "prefix": prefix }))
+        .expect(201);
+    // The scope reaches the role through the feed.
+    let becomes = |reason: Option<&str>| {
+        wait_until("the probe follows the scope", || {
+            let seen = dhcp_unready(&watcher);
+            if seen.as_deref() == reason {
+                Ok(())
+            } else {
+                Err(seen)
+            }
+        });
+    };
+    becomes(None);
+    node.client(&["health", "--role", "dhcp"])
+        .assert_code(0)
+        .assert_stdout_contains("ready at revision");
+    for (enabled, reason) in [(false, Some("dhcp_no_scope")), (true, None)] {
+        api.patch(
+            &format!("/dhcp/scopes/{prefix}"),
+            &json!({ "enabled": enabled }),
+            None,
+        )
+        .ok();
+        becomes(reason);
+    }
+
+    put_stop(&node.config_path().with_file_name("local-stop"), "dhcp\n");
+    server.stop().assert_graceful_shutdown();
+    let mut server = node.start();
+    assert_eq!(dhcp_unready(&watcher).as_deref(), Some("dhcp_not_running"));
+    assert_eq!(watcher.get("/health/ready").expect(200)["status"], "ready");
+    node.client(&["health"]).assert_code(0);
+    node.client(&["health", "--role", "dhcp"])
+        .assert_code(5)
+        .assert_stderr_contains("dhcp_not_running");
+    server
+        .stop()
+        .assert_graceful_shutdown()
+        .assert_stderr_contains("the dhcp role is stopped on this machine by its administrator");
 }

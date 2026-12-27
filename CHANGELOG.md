@@ -4,6 +4,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Added
+
+- A monitor outside Tenko can ask whether a node gives addresses: `GET /api/v1/health/ready?role=dhcp`, without an account, and `tenko health --role dhcp`. It answers 200 only while the DHCP role runs, a listener is bound, a scope with **Serve clients** on is served and the store takes a new lease; otherwise 503 `sys.not_ready` with the cause in `params.reason`, such as `dhcp_not_running` or `dhcp_no_scope` (`docs/dhcp.md` section 10.6). Without `role` the answer is as before and does not look at DHCP. Another role, or another query parameter, answers 400. Earlier versions ignore `role` and answer 200, so upgrade the node before you rely on the check.
+
 ### Fixed
 
 - A restore of a good backup on a busy machine no longer ends with "Database already open. Cannot acquire lock.". A store that stopped did not wait for its own maintenance task, which could hold the files for a moment longer than the stop, as could the sign-in service's watch of the user records. The stop now waits for both. When the files are still held ten seconds after the store closed them, the stop says so in the log and answers an error, a restore reports an error of that stop, and a forced step of the cluster recovery logs it; all three were silent.

@@ -42539,14 +42539,17 @@ export interface operations {
     };
     ready: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Also ask whether this role could answer a request on this node now. */
+                role?: "dhcp";
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description The node serves requests */
+            /** @description The node serves requests; with `role=dhcp` it could also answer a DHCP request now */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -42555,7 +42558,16 @@ export interface operations {
                     "application/json": components["schemas"]["Readiness"];
                 };
             };
-            /** @description Not ready: starting, catching up or shutting down */
+            /** @description Another role or another query parameter (`sys.invalid_query`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Not ready (`sys.not_ready`, the cause in `params.reason`): `starting`, `shutting_down`, `store_stopped`, `store_unavailable`; with `role=dhcp` also `dhcp_not_running`, `dhcp_no_listener`, `dhcp_no_scope`, `dhcp_lagging`, `dhcp_store_refused`, `store_read_only` and `store_disk_reserve` */
             503: {
                 headers: {
                     [name: string]: unknown;

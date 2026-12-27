@@ -17,6 +17,10 @@ pub struct HealthArgs {
     /// Ask the liveness probe instead of the readiness probe.
     #[arg(long)]
     pub live: bool,
+
+    /// Also ask whether this role could answer a request on the node now.
+    #[arg(long, value_name = "ROLE", value_parser = ["dhcp"], conflicts_with = "live")]
+    pub role: Option<String>,
 }
 
 /// Runs `tenko health`.
@@ -37,7 +41,10 @@ pub async fn run(args: &HealthArgs) -> Result<Output, Failure> {
             target.url, health.status, health.version
         )));
     }
-    let ready = client.ready().await?;
+    let ready = match args.role {
+        Some(_) => client.dhcp_ready().await?,
+        None => client.ready().await?,
+    };
     if target.json {
         return Ok(Output::json(&ready));
     }

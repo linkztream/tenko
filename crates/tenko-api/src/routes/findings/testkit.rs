@@ -50,7 +50,7 @@ use tenko_jobs::{
     tables::{BY_STATE, JOBS},
 };
 use tenko_store::{
-    ChangeSet, ChangeStream, Committed, DerivedIndex, KeyRange, Leadership, MemStore,
+    ChangeSet, ChangeStream, Committed, DerivedIndex, KeyRange, Leadership, MemStore, QuorumState,
     ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError, StoreSafety, StoreStatus,
     Versioned, WatchError, WatchFilter, WriteBatch,
 };
@@ -109,6 +109,7 @@ struct Plan {
     /// How long after its commit a change comes out of a stream.
     behind: Duration,
     safety: Option<StoreSafety>,
+    quorum: Option<QuorumState>,
     /// The tables scanned and read by key, and the opened streams, with their times.
     scans: Vec<(TableName, Instant)>,
     gets: Vec<(TableName, Instant)>,
@@ -138,6 +139,7 @@ impl Rig {
                 opens: Instant::now(),
                 behind: Duration::ZERO,
                 safety: None,
+                quorum: None,
                 scans: Vec::new(),
                 gets: Vec::new(),
                 watches: Vec::new(),
@@ -174,6 +176,11 @@ impl Rig {
     /// What the disk guard reports.
     pub(crate) fn report(&self, safety: StoreSafety) {
         lock(&self.plan).safety = Some(safety);
+    }
+
+    /// What the store says of its quorum; it takes writes all the same.
+    pub(crate) fn has_quorum(&self, quorum: QuorumState) {
+        lock(&self.plan).quorum = Some(quorum);
     }
 
     /// From now on no journal stream opens.
@@ -352,7 +359,11 @@ impl Store for Rig {
     }
 
     fn status(&self) -> StoreStatus {
-        self.inner.status()
+        let status = self.inner.status();
+        StoreStatus {
+            quorum: lock(&self.plan).quorum.unwrap_or(status.quorum),
+            ..status
+        }
     }
 
     fn leadership(&self) -> watch::Receiver<Option<Leadership>> {
