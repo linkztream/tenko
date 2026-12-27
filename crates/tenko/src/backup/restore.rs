@@ -702,9 +702,10 @@ pub(crate) async fn install_at(
     learner_config.address = address.to_owned();
     let learner = RaftStore::open(learner_config.clone()).await?;
     let installed = install_snapshot(&learner, node, address, position, vote_term, snapshot).await;
-    let _ = learner.shutdown().await;
+    let closed = learner.shutdown().await;
     drop(learner);
     installed?;
+    closed?;
 
     let mut config = learner_config;
     config.bootstrap = true;
