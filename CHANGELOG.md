@@ -4,6 +4,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+## [0.0.15] - 2026-12-27
+
 ### Added
 
 - A monitor outside Tenko can ask whether a node gives addresses: `GET /api/v1/health/ready?role=dhcp`, without an account, and `tenko health --role dhcp`. It answers 200 only while the DHCP role runs, a listener is bound, a new client can reach a scope with **Serve clients** on (through a trusted relay, or on the link of a listener), no worker of the role has ended by a fault and the store takes a new lease; otherwise 503 `sys.not_ready` with the cause in `params.reason`, such as `dhcp_not_running`, `dhcp_no_scope` or `dhcp_scope_unreachable` (`docs/dhcp.md` section 10.6). Without `role` the answer is as before and does not look at DHCP. Another role, or another query parameter, answers 400. Earlier versions ignore `role` and answer 200, so upgrade the node before you rely on the check.
