@@ -191,6 +191,16 @@ pub fn run_tenko(args: &[&str], env: &[(&str, &str)]) -> Outcome {
     run(command, None)
 }
 
+/// Writes a local stop as root's command leaves it, mode 0644 whatever the umask of the test.
+pub fn put_stop(path: &Path, text: &str) {
+    std::fs::write(path, text).expect("the stop");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+}
+
 /// The lines of `text` that contain `needle`.
 pub fn lines_with<'a>(text: &'a str, needle: &str) -> Vec<&'a str> {
     text.lines().filter(|line| line.contains(needle)).collect()

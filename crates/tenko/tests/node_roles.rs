@@ -16,7 +16,7 @@ mod serve_support;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use serve_support::{Node, Proc, api::Api, wait_for_setup_token};
+use serve_support::{Node, Proc, api::Api, put_stop, wait_for_setup_token};
 use tenko_core::testing::wait_until;
 
 /// How long a supervised server may take to stop by itself after a role change.
@@ -366,16 +366,6 @@ fn a_local_stop_wins_over_roles_and_the_stored_set() {
     assert_eq!(status_roles(&api), [json!("controller")]);
     assert!(warning_codes(&api).contains(&"node.roles.local_stop_unreadable".to_owned()));
     server.stop().assert_code(0);
-}
-
-/// Writes a local stop as root's command leaves it, mode 0644 whatever the umask of the test.
-fn put_stop(path: &std::path::Path, text: &str) {
-    std::fs::write(path, text).expect("the stop");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-    }
 }
 
 /// A local stop of dns over `--roles`: the dns role does not run while dhcp does, and a stop
