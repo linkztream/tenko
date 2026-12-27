@@ -14,7 +14,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Fixed
 
-- The box **Restricted** in the dialog **New scope** shows what is stored. Under the Hardened profile the box was not ticked, but the server made the scope restricted, so clients without an allow entry got no answer. The box is now ticked from the start under Hardened, and the dialog always sends what the box shows: take the tick away for a scope without the restriction. Under the other profiles nothing changes.
+- The box **Restricted** in the dialog **New scope** shows what is stored. Under the Hardened profile the box was not ticked, but the server made the scope restricted, so clients without an allow entry got no answer. The box is now ticked from the start under Hardened: take the tick away for a scope without the restriction. Under the other profiles nothing changes.
 - A restore of a good backup on a busy machine no longer ends with "Database already open. Cannot acquire lock.". A store that stopped did not wait for its own maintenance task, which could hold the files for a moment longer than the stop, as could the sign-in service's watch of the user records. The stop now waits for both. When the files are still held ten seconds after the store closed them, the stop says so in the log and answers an error, a restore reports an error of that stop, and a forced step of the cluster recovery logs it; all three were silent.
 
 ## [0.0.14] - 2026-12-27

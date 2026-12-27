@@ -95,8 +95,8 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
     event.preventDefault();
     if (busy()) return;
     const e: Record<string, string> = {};
-    // Both boxes are always sent: the server takes a missing `enabled` as true, a missing `restricted` as its profile has it.
-    const body: ScopeCreate = { prefix: prefix(), enabled: enabled(), restricted: restricted() };
+    // Always sent: the server takes a missing `enabled` as true.
+    const body: ScopeCreate = { prefix: prefix(), enabled: enabled() };
     if (prefix() === "") e.prefix = t("dhcp.check.prefix");
     if (!chosenV6() && serverId().trim() !== "") {
       const ip = parseIp(serverId());
@@ -115,6 +115,8 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
     const auth = boolOf(authoritative());
     if (auth !== undefined) body.authoritative = auth;
     if (network() !== "") body.shared_network = network();
+    // An empty box that nobody touched is left to the server: its profile can be Hardened while the page still has the old one.
+    if (restricted() || chosenRestricted() !== undefined) body.restricted = restricted();
     if (description().trim() !== "") body.description = description().trim();
     setBusy(true);
     setError(undefined);

@@ -131,7 +131,7 @@ describe("creating a scope", () => {
     fireEvent.click(within(dialog).getByTestId("form-submit"));
     await waitFor(() => expect(rows("dhcp-scopes").map((r) => r.dataset.key)).toEqual(["192.0.2.0/24", "2001:db8:0:10::/64", "2001:db8:0:30::/64", "2001:db8:1::/48"]));
     // The server identifier typed for the IPv4 network was not sent.
-    expect(writes().find((w) => w.method === "POST" && w.url.endsWith("/api/v1/dhcp/scopes"))?.body).toEqual({ prefix: IOT_V6, enabled: true, restricted: false, description: "IoT, IPv6" });
+    expect(writes().find((w) => w.method === "POST" && w.url.endsWith("/api/v1/dhcp/scopes"))?.body).toEqual({ prefix: IOT_V6, enabled: true, description: "IoT, IPv6" });
     expect(within(cell(row("dhcp-scopes", "2001:db8:0:30::/64"), "enabled")).getByTestId("scope-enabled").dataset.key).toBe("on");
     expect(dhcpState().scopes.find((s) => s.prefix === IOT_V6)?.family).toBe("v6");
     expect(within(cell(row("dhcp-scopes", "2001:db8:0:30::/64"), "family")).getByTestId("scope-family").dataset.key).toBe("v6");
@@ -157,14 +157,15 @@ describe("creating a scope", () => {
     ["lab", false],
     // A profile the page does not know counts as Hardened.
     [undefined, true],
-  ] as const)("starts Restricted as the profile %s has it and sends what the box shows", async (profile, restricted) => {
+  ] as const)("starts Restricted as the profile %s has it, and leaves an untouched empty box to the server", async (profile, restricted) => {
     useProfile(profile);
     const writes = recordWrites();
     const { box, submit } = await openForm();
     expect(box.checked).toBe(restricted);
     fireEvent.click(submit);
     await waitFor(() => expect(dhcpState().scopes.find((s) => s.prefix === DHCP_IDS.iot)?.restricted).toBe(restricted));
-    expect(writes()[0]?.body).toEqual({ prefix: DHCP_IDS.iot, enabled: false, restricted });
+    // The page can have the old profile for some seconds after a switch to Hardened: `false` would then open the scope.
+    expect(writes()[0]?.body).toEqual({ prefix: DHCP_IDS.iot, enabled: false, ...(restricted ? { restricted } : {}) });
   });
 
   it("follows a profile that changes to Hardened while the form is open, and sends the tick the person takes away", async () => {
