@@ -542,6 +542,9 @@ impl WeakRaftStore {
     }
 }
 
+/// The store's own tasks, each until it has ended.
+type Tasks = Mutex<Vec<JoinHandle<()>>>;
+
 struct Inner {
     config: RaftStoreConfig,
     raft: Raft,
@@ -570,8 +573,10 @@ struct Inner {
     confirmer: Arc<Confirmer>,
     /// Who leads, from the metrics (`Store::leadership`).
     leadership: Arc<LeadershipState>,
-    /// The coalescer first, then every other task of the store.
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The coalescer's task, which a stop lets finish.
+    proposer: tokio::sync::Mutex<JoinHandle<()>>,
+    /// Every other task, which a stop aborts.
+    tasks: Tasks,
     /// The coalescer's permits of entries in flight ([`coalescer::answered`]).
     inflight: Arc<tokio::sync::Semaphore>,
     /// A temporary data directory removed when the store is dropped.
@@ -920,7 +925,8 @@ impl RaftStore {
             coalescer: coalescer_stats,
             confirmer,
             leadership: Arc::new(LeadershipState::new(isolation_after)),
-            tasks: Mutex::new(vec![coalescer]),
+            proposer: tokio::sync::Mutex::new(coalescer),
+            tasks: Tasks::default(),
             inflight,
             temp_dir,
             disk,
@@ -1654,36 +1660,30 @@ impl RaftStore {
         inner.closed.store(true, Ordering::SeqCst);
         // Close the queue: the coalescer proposes what is queued and ends.
         drop(lock(&inner.queue).take());
-        let coalescer = {
-            let mut tasks = lock(&inner.tasks);
-            (!tasks.is_empty()).then(|| tasks.remove(0))
-        };
-        if let Some(mut coalescer) = coalescer {
-            if tokio::time::timeout(inner.config.write_timeout, &mut coalescer)
+        // Every handle stays in its place, so a stop that is cut off while it waits loses none.
+        let mut coalescer = inner.proposer.lock().await;
+        if !coalescer.is_finished()
+            && tokio::time::timeout(inner.config.write_timeout, &mut *coalescer)
                 .await
                 .is_err()
-            {
-                // Past the close wait nothing more is claimed: what is still queued is
-                // answered `ShuttingDown` and never applied.
-                coalescer.abort();
-                let _ = coalescer.await;
-            }
-            // Then the answers of what it handed over, within a share of the stop's budget.
-            coalescer::answered(
-                &inner.inflight,
-                &inner.config.coalescer,
-                inner.answer_wait(),
-            )
-            .await;
+        {
+            // Past the close wait nothing more is claimed: what is still queued is
+            // answered `ShuttingDown` and never applied.
+            coalescer.abort();
+            let _ = (&mut *coalescer).await;
         }
-        // An aborted task holds the store, and with it both files, until it has ended; the
-        // maintenance task can start a compaction before it does.
-        loop {
-            let Some(task) = lock(&inner.tasks).pop() else {
-                break;
-            };
-            task.abort();
-            let _ = task.await;
+        // Then the answers of what it handed over, within a share of the stop's budget.
+        coalescer::answered(
+            &inner.inflight,
+            &inner.config.coalescer,
+            inner.answer_wait(),
+        )
+        .await;
+        // Before the leadership ends, which a task may still publish. `released` waits again
+        // for one that does not end in time, and says so.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while abort_unfinished(&inner.tasks) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         inner.shutdown.store(true, Ordering::SeqCst);
         inner.leadership.close();
@@ -1694,7 +1694,7 @@ impl RaftStore {
             .unwrap_or_else(|error| Err(StoreError::Storage(error.to_string())));
         inner.sm.wake_all();
         inner.log.shutdown();
-        let released = released(&inner.log, &inner.sm).await;
+        let released = released(&inner.tasks, &inner.log, &inner.sm).await;
         checkpoint.and(released)
     }
 }
@@ -1726,18 +1726,29 @@ async fn release(raft: Raft, log: &LogStore, sm: &StateMachine) {
     drop(raft);
     log.shutdown();
     // Logged there; the caller answers why the start failed.
-    let _ = released(log, sm).await;
+    let _ = released(&Tasks::default(), log, sm).await;
 }
 
-/// Waits until only the caller holds the two databases: openraft's state machine worker and
-/// replication tasks release their handles shortly after the core stops.
-async fn released(log: &LogStore, sm: &StateMachine) -> Result<(), StoreError> {
+/// Aborts the tasks that have not ended and counts them: each holds the store, and with it
+/// both files, until its next await, and the maintenance task can start a compaction before.
+fn abort_unfinished(tasks: &Tasks) -> usize {
+    let tasks = lock(tasks);
+    let unfinished = tasks.iter().filter(|task| !task.is_finished());
+    unfinished.inspect(|task| task.abort()).count()
+}
+
+/// Waits until `tasks` have ended and only the caller holds the two databases: openraft's
+/// state machine worker and replication tasks release their handles shortly after the core
+/// stops.
+async fn released(tasks: &Tasks, log: &LogStore, sm: &StateMachine) -> Result<(), StoreError> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while sm.handles() > 1 || log.handles() > 1 {
+    // The tasks first: one that has ended takes no new handle.
+    while abort_unfinished(tasks) > 0 || sm.handles() > 1 || log.handles() > 1 {
         if Instant::now() >= deadline {
             let error = StoreError::Storage(format!(
-                "the store stopped, but its files are still held after 10 s (state: {}, log: {}); \
-                 its directory cannot be opened again until they are released",
+                "the store stopped, but its files are still held after 10 s (tasks: {}, state: {}, \
+                 log: {}); its directory cannot be opened again until they are released",
+                abort_unfinished(tasks),
                 sm.handles() - 1,
                 log.handles() - 1
             ));

@@ -20,6 +20,7 @@ use tenko_store::{
     raft::{RaftStore, RaftStoreConfig},
     test_hooks::FREE_BYTES,
 };
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 fn data(dir: &TempDir) -> PathBuf {
     dir.path().join("store")
@@ -40,6 +41,53 @@ struct HoldingLog {
     held: Arc<Mutex<mpsc::Receiver<()>>>,
 }
 
+impl HoldingLog {
+    fn new(text: &'static str) -> (Self, mpsc::Sender<()>) {
+        let (release, held) = mpsc::channel();
+        let log = Self {
+            text,
+            reached: Arc::default(),
+            held: Arc::new(Mutex::new(held)),
+        };
+        (log, release)
+    }
+
+    /// Runs `test` on a runtime whose own threads log here: a test beside it in the same
+    /// process has a log of its own.
+    fn run(&self, test: impl Future<Output = ()>) {
+        let log = self.clone();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .on_thread_start(move || {
+                let log = log.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(move || log.clone())
+                    .finish();
+                // For as long as the thread lives.
+                std::mem::forget(subscriber.set_default());
+            })
+            .build()
+            .expect("a runtime")
+            .block_on(test);
+    }
+
+    /// Opens a store in `dir` whose disk is short of room, and waits until one of its own
+    /// tasks is held here.
+    async fn hold_a_task(&self, dir: &TempDir) -> RaftStore {
+        let store = open(&data(dir)).await.expect("open");
+        let margin = store.safety().expect("safety").reserve_bytes / 2 * 3;
+        fs::write(data(dir).join(FREE_BYTES), margin.to_string()).expect("the free space");
+        // A compaction follows ten seconds of a short disk.
+        wait_until_async_within("the task logs", Duration::from_secs(60), async || {
+            self.reached.load(Ordering::SeqCst)
+        })
+        .await;
+        store
+    }
+}
+
 impl io::Write for HoldingLog {
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
         if String::from_utf8_lossy(line).contains(self.text) {
@@ -55,66 +103,84 @@ impl io::Write for HoldingLog {
     }
 }
 
+/// What the maintenance task logs in the middle of a round.
+const MAINTENANCE: &str = "the store's disk is short of room";
+/// What the compaction task logs at its end.
+const COMPACTION: &str = "was compacted under disk pressure";
+
 /// Stops a store while the task of its own that logs `text` is in the middle of its work,
-/// drops the store and opens the directory again.
-async fn reopens_after_a_stop_during(text: &'static str) {
-    let dir = TempDir::new("shutdown-task");
-    let (release, held) = mpsc::channel();
-    let log = HoldingLog {
-        text,
-        reached: Arc::default(),
-        held: Arc::new(Mutex::new(held)),
-    };
-    let reached = Arc::clone(&log.reached);
-    // For every thread: the task runs on a worker of the runtime.
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || log.clone())
-            .finish(),
-    )
-    .expect("the only subscriber of this process");
-
-    let store = open(&data(&dir)).await.expect("open");
-    let margin = store.safety().expect("safety").reserve_bytes / 2 * 3;
-    fs::write(data(&dir).join(FREE_BYTES), margin.to_string()).expect("the free space");
-    // A compaction follows ten seconds of a short disk.
-    wait_until_async_within("the task logs", Duration::from_secs(60), async || {
-        reached.load(Ordering::SeqCst)
-    })
-    .await;
-
-    let mut stop = {
-        let store = store.clone();
-        tokio::spawn(async move { store.shutdown().await })
-    };
-    // test-lint: allow deadline a stop that waits for the task passes on any machine; only one that returns without it fails
-    let early = tokio::time::timeout(Duration::from_secs(2), &mut stop).await;
-    let mut release = Some(release);
-    let stopped = match early {
-        Ok(stopped) => stopped,
-        Err(_waits_for_the_task) => {
-            release = None;
-            stop.await
+/// drops the store and opens the directory again. With `cut_off`, the caller of a first stop
+/// gave up while that stop waited for the task.
+fn reopens_after_a_stop_during(text: &'static str, cut_off: bool) {
+    let (log, release) = HoldingLog::new(text);
+    log.run(async {
+        let dir = TempDir::new("shutdown-task");
+        let store = log.hold_a_task(&dir).await;
+        if cut_off {
+            // test-lint: allow deadline the stop waits for the held task however long this is
+            tokio::time::timeout(Duration::from_secs(2), store.shutdown())
+                .await
+                .expect_err("the first stop waits for the task");
         }
-    };
-    drop(store);
-    let again = open(&data(&dir)).await;
-    // Before the assertions: a runtime waits for its threads, also in a failed test.
-    drop(release);
-    stopped.expect("the stop").expect("a clean stop");
-    let again = again.expect("the directory opens again");
-    again.shutdown().await.expect("shutdown");
+        let mut stop = {
+            let store = store.clone();
+            tokio::spawn(async move { store.shutdown().await })
+        };
+        // test-lint: allow deadline a stop that waits for the task passes on any machine; only one that returns without it fails
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut stop).await;
+        let mut release = Some(release);
+        let stopped = match early {
+            Ok(stopped) => stopped,
+            Err(_waits_for_the_task) => {
+                release = None;
+                stop.await
+            }
+        };
+        drop(store);
+        let again = open(&data(&dir)).await;
+        // Before the assertions: a runtime waits for its threads, also in a failed test.
+        drop(release);
+        stopped.expect("the stop").expect("a clean stop");
+        let again = again.expect("the directory opens again");
+        again.shutdown().await.expect("shutdown");
+    });
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stop_during_a_maintenance_round_releases_the_directory() {
-    reopens_after_a_stop_during("the store's disk is short of room").await;
+#[test]
+fn a_stop_during_a_maintenance_round_releases_the_directory() {
+    reopens_after_a_stop_during(MAINTENANCE, false);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stop_during_a_compaction_releases_the_directory() {
-    reopens_after_a_stop_during("was compacted under disk pressure").await;
+#[test]
+fn a_stop_during_a_compaction_releases_the_directory() {
+    reopens_after_a_stop_during(COMPACTION, false);
+}
+
+/// The next stop waits for the task the cut one waited for.
+#[test]
+fn a_stop_that_was_cut_off_at_a_task_is_finished_by_the_next() {
+    reopens_after_a_stop_during(MAINTENANCE, true);
+}
+
+/// A task that does not end (a hung disk or log output) does not hold the stop for good: the
+/// stop ends and says so.
+#[test]
+fn a_stop_that_waits_for_a_task_in_vain_says_so() {
+    let (log, release) = HoldingLog::new(MAINTENANCE);
+    log.run(async {
+        let dir = TempDir::new("shutdown-hung-task");
+        let store = log.hold_a_task(&dir).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(60), store.shutdown()).await;
+        // Before the assertion: a runtime waits for its threads, also in a failed test.
+        drop(release);
+        assert!(
+            matches!(
+                &stopped,
+                Ok(Err(StoreError::Storage(message))) if message.contains("tasks: 1")
+            ),
+            "{stopped:?}"
+        );
+    });
 }
 
 /// On one thread nothing of the first stop has run when the second begins.
@@ -141,7 +207,7 @@ async fn a_second_stop_waits_for_the_first() {
 
 /// A stop whose caller gave up (a timeout around it) is finished by the next one.
 #[tokio::test]
-async fn a_stop_that_was_cut_off_is_finished_by_the_next() {
+async fn a_stop_that_was_cut_off_at_its_start_is_finished_by_the_next() {
     let dir = TempDir::new("shutdown-cut-off");
     let store = open(&data(&dir)).await.expect("open");
     {
