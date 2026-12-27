@@ -405,8 +405,9 @@ fn dhcp_unready(watcher: &Api) -> Option<String> {
 }
 
 /// What a watcher without an account reads while the scope is switched on and off, before and
-/// after its relay is trusted, and after the stop on the machine: `tenko dhcp shutdown` writes the stop file and restarts the
-/// service. The bare probe, which load balancers and the installer read, stays ready.
+/// after its relay is trusted, and after the stop on the machine: `tenko dhcp shutdown` writes
+/// the stop file and restarts the service. The bare probe, which load balancers and the
+/// installer read, stays ready.
 #[test]
 fn the_dhcp_probe_follows_the_scope_and_the_stop_and_the_bare_probe_does_not() {
     let port = free_port().release();

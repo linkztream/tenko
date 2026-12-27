@@ -943,6 +943,8 @@ fn dhcp_unready(
     let low_disk = safety.is_some_and(|safety| safety.pressure != Pressure::Normal);
     [
         (!role.serving, "dhcp_no_listener"),
+        // Before the scopes: a role whose follower ended does not see the ones made since.
+        (unready == Some("dhcp_worker_ended"), "dhcp_worker_ended"),
         (!served, "dhcp_no_scope"),
         (unready.is_some(), unready.unwrap_or_default()),
         (role.lagging.is_some(), "dhcp_lagging"),
@@ -2300,12 +2302,15 @@ mod tests {
         assert_eq!(ready_with(&bench, Some(only_v6), "?role=dhcp").await.0, 200);
     }
 
-    /// What the role says beside its report turns the probe red, and the bare probe not; a
-    /// role without a served scope says that first.
+    /// What the role says beside its report turns the probe red, and the bare probe not. An
+    /// ended worker comes before a missing scope, which it can be the cause of.
     #[tokio::test(start_paused = true)]
     async fn the_dhcp_probe_names_what_the_role_says_beside_its_report() {
         let bench = Bench::new().await;
-        for reason in ["dhcp_worker_ended", "dhcp_scope_unreachable"] {
+        for (reason, without_scope) in [
+            ("dhcp_worker_ended", "dhcp_worker_ended"),
+            ("dhcp_scope_unreachable", "dhcp_no_scope"),
+        ] {
             let role = |status| Some(Reports(status, Some(reason)));
             assert_unready(
                 ready_as(&bench, role(serving()), "?role=dhcp").await,
@@ -2318,7 +2323,7 @@ mod tests {
             };
             assert_unready(
                 ready_as(&bench, role(no_scope), "?role=dhcp").await,
-                "dhcp_no_scope",
+                without_scope,
             );
         }
     }
