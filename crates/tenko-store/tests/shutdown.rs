@@ -162,7 +162,7 @@ fn a_stop_that_was_cut_off_at_a_task_is_finished_by_the_next() {
     reopens_after_a_stop_during(MAINTENANCE, true);
 }
 
-/// A task that does not end (a hung disk or log output) does not hold the stop for good: the
+/// A task that does not end (a hung disk) does not hold the stop for good: the
 /// stop ends and says so, first when it goes on without the task: a service manager may end
 /// the process before the error.
 #[test]

@@ -208,6 +208,9 @@ pub struct Lagging {
     pub networks: Vec<String>,
 }
 
+/// The reason of [`DhcpNode::unready`] when a worker of the role has ended by a fault.
+pub const WORKER_ENDED: &str = "dhcp_worker_ended";
+
 /// A node's DHCP role as the API reaches it: locally in Phase 3.
 #[async_trait::async_trait]
 pub trait DhcpNode: Send + Sync {
@@ -724,7 +727,7 @@ impl DhcpNode for LocalNode {
             || server6.is_some_and(|server| ended(&server.threads))
             || self.tasks.iter().any(AbortHandle::is_finished)
         {
-            return Some("dhcp_worker_ended");
+            return Some(WORKER_ENDED);
         }
         let any_relay = server.guard().profile().trusts_any_relay();
         let v6 = server6.map_or(&[][..], Dhcp6Server::listeners);

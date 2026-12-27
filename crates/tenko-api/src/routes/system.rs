@@ -930,6 +930,8 @@ fn dhcp_unready(
     state: &AppState,
     node: Option<&Arc<dyn tenko_dhcp::role::DhcpNode>>,
 ) -> Option<&'static str> {
+    use tenko_dhcp::role::WORKER_ENDED;
+
     let Some(node) = node else {
         return Some("dhcp_not_running");
     };
@@ -944,7 +946,7 @@ fn dhcp_unready(
     [
         (!role.serving, "dhcp_no_listener"),
         // Before the scopes: a role whose follower ended does not see the ones made since.
-        (unready == Some("dhcp_worker_ended"), "dhcp_worker_ended"),
+        (unready == Some(WORKER_ENDED), WORKER_ENDED),
         (!served, "dhcp_no_scope"),
         (unready.is_some(), unready.unwrap_or_default()),
         (role.lagging.is_some(), "dhcp_lagging"),
