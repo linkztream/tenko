@@ -886,8 +886,9 @@ describe("the service panels", () => {
     renderRoute(Dashboard, { url: "/" });
     const dhcp = await screen.findByTestId("dashboard-dhcp", undefined, { timeout: 3000 });
     const empty = within(dhcp).getByTestId("dashboard-dhcp-empty");
-    expect(empty.textContent).toContain("No scope has a pool yet, so Tenko answers no DHCP requests.");
+    expect(empty.textContent).toContain("No scope with a pool serves clients, so Tenko gives out no addresses from a pool.");
     expect(within(empty).getByTestId("dashboard-dhcp-create").getAttribute("href")).toBe(paths.dhcp());
+    expect(within(empty).getByTestId("dashboard-dhcp-create").textContent).toBe("Open DHCP");
     expect(within(dhcp).queryByTestId("dashboard-dhcp-leases")).toBeNull();
   });
 

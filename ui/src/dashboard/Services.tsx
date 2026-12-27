@@ -11,8 +11,8 @@
 // (`windowRate`), so a quiet second never reads zero beside bars of queries.
 //
 // DHCP: the active leases, leases granted per second with the REQUEST to ACK p99, NAKs and
-// DECLINEs, DDNS written and removed. While no scope has a pool the panel is one empty state
-// ("Create a scope") instead of eight zeros; the figures take over once a pool exists.
+// DECLINEs, DDNS written and removed. While no scope with a pool serves clients (there is none, or
+// it is switched off) the panel is one empty state instead of eight zeros.
 //
 // A panel is drawn while the newest sample has its part (a controller runs the role); otherwise the
 // Hidden line names it.
@@ -241,7 +241,7 @@ export function DhcpPanel(props: { live: LiveMetrics; act: number | undefined })
               <EmptyState
                 testid="dashboard-dhcp-empty"
                 text={t("dashboard.dhcp.empty")}
-                action={{ label: t("dashboard.dhcp.create_scope"), href: paths.dhcp(), testid: "dashboard-dhcp-create" }}
+                action={{ label: t("dashboard.dhcp.open"), href: paths.dhcp(), testid: "dashboard-dhcp-create" }}
               />
             }
           >

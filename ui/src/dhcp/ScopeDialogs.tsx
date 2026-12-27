@@ -1,11 +1,13 @@
 // The dialogs of a scope: create one for an IPAM network that has none (IPv4 or, WP9.4, IPv6), and
 // delete one (the prefix and its ranges stay in IPAM).
 import { createMemo, createResource, createSignal, For, Show, untrack } from "solid-js";
+import { session } from "../auth/session";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { ErrorNotice } from "../components/Notice";
 import { toast } from "../components/toast";
 import { t } from "../i18n";
 import { parseIp } from "../ipam/ip";
+import { restrictedByDefault } from "../setup/dhcp";
 import { createScope, deleteScope, getSettings, listNetworks, listSharedNetworks, type LeaseTimes, type Scope, type ScopeCreate } from "./api";
 import { LeaseChoice, leaseProblem } from "./LeaseFields";
 import { draftOfLease, isIpv4, leaseOfDraft, type LeaseDraft, type LeaseField } from "./model";
@@ -62,7 +64,9 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
   const [authoritative, setAuthoritative] = createSignal<Tri>("inherit");
   const [serverId, setServerId] = createSignal("");
   const [network, setNetwork] = createSignal("");
-  const [restricted, setRestricted] = createSignal(false);
+  // As the session's profile has it until the person chooses (TGL-17); an unknown profile counts as Hardened, the closed side.
+  const [chosenRestricted, setRestricted] = createSignal<boolean>();
+  const restricted = () => chosenRestricted() ?? restrictedByDefault(session()?.profile ?? "hardened");
   const [description, setDescription] = createSignal("");
   const [errors, setErrors] = createSignal<Record<string, string>>({});
   const [leaseErrors, setLeaseErrors] = createSignal<Partial<Record<LeaseField, string>>>({});
@@ -91,8 +95,8 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
     event.preventDefault();
     if (busy()) return;
     const e: Record<string, string> = {};
-    // Always sent: the server takes a missing `enabled` as true.
-    const body: ScopeCreate = { prefix: prefix(), enabled: enabled() };
+    // Both boxes are always sent: the server takes a missing `enabled` as true, a missing `restricted` as its profile has it.
+    const body: ScopeCreate = { prefix: prefix(), enabled: enabled(), restricted: restricted() };
     if (prefix() === "") e.prefix = t("dhcp.check.prefix");
     if (!chosenV6() && serverId().trim() !== "") {
       const ip = parseIp(serverId());
@@ -111,7 +115,6 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
     const auth = boolOf(authoritative());
     if (auth !== undefined) body.authoritative = auth;
     if (network() !== "") body.shared_network = network();
-    if (restricted()) body.restricted = true;
     if (description().trim() !== "") body.description = description().trim();
     setBusy(true);
     setError(undefined);
@@ -147,13 +150,7 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
             <For each={free()}>{(p) => <option value={p.id}>{p.meta.description ? `${p.cidr} ${p.meta.description}` : p.cidr}</option>}</For>
           </select>
         </Field>
-        <Check
-          id="enabled"
-          label={t("dhcp.scope.field.enabled")}
-          checked={enabled()}
-          onChange={setEnabled}
-          help={`${t("dhcp.scope.field.enabled_help")} ${t("dhcp.scope.field.enabled_new_help")}`}
-        />
+        <Check id="enabled" label={t("dhcp.scope.field.enabled")} checked={enabled()} onChange={setEnabled} help={t("dhcp.scope.field.enabled_new_help")} />
         <LeaseChoice
           id="lease"
           inherit={inherit()}

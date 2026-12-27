@@ -411,8 +411,9 @@ and remove the transfer permission afterwards (`Set-DnsServerPrimaryZone -Name $
 Build the scopes now, so that step 10 is a switch and not an afternoon. A scope per network, its pool as an IPAM range of role `dhcp_pool` covering the same addresses as the Windows scope, the exclusions, the reservations as IPAM hosts of mode `reserved`, and the options of the Windows scope, exactly as in [dhcp.md](dhcp.md) section 17.1 (`Get-DhcpServerv4OptionValue -ScopeId 192.0.2.0 -All` lists them). The Windows adapter of Phase 4 (MIG-08) reads `dhcp.xml` and does this; until then it is manual. Option 6 is `192.0.2.53` and option 15 is `corp.example.test`:
 
 ```
-tenko dhcp scope create <prefix-id>
+tenko dhcp scope create <prefix-id> --disabled
 tenko dhcp option set scope:<prefix-id> 3=c0000201 6=c0000235 15=636f72702e6578616d706c652e74657374
+tenko dhcp scope set <prefix-id> --enabled
 ```
 
 (`c0000201` is `192.0.2.1`, `c0000235` is `192.0.2.53`, the third value is `corp.example.test`.) A scope does not answer until the gateway relays to the node, so building them changes nothing on the networks. Leave DDNS for step 10.
@@ -638,7 +639,7 @@ This part follows section 17 of [dhcp.md](dhcp.md), the home cut-over, step for 
 
 **Do nothing in this step now, least of all the deletion of records: the procedure is being rewritten (the head of section 17 of [dhcp.md](dhcp.md)).** If you have already switched a network, only "Way back" at the end of this step is for you.
 
-**Prepare.** Step 2 built the scopes. Per section 17.1: shorten the lease time on the Windows scopes to an hour a lease time ahead (`Set-DhcpServerv4Scope -ScopeId 192.0.2.0 -LeaseDuration 01:00:00`), and know where each network's relay is set on the gateway.
+**Prepare.** Step 2 built the scopes and switched them on: the scope list shows each scope **Active**. Per section 17.1: shorten the lease time on the Windows scopes to an hour a lease time ahead (`Set-DhcpServerv4Scope -ScopeId 192.0.2.0 -LeaseDuration 01:00:00`), and know where each network's relay is set on the gateway.
 
 **Name protection.** A Windows scope with Name Protection stores a DHCID record beside the name (RFC 4701) and refuses a registration from a client with another identifier (RFC 4703). The mirror exporter maps the flag, but the server side that imports the mirror is not built yet; until it is, read it in the step 1 output (`NameProtection`, `DynamicUpdates`) and set the same on the scope's DDNS tab, or with `PATCH /api/v1/dhcp/scopes/{prefix}` and its `ddns` object. The mapping the import uses ([dhcp-contracts.md](dhcp-contracts.md)):
 

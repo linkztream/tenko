@@ -414,7 +414,7 @@
         <segment><source>An inactive scope stays in the configuration and is not served.</source></segment>
       </unit>
       <unit id="dhcp.scope.field.enabled_new_help">
-        <notes><note category="description">Beside the checkbox Serve clients in the dialog that creates a scope, after its help text; "this" is the checkbox.</note></notes>
+        <notes><note category="description">Beside the checkbox Serve clients in the dialog that creates a scope; "this" is the checkbox.</note></notes>
         <segment><source>The scope answers nobody until this is ticked, here or on its Settings tab.</source></segment>
       </unit>
       <unit id="dhcp.scope.field.classes">

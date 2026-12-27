@@ -1595,7 +1595,6 @@ export type MessageKey =
   | "dashboard.dhcp.ack"
   | "dashboard.dhcp.ack_none"
   | "dashboard.dhcp.active"
-  | "dashboard.dhcp.create_scope"
   | "dashboard.dhcp.ddns"
   | "dashboard.dhcp.ddns_note"
   | "dashboard.dhcp.empty"
@@ -12219,7 +12218,6 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.dhcp.ack",
   "dashboard.dhcp.ack_none",
   "dashboard.dhcp.active",
-  "dashboard.dhcp.create_scope",
   "dashboard.dhcp.ddns",
   "dashboard.dhcp.ddns_note",
   "dashboard.dhcp.empty",

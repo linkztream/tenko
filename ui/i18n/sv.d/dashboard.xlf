@@ -371,10 +371,7 @@
         <segment><source>Open DHCP</source><target>Öppna DHCP</target></segment>
       </unit>
       <unit id="dashboard.dhcp.empty">
-        <segment><source>No scope has a pool yet, so Tenko answers no DHCP requests.</source><target>Inget omfång har någon pool än, så Tenko besvarar inga DHCP-förfrågningar.</target></segment>
-      </unit>
-      <unit id="dashboard.dhcp.create_scope">
-        <segment><source>Create a scope</source><target>Skapa ett omfång</target></segment>
+        <segment><source>No scope with a pool serves clients, so Tenko gives out no addresses from a pool.</source><target>Inget omfång med en pool betjänar klienter, så Tenko delar inte ut några adresser från en pool.</target></segment>
       </unit>
       <unit id="dashboard.dhcp.active">
         <segment><source>active leases</source><target>aktiva adresslån</target></segment>

@@ -371,10 +371,7 @@
         <segment><source>Open DHCP</source></segment>
       </unit>
       <unit id="dashboard.dhcp.empty">
-        <segment><source>No scope has a pool yet, so Tenko answers no DHCP requests.</source></segment>
-      </unit>
-      <unit id="dashboard.dhcp.create_scope">
-        <segment><source>Create a scope</source></segment>
+        <segment><source>No scope with a pool serves clients, so Tenko gives out no addresses from a pool.</source></segment>
       </unit>
       <unit id="dashboard.dhcp.active">
         <segment><source>active leases</source></segment>

@@ -633,7 +633,7 @@ describe("DHCP tiles", () => {
     expect(tile("dhcp-ack").dataset.value).toBeUndefined();
     expect(tile("dhcp-ack").textContent).toContain("No ACK in the last second");
     expect(tile("dhcp-pools").dataset.value).toBeUndefined();
-    expect(tile("dhcp-pools").textContent).toContain("No scope has a pool yet");
+    expect(tile("dhcp-pools").textContent).toContain("No scope with a pool serves clients");
     expect(within(tile("dhcp-pools")).queryAllByTestId("metrics-dhcp-pool")).toHaveLength(0);
   });
 

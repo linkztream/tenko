@@ -44,7 +44,7 @@
       </unit>
       <unit id="setup.dhcp.mode.later_description">
         <notes><note category="description">Description of the choice to set up DHCP later.</note></notes>
-        <segment><source>The dhcp role starts without a scope and answers no client until one exists.</source></segment>
+        <segment><source>The dhcp role starts without a scope and answers no client until one serves clients.</source></segment>
       </unit>
       <unit id="setup.dhcp.safety">
         <notes><note category="description">Safety note of the DHCP step: only one DHCP server may answer on a network.</note></notes>

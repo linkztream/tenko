@@ -43,8 +43,8 @@
         <segment><source>{scopes, plural, one {# scope with a pool} other {# scopes with a pool}}</source></segment>
       </unit>
       <unit id="metrics.dhcp.pools_none">
-        <notes><note category="description">Hint under the pools tile when no scope has a pool.</note></notes>
-        <segment><source>No scope has a pool yet</source></segment>
+        <notes><note category="description">Hint under the pools tile when no scope with a pool serves clients: there is none, or it is switched off.</note></notes>
+        <segment><source>No scope with a pool serves clients</source></segment>
       </unit>
       <unit id="metrics.dhcp.naks">
         <notes><note category="description">Title of the tile with the DHCP NAKs sent and DECLINEs received per second.</note></notes>

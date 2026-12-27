@@ -11,7 +11,8 @@ import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
 import { signInAlex } from "../auth/account/testkit";
 import { signInScopedOperator, signInWithRoles } from "../auth/scope-testkit";
-import { setSessionForTest } from "../auth/session";
+import type { Profile } from "../api/types";
+import { session, setSessionForTest } from "../auth/session";
 import { setLocale } from "../i18n";
 import ScopesPage from "./ScopesPage";
 import { cell, dhcpNoService, dhcpNotBuilt, dhcpSwitchedOff, recordWrites, row, rowAction, rowActions, loaded, rows } from "./testkit";
@@ -60,7 +61,7 @@ describe("creating a scope", () => {
     await waitFor(() => expect(prefix.options.length).toBeGreaterThan(2));
     // The server takes a missing `enabled` as true, so the form says and sends what a new scope does.
     expect((within(dialog).getByTestId("field-enabled") as HTMLInputElement).checked).toBe(false);
-    expect(within(dialog).getByText("The scope answers nobody until this is ticked, here or on its Settings tab.", { exact: false })).toBeTruthy();
+    expect(within(dialog).getByText("The scope answers nobody until this is ticked, here or on its Settings tab.")).toBeTruthy();
     const labels = Array.from(prefix.options).map((o) => o.textContent ?? "");
     expect(labels.some((l) => l.startsWith("198.51.100.0/24"))).toBe(true);
     // The LAN has a scope; the same network of the other VRF (the workshop) has none.
@@ -130,11 +131,52 @@ describe("creating a scope", () => {
     fireEvent.click(within(dialog).getByTestId("form-submit"));
     await waitFor(() => expect(rows("dhcp-scopes").map((r) => r.dataset.key)).toEqual(["192.0.2.0/24", "2001:db8:0:10::/64", "2001:db8:0:30::/64", "2001:db8:1::/48"]));
     // The server identifier typed for the IPv4 network was not sent.
-    expect(writes().find((w) => w.method === "POST" && w.url.endsWith("/api/v1/dhcp/scopes"))?.body).toEqual({ prefix: IOT_V6, enabled: true, description: "IoT, IPv6" });
+    expect(writes().find((w) => w.method === "POST" && w.url.endsWith("/api/v1/dhcp/scopes"))?.body).toEqual({ prefix: IOT_V6, enabled: true, restricted: false, description: "IoT, IPv6" });
     expect(within(cell(row("dhcp-scopes", "2001:db8:0:30::/64"), "enabled")).getByTestId("scope-enabled").dataset.key).toBe("on");
     expect(dhcpState().scopes.find((s) => s.prefix === IOT_V6)?.family).toBe("v6");
     expect(within(cell(row("dhcp-scopes", "2001:db8:0:30::/64"), "family")).getByTestId("scope-family").dataset.key).toBe("v6");
     expect(await screen.findByText("Scope for 2001:db8:0:30::/64 created")).toBeTruthy();
+  });
+
+  // TGL-17: the server restricts a new scope under Hardened when the request does not say, and under no other profile.
+  const useProfile = (profile: Profile | undefined) => setSessionForTest({ ...session()!, profile: profile as Profile });
+  const openForm = async () => {
+    open();
+    await loaded("dhcp-scopes");
+    fireEvent.click(screen.getByTestId("dhcp-scope-create"));
+    const dialog = await screen.findByTestId("dialog-scope-form");
+    await waitFor(() => expect((within(dialog).getByTestId("field-prefix") as HTMLSelectElement).options.length).toBeGreaterThan(2));
+    fireEvent.change(within(dialog).getByTestId("field-prefix"), { target: { value: DHCP_IDS.iot } });
+    return { box: within(dialog).getByTestId("field-restricted") as HTMLInputElement, submit: within(dialog).getByTestId("form-submit") };
+  };
+
+  it.each([
+    ["hardened", true],
+    ["standard", false],
+    ["home", false],
+    ["lab", false],
+    // A profile the page does not know counts as Hardened.
+    [undefined, true],
+  ] as const)("starts Restricted as the profile %s has it and sends what the box shows", async (profile, restricted) => {
+    useProfile(profile);
+    const writes = recordWrites();
+    const { box, submit } = await openForm();
+    expect(box.checked).toBe(restricted);
+    fireEvent.click(submit);
+    await waitFor(() => expect(dhcpState().scopes.find((s) => s.prefix === DHCP_IDS.iot)?.restricted).toBe(restricted));
+    expect(writes()[0]?.body).toEqual({ prefix: DHCP_IDS.iot, enabled: false, restricted });
+  });
+
+  it("follows a profile that changes to Hardened while the form is open, and sends the tick the person takes away", async () => {
+    const writes = recordWrites();
+    const { box, submit } = await openForm();
+    expect(box.checked).toBe(false);
+    useProfile("hardened");
+    expect(box.checked).toBe(true);
+    fireEvent.click(box);
+    fireEvent.click(submit);
+    await waitFor(() => expect(dhcpState().scopes.find((s) => s.prefix === DHCP_IDS.iot)?.restricted).toBe(false));
+    expect(writes()[0]?.body).toEqual({ prefix: DHCP_IDS.iot, enabled: false, restricted: false });
   });
 
   it("shows the refusal of the server when the network got a scope meanwhile", async () => {
@@ -251,7 +293,7 @@ describe("language", () => {
     fireEvent.click(screen.getByTestId("dhcp-scope-create"));
     const enabled = within(await screen.findByTestId("dialog-scope-form")).getByRole("checkbox", { name: "Betjäna klienter" });
     expect(document.getElementById(enabled.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
-      "Ett inaktivt omfång finns kvar i konfigurationen men betjänas inte. Omfånget svarar ingen förrän du bockar i rutan, här eller på fliken Inställningar.",
+      "Omfånget svarar ingen förrän du bockar i rutan, här eller på fliken Inställningar.",
     );
   });
 });
