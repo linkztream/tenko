@@ -2540,6 +2540,7 @@ export type MessageKey =
   | "dhcp.scope.field.classes_help"
   | "dhcp.scope.field.enabled"
   | "dhcp.scope.field.enabled_help"
+  | "dhcp.scope.field.enabled_new_help"
   | "dhcp.scope.field.prefix"
   | "dhcp.scope.field.prefix_help"
   | "dhcp.scope.field.prefix_pick"
@@ -13163,6 +13164,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.scope.field.classes_help",
   "dhcp.scope.field.enabled",
   "dhcp.scope.field.enabled_help",
+  "dhcp.scope.field.enabled_new_help",
   "dhcp.scope.field.prefix",
   "dhcp.scope.field.prefix_help",
   "dhcp.scope.field.prefix_pick",

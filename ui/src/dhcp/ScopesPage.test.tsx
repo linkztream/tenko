@@ -58,6 +58,9 @@ describe("creating a scope", () => {
     const dialog = await screen.findByTestId("dialog-scope-form");
     const prefix = within(dialog).getByTestId("field-prefix") as HTMLSelectElement;
     await waitFor(() => expect(prefix.options.length).toBeGreaterThan(2));
+    // The server takes a missing `enabled` as true, so the form says and sends what a new scope does.
+    expect((within(dialog).getByTestId("field-enabled") as HTMLInputElement).checked).toBe(false);
+    expect(within(dialog).getByText("The scope answers nobody until this is ticked, here or on its Settings tab.", { exact: false })).toBeTruthy();
     const labels = Array.from(prefix.options).map((o) => o.textContent ?? "");
     expect(labels.some((l) => l.startsWith("198.51.100.0/24"))).toBe(true);
     // The LAN has a scope; the same network of the other VRF (the workshop) has none.
@@ -101,13 +104,15 @@ describe("creating a scope", () => {
       server_id: "198.51.100.1",
       restricted: true,
       description: "Things",
+      enabled: false,
     });
+    expect(within(cell(row("dhcp-scopes", "198.51.100.0/24"), "enabled")).getByTestId("scope-enabled").dataset.key).toBe("off");
     expect(dhcpState().scopes.map((s) => s.prefix)).toContain(DHCP_IDS.iot);
     expect(await screen.findByText("Scope for 198.51.100.0/24 created")).toBeTruthy();
   });
 
   // WP9.4: a scope for an IPv6 network has no server identifier.
-  it("creates a scope for an IPv6 network, without a server identifier", async () => {
+  it("creates a scope for an IPv6 network, without a server identifier, that serves clients when the box is ticked", async () => {
     const writes = recordWrites();
     open();
     await loaded("dhcp-scopes");
@@ -119,11 +124,14 @@ describe("creating a scope", () => {
     fireEvent.input(within(dialog).getByTestId("field-server_id"), { target: { value: "not an address" } });
     fireEvent.change(prefix, { target: { value: IOT_V6 } });
     await waitFor(() => expect(within(dialog).queryByTestId("field-server_id")).toBeNull());
+    expect((within(dialog).getByTestId("field-enabled") as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(within(dialog).getByTestId("field-enabled"));
     fireEvent.input(within(dialog).getByTestId("field-description"), { target: { value: "IoT, IPv6" } });
     fireEvent.click(within(dialog).getByTestId("form-submit"));
     await waitFor(() => expect(rows("dhcp-scopes").map((r) => r.dataset.key)).toEqual(["192.0.2.0/24", "2001:db8:0:10::/64", "2001:db8:0:30::/64", "2001:db8:1::/48"]));
     // The server identifier typed for the IPv4 network was not sent.
-    expect(writes().find((w) => w.method === "POST" && w.url.endsWith("/api/v1/dhcp/scopes"))?.body).toEqual({ prefix: IOT_V6, description: "IoT, IPv6" });
+    expect(writes().find((w) => w.method === "POST" && w.url.endsWith("/api/v1/dhcp/scopes"))?.body).toEqual({ prefix: IOT_V6, enabled: true, description: "IoT, IPv6" });
+    expect(within(cell(row("dhcp-scopes", "2001:db8:0:30::/64"), "enabled")).getByTestId("scope-enabled").dataset.key).toBe("on");
     expect(dhcpState().scopes.find((s) => s.prefix === IOT_V6)?.family).toBe("v6");
     expect(within(cell(row("dhcp-scopes", "2001:db8:0:30::/64"), "family")).getByTestId("scope-family").dataset.key).toBe("v6");
     expect(await screen.findByText("Scope for 2001:db8:0:30::/64 created")).toBeTruthy();
@@ -173,8 +181,8 @@ describe("who sees what", () => {
     expect(await rowActions(row("dhcp-scopes", "192.0.2.0/24"))).toEqual(["open"]);
   });
 
-  // Only a principal with the DHCP right over every network switches a scope on, and a scope
-  // is created switched on: an operator through grants on some networks is offered no create.
+  // Only a principal with the DHCP right over every network switches a scope on, which the create
+  // dialog offers: an operator through grants on some networks is offered no create.
   it("offers an operator whose grants cover some networks only no create", async () => {
     await signInScopedOperator();
     open();
@@ -240,5 +248,10 @@ describe("language", () => {
     expect(screen.getByTestId("dhcp-scope-create").textContent).toBe("Nytt omfång");
     expect(within(row("dhcp-scopes", "192.0.2.0/24")).getByTestId("scope-enabled").textContent).toBe("Aktivt");
     expect(screen.getAllByTestId("dhcp-nav-link").map((l) => l.textContent)).toContain("Delade nätverk");
+    fireEvent.click(screen.getByTestId("dhcp-scope-create"));
+    const enabled = within(await screen.findByTestId("dialog-scope-form")).getByRole("checkbox", { name: "Betjäna klienter" });
+    expect(document.getElementById(enabled.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
+      "Ett inaktivt omfång finns kvar i konfigurationen men betjänas inte. Omfånget svarar ingen förrän du bockar i rutan, här eller på fliken Inställningar.",
+    );
   });
 });

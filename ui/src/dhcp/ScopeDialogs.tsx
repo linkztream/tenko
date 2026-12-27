@@ -55,6 +55,8 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
   const [shared] = createResource(() => listSharedNetworks());
   const [settings] = createResource(() => getSettings());
   const [prefix, setPrefix] = createSignal("");
+  // Off until the person ticks it: the scope has no options yet, and another server may still serve the network.
+  const [enabled, setEnabled] = createSignal(false);
   const [inherit, setInherit] = createSignal(true);
   const [lease, setLease] = createSignal<LeaseDraft>(FALLBACK_LEASE);
   const [authoritative, setAuthoritative] = createSignal<Tri>("inherit");
@@ -89,7 +91,8 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
     event.preventDefault();
     if (busy()) return;
     const e: Record<string, string> = {};
-    const body: ScopeCreate = { prefix: prefix() };
+    // Always sent: the server takes a missing `enabled` as true.
+    const body: ScopeCreate = { prefix: prefix(), enabled: enabled() };
     if (prefix() === "") e.prefix = t("dhcp.check.prefix");
     if (!chosenV6() && serverId().trim() !== "") {
       const ip = parseIp(serverId());
@@ -144,6 +147,13 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
             <For each={free()}>{(p) => <option value={p.id}>{p.meta.description ? `${p.cidr} ${p.meta.description}` : p.cidr}</option>}</For>
           </select>
         </Field>
+        <Check
+          id="enabled"
+          label={t("dhcp.scope.field.enabled")}
+          checked={enabled()}
+          onChange={setEnabled}
+          help={`${t("dhcp.scope.field.enabled_help")} ${t("dhcp.scope.field.enabled_new_help")}`}
+        />
         <LeaseChoice
           id="lease"
           inherit={inherit()}

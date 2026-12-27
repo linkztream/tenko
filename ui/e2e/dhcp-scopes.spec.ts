@@ -34,10 +34,13 @@ test("creates a scope for an IPAM network and sets its pool, an exclusion and an
   await expect(page.getByTestId("dhcp-nav").locator('[data-key="scopes"]')).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("dhcp-scopes-empty")).toBeVisible();
 
-  // The network is offered, and the scope is made with the lease times of its own.
+  // The network is offered, and the scope is made with the lease times of its own. It serves clients
+  // because the box is ticked: the form starts without the tick.
   await page.getByTestId("dhcp-scope-create").click();
   const form = page.getByTestId("dialog-scope-form");
   await form.getByTestId("field-prefix").selectOption(prefix.id);
+  await expect(form.getByTestId("field-enabled")).not.toBeChecked();
+  await form.getByTestId("field-enabled").check();
   await form.getByTestId("field-lease-inherit").uncheck();
   await form.getByTestId("field-lease-default").fill("12");
   await form.getByTestId("field-lease-default-unit").selectOption("hours");

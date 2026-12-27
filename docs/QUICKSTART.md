@@ -99,17 +99,20 @@ tenko login -u admin --url https://tenko.home.arpa:8443 --ca-file ~/tenko-ca.pem
 
 4. Add the pool as a range of the prefix (ranges have no command): the prefix page, Add
    range, role DHCP pool, `192.0.2.100` to `192.0.2.199`.
-5. Create the scope for the prefix: DHCP, New scope, the prefix `192.0.2.0/24`.
+5. Create the scope for the prefix: DHCP, New scope, the prefix `192.0.2.0/24`, Serve clients
+   not ticked: it answers nobody before its options are set.
 
    ```bash
-   tenko dhcp scope create <prefix-id>
+   tenko dhcp scope create <prefix-id> --disabled
    ```
 
 6. Point the clients at the node: the scope's options tab, router `192.0.2.1`, DNS server
    `192.0.2.10`, domain name `home.arpa` (codes 3, 6 and 15, as hex on the command line).
+   Then let the scope answer: tick Serve clients on its settings tab and save.
 
    ```bash
    tenko dhcp option set scope:<prefix-id> 3=c0000201 6=c000020a 15=686f6d652e61727061
+   tenko dhcp scope set <prefix-id> --enabled
    ```
 
 7. Switch DDNS on so every lease gets its name (no command): the scope's DDNS tab,
