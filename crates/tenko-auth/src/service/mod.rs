@@ -58,7 +58,7 @@ pub use reveal::{RevealGrant, STEP_UP_FRESH, STEP_UP_PASSKEY, check_step_up};
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
@@ -73,8 +73,8 @@ use tenko_core::{
     clock::stands_before,
 };
 use tenko_store::{
-    AnchorResolver, KeyRange, ReadConsistency, ReadView, ReadViewExt, Store, StoreError,
-    WatchFilter, WriteBatch,
+    AnchorResolver, ChangeStream, KeyRange, ReadConsistency, ReadView, ReadViewExt, Store,
+    StoreError, WatchFilter, WriteBatch,
 };
 use tenko_vault::Vault;
 
@@ -1152,10 +1152,11 @@ impl AuthService {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let store = Arc::clone(&self.store);
+        let changes = watch_users(self.store.as_ref());
+        let store = Arc::downgrade(&self.store);
         let throttle = Arc::clone(&self.throttle);
         let known = Arc::clone(&self.known_networks);
-        handle.spawn(unlock_watch(store, throttle, known));
+        handle.spawn(unlock_watch(store, changes, throttle, known));
     }
 
     /// Writes the summary of the failed sign-ins counted while the store's disk was short
@@ -1457,17 +1458,24 @@ fn observe(
     }
 }
 
+/// The changes of the user records from now on.
+fn watch_users(store: &dyn Store) -> Result<ChangeStream, StoreError> {
+    store.watch(None, WatchFilter::tables([USERS.name().clone()]))
+}
+
 /// The loop of [`AuthService::spawn_unlock_watch`]: ends when the store shuts down. After
-/// the change stream lags, a scan of every user record applies what the gap held.
+/// the change stream lags, a scan of every user record applies what the gap held. A stop of
+/// the store waits for its change streams and cannot see who else holds it, so this holds
+/// the store only while it has a stream.
 async fn unlock_watch(
-    store: Arc<dyn Store>,
+    store: Weak<dyn Store>,
+    mut watched: Result<ChangeStream, StoreError>,
     throttle: Arc<Throttle>,
     known: Arc<guard::KnownNetworks>,
 ) {
-    let filter = WatchFilter::tables([USERS.name().clone()]);
     let mut seen: HashMap<UserId, Seen> = HashMap::new();
-    'watch: loop {
-        let mut changes = match store.watch(None, filter.clone()) {
+    loop {
+        let mut changes = match watched {
             Ok(changes) => changes,
             Err(error) => {
                 tracing::warn!(
@@ -1477,12 +1485,16 @@ async fn unlock_watch(
                 return;
             }
         };
-        let scanned = match store.read(ReadConsistency::Local).await {
+        let Some(held) = store.upgrade() else {
+            return;
+        };
+        let scanned = match held.read(ReadConsistency::Local).await {
             Ok(view) => view
                 .scan_typed(&USERS, KeyRange::all(), usize::MAX, false)
                 .map_err(AuthError::from),
             Err(error) => Err(error.into()),
         };
+        drop(held);
         match scanned {
             Ok(users) => {
                 let mut now: HashMap<UserId, Seen> = HashMap::with_capacity(users.len());
@@ -1500,11 +1512,15 @@ async fn unlock_watch(
             }
             Err(error) => tracing::warn!(%error, "the watch of user records could not scan them"),
         }
-        while let Some(item) = changes.next().await {
-            let Ok(change_set) = item else {
+        'changes: loop {
+            let Some(item) = changes.next().await else {
+                tracing::warn!("the watch of user records ended with the store");
+                return;
+            };
+            let (Ok(change_set), Some(held)) = (item, store.upgrade()) else {
                 break;
             };
-            let Ok(view) = store
+            let Ok(view) = held
                 .read(ReadConsistency::AtLeast(change_set.revision))
                 .await
             else {
@@ -1526,15 +1542,16 @@ async fn unlock_watch(
                     // A change it could not read is read again by the scan.
                     Err(error) => {
                         tracing::warn!(%error, "the watch of user records could not read a user");
-                        continue 'watch;
+                        break 'changes;
                     }
                 }
             }
         }
-        if let Err(error) = store.read(ReadConsistency::Local).await {
-            tracing::warn!(%error, "the watch of user records ended with the store");
+        let Some(held) = store.upgrade() else {
             return;
-        }
+        };
+        // Before the old stream is dropped.
+        watched = watch_users(held.as_ref());
     }
 }
 
@@ -1546,17 +1563,21 @@ fn role_names(roles: &[RoleName]) -> std::collections::BTreeSet<String> {
 mod tests {
     use std::{net::IpAddr, time::Duration};
 
-    use tenko_core::testing::wait_until_async;
-    use tenko_store::{ChangeStream, Committed, DerivedIndex, MemStore, StoreStatus, WatchError};
+    use tenko_core::testing::{TempDir, wait_until_async};
+    use tenko_store::{
+        Committed, DerivedIndex, MemStore, StoreStatus, WatchError,
+        raft::{RaftStore, RaftStoreConfig},
+    };
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::lockout::ThrottleKey;
 
     /// A store whose first watch lags when the test lets it: what was written before that
-    /// reaches the watch only through its scan after the lag.
+    /// reaches the watch only through its scan after the lag. A read it refuses never
+    /// answers: whoever still asks a stopped store keeps it.
     struct LaggingStore {
-        inner: Arc<MemStore>,
+        inner: Arc<dyn Store>,
         lag: Mutex<Option<oneshot::Receiver<()>>>,
     }
 
@@ -1570,7 +1591,11 @@ mod tests {
             &self,
             consistency: ReadConsistency,
         ) -> Result<Arc<dyn ReadView>, StoreError> {
-            self.inner.read(consistency).await
+            let read = self.inner.read(consistency).await;
+            if read.is_err() {
+                std::future::pending::<()>().await;
+            }
+            read
         }
 
         fn watch(
@@ -1607,7 +1632,7 @@ mod tests {
         }
     }
 
-    async fn put(store: &MemStore, user: &UserRecord, now: Timestamp) {
+    async fn put(store: &dyn Store, user: &UserRecord, now: Timestamp) {
         let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), now);
         batch.put_typed(&USERS, &user.id, user).expect("encode");
         store.propose(batch).await.expect("the user is written");
@@ -1631,8 +1656,8 @@ mod tests {
         });
         let mut ada = UserRecord::new("ada".to_owned(), "Ada".to_owned(), Vec::new(), now);
         let mut bo = UserRecord::new("bo".to_owned(), "Bo".to_owned(), Vec::new(), now);
-        put(&inner, &ada, now).await;
-        put(&inner, &bo, now).await;
+        put(inner.as_ref(), &ada, now).await;
+        put(inner.as_ref(), &bo, now).await;
         let throttle = Arc::new(Throttle::new(64));
         let known = Arc::new(guard::KnownNetworks::default());
         throttle.restore_lock(ThrottleKey::account("ada"), later);
@@ -1641,13 +1666,18 @@ mod tests {
         // Read through the records as they were before: what is asked is that the watch
         // forgot, not that a later generation refuses the entry.
         let (ada_before, bo_before) = (ada.clone(), bo.clone());
-        let watch = tokio::spawn(unlock_watch(store, throttle.clone(), known.clone()));
+        let watch = tokio::spawn(unlock_watch(
+            Arc::downgrade(&store),
+            watch_users(store.as_ref()),
+            throttle.clone(),
+            known.clone(),
+        ));
 
         // Written while the watch lags: an unlock of one account, a reset of the other.
         ada.unlocked_at = Some(now);
-        put(&inner, &ada, now).await;
+        put(inner.as_ref(), &ada, now).await;
         bo.sessions_generation = 1;
-        put(&inner, &bo, now).await;
+        put(inner.as_ref(), &bo, now).await;
         lag.send(()).ok();
         wait_until_async("the scan after the lag applies both changes", || async {
             throttle
@@ -1663,11 +1693,51 @@ mod tests {
 
         // Through the change stream: an end of the other account's access.
         ada.sessions_generation = 1;
-        put(&inner, &ada, now).await;
+        put(inner.as_ref(), &ada, now).await;
         wait_until_async("the end forgets the account's networks", || async {
             !known.contains(&ada_before, network, now)
         })
         .await;
         watch.abort();
+    }
+
+    /// The watch lets go of a store that stops: the directory opens again once the stop has
+    /// answered and the caller has dropped its handles.
+    #[tokio::test]
+    async fn the_watch_holds_no_stopped_store() {
+        let now: Timestamp = "2026-11-12T10:00:00Z".parse().expect("a time");
+        let network: Option<IpAddr> = Some("198.51.100.7".parse().expect("an address"));
+        let dir = TempDir::new("unlock-watch");
+        let mut config = RaftStoreConfig::new(dir.path());
+        config.fsync_probe_samples = 0;
+        let raft = RaftStore::open(config.clone()).await.expect("open");
+        let store: Arc<dyn Store> = Arc::new(LaggingStore {
+            inner: Arc::new(raft.clone()),
+            lag: Mutex::default(),
+        });
+        let mut ada = UserRecord::new("ada".to_owned(), "Ada".to_owned(), Vec::new(), now);
+        let ada_before = ada.clone();
+        ada.sessions_generation = 1;
+        put(&raft, &ada, now).await;
+        let known = Arc::new(guard::KnownNetworks::default());
+        known.note("ada", (ada.id, 0), network, now);
+        let throttle = Arc::new(Throttle::new(64));
+        tokio::spawn(unlock_watch(
+            Arc::downgrade(&store),
+            watch_users(store.as_ref()),
+            throttle,
+            known.clone(),
+        ));
+        wait_until_async("the watch has scanned the users", || async {
+            !known.contains(&ada_before, network, now)
+        })
+        .await;
+
+        raft.shutdown().await.expect("a clean stop");
+        drop((store, raft));
+        let again = RaftStore::open(config)
+            .await
+            .expect("the directory opens again");
+        again.shutdown().await.expect("shutdown");
     }
 }
