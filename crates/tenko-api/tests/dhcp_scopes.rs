@@ -6,6 +6,9 @@ mod dhcp_support;
 
 use dhcp_support::{App, MISSING, send};
 use serde_json::{Value, json};
+use tenko_auth::{model::SETTINGS, settings::Profile};
+use tenko_core::{RequestCtx, SystemComponent};
+use tenko_store::{Store as _, WriteBatch};
 
 #[tokio::test]
 async fn the_settings_start_from_the_defaults_and_change_with_if_match() {
@@ -204,6 +207,31 @@ async fn a_trusted_relay_names_its_links_and_every_link_only_explicitly_and_not_
     )
     .await
     .assert_status(200);
+}
+
+/// TGL-17: the New scope dialog, the first-run wizard and the command line leave the field out
+/// and rely on this.
+#[tokio::test]
+async fn under_hardened_a_new_scope_is_restricted_unless_the_request_says_otherwise() {
+    let app = App::new();
+    let ctx = RequestCtx::system(SystemComponent::Setup);
+    let mut batch = WriteBatch::for_request(&ctx);
+    batch
+        .put_typed(&SETTINGS, &(), &Profile::Hardened.defaults())
+        .expect("settings");
+    app.store.propose(batch).await.expect("the profile");
+    for (cidr, sent, stored) in [
+        ("192.0.2.0/24", None, true),
+        ("198.51.100.0/24", Some(false), false),
+    ] {
+        let mut body = json!({ "prefix": app.prefix(cidr).await });
+        if let Some(restricted) = sent {
+            body["restricted"] = json!(restricted);
+        }
+        let created = app.send("POST", "/dhcp/scopes", Some(body)).await;
+        created.assert_status(201);
+        assert_eq!(created.body["restricted"], stored, "{cidr}");
+    }
 }
 
 #[tokio::test]

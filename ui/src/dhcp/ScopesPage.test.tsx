@@ -168,6 +168,16 @@ describe("creating a scope", () => {
     expect(writes()[0]?.body).toEqual({ prefix: DHCP_IDS.iot, enabled: false, ...(restricted ? { restricted } : {}) });
   });
 
+  it("sends a tick that the person set and took away again, also where the page thinks no profile restricts", async () => {
+    const writes = recordWrites();
+    const { box, submit } = await openForm();
+    fireEvent.click(box);
+    fireEvent.click(box);
+    fireEvent.click(submit);
+    await waitFor(() => expect(writes()[0]?.body).toEqual({ prefix: DHCP_IDS.iot, enabled: false, restricted: false }));
+    await waitFor(() => expect(dhcpState().scopes.find((s) => s.prefix === DHCP_IDS.iot)).toBeTruthy());
+  });
+
   it("follows a profile that changes to Hardened while the form is open, and sends the tick the person takes away", async () => {
     const writes = recordWrites();
     const { box, submit } = await openForm();
