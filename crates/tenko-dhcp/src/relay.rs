@@ -176,6 +176,16 @@ impl RelayTrust {
         }
     }
 
+    /// Whether a listed relay that can send ([`RelayTrust::trusts_sender`]) has a link that
+    /// overlaps `network`: it may name that scope, or one inside it that holds the link.
+    pub fn reaches(&self, network: IpNet, any_when_unset: bool) -> bool {
+        self.list.as_ref().map_or(any_when_unset, |list| {
+            (list.iter().filter(|entry| !exempt_from_links(entry.relay)))
+                .flat_map(|entry| &entry.links)
+                .any(|link| link.contains(&network) || network.contains(link))
+        })
+    }
+
     /// Whether the relay at `relay` may name the scope of `network`: the most specific entry
     /// that holds the relay has a link that holds the network, or a link inside the network
     /// whose own scope is this one. `home` gives the network of the scope a link's first
@@ -959,6 +969,32 @@ mod tests {
         assert!(old.may_name(v4, net("198.51.101.0/24"), false, home));
         assert_eq!(old.any_link().collect::<Vec<_>>(), [net("192.0.2.1/32")]);
         assert_eq!(trust.any_link().count(), 0);
+    }
+
+    /// Some relay reaches a network when it may name its scope or a scope inside it.
+    #[test]
+    fn a_list_reaches_the_networks_that_the_links_of_its_senders_overlap() {
+        let unset = RelayTrust::new(None);
+        assert!(unset.reaches(net("198.51.100.0/24"), true));
+        assert!(!unset.reaches(net("198.51.100.0/24"), false));
+        let empty = RelayTrust::new(Some(&[]));
+        assert!(!empty.reaches(net("198.51.100.0/24"), true));
+        let listed = RelayTrust::new(Some(&[
+            entry("192.0.2.1/32", &["198.51.100.0/24", "203.0.113.65/32"]),
+            entry("fe80::/10", &["::/0"]),
+        ]));
+        for (network, reached) in [
+            ("198.51.100.0/24", true),
+            ("198.51.100.128/25", true),
+            ("203.0.113.64/26", true),
+            ("198.51.101.0/24", false),
+            // `fe80::/10` trusts the relays below a trusted relay, never a sender.
+            ("2001:db8:10::/64", false),
+        ] {
+            assert_eq!(listed.reaches(net(network), true), reached, "{network}");
+        }
+        let link_local = RelayTrust::new(Some(&any(&["fe80::1/128"])));
+        assert!(link_local.reaches(net("2001:db8:10::/64"), false));
     }
 
     #[test]

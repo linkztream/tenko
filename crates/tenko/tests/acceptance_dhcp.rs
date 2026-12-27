@@ -400,11 +400,12 @@ fn dhcp_unready(watcher: &Api) -> Option<String> {
     }
     let problem = reply.expect(503);
     assert_eq!(problem["code"], "sys.not_ready", "{problem}");
-    Some(problem["params"]["reason"].as_str()?.to_owned())
+    let reason = problem["params"]["reason"].as_str();
+    Some(reason.expect("a 503 names its reason").to_owned())
 }
 
-/// What a watcher without an account reads while the scope is switched on and off, and after
-/// the stop on the machine: `tenko dhcp shutdown` writes the stop file and restarts the
+/// What a watcher without an account reads while the scope is switched on and off, before and
+/// after its relay is trusted, and after the stop on the machine: `tenko dhcp shutdown` writes the stop file and restarts the
 /// service. The bare probe, which load balancers and the installer read, stays ready.
 #[test]
 fn the_dhcp_probe_follows_the_scope_and_the_stop_and_the_bare_probe_does_not() {
@@ -450,6 +451,9 @@ fn the_dhcp_probe_follows_the_scope_and_the_stop_and_the_bare_probe_does_not() {
             }
         });
     };
+    // The one listener is in relay mode and no relay is trusted: every new client is dropped.
+    becomes(Some("dhcp_scope_unreachable"));
+    api.trust_loopback_relays();
     becomes(None);
     node.client(&["health", "--role", "dhcp"])
         .assert_code(0)

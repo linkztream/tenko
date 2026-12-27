@@ -879,7 +879,7 @@ async fn health(running: Option<Extension<RunningVersion>>) -> Json<Health> {
     responses(
         (status = 200, description = "The node serves requests; with `role=dhcp` it could also answer a DHCP request now", body = Readiness),
         (status = 400, description = "Another role or another query parameter (`sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "Not ready (`sys.not_ready`, the cause in `params.reason`): `starting`, `shutting_down`, `store_stopped`, `store_unavailable`; with `role=dhcp` also `dhcp_not_running`, `dhcp_no_listener`, `dhcp_no_scope`, `dhcp_lagging`, `dhcp_store_refused`, `store_read_only` and `store_disk_reserve`", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "Not ready (`sys.not_ready`, the cause in `params.reason`): `starting`, `shutting_down`, `store_stopped`, `store_unavailable`; with `role=dhcp` also `dhcp_not_running`, `dhcp_no_listener`, `dhcp_no_scope`, `dhcp_worker_ended`, `dhcp_scope_unreachable`, `dhcp_lagging`, `dhcp_store_refused`, `store_read_only` and `store_disk_reserve`", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security()
 )]
@@ -913,8 +913,8 @@ async fn ready(
         .await
         .map_err(|_| not_ready("store_unavailable"))?;
     if query.role == Some(ReadyRole::Dhcp) {
-        let role = dhcp.and_then(|Extension(slot)| slot.status());
-        if let Some(reason) = dhcp_unready(&state, role.as_ref()) {
+        let role = dhcp.as_ref().and_then(|Extension(slot)| slot.get());
+        if let Some(reason) = dhcp_unready(&state, role) {
             return Err(not_ready(reason));
         }
     }
@@ -924,15 +924,16 @@ async fn ready(
     }))
 }
 
-/// Why this node could not answer a DHCP request now; none while it could. `role` is the
-/// report the health rows come from ([`dhcp_role_warnings`]), none while no dhcp role runs.
+/// Why this node could not answer a DHCP request now; none while it could: the report the
+/// health rows come from ([`dhcp_role_warnings`]), and what the role says beside it.
 fn dhcp_unready(
     state: &AppState,
-    role: Option<&tenko_dhcp::role::DhcpStatus>,
+    node: Option<&Arc<dyn tenko_dhcp::role::DhcpNode>>,
 ) -> Option<&'static str> {
-    let Some(role) = role else {
+    let Some(node) = node else {
         return Some("dhcp_not_running");
     };
+    let (role, unready) = (node.status(), node.unready());
     let served =
         (role.leases_v4() && role.scopes > 0) || (!role.listeners6.is_empty() && role.scopes6 > 0);
     // The role learns of a store that takes no write from a client's request; ask before it.
@@ -943,6 +944,7 @@ fn dhcp_unready(
     [
         (!role.serving, "dhcp_no_listener"),
         (!served, "dhcp_no_scope"),
+        (unready.is_some(), unready.unwrap_or_default()),
         (role.lagging.is_some(), "dhcp_lagging"),
         (!role.accepting, "dhcp_store_refused"),
         (read_only, "store_read_only"),
@@ -2084,8 +2086,8 @@ mod tests {
         v6::server::Listener6Info,
     };
 
-    /// A dhcp role with this report.
-    struct Reports(DhcpStatus);
+    /// A dhcp role with this report and this fact beside it.
+    struct Reports(DhcpStatus, Option<&'static str>);
 
     #[async_trait::async_trait]
     impl DhcpNode for Reports {
@@ -2095,6 +2097,10 @@ mod tests {
 
         fn status(&self) -> DhcpStatus {
             self.0.clone()
+        }
+
+        fn unready(&self) -> Option<&'static str> {
+            self.1
         }
 
         async fn execute(&self, kind: &str, _: &[u8]) -> CommandResult {
@@ -2150,9 +2156,17 @@ mod tests {
         role: Option<DhcpStatus>,
         query: &str,
     ) -> (u16, serde_json::Value) {
+        ready_as(bench, role.map(|status| Reports(status, None)), query).await
+    }
+
+    async fn ready_as(
+        bench: &Bench,
+        role: Option<Reports>,
+        query: &str,
+    ) -> (u16, serde_json::Value) {
         let slot = crate::routes::dhcp::DhcpNodeSlot::default();
-        if let Some(status) = role {
-            slot.set(Arc::new(Reports(status)));
+        if let Some(role) = role {
+            slot.set(Arc::new(role));
         }
         let request = Request::get(format!("/api/v1/health/ready{query}"))
             .body(Body::empty())
@@ -2284,6 +2298,29 @@ mod tests {
             ..serving()
         };
         assert_eq!(ready_with(&bench, Some(only_v6), "?role=dhcp").await.0, 200);
+    }
+
+    /// What the role says beside its report turns the probe red, and the bare probe not; a
+    /// role without a served scope says that first.
+    #[tokio::test(start_paused = true)]
+    async fn the_dhcp_probe_names_what_the_role_says_beside_its_report() {
+        let bench = Bench::new().await;
+        for reason in ["dhcp_worker_ended", "dhcp_scope_unreachable"] {
+            let role = |status| Some(Reports(status, Some(reason)));
+            assert_unready(
+                ready_as(&bench, role(serving()), "?role=dhcp").await,
+                reason,
+            );
+            assert_eq!(ready_as(&bench, role(serving()), "").await.0, 200);
+            let no_scope = DhcpStatus {
+                scopes: 0,
+                ..serving()
+            };
+            assert_unready(
+                ready_as(&bench, role(no_scope), "?role=dhcp").await,
+                "dhcp_no_scope",
+            );
+        }
     }
 
     /// The store takes no new lease before the role has met a refusal: without a quorum, and

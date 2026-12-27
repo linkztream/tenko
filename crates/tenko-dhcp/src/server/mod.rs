@@ -382,7 +382,7 @@ impl<H> Shared<H> {
 /// The running listeners, workers and committer.
 pub struct DhcpServer<H: TableHandle> {
     shared: Arc<Shared<H>>,
-    threads: Vec<JoinHandle<()>>,
+    pub(crate) threads: Vec<JoinHandle<()>>,
     locals: Vec<SocketAddrV4>,
     listeners: Vec<ListenerInfo>,
     // WP8.4: the proxy DHCP listeners bound.

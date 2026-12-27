@@ -46,6 +46,7 @@ use std::{
         Arc, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::JoinHandle as Thread,
     time::Duration,
 };
 
@@ -54,13 +55,14 @@ use tenko_core::{
     dhcp::{BindingState, Lease, tables},
 };
 use tenko_store::{ReadConsistency, ReadViewExt as _, Store, StoreError, WriteBatch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 pub use self::commands::{CommandResult, Outcome, Output};
 use crate::{
     config::image::build,
     feed::{Change, DhcpData, DhcpFeed, FeedError, FeedEvent},
+    image::ConfigImage,
     lease::{
         CommitSettings, LeaseTable as _, SharedLeases, StoreLeases, follow::index_from_data,
         refusal::Finding,
@@ -68,6 +70,7 @@ use crate::{
     server::{DhcpServer, ListenerInfo, ServerConfig},
     sizing,
     store_feed::{self, FeedProgress, StoreFeed},
+    v4::engine::ListenMode,
     // WP9.1: the DHCPv6 server and its lease path beside the DHCPv4 ones.
     v6::{
         lease::{SharedLeases6, commit::StoreLeases6, index_from_data6},
@@ -214,6 +217,10 @@ pub trait DhcpNode: Send + Sync {
     /// The report `dhcp.status`.
     fn status(&self) -> DhcpStatus;
 
+    /// Why a role that serves scopes gives no new lease, for the readiness probe. Not
+    /// `serving`: a takeover's revert reads a role that is not serving as one that is silent.
+    fn unready(&self) -> Option<&'static str>;
+
     /// Runs one command of the kinds of [`commands`]; `args` is the CBOR of the kind's
     /// arguments.
     async fn execute(&self, kind: &str, args: &[u8]) -> CommandResult;
@@ -247,6 +254,8 @@ pub struct LocalNode {
     server6: RwLock<Option<Arc<Dhcp6Server>>>,
     leases6: SharedLeases6,
     lease_store6: StoreLeases6,
+    /// The follower and the lease committers, which run until the stop.
+    tasks: [AbortHandle; 3],
     // WP9.2: what the router advertisement check heard.
     ra: Arc<crate::ra::RaWatch>,
     // WP14.2 T4d-a: a test stops the follower (`hold_follower`).
@@ -706,6 +715,23 @@ impl DhcpNode for LocalNode {
         }
     }
 
+    fn unready(&self) -> Option<&'static str> {
+        let (server, server6) = (self.server()?, self.server6());
+        let server6 = server6.as_deref();
+        // Before the stop only a panic ends one.
+        let ended = |threads: &[Thread<()>]| threads.iter().any(Thread::is_finished);
+        if ended(&server.threads)
+            || server6.is_some_and(|server| ended(&server.threads))
+            || self.tasks.iter().any(AbortHandle::is_finished)
+        {
+            return Some("dhcp_worker_ended");
+        }
+        let any_relay = server.guard().profile().trusts_any_relay();
+        let v6 = server6.map_or(&[][..], Dhcp6Server::listeners);
+        (!reached(&server.image(), any_relay, server.listeners(), v6))
+            .then_some("dhcp_scope_unreachable")
+    }
+
     async fn execute(&self, kind: &str, args: &[u8]) -> CommandResult {
         match kind {
             // WP9.4: the list over both families, the DHCPv6 release.
@@ -722,6 +748,22 @@ impl DhcpNode for LocalNode {
             }
         }
     }
+}
+
+/// Whether a new client's request can reach a served scope: through a trusted relay, or from
+/// the link of a listener that hears broadcasts, as a DHCPv4 relay listener does on Windows
+/// (`docs/dhcp.md` section 10.3).
+fn reached(image: &ConfigImage, any: bool, v4: &[ListenerInfo], v6: &[Listener6Info]) -> bool {
+    let relayed = |network| image.relay_trust().reaches(network, any);
+    v4.iter().any(|on| {
+        let hears = on.mode == ListenMode::Direct || cfg!(windows);
+        let mut scopes = image.scopes().iter().map(|scope| scope.network);
+        scopes.any(|network| hears && network.contains(on.address.ip()) || relayed(network.into()))
+    }) || v6.iter().any(|on| {
+        let hears = on.mode == ListenMode::Direct;
+        let mut scopes = image.v6().scopes().iter().map(|scope| scope.network);
+        scopes.any(|network| hears && network.contains(on.address.ip()) || relayed(network.into()))
+    })
 }
 
 /// The running role.
@@ -1242,6 +1284,7 @@ impl Role {
             server6: RwLock::new(server6),
             leases6,
             lease_store6,
+            tasks: [&follow, &committer, &committer6].map(JoinHandle::abort_handle),
             ra,
             #[cfg(feature = "test-hooks")]
             hold: hold_sender,
@@ -1289,6 +1332,236 @@ impl Role {
             {
                 task.abort();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tenko_core::{
+        PrefixId,
+        dhcp::{DdnsPolicy, LeaseTimes, Scope6Settings, TrustedRelay},
+        testing::wait_until_async,
+    };
+    use tenko_store::MemStore;
+
+    use super::*;
+    use crate::{
+        image::{ImageBuilder, ScopeImage},
+        relay::RelayTrust,
+        server::Listen,
+        v6::image::Scope6Image,
+    };
+
+    /// An image with the scopes `192.0.2.0/24` and `2001:db8:1::/64`, and `relays` listed
+    /// (relay, link); none leaves the list unset.
+    fn image(relays: Option<&[(&str, &str)]>) -> ConfigImage {
+        let list: Option<Vec<TrustedRelay>> = relays.map(|relays| {
+            let entry = |&(relay, link): &(&str, &str)| TrustedRelay {
+                relay: relay.parse().expect("a relay"),
+                links: vec![link.parse().expect("a link")],
+            };
+            relays.iter().map(entry).collect()
+        });
+        let mut builder = ImageBuilder::new(Revision(1));
+        builder.relays(RelayTrust::new(list.as_deref()));
+        builder.scope(ScopeImage {
+            prefix: PrefixId::generate(),
+            revision: Revision::ZERO,
+            vrf: VrfId::generate(),
+            network: "192.0.2.0/24".parse().expect("a network"),
+            authoritative: true,
+            restricted: false,
+            server_id: None,
+            lease: LeaseTimes::default(),
+            shared_network: None,
+            pools: Vec::new(),
+            excluded: Vec::new(),
+            options: Vec::new(),
+            classes: Vec::new(),
+            ddns: DdnsPolicy::default(),
+        });
+        builder.v6().add_scope(Scope6Image {
+            prefix: PrefixId::generate(),
+            vrf: VrfId::generate(),
+            network: "2001:db8:1::/64".parse().expect("a network"),
+            authoritative: true,
+            restricted: false,
+            lease: LeaseTimes::default(),
+            v6: Scope6Settings::default(),
+            interface_id: None,
+            shared_network: None,
+            pools: Vec::new(),
+            pd_pools: Vec::new(),
+            excluded: Vec::new(),
+            options: Vec::new(),
+            ddns: DdnsPolicy::default(),
+        });
+        builder.build()
+    }
+
+    #[test]
+    fn a_request_reaches_a_scope_through_its_relay_or_from_a_link_the_listener_hears() {
+        use ListenMode::{Direct, Relay};
+        let at = |mode, address: &str| {
+            let (mut v4, mut v6) = (Vec::new(), Vec::new());
+            match address.parse().expect("an address") {
+                std::net::IpAddr::V4(address) => v4.push(ListenerInfo {
+                    address: std::net::SocketAddrV4::new(address, 67),
+                    mode,
+                    interface: None,
+                    workers: 1,
+                    link_layer: false,
+                }),
+                std::net::IpAddr::V6(address) => v6.push(Listener6Info {
+                    address: std::net::SocketAddrV6::new(address, 547, 0, 0),
+                    mode,
+                    interface: None,
+                    workers: 1,
+                }),
+            }
+            (v4, v6)
+        };
+        let v4_relay = ("198.51.100.1/32", "192.0.2.0/24");
+        let v6_relay = ("2001:db8:9::1/128", "2001:db8:1::/64");
+        for (what, relays, any, (v4, v6), expected) in [
+            // A client on the listener's own link needs no relay.
+            ("direct", None, false, at(Direct, "192.0.2.10"), true),
+            ("direct", None, false, at(Direct, "2001:db8:1::a"), true),
+            (
+                "no scope here",
+                None,
+                false,
+                at(Direct, "198.51.100.10"),
+                false,
+            ),
+            (
+                "no scope here",
+                None,
+                false,
+                at(Direct, "2001:db8:2::a"),
+                false,
+            ),
+            // A relay listener hears no broadcast, but on Windows it does (DHCPv4 only).
+            ("relay", None, false, at(Relay, "192.0.2.10"), cfg!(windows)),
+            ("relay", None, false, at(Relay, "2001:db8:1::a"), false),
+            // No relay is trusted: the list is unset or empty; under Lab unset means every one.
+            ("unset", None, false, at(Relay, "198.51.100.10"), false),
+            ("unset, Lab", None, true, at(Relay, "198.51.100.10"), true),
+            ("unset, Lab", None, true, at(Relay, "2001:db8:2::a"), true),
+            (
+                "empty, Lab",
+                Some(&[][..]),
+                true,
+                at(Relay, "198.51.100.10"),
+                false,
+            ),
+            // A listed relay counts for its own family and its own links.
+            (
+                "v4",
+                Some(&[v4_relay][..]),
+                false,
+                at(Relay, "198.51.100.10"),
+                true,
+            ),
+            (
+                "v4 only",
+                Some(&[v4_relay][..]),
+                false,
+                at(Relay, "2001:db8:2::a"),
+                false,
+            ),
+            (
+                "v6",
+                Some(&[v6_relay][..]),
+                false,
+                at(Relay, "2001:db8:2::a"),
+                true,
+            ),
+            (
+                "v6 only",
+                Some(&[v6_relay][..]),
+                false,
+                at(Relay, "198.51.100.10"),
+                false,
+            ),
+            (
+                "another link",
+                Some(&[("198.51.100.1/32", "203.0.113.0/24")][..]),
+                false,
+                at(Relay, "198.51.100.10"),
+                false,
+            ),
+        ] {
+            let got = reached(&image(relays), any, &v4, &v6);
+            assert_eq!(got, expected, "{what}: {relays:?} {v4:?} {v6:?}");
+        }
+    }
+
+    /// A panic ends one thread or task of the role, and the listeners stay bound: the report
+    /// still says `serving`, which a takeover's revert reads, and the probe's fact says no.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_that_ended_is_told_whichever_it_is_and_serving_stays() {
+        let panics = || panic!("the test ends this thread");
+        let listening = ServerConfig {
+            listen: vec![Listen {
+                address: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                mode: ListenMode::Relay,
+                interface: None,
+            }],
+            workers: 1,
+            ..ServerConfig::default()
+        };
+        for ends in 0..5 {
+            let role = Role::start(
+                Arc::new(MemStore::default()),
+                NodeId(1),
+                RoleSettings {
+                    server: listening.clone(),
+                    commit: CommitSettings::default(),
+                    probe: false,
+                    probe_expected: false,
+                    server6: Server6Config::default(),
+                },
+            )
+            .await
+            .expect("the role starts");
+            let node = role.node();
+            assert_eq!(node.unready(), Some("dhcp_scope_unreachable"), "no scope");
+            match ends {
+                0 => {
+                    let server = DhcpServer::start_with(
+                        &listening,
+                        image(None),
+                        node.leases.clone(),
+                        Arc::new(node.lease_store.clone()),
+                        Some(Box::new(panics)),
+                    );
+                    *node.server.write().expect("the server") =
+                        Some(Arc::new(server.expect("a DHCPv4 server")));
+                }
+                1 => {
+                    let server = Dhcp6Server::start(
+                        &Server6Config::default(),
+                        Arc::new(image(None)),
+                        node.leases6.clone(),
+                        Arc::new(node.lease_store6.clone()),
+                        true,
+                        Some(Box::new(panics)),
+                    );
+                    *node.server6.write().expect("the server") =
+                        Some(Arc::new(server.expect("a DHCPv6 server")));
+                }
+                task => node.tasks[task - 2].abort(),
+            }
+            wait_until_async("the probe's fact names the ended worker", async || {
+                (node.unready() == Some("dhcp_worker_ended"))
+                    .then_some(())
+                    .ok_or((ends, node.unready()))
+            })
+            .await;
+            assert!(node.status().serving, "case {ends}");
+            role.stop().await;
         }
     }
 }

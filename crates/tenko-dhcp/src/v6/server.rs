@@ -228,7 +228,7 @@ impl Shared {
 /// The running DHCPv6 listeners, workers and committer.
 pub struct Dhcp6Server {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
+    pub(crate) threads: Vec<JoinHandle<()>>,
     listeners: Vec<Listener6Info>,
 }
 

@@ -42567,7 +42567,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not ready (`sys.not_ready`, the cause in `params.reason`): `starting`, `shutting_down`, `store_stopped`, `store_unavailable`; with `role=dhcp` also `dhcp_not_running`, `dhcp_no_listener`, `dhcp_no_scope`, `dhcp_lagging`, `dhcp_store_refused`, `store_read_only` and `store_disk_reserve` */
+            /** @description Not ready (`sys.not_ready`, the cause in `params.reason`): `starting`, `shutting_down`, `store_stopped`, `store_unavailable`; with `role=dhcp` also `dhcp_not_running`, `dhcp_no_listener`, `dhcp_no_scope`, `dhcp_worker_ended`, `dhcp_scope_unreachable`, `dhcp_lagging`, `dhcp_store_refused`, `store_read_only` and `store_disk_reserve` */
             503: {
                 headers: {
                     [name: string]: unknown;
