@@ -428,6 +428,8 @@ enum Pick {
 struct Tally {
     selected: Vec<(DnsName, Rtype)>,
     held: Vec<HeldEntry>,
+    /// The names at which the merge lost an RRset that breaks a rule of its type.
+    lost: HashSet<DnsName>,
 }
 
 impl Tally {
@@ -607,6 +609,7 @@ fn merge_group(
             new.rdata = union;
         }
         if let Err(error) = new.check(&merge.zone.name) {
+            tally.lost.insert(name.clone());
             report.lose(Loss {
                 line: group.line,
                 code: zonefile::LOSS_RULE,
@@ -873,12 +876,23 @@ fn finish_listing(
     let Tally {
         selected,
         held: mut merge_held,
+        lost,
     } = tally;
-    let selected: BTreeSet<(DnsName, Rtype)> = selected.into_iter().collect();
+    // A name with a lost line is held back here too: the plan does not see the merge's losses.
+    let (lost, selected): (BTreeSet<_>, BTreeSet<_>) = selected
+        .into_iter()
+        .partition(|(name, _)| lost.contains(name));
     report.claimable = selected.len() as u64;
     let mut approved = None;
     let mut held = Vec::new();
     if let Some(plan) = plan {
+        let lost = lost.iter().filter_map(|key| plan.allowed.get(key));
+        merge_held.extend(lost.map(|entry| HeldEntry {
+            name: entry.name.clone(),
+            rtype: entry.rtype,
+            line: entry.line,
+            reason: HeldReason::OtherData,
+        }));
         report.claimable_overflow = plan.overflow;
         held = plan.held;
         if !plan.overflow {

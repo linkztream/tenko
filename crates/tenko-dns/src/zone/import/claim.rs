@@ -13,8 +13,8 @@
 //!    the zone, the target of an MX, SRV, CNAME or DNAME record of the file, the host name
 //!    of a Tenko node, a name no computer can claim (an address name not directly below
 //!    the apex, a PTR RRset outside `in-addr.arpa` and `ip6.arpa`),
-//!    a name that holds other records in the file or in the store; for a PTR RRset the same
-//!    of every name it points at.
+//!    a name that holds other records in the file (a line the import loses is one) or in the
+//!    store; for a PTR RRset the same of every name it points at.
 //! 2. It matches the operator's rule ([`ClaimRule`]): only names at or below given names,
 //!    only addresses inside given prefixes, never given names.
 //! 3. The import that writes carries the operator's approval: the digest ([`ClaimDigest`])
@@ -103,7 +103,7 @@ pub enum HeldReason {
     /// PTR whose targets do not all name the same host.
     NotAHost,
     /// The name holds other records: of another type, a static record beside the aged ones,
-    /// or a record of another origin in the store.
+    /// a line of the file that the import loses, or a record of another origin in the store.
     OtherData,
     /// Outside the operator's rule.
     Rule,
@@ -542,13 +542,21 @@ struct Found {
 /// runtime, and a large file gives the other requests their turn.
 const YIELD_RECORDS: u32 = 4_096;
 
-/// Reads `reader` to the end, giving each record to `each`; the losses are not counted
-/// (the merge read counts them).
-async fn read_all(mut reader: Reader, mut each: impl FnMut(&FileRecord) + Send) -> ZoneResult<()> {
+/// Reads `reader` to the end, giving each record to `each`, and the owner name alone of a
+/// line that is lost (the merge read counts the losses).
+async fn read_all(
+    mut reader: Reader,
+    mut each: impl FnMut(Result<&FileRecord, DnsName>) + Send,
+) -> ZoneResult<()> {
     let mut count = 0u32;
     while let Some(item) = reader.next_item()? {
-        if let Item::Record(record) = item {
-            each(&record);
+        match item {
+            Item::Record(record) => each(Ok(&record)),
+            Item::Loss(_) => {
+                if let Some(owner) = reader.owner() {
+                    each(Err(owner));
+                }
+            }
         }
         count = count.wrapping_add(1);
         if count.is_multiple_of(YIELD_RECORDS) {
@@ -567,7 +575,8 @@ async fn find(reader: Reader, apex: &DnsName) -> ZoneResult<Found> {
         name_servers_overflow: false,
         overflow: false,
     };
-    read_all(reader, |record| {
+    read_all(reader, |read| {
+        let Ok(record) = read else { return };
         if record.aged && claimable_type(record.rtype) && !found.names.contains_key(&record.name) {
             if found.names.len() >= MAX_CANDIDATES {
                 found.overflow = true;
@@ -643,13 +652,23 @@ pub fn reverse_address(name: &DnsName) -> Option<IpAddr> {
     }
 }
 
+/// Holds a candidate back at whose name the file has a line that is lost.
+fn hold_lost(names: &mut HashMap<DnsName, NameInfo>, owner: &DnsName) {
+    if let Some(info) = names.get_mut(owner) {
+        info.hold(HeldReason::OtherData);
+    }
+}
+
 impl Found {
     /// The second read: everything the file says about the candidate names.
     async fn learn(&mut self, reader: Reader, checks: &Checks<'_>) -> ZoneResult<()> {
         let names = &mut self.names;
         let name_servers = &self.name_servers;
         let servers_unknown = self.name_servers_overflow;
-        read_all(reader, |record| {
+        read_all(reader, |read| {
+            let Ok(record) = read.map_err(|owner| hold_lost(names, &owner)) else {
+                return;
+            };
             let points = matches!(
                 record.rtype,
                 Rtype::NS | Rtype::SOA | Rtype::MX | Rtype::SRV | Rtype::CNAME | Rtype::DNAME

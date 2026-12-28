@@ -310,6 +310,14 @@ impl Reader {
         next
     }
 
+    /// The owner name of the item read last, a loss included; `None` when the model refuses
+    /// the name.
+    pub fn owner(&self) -> Option<DnsName> {
+        DnsName::from_wire(&self.state.owner)
+            .ok()
+            .map(|(name, _)| name)
+    }
+
     fn read(&mut self) -> ZoneResult<Option<Item>> {
         loop {
             if let Some(generate) = &mut self.generate {

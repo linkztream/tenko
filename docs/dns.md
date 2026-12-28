@@ -192,7 +192,7 @@ Some names are never claimable, whatever the file says. Each one shows its reaso
 | `tenko_node` | it is the host name of a Tenko node |
 | `service_target` | it is the target of an MX, SRV, CNAME or DNAME record of the file |
 | `not_a_host` | it is an A or AAAA RRset not directly below the apex, a PTR RRset at a name outside `in-addr.arpa` and `ip6.arpa`, or a PTR RRset whose targets name different hosts, so that no one computer can claim it |
-| `other_data` | the name holds any other record in the file (another type, or a static record beside the aged ones) or any record in the zone of another origin than `ad` (a manual, IPAM or DHCP record among them) |
+| `other_data` | the name holds any other record in the file (another type, a static record beside the aged ones, or a line that could not be read and is listed as a loss) or any record in the zone of another origin than `ad` (a manual, IPAM or DHCP record among them) |
 | `rule` | it is outside the operator's rule |
 | `too_many` | the file has more than 250,000 candidates |
 | `not_approved` | the import carries no approval |

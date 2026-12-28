@@ -589,6 +589,79 @@ ws01                    [AGE:3660412]\t1200\tA\t192.0.2.23
     }
 }
 
+/// A name with a line that could not be read is not offered, whatever the line was and
+/// wherever it stands: the name holds more in the file than the import brings.
+#[tokio::test]
+async fn a_name_with_a_line_that_could_not_be_read_is_not_offered() {
+    let lab = lab();
+    let zone = lab.zone(APEX).await;
+    let file = "\
+$ORIGIN corp.example.test.
+before             600 LOC   52 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m
+before     [AGE:1] 600 A     192.0.2.1
+after      [AGE:1] 600 A     192.0.2.2
+           [AGE:1] 600 TYPE65280 opaque
+apart      [AGE:1] 600 A     192.0.2.3
+class      [AGE:1] 600 A     192.0.2.4
+class              600 CH    TXT \"chaos\"
+data       [AGE:1] 600 A     192.0.2.5
+data       [AGE:1] 600 AAAA  \\# 3 200100
+wins       [AGE:1] 600 A     192.0.2.6
+wins               WINS      L1 C900 ( 192.0.2.9 )
+long       [AGE:1] 600 A     192.0.2.7
+long       [AGE:1] 2147483648 AAAA 2001:db8::7
+twice      [AGE:1] 600 AAAA  2001:db8::8
+ws01       [AGE:1] 600 A     192.0.2.21
+twice      [AGE:1] 2147483648 A 192.0.2.8
+APART              600 LOC   52 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m
+other.example.test. 600 A    192.0.2.9
+";
+    let preview = lab.preview(&zone, file, ClaimRequest::default()).await;
+    let lost: Vec<u32> = preview.losses.iter().map(|loss| loss.line).collect();
+    assert_eq!(preview.lost, 9, "{lost:?}");
+    let expect = [
+        ("after", "A", 4),
+        ("apart", "A", 6),
+        ("before", "A", 3),
+        ("class", "A", 7),
+        ("data", "A", 9),
+        ("long", "A", 13),
+        ("twice", "AAAA", 15),
+        ("wins", "A", 11),
+    ];
+    let got: Vec<(String, u32, HeldReason)> = preview
+        .held_back_names
+        .iter()
+        .map(|entry| {
+            (
+                format!("{}/{}", entry.name, entry.rtype),
+                entry.line,
+                entry.reason,
+            )
+        })
+        .collect();
+    let expect: Vec<(String, u32, HeldReason)> = expect
+        .iter()
+        .map(|(owner, rtype, line)| {
+            let key = format!("{owner}.{APEX}/{rtype}");
+            (key, *line, HeldReason::OtherData)
+        })
+        .collect();
+    assert_eq!(got, expect);
+    assert_eq!(preview.held_back, 8);
+    assert_eq!(listed(&preview), ["ws01.corp.example.test/A"]);
+    let report = lab
+        .import(&zone, file, approve(&preview, ClaimRule::default()))
+        .await
+        .expect("import");
+    assert_eq!(listed(&report), ["ws01.corp.example.test/A"]);
+    assert_eq!(report.held_back_names, preview.held_back_names);
+    assert_eq!(
+        lab.origin(&zone, "after.corp.example.test", Rtype::A).await,
+        Some(Origin::Manual)
+    );
+}
+
 /// A protected name stays static: a built-in service name, a first label of the zone's own
 /// list, and a PTR record that points at either (by the list of the zone that holds the
 /// target). A zone without the list offers the zone's label as any other.
