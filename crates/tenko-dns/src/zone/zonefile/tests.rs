@@ -607,6 +607,54 @@ fn opaque_types_read_their_presentation_and_the_generic_form() {
     assert_eq!(raw("x SPF \\# 3 026869"), b"\x02hi");
 }
 
+/// DHCID in the text form of RFC 4701, section 3.2, base64 in one token or more, and in the
+/// generic form; written in base64. A record without a value is refused with its line.
+#[test]
+fn dhcid_reads_base64_and_the_generic_form_and_writes_base64() {
+    const TEXT: &str = "AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=";
+    let record = one(&format!("x DHCID {TEXT}"));
+    assert_eq!(record.rtype, Rtype(49));
+    assert_eq!(record.rdata.as_bytes().len(), 35);
+    assert_eq!(&record.rdata.as_bytes()[..5], [0, 2, 1, 0x63, 0x6f]);
+    let written = |rdata: &Rdata| presentation(Rtype(49), rdata).expect("presents");
+    assert_eq!(written(&record.rdata), TEXT);
+    let hex = present::generic(record.rdata.as_bytes());
+    for text in [
+        format!("x DHCID {} {}", &TEXT[..7], &TEXT[7..]),
+        format!(
+            "x DHCID ( {}\n  {} ; a comment\n )",
+            &TEXT[..30],
+            &TEXT[30..]
+        ),
+        format!("x dhcid {hex}"),
+        format!("x TYPE49 {TEXT}"),
+    ] {
+        assert_eq!(one(&text).rdata, record.rdata, "{text}");
+    }
+    let refused = "the DHCP identifier is missing";
+    for (text, line, reason) in [
+        ("x DHCID\n", 1, refused),
+        ("x DHCID \"\"\n", 1, refused),
+        ("a A 192.0.2.1\nx DHCID (\n )\n", 2, refused),
+        (
+            "x DHCID AAIBY2\n",
+            1,
+            "the DHCP identifier: base64 comes in groups",
+        ),
+        (
+            "x DHCID ( AAIB\n !AIB )\n",
+            1,
+            "the DHCP identifier: a character",
+        ),
+    ] {
+        let (at, got) = error(text);
+        assert_eq!(at, line, "{text}: {got}");
+        assert!(got.starts_with(reason), "{text}: {got}");
+    }
+    // Data without an octet has no base64 form: a stored one is written so that it reads back.
+    assert_eq!(written(&one("x DHCID \\# 0").rdata), "\\# 0");
+}
+
 #[test]
 #[allow(clippy::too_many_lines, reason = "one sample per record type")]
 fn every_written_record_reads_back_the_same() {

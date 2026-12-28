@@ -4,7 +4,8 @@
 //! The model's types (A, AAAA, CAA, CNAME, DNAME, DNSKEY, DS, HTTPS, MX, NS, NSEC, NSEC3,
 //! NSEC3PARAM, PTR, RRSIG, SOA, SRV, SVCB, TLSA, TXT) have a parser here, and so have
 //! the types the model keeps as opaque data whose syntax is simple (CDS and CDNSKEY like
-//! DS and DNSKEY, HINFO, MB, MD, MF, MG, MINFO, MR, NAPTR, OPENPGPKEY, RP, SSHFP, ZONEMD).
+//! DS and DNSKEY, DHCID, HINFO, MB, MD, MF, MG, MINFO, MR, NAPTR, OPENPGPKEY, RP, SSHFP,
+//! ZONEMD).
 //! Every type also reads the generic form of RFC 3597 (`\# length hex`). A type with
 //! neither is not read: [`data`] answers `None`.
 //!
@@ -285,6 +286,16 @@ pub(super) fn data(
         47 => nsec(fields, out),
         // DNSKEY, CDNSKEY
         48 | 60 => dnskey(fields, out),
+        // DHCID (RFC 4701, section 3.2)
+        49 => fields.base64("the DHCP identifier", out).and_then(|()| {
+            if out.is_empty() {
+                return Err((
+                    fields.last_line,
+                    "the DHCP identifier is missing".to_owned(),
+                ));
+            }
+            Ok(())
+        }),
         // NSEC3
         50 => nsec3(fields, out),
         // NSEC3PARAM
