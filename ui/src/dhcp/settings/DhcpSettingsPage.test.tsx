@@ -81,6 +81,23 @@ describe("the DHCP settings", () => {
     expect(writes().filter((w) => w.method === "PUT")[1]?.ifMatch).toBe(`"${dhcpState().settings.revision}"`);
   });
 
+  it("names the T2 that a new lease time removes, and sends it back when the time is as it was", async () => {
+    const lease = { default_secs: 86_400, min_secs: 3600, max_secs: 604_800, t2_secs: 43_200 };
+    dhcpState().settings.lease = { ...lease };
+    const writes = recordIfMatch();
+    open();
+    await loaded();
+    fireEvent.input(field("field-lease-default"), { target: { value: "0.5" } });
+    expect(screen.getByTestId("lease-dropped-t2").textContent).toContain("(T2, 12 hr)");
+    fireEvent.input(field("field-lease-default"), { target: { value: "1" } });
+    expect(screen.queryByTestId("lease-dropped-t2")).toBeNull();
+    fireEvent.click(field("field-authoritative"));
+    fireEvent.click(screen.getByTestId("dhcp-settings-save"));
+    await waitFor(() => expect(dhcpState().settings.authoritative).toBe(false));
+    expect(writes().find((w) => w.method === "PUT")?.body?.lease).toEqual(lease);
+    expect(dhcpState().settings.lease).toEqual(lease);
+  });
+
   it("lets the profile decide again when the settings follow it", async () => {
     dhcpState().settings.history_days = 14;
     dhcpState().settings.conflict_detection = false;

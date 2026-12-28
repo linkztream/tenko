@@ -84,6 +84,57 @@ describe("the settings tab", () => {
     expect(writes().find((w) => w.method === "PATCH")?.body).toEqual({ clear_lease: true });
   });
 
+  it("leaves the lease times alone when another field is saved, a T1 without T2 among them", async () => {
+    const lease = { default_secs: 1000, min_secs: 61, max_secs: 86_400, t1_secs: 400 };
+    lan().lease = { ...lease };
+    const writes = recordIfMatch();
+    open();
+    await loaded();
+    expect((screen.getByTestId("field-lease-min") as HTMLInputElement).value).toBe("1.017");
+    change("field-description", "Changed");
+    fireEvent.click(screen.getByTestId("scope-save"));
+    await waitFor(() => expect(lan().description).toBe("Changed"));
+    expect(writes().find((w) => w.method === "PATCH")?.body).toEqual({ description: "Changed" });
+    expect(lan().lease).toEqual(lease);
+  });
+
+  it("says which of T1 and T2 a new lease time removes before it is saved, and keeps the other", async () => {
+    lan().lease = { default_secs: 86_400, min_secs: 3600, max_secs: 604_800, t1_secs: 10_800, t2_secs: 64_800 };
+    const writes = recordIfMatch();
+    const view = open();
+    await loaded();
+    expect(screen.queryByTestId("lease-dropped-t2")).toBeNull();
+    change("field-lease-default", "12");
+    fireEvent.change(screen.getByTestId("field-lease-default-unit"), { target: { value: "hours" } });
+    expect(screen.getByTestId("lease-dropped-t2").textContent).toBe(
+      "The stored rebinding time (T2, 18 hr) does not fit these lease times. It is removed when you save, and the server works the time out from the lease time.",
+    );
+    expect(screen.queryByTestId("lease-dropped-t1")).toBeNull();
+    expect(writes()).toHaveLength(0);
+    expect(await axeViolations(view.container)).toEqual([]);
+    fireEvent.click(screen.getByTestId("scope-save"));
+    const saved = { default_secs: 43_200, min_secs: 3600, max_secs: 604_800, t1_secs: 10_800 };
+    await waitFor(() => expect(lan().lease).toEqual(saved));
+    expect(writes().find((w) => w.method === "PATCH")?.body).toEqual({ lease: saved });
+    await waitFor(() => expect(screen.queryByTestId("lease-dropped-t2")).toBeNull());
+  });
+
+  it("refuses 1,440 minutes with a sentence that says how to write it", async () => {
+    const writes = recordIfMatch();
+    open();
+    await loaded();
+    change("field-lease-default", "1,440");
+    fireEvent.change(screen.getByTestId("field-lease-default-unit"), { target: { value: "minutes" } });
+    fireEvent.click(screen.getByTestId("scope-save"));
+    const error = await screen.findByTestId("field-error");
+    expect(error.dataset.field).toBe("lease-default");
+    expect(error.textContent).toBe("This number can mean thousands or decimals. Write thousands without a separator, such as 1440, or use one or two decimals, such as 1.5.");
+    expect(writes()).toHaveLength(0);
+    change("field-lease-default", "1440");
+    fireEvent.click(screen.getByTestId("scope-save"));
+    await waitFor(() => expect(lan().lease?.default_secs).toBe(86_400));
+  });
+
   it("checks the lease times, the server identifier and the shared network before it sends", async () => {
     const writes = recordIfMatch();
     open();
@@ -245,6 +296,27 @@ describe("the pools tab", () => {
     await rowAction(pool(), "clear");
     fireEvent.click(within(await screen.findByTestId("dialog-pool-clear")).getByTestId("confirm-ok"));
     await waitFor(() => expect(dhcpState().pools).toHaveLength(0));
+  });
+
+  it("names the T1 of a pool that a new lease time removes, and sends it back when the time is as it was", async () => {
+    const lease = { default_secs: 7200, min_secs: 1800, max_secs: 14_400, t1_secs: 3000 };
+    dhcpState().pools.push({ range: DHCP_IDS.lanPool, classes: [], lease, updated: dhcpState().policies[0]!.updated, revision: 1 });
+    const writes = recordIfMatch();
+    open("pools");
+    await loaded();
+    await waitFor(() => expect(rows("dhcp-pools")).toHaveLength(1));
+    await rowAction(row("dhcp-pools", "192.0.2.100-192.0.2.199"), "edit");
+    const dialog = within(await screen.findByTestId("dialog-pool-form"));
+    fireEvent.input(dialog.getByTestId("field-lease-default"), { target: { value: "0.5" } });
+    expect(dialog.getByTestId("lease-dropped-t1").textContent).toBe(
+      "The stored renewal time (T1, 50 min) does not fit these lease times. It is removed when you save, and the server works the time out from the lease time.",
+    );
+    fireEvent.input(dialog.getByTestId("field-lease-default"), { target: { value: "2" } });
+    expect(dialog.queryByTestId("lease-dropped-t1")).toBeNull();
+    fireEvent.click(await dialog.findByTestId("pool-class"));
+    fireEvent.click(dialog.getByTestId("form-submit"));
+    await waitFor(() => expect(screen.queryByTestId("dialog-pool-form")).toBeNull());
+    expect(writes().find((w) => w.method === "PUT")?.body).toEqual({ classes: [DHCP_IDS.class], lease });
   });
 
   it("edits the options of a pool with the DHCPv4 codes", async () => {

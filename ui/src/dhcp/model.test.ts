@@ -16,6 +16,7 @@ import {
   draftOfLease,
   draftOfMatch,
   draftOfTerm,
+  droppedTimes,
   emptyMatch,
   isKnownArchitecture,
   isV6,
@@ -82,6 +83,71 @@ describe("lease times in human units", () => {
     expect(same.ok && same.lease).toEqual(keep);
     const shorter = leaseOfDraft({ ...draftOfLease(keep), default: { value: "12", unit: "hours" } }, keep);
     expect(shorter.ok && shorter.lease.t1_secs).toBeUndefined();
+  });
+
+  it("refuses a number that can be read in two ways, and says so apart from other faults", () => {
+    const draft = draftOfLease({ default_secs: 86_400, min_secs: 3600, max_secs: 604_800 });
+    for (const value of ["1,440", "1.440", " 1,440 ", "12.000", "100,000", "01,440"]) {
+      expect(secsOf({ value, unit: "minutes" }), value).toBeNull();
+      expect(leaseOfDraft({ ...draft, default: { value, unit: "minutes" } }), value).toEqual({ ok: false, field: "default", problem: "separator" });
+    }
+    // One reading only: no language groups thousands after a zero or after four digits.
+    for (const [value, secs] of [["1,5", 90], ["1.5", 90], ["1,44", 86], ["0,125", 8], ["0.125", 8], ["1440", 86_400], ["1440.125", 86_408]] as const) {
+      expect(secsOf({ value, unit: "minutes" }), value).toBe(secs);
+    }
+    for (const value of ["1 440", "1\u00a0440", "1,440,000", "1.440,5"]) {
+      expect(leaseOfDraft({ ...draft, min: { value, unit: "minutes" } }), value).toEqual({ ok: false, field: "min", problem: "number" });
+    }
+  });
+
+  it("reads a field as the seconds it was filled in from while it shows them", () => {
+    // 1.017, 16.667 and 1666.683 minutes: the form writes three decimals itself.
+    const lease = { default_secs: 1000, min_secs: 61, max_secs: 100_001 };
+    const draft = draftOfLease(lease);
+    expect(draft.min.value).toBe("1.017");
+    expect(leaseOfDraft(draft)).toEqual({ ok: true, lease });
+    expect(leaseOfDraft({ ...draft, max: { ...draft.max, value: "2", unit: "days" } })).toEqual({ ok: true, lease: { ...lease, max_secs: 172_800 } });
+    // The same text typed by a person, or with another unit, has two readings.
+    expect(leaseOfDraft({ ...draft, min: { value: "1.017", unit: "minutes" } })).toEqual({ ok: false, field: "min", problem: "separator" });
+    expect(leaseOfDraft({ ...draft, min: { ...draft.min, unit: "hours" } })).toEqual({ ok: false, field: "min", problem: "separator" });
+  });
+
+  const times = { default_secs: 86_400, min_secs: 3600, max_secs: 604_800 };
+  it.each([
+    ["T1 alone", { ...times, t1_secs: 40_000 }],
+    ["T2 alone", { ...times, t2_secs: 70_000 }],
+    ["T1 and T2", { ...times, t1_secs: 40_000, t2_secs: 70_000 }],
+    ["neither", times],
+    ["none as null", { ...times, t1_secs: null, t2_secs: null }],
+  ])("sends the stored lease times as they are while the three spans are the same: %s", (_, keep) => {
+    const draft = draftOfLease(keep);
+    expect(leaseOfDraft(draft, keep)).toEqual({ ok: true, lease: keep });
+    expect(leaseOfDraft({ ...draft, default: { value: "24", unit: "hours" } }, keep)).toEqual({ ok: true, lease: keep });
+    expect(droppedTimes(draft, keep)).toEqual([]);
+  });
+
+  // The server's rule (`LeaseTimes::validate`): T2 below the default; T1 below T2, or below seven eighths of the default (integer division) without one.
+  it.each([
+    ["T1 alone stays below seven eighths", { t1_secs: 37_799 }, 43_200, { t1_secs: 37_799 }, []],
+    ["T1 alone goes at seven eighths", { t1_secs: 37_800 }, 43_200, {}, ["t1"]],
+    ["seven eighths are of whole eighths", { t1_secs: 37_800 }, 43_207, {}, ["t1"]],
+    ["T2 alone stays below the default", { t2_secs: 43_199 }, 43_200, { t2_secs: 43_199 }, []],
+    ["T2 alone stays below half the default", { t2_secs: 10_000 }, 43_200, { t2_secs: 10_000 }, []],
+    ["T2 alone goes at the default", { t2_secs: 43_200 }, 43_200, {}, ["t2"]],
+    ["T1 stays when only T2 goes", { t1_secs: 30_000, t2_secs: 70_000 }, 43_200, { t1_secs: 30_000 }, ["t2"]],
+    ["both go", { t1_secs: 40_000, t2_secs: 70_000 }, 43_200, {}, ["t1", "t2"]],
+    ["both stay", { t1_secs: 40_000, t2_secs: 70_000 }, 172_800, { t1_secs: 40_000, t2_secs: 70_000 }, []],
+  ])("keeps each of T1 and T2 by the server's rule when a span changes, and names what goes: %s", (_, set, secs, kept, gone) => {
+    const keep = { ...times, ...set };
+    // Typed in days, exactly: 43,207 s is no short number of minutes.
+    const draft = { ...draftOfLease(keep), default: { value: String(secs / 86_400), unit: "days" as const } };
+    expect(leaseOfDraft(draft, keep)).toEqual({ ok: true, lease: { ...times, default_secs: secs, ...kept } });
+    expect(droppedTimes(draft, keep)).toEqual(gone);
+  });
+
+  it("names no time while a span cannot be read", () => {
+    const keep = { ...times, t1_secs: 40_000 };
+    expect(droppedTimes({ ...draftOfLease(keep), default: { value: "1,440", unit: "minutes" } }, keep)).toEqual([]);
   });
 
   it("compares lease times", () => {

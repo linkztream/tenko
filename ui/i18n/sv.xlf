@@ -4219,6 +4219,9 @@
       <unit id="ipam.field.lease_number">
         <segment><source>Enter a number, for example 12.</source><target>Ange ett tal, till exempel 12.</target></segment>
       </unit>
+      <unit id="ipam.field.lease_separator">
+        <segment><source>This number can mean thousands or decimals. Write thousands without a separator, such as 1440, or use one or two decimals, such as 1.5.</source><target>Talet kan betyda tusental eller decimaler. Skriv tusental utan skiljetecken, till exempel 1440, eller använd en eller två decimaler, till exempel 1,5.</target></segment>
+      </unit>
       <unit id="ipam.field.lease_range">
         <segment><source>The lease time must be between 1 minute and 365 days.</source><target>Lånetiden måste vara mellan 1 minut och 365 dagar.</target></segment>
       </unit>

@@ -13,6 +13,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The result of an import links to everything it created also when you apply while the page still reads rows. Some of the links could be missing.
 - The lists write their count in full, such as 2,046 hosts instead of 2.0K, with a plus sign (200+) while more rows can load.
 - Deleting something that is still in use, such as a host with an address, says so in words. The dialog showed `errors.ipam.in_use`.
+- A lease time typed as `1,440` or `1.440` for a DHCP scope, a pool, a policy, the server or a range of a network in IPAM is refused, and the page says how to write it. It was stored as 1.44 minutes, 86 seconds, and the page said that it was saved. `1,5` and `1.5` work as before. Worth a look: lease times of a few minutes that were meant to be hours.
+- A save of a DHCP scope, a pool, a policy or the server settings no longer deletes a renewal time (T1) or a rebinding time (T2) that stands alone, set through the API. It did so also when only the description was changed, and said nothing. The two now stay as they are while the lease times are the same. When you change the lease times, each of the two stays while it fits, and the page names the one that goes before you save.
 
 ## [0.0.15] - 2026-12-27
 

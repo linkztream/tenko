@@ -112,6 +112,7 @@ function PoolDialog(props: { pool: Pool; classes: readonly DhcpClass[]; /** A po
           }}
           value={lease()}
           onChange={setLease}
+          keep={pool.settings?.lease}
           errors={leaseErrors()}
           serverWords={t("dhcp.pool.lease_inherit_help")}
         />

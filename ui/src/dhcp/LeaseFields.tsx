@@ -2,9 +2,11 @@
 // sent in seconds. `LeaseFields` is the three values; `LeaseChoice` adds the switch "use the server's
 // lease times" that a scope, a pool and a policy have.
 import { For, Show } from "solid-js";
-import { t } from "../i18n";
-import { LEASE_UNITS, type LeaseDraft, type LeaseField, type LeaseProblem, type LeaseUnit } from "./model";
+import { Notice } from "../components/Notice";
+import { formatDuration, t } from "../i18n";
+import { droppedTimes, LEASE_UNITS, type LeaseDraft, type LeaseField, type LeaseProblem, type LeaseUnit } from "./model";
 import { Check, describedBy } from "./Parts";
+import type { LeaseTimes } from "./types";
 
 const FIELDS: readonly LeaseField[] = ["min", "default", "max"];
 
@@ -18,6 +20,8 @@ export function LeaseFields(props: {
   id: string;
   value: LeaseDraft;
   onChange: (next: LeaseDraft) => void;
+  /** The stored lease times the draft replaces: a T1 or T2 of theirs that a save removes is named here. */
+  keep?: LeaseTimes | null | undefined;
   disabled?: boolean | undefined;
   errors?: Partial<Record<LeaseField, string>> | undefined;
 }) {
@@ -64,6 +68,13 @@ export function LeaseFields(props: {
           );
         }}
       </For>
+      <For each={droppedTimes(props.value, props.keep)}>
+        {(time) => (
+          <Notice kind="warn" role="status" testid={`${props.id}-dropped-${time}`}>
+            {t(`dhcp.lease.dropped_${time}`, { time: formatDuration(props.keep?.[`${time}_secs`] ?? 0) })}
+          </Notice>
+        )}
+      </For>
     </fieldset>
   );
 }
@@ -75,6 +86,7 @@ export function LeaseChoice(props: {
   onInherit: (on: boolean) => void;
   value: LeaseDraft;
   onChange: (next: LeaseDraft) => void;
+  keep?: LeaseTimes | null | undefined;
   disabled?: boolean | undefined;
   errors?: Partial<Record<LeaseField, string>> | undefined;
   /** What "the server's" is now, in words. */
@@ -84,7 +96,7 @@ export function LeaseChoice(props: {
     <>
       <Check id={`${props.id}-inherit`} label={t("dhcp.lease.inherit")} checked={props.inherit} disabled={props.disabled} onChange={props.onInherit} help={props.serverWords} />
       <Show when={!props.inherit}>
-        <LeaseFields id={props.id} value={props.value} onChange={props.onChange} disabled={props.disabled} errors={props.errors} />
+        <LeaseFields id={props.id} value={props.value} onChange={props.onChange} keep={props.keep} disabled={props.disabled} errors={props.errors} />
       </Show>
     </>
   );

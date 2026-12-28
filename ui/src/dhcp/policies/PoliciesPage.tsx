@@ -333,6 +333,7 @@ function PolicyDialog(props: {
               }}
               value={lease()}
               onChange={setLease}
+              keep={item?.action?.lease}
               errors={leaseErrors()}
               serverWords={t("dhcp.policy.lease_inherit_help")}
             />

@@ -6,6 +6,7 @@
 import { createMemo, createSignal, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
 import { RANGE_ROLES, type CustomValue, type NewRange, type Prefix, type Range, type RangePatch, type RangeRole, type Status, type WriteResponse } from "../../api/types";
+import { LEASE_UNITS, readSpan, type LeaseUnit } from "../../dhcp/model";
 import { t } from "../../i18n";
 import { CustomFieldsEditor, customPatch, TagsInput } from "../fields/CustomFieldsEditor";
 import {
@@ -28,9 +29,6 @@ import { addressIn } from "./inputs";
 
 const PLACED = ["first", "last", "role", "status", "description", "lease_secs", "delegated_len", "tags", "custom", "prefix"] as const;
 
-export type LeaseUnit = "minutes" | "hours" | "days";
-const UNIT_SECS: Readonly<Record<LeaseUnit, number>> = { minutes: 60, hours: 3600, days: 86400 };
-const UNITS: readonly LeaseUnit[] = ["minutes", "hours", "days"];
 export const MIN_LEASE_SECS = 60;
 export const MAX_LEASE_SECS = 31_536_000;
 
@@ -41,14 +39,13 @@ export function leaseParts(secs: number): { value: string; unit: LeaseUnit } {
   return { value: String(Math.round((secs / 60) * 100) / 100), unit: "minutes" };
 }
 
-export type LeaseCheck = { ok: true; secs: number | null } | { ok: false; reason: "number" | "range" };
+export type LeaseCheck = { ok: true; secs: number | null } | { ok: false; reason: "number" | "separator" | "range" };
 
 /** The seconds of a number and a unit; empty is no lease time. */
 export function checkLease(value: string, unit: LeaseUnit): LeaseCheck {
-  const text = value.trim().replace(",", ".");
-  if (text === "") return { ok: true, secs: null };
-  if (!/^\d{1,9}(\.\d{1,6})?$/.test(text)) return { ok: false, reason: "number" };
-  const secs = Math.round(Number(text) * UNIT_SECS[unit]);
+  if (value.trim() === "") return { ok: true, secs: null };
+  const secs = readSpan({ value, unit });
+  if (typeof secs !== "number") return { ok: false, reason: secs };
   if (secs < MIN_LEASE_SECS || secs > MAX_LEASE_SECS) return { ok: false, reason: "range" };
   return { ok: true, secs };
 }
@@ -153,8 +150,7 @@ export function RangeForm(props: {
   };
   const leaseMessage = (): string | undefined => {
     const c = leaseCheck();
-    if (c.ok) return undefined;
-    return c.reason === "number" ? t("ipam.field.lease_number") : t("ipam.field.lease_range");
+    return c.ok ? undefined : t(`ipam.field.lease_${c.reason}`);
   };
 
   const normalized = (text: string): string => {
@@ -219,7 +215,7 @@ export function RangeForm(props: {
   // A delegation pool is offered on an IPv6 network; a range that is one already keeps its role in the list.
   const roleOptions = (): Option<RangeRole>[] =>
     RANGE_ROLES.filter((r) => r !== "dhcp_pd_pool" || isV6 || original?.role === "dhcp_pd_pool").map((r) => ({ value: r, label: rangeRoleWord(r) }));
-  const unitOptions = (): Option<LeaseUnit>[] => UNITS.map((u) => ({ value: u, label: t(`ipam.field.unit_${u}`) }));
+  const unitOptions = (): Option<LeaseUnit>[] => LEASE_UNITS.map((u) => ({ value: u, label: t(`ipam.field.unit_${u}`) }));
 
   return (
     <WriteForm<Range>

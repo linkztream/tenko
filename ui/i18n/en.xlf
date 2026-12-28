@@ -4219,6 +4219,9 @@
       <unit id="ipam.field.lease_number">
         <segment><source>Enter a number, for example 12.</source></segment>
       </unit>
+      <unit id="ipam.field.lease_separator">
+        <segment><source>This number can mean thousands or decimals. Write thousands without a separator, such as 1440, or use one or two decimals, such as 1.5.</source></segment>
+      </unit>
       <unit id="ipam.field.lease_range">
         <segment><source>The lease time must be between 1 minute and 365 days.</source></segment>
       </unit>

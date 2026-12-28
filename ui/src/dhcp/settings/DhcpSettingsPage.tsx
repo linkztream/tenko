@@ -379,7 +379,7 @@ function SettingsForm(props: { initial: Settings }) {
       <section class="page-section" aria-labelledby="dhcp-settings-lease-title">
         <h2 id="dhcp-settings-lease-title">{t("dhcp.settings.lease")}</h2>
         <p class="muted">{t("dhcp.settings.lease_help")}</p>
-        <LeaseFields id="lease" value={lease()} onChange={setLease} errors={{ ...leaseErrors(), ...(errorFor(errors(), "lease") && !leaseErrors().default ? { default: errorFor(errors(), "lease") } : {}) }} />
+        <LeaseFields id="lease" value={lease()} onChange={setLease} keep={current().lease} errors={{ ...leaseErrors(), ...(errorFor(errors(), "lease") && !leaseErrors().default ? { default: errorFor(errors(), "lease") } : {}) }} />
       </section>
       <section class="page-section" aria-labelledby="dhcp-settings-server-title">
         <h2 id="dhcp-settings-server-title">{t("dhcp.settings.server")}</h2>
