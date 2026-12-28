@@ -17,7 +17,7 @@ import { warningText } from "../../ipam/plan/describe";
 import { kindWord } from "../../ipam/words";
 import { saveTextFile } from "../../hosts/handoff";
 import type { ItemAction, ItemKey, LossItem, Mapping, PreviewRow, Severity } from "../api";
-import { blockersOf, canApply, decideProposal, nextRows, UNACKNOWLEDGED_BLOCKER, unacknowledged, type WizardState } from "../model";
+import { allRowsListed, blockersOf, canApply, decideProposal, nextRows, readsOn, UNACKNOWLEDGED_BLOCKER, unacknowledged, type WizardState } from "../model";
 
 const ACTIONS: readonly ItemAction[] = ["create", "update", "unchanged", "kept"];
 
@@ -128,16 +128,25 @@ export function PreviewStep(props: {
 
   /** Every planned item, grouped by kind and action, once. */
   const groups = createMemo(() => {
-    const out = new Map<string, { kind: string; action: ItemAction; items: Map<string, ItemKey> }>();
+    const out = new Map<string, { id: string; kind: string; action: ItemAction; items: Map<string, ItemKey> }>();
     for (const row of p()?.rows ?? []) {
       for (const item of row.items) {
         const id = `${item.key.kind}:${item.action}`;
         let g = out.get(id);
-        if (!g) out.set(id, (g = { kind: item.key.kind, action: item.action, items: new Map() }));
+        if (!g) out.set(id, (g = { id, kind: item.key.kind, action: item.action, items: new Map() }));
         g.items.set(itemLabel(item.key), item.key);
       }
     }
     return [...out.values()].sort((a, b) => a.kind.localeCompare(b.kind) || ACTIONS.indexOf(a.action) - ACTIONS.indexOf(b.action));
+  });
+
+  /** What the summary counts and no row names: the interfaces of a file without a column for them, a proposed prefix. */
+  const unnamed = createMemo(() => {
+    if (!allRowsListed(props.state)) return [];
+    const named = new Map(groups().map((g) => [g.id, g.items.size]));
+    return (p()?.summary.counts ?? [])
+      .map((c) => ({ ...c, count: c.count - (named.get(`${c.kind}:${c.action}`) ?? 0) }))
+      .filter((c) => c.count > 0 && c.action !== "unchanged");
   });
 
   /** The acknowledgment of a warning that needs one. */
@@ -389,18 +398,34 @@ export function PreviewStep(props: {
             <section class="import-card" aria-labelledby="import-changes-title" data-testid="import-changes">
               <h2 id="import-changes-title">{t("import.changes.title")}</h2>
               <Show when={preview().total_rows > preview().rows.length}>
-                <p class="muted">{t("import.changes.first_rows", { shown: preview().rows.length, total: preview().total_rows })}</p>
+                <p class="muted" data-testid="import-changes-shown">
+                  {t(readsOn(props.state) && !props.rowsError ? "import.changes.reading" : "import.changes.first_rows", {
+                    shown: preview().rows.length,
+                    total: preview().total_rows,
+                  })}
+                </p>
               </Show>
-              <For each={groups()}>
-                {(g) => (
-                  <details class="import-group" data-testid="import-group" data-key={`${g.kind}:${g.action}`} data-kind={g.kind} data-action={g.action} open={g.action === "create" || g.action === "update"}>
-                    <summary>
-                      {t("import.changes.group", { kind: kindWord(g.kind, g.items.size), action: t(`import.action.${g.action}`), count: g.items.size })}
-                    </summary>
-                    <ul class="plain-list mono">
-                      <For each={[...g.items.keys()]}>{(label) => <li data-testid="import-change" data-key={label}>{label}</li>}</For>
-                    </ul>
-                  </details>
+              {/* By their keys: a group stays as the person left it, open or closed, when a page of rows arrives. */}
+              <For each={groups().map((g) => g.id)}>
+                {(id) => {
+                  const g = () => groups().find((other) => other.id === id)!;
+                  return (
+                    <details class="import-group" data-testid="import-group" data-key={id} data-kind={g().kind} data-action={g().action} open={g().action === "create" || g().action === "update"}>
+                      <summary>
+                        {t("import.changes.group", { kind: kindWord(g().kind, g().items.size), action: t(`import.action.${g().action}`), count: g().items.size })}
+                      </summary>
+                      <ul class="plain-list mono">
+                        <For each={[...g().items.keys()]}>{(label) => <li data-testid="import-change" data-key={label}>{label}</li>}</For>
+                      </ul>
+                    </details>
+                  );
+                }}
+              </For>
+              <For each={unnamed()}>
+                {(c) => (
+                  <p class="muted" data-testid="import-changes-unnamed">
+                    {t("import.changes.unnamed", { kind: kindWord(c.kind, c.count), action: t(`import.action.${c.action}`), count: c.count })}
+                  </p>
                 )}
               </For>
             </section>

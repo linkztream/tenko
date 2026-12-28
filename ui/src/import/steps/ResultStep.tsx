@@ -8,7 +8,7 @@ import { paths } from "../../app/paths";
 import { Icon } from "../../components/Icon";
 import { Notice } from "../../components/Notice";
 import { t, tDynamic } from "../../i18n";
-import { kindWord } from "../../ipam/words";
+import { actionWord, kindWord } from "../../ipam/words";
 import type { ItemKey } from "../api";
 import type { WizardState } from "../model";
 import { itemLabel } from "./PreviewStep";
@@ -37,6 +37,9 @@ export function ResultStep(props: { state: WizardState; job: JobDetail | null; o
   const done = () => job()?.steps.filter((s) => s.state.state === "done" || s.state.state === "skipped").length ?? 0;
   const total = () => job()?.steps.length ?? 0;
   const pct = () => (total() ? Math.round((done() / total()) * 100) : 0);
+
+  /** What the import created and updated, by kind. */
+  const changed = () => props.state.preview?.summary.counts.filter((c) => c.action === "create" || c.action === "update") ?? [];
 
   const [allLinks, setAllLinks] = createSignal(false);
   const shownLinks = () => (allLinks() ? created() : created().slice(0, LINKS_SHOWN));
@@ -67,9 +70,13 @@ export function ResultStep(props: { state: WizardState; job: JobDetail | null; o
         <h2>
           <Icon name="check" /> {t("import.result.done")}
         </h2>
-        <ul class="plain-list">
-          <For each={props.state.preview?.summary.counts.filter((c) => c.action === "create" || c.action === "update") ?? []}>
-            {(c) => <li>{t("import.result.count", { kind: kindWord(c.kind, c.count), action: t(`import.action.${c.action}`), count: c.count })}</li>}
+        {/* An import resumed from its address has no preview to speak of. The plan counts what `counts` leaves out: a new site, VRF or tenant. */}
+        <Show when={changed().length === 0 && props.state.preview?.summary.plan?.counts.length === 0 && props.state.preview}>
+          {(preview) => <p data-testid="import-result-nothing">{t("import.result.nothing", { count: preview().summary.rows.total })}</p>}
+        </Show>
+        <ul class="plain-list" data-testid="import-result-counts">
+          <For each={changed()}>
+            {(c) => <li>{t("ipam.plan.summary_line", { kind: kindWord(c.kind, c.count), action: actionWord(c.action as "create" | "update", c.count) })}</li>}
           </For>
         </ul>
         <Show when={created().length > 0}>

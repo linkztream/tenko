@@ -46,8 +46,7 @@ import {
 import { density } from "../app/prefs";
 import { ErrorNotice } from "../components/Notice";
 import { Icon } from "../components/Icon";
-import { Si } from "../components/Si";
-import { t } from "../i18n";
+import { formatNumber, t } from "../i18n";
 import { setSelectionStatus } from "../shell/status";
 import { isTyping } from "../shell/keyboard";
 import { ColumnResize, createResizer } from "./ColumnResize";
@@ -558,6 +557,9 @@ export function DataGrid<T>(props: DataGridProps<T>) {
     });
   };
 
+  /** The number of the footer, in full; "200+" while more rows can load. */
+  const counted = (n: number) => (props.hasMore ? t("grid.filter.count_more", { count: formatNumber(n) }) : formatNumber(n));
+
   const isFocus = (row: number, col: number) => active() && focus().row === row && focus().col === col;
 
   return (
@@ -837,10 +839,10 @@ export function DataGrid<T>(props: DataGridProps<T>) {
       </Show>
       <div class="grid-foot" data-testid="grid-foot">
         <span title={props.count?.title} data-testid="grid-count">
-          <Show when={props.count} fallback={<><Si value={rows().length} /> {t("grid.rows", { count: rows().length })}</>}>
+          <Show when={props.count} fallback={<><span class="num">{counted(rows().length)}</span> {t("grid.rows", { count: rows().length })}</>}>
             {(count) => (
               <>
-                <Si value={count().value} /> {count().noun}
+                <span class="num">{counted(count().value)}</span> {count().noun}
               </>
             )}
           </Show>

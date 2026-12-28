@@ -11,7 +11,7 @@ import { ErrorNotice } from "../components/Notice";
 import { t } from "../i18n";
 import { IpamNav } from "../ipam/IpamNav";
 import { applyImport, discardImport, listImportRows, MAX_ROWS_PAGE, PREVIEW_ROWS as PREVIEW_PAGE, previewImport, readImport, saveMapping, uploadImport } from "./api";
-import { allRowsListed, INITIAL, isCurrentPage, reduce, rowsRequest, STEPS, type Step, type WizardEvent, type WizardState } from "./model";
+import { allRowsListed, INITIAL, isCurrentPage, readsOn, reduce, rowsRequest, STEPS, type Step, type WizardEvent, type WizardState } from "./model";
 import { ExportPanel } from "./steps/ExportPanel";
 import { MappingStep } from "./steps/MappingStep";
 import { PreviewStep } from "./steps/PreviewStep";
@@ -71,6 +71,7 @@ export default function Wizard() {
       const s = state();
       if (!s.view || !s.mapping) return;
       send({ type: "saved", view: await saveMapping(s.view.id, s.mapping) });
+      setRowsError(null);
       send({ type: "previewed", preview: await previewImport(s.view.id) });
     });
 
@@ -99,6 +100,8 @@ export default function Wizard() {
         send({ type: "previewed", preview: await previewImport(s.view.id) });
         return false;
       }
+      // Another read moved the list on meanwhile (Apply beside the list): this page would follow the wrong row.
+      if (state().rowsCursor !== s.rowsCursor) return true;
       send({ type: "rows", page, fromStart: !request.cursor });
       return true;
     } catch (err) {
@@ -108,18 +111,22 @@ export default function Wizard() {
     }
   };
 
-  const moreRows = async () => {
+  const moreRows = async (size: number) => {
     if (loadingRows() || allRowsListed(state())) return;
     setLoadingRows(true);
     setRowsError(null);
     try {
-      await readRows(PREVIEW_PAGE);
+      await readRows(size);
     } catch (err) {
       setRowsError(err);
     } finally {
       setLoadingRows(false);
     }
   };
+  // One changed row far down a long file is found without a press on a button for every page.
+  createEffect(() => {
+    if (readsOn(state()) && !busy() && !loadingRows() && !rowsError()) void moreRows(MAX_ROWS_PAGE);
+  });
 
   const apply = () =>
     // eslint-disable-next-line solid/reactivity -- an event handler: reads the state when it runs
@@ -220,7 +227,7 @@ export default function Wizard() {
               onApply={apply}
               rowsLoading={loadingRows()}
               rowsError={rowsError()}
-              onMoreRows={() => void moreRows()}
+              onMoreRows={() => void moreRows(PREVIEW_PAGE)}
             />
           </Match>
           <Match when={state().step === "apply" || state().step === "done"}>

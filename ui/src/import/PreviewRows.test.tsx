@@ -11,13 +11,14 @@ import { ipamState } from "../api/mock/ipam/api";
 import { renderRoute } from "../app/testing/render";
 import { signInAlex } from "../auth/account/testkit";
 import { MAX_ROWS_PAGE, PREVIEW_ROWS, type ImportPreview, type ImportRowsPage, type PreviewRow } from "./api";
-import { allRowsListed, INITIAL, nextRows, reduce, rowsRequest, type WizardState } from "./model";
+import { allRowsListed, INITIAL, nextRows, READ_ON_ROWS, readsOn, reduce, rowsRequest, type WizardState } from "./model";
 import { itemLabel, lossCounts, PreviewStep, rowPlace } from "./steps/PreviewStep";
 import Wizard from "./Wizard";
 
 /** A list of 450 IPv6 addresses with host names, in the seeded 2001:db8:0:10::/64. */
 const ROWS = 450;
-const BIG_CSV = ["IP,Name", ...Array.from({ length: ROWS }, (_, i) => `2001:db8:0:10::${(0x1000 + i).toString(16)},node${String(i + 1).padStart(3, "0")}`)].join("\r\n");
+const nodesCsv = (rows: number) => ["IP,Name", ...Array.from({ length: rows }, (_, i) => `2001:db8:0:10::${(0x1000 + i).toString(16)},node${String(i + 1).padStart(3, "0")}`)].join("\r\n");
+const BIG_CSV = nodesCsv(ROWS);
 
 const SLOW = { timeout: 15_000 };
 
@@ -160,7 +161,99 @@ describe("preview of a large import", () => {
   });
 });
 
+/** Holds every request for a page of rows until it is let through; `fail` answers it with an error instead. */
+function holdRows() {
+  const real = globalThis.fetch;
+  const held: { pass: () => void; fail: () => void }[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
+    if (!new URL(String(url), "http://localhost").pathname.endsWith("/rows")) return real(url, init);
+    return new Promise((resolve, reject) => held.push({ pass: () => resolve(real(url, init)), fail: () => reject(new TypeError("no network")) }));
+  });
+  /** Waits for request number `n` (from 1) and returns it. */
+  return async (n: number) => {
+    await waitFor(() => expect(held).toHaveLength(n));
+    return held[n - 1]!;
+  };
+}
+
+describe("a changed row past the first page", () => {
+  /** The file of an import that was applied, with another name on row 402. */
+  const CHANGED_CSV = BIG_CSV.replace(",node401\r\n", ",printer\r\n");
+  const group = (key: string) => screen.getAllByTestId("import-group").find((g) => g.dataset.key === key);
+  const labels = (key: string) => within(group(key)!).getAllByTestId("import-change").map((li) => li.dataset.key);
+  const shown = () => screen.getByTestId("import-changes-shown").textContent;
+
+  beforeEach(async () => {
+    const view = await api.post("/api/v1/imports", { body: filesForm([testFile("nodes.csv", BIG_CSV)]), idempotencyKey: null });
+    await api.post("/api/v1/imports/{id}/apply", { path: { id: view.id }, body: { acknowledge: [] }, idempotencyKey: "first" });
+    importRecords().clear();
+  });
+
+  it("is named without a press on a button, and the page says that it still reads", async () => {
+    const request = holdRows();
+    open();
+    await uploadAndPreview("nodes.csv", CHANGED_CSV);
+    const first = await request(1);
+    expect(group("address:update")).toBeUndefined();
+    expect(screen.queryByTestId("import-changes-unnamed")).toBeNull();
+    expect(shown()).toBe("Reading every row to find the changes: 200 of 450.");
+    // A group the person opens meanwhile stays open when the page of rows arrives.
+    const unchanged = group("host:unchanged") as HTMLDetailsElement;
+    expect(unchanged.open).toBe(false);
+    unchanged.open = true;
+    first.pass();
+    await waitFor(() => expect(labels("address:update")).toEqual(["2001:db8:0:10::1190 (default)"]));
+    expect(group("address:update")?.querySelector("summary")?.textContent).toBe("address: 1 to update");
+    expect(labels("host:create")).toEqual(["printer"]);
+    expect(group("host:unchanged")).toBe(unchanged);
+    expect(unchanged.open).toBe(true);
+    expect(labels("host:unchanged")).toHaveLength(ROWS - 1);
+    expect(screen.queryByTestId("import-changes-shown")).toBeNull();
+    // The file has no column for the interface, so no row names the one of the new host.
+    expect(screen.getAllByTestId("import-changes-unnamed").map((line) => line.textContent)).toEqual([
+      "interface: 1 to create, not named by the rows of the file",
+    ]);
+    expect(screen.queryByTestId("import-rows-more")).toBeNull();
+  });
+
+  it("says which rows it covers when a page cannot be read, and reads on after a new try", async () => {
+    const request = holdRows();
+    open();
+    await uploadAndPreview("nodes.csv", CHANGED_CSV);
+    (await request(1)).fail();
+    await waitFor(() => expect(shown()).toBe("Showing the changes of the first 200 of 450 rows."));
+    // A new preview starts without the error of the last one.
+    fireEvent.click(screen.getByTestId("import-back"));
+    fireEvent.click(await screen.findByTestId("import-preview"));
+    (await request(2)).fail();
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    (await request(3)).pass();
+    (await request(4)).pass();
+    await waitFor(() => expect(labels("host:create")).toEqual(["printer"]));
+  });
+});
+
 describe("paging after the preview changed", () => {
+  it("loses no row when the person applies while a page is read", async () => {
+    const request = holdRows();
+    open();
+    await uploadAndPreview("nodes.csv", nodesCsv(1500));
+    const count = screen.getByTestId("import-rows-count");
+    fireEvent.click(screen.getByTestId("import-rows-more"));
+    (await request(1)).pass();
+    await waitFor(() => expect(count.textContent).toBe("400 of 1,500 rows listed"));
+    // Both ask for the rows after the 400th. The answer that comes last would list them twice, and 1,600 rows look like all 1,500.
+    fireEvent.click(screen.getByTestId("import-rows-more"));
+    const reading = await request(2);
+    fireEvent.click(screen.getByTestId("import-apply"));
+    const applying = await request(3);
+    reading.pass();
+    await waitFor(() => expect(count.textContent).toBe("600 of 1,500 rows listed"));
+    applying.pass();
+    (await request(4)).pass();
+    expect((await screen.findByTestId("import-created-all")).textContent).toBe("Show all 3,000 links");
+  });
+
   it("walks the cursor to the end before apply when a page past the preview was read", async () => {
     const spy = vi.spyOn(globalThis, "fetch");
     open();
@@ -273,6 +366,26 @@ describe("row list limits", () => {
     expect(allRowsListed(s)).toBe(true);
     expect(rowsRequest(s)).toBeNull();
     expect(nextRows(s)).toBe(0);
+  });
+
+  it("reads on by itself only for a file that changes some of what is stored, up to its bound", () => {
+    const does = (listed: number, total: number, ...actions: ("create" | "update" | "unchanged" | "kept")[]) => {
+      const s = state(listed, total);
+      s.preview!.summary.counts = actions.map((action) => ({ kind: "host", action, count: 1 }));
+      return readsOn(s);
+    };
+    expect(does(200, 2046, "unchanged", "update")).toBe(true);
+    expect(does(200, 2046, "create", "unchanged")).toBe(true);
+    expect(does(200, 2046, "create", "update")).toBe(true);
+    expect(does(200, 2046, "update")).toBe(true);
+    expect(does(200, 2046, "unchanged", "kept")).toBe(true);
+    // Only new objects, or nothing at all, hides no change among the rest.
+    expect(does(200, 2046, "create")).toBe(false);
+    expect(does(200, 2046, "unchanged")).toBe(false);
+    expect(does(200, 200, "unchanged", "update")).toBe(false);
+    expect(does(19_000, 20_000, "unchanged", "update")).toBe(true);
+    expect(does(READ_ON_ROWS, READ_ON_ROWS + 1, "unchanged", "update")).toBe(false);
+    expect(readsOn(INITIAL)).toBe(false);
   });
 
   it("ignores a page of another preview and starts over with a new preview", () => {

@@ -506,7 +506,14 @@ export interface Outcome {
 
 /** Plans the commands and, unless it is a dry run, applies them. */
 export function execute(commands: readonly RawCommand[], options: ExecuteOptions = {}): Outcome {
-  const plan = planCommands(commands, options);
+  let plan: Plan;
+  try {
+    plan = planCommands(commands, options);
+  } catch (error) {
+    // A dry run leaves the count out for every account (`preview_checked` in crates/tenko-ipam/src/scope.rs).
+    if (options.dryRun && error instanceof Problem && error.reply.body.code === "ipam.in_use") delete error.reply.body.params["count"];
+    throw error;
+  }
   const view = planView(plan);
   if (options.dryRun) {
     return { dryRun: true, plan, view, revision: null, jobId: null, results: plan.results, warnings: plan.warnings };

@@ -1033,7 +1033,7 @@
         <segment><source>The referenced {kind} is missing or deleted.</source></segment>
       </unit>
       <unit id="errors.ipam.in_use">
-        <segment><source>The {kind} is still in use ({count, number} references). Delete with its dependants or remove them first.</source></segment>
+        <segment><source>The {kind} is still in use. Delete with its dependants or remove them first.</source></segment>
       </unit>
       <unit id="errors.ipam.prefix.overlap">
         <segment><source>{cidr} overlaps {existing} in this VRF.</source></segment>
@@ -1171,7 +1171,7 @@
         <segment><source>An active object lies inside a planned or deprecated parent.</source></segment>
       </unit>
       <unit id="errors.ipam.interface.duplicate_mac">
-        <segment><source>Another interface has the same MAC address.</source></segment>
+        <segment><source>Another interface has the same MAC address, {mac}.</source></segment>
       </unit>
       <unit id="errors.ipam.address.in_range">
         <segment><source>The address lies in a reserved or infrastructure range.</source></segment>
@@ -3313,7 +3313,7 @@
         <segment><source>Loading more rows…</source></segment>
       </unit>
       <unit id="grid.rows">
-        <notes><note category="description">Follows the row count in the grid footer, for example 1.2K rows.</note></notes>
+        <notes><note category="description">Follows the row count in the grid footer, for example 1,234 rows.</note></notes>
         <segment><source>{count, plural, one {row} other {rows}}</source></segment>
       </unit>
       <unit id="grid.more">
@@ -6441,7 +6441,7 @@
         <segment><source>rows with data</source></segment>
       </unit>
       <unit id="import.preview.rows_imported">
-        <segment><source>imported</source></segment>
+        <segment><source>to import</source></segment>
       </unit>
       <unit id="import.preview.rows_free">
         <segment><source>free addresses (address only)</source></segment>
@@ -6479,22 +6479,22 @@
         <segment><source>{count, plural, one {Apply the import (# row)} other {Apply the import (# rows)}}</source></segment>
       </unit>
       <unit id="import.action.create">
-        <segment><source>created</source></segment>
+        <segment><source>to create</source></segment>
       </unit>
       <unit id="import.action.update">
-        <segment><source>updated</source></segment>
+        <segment><source>to update</source></segment>
       </unit>
       <unit id="import.action.unchanged">
         <segment><source>unchanged</source></segment>
       </unit>
       <unit id="import.action.kept">
-        <segment><source>kept (conflict)</source></segment>
+        <segment><source>to keep (conflict)</source></segment>
       </unit>
       <unit id="import.credentials.title">
         <segment><source>Credentials</source></segment>
       </unit>
       <unit id="import.credentials.statement">
-        <segment><source>{hosts, plural, one {# host has} other {# hosts have}} a login or password in the files. They become secrets in the vault, attached to their host, never IPAM fields: {created, number} new, {changed, number} replaced, {unchanged, number} unchanged.</source></segment>
+        <segment><source>{hosts, plural, one {# host has} other {# hosts have}} a login or password in the files. They become secrets in the vault, attached to their host, never IPAM fields: {created, number} new, {changed, number} to replace, {unchanged, number} unchanged.</source></segment>
       </unit>
       <unit id="import.credentials.not_allowed">
         <segment><source>This account may not store secrets now. Leave the credentials out or sign in with a stronger method.</source></segment>
@@ -6514,6 +6514,14 @@
       <unit id="import.changes.first_rows">
         <segment><source>Showing the changes of the first {shown, number} of {total, number} rows.</source></segment>
       </unit>
+      <unit id="import.changes.unnamed">
+        <notes><note category="description">A planned change that no row of the file names, for example interfaces: 3 to create. The argument action is one of the words to create, to update, to keep (conflict).</note></notes>
+        <segment><source>{kind}: {count, number} {action}, not named by the rows of the file</source></segment>
+      </unit>
+      <unit id="import.changes.reading">
+        <notes><note category="description">Shown while the preview reads the rest of the file's rows by itself. Arguments: shown is how many rows are read, total how many the file has.</note></notes>
+        <segment><source>Reading every row to find the changes: {shown, number} of {total, number}.</source></segment>
+      </unit>
       <unit id="import.changes.group">
         <segment><source>{kind}: {count, number} {action}</source></segment>
       </unit>
@@ -6524,7 +6532,7 @@
         <segment><source>{error, number} errors, {warning, number} warnings, {info, number} notes</source></segment>
       </unit>
       <unit id="import.loss.none">
-        <segment><source>Nothing was lost: every value is imported.</source></segment>
+        <segment><source>Nothing will be lost: every value will be imported.</source></segment>
       </unit>
       <unit id="import.loss.download">
         <segment><source>Download as CSV</source></segment>
@@ -6646,8 +6654,9 @@
       <unit id="import.result.done">
         <segment><source>The import is applied</source></segment>
       </unit>
-      <unit id="import.result.count">
-        <segment><source>{kind}: {count, number} {action}</source></segment>
+      <unit id="import.result.nothing">
+        <notes><note category="description">Result of an import whose preview had nothing to create or update. It speaks of the preview, not of what was written. The argument count is how many rows the files have.</note></notes>
+        <segment><source>The preview found nothing to change ({count, plural, one {# row read} other {# rows read}}).</source></segment>
       </unit>
       <unit id="import.result.created">
         <segment><source>Created</source></segment>
@@ -6714,7 +6723,7 @@
         <segment><source>Rows</source></segment>
       </unit>
       <unit id="import.sheets.imported">
-        <segment><source>Imported</source></segment>
+        <segment><source>To import</source></segment>
       </unit>
       <unit id="import.sheets.free">
         <segment><source>Free</source></segment>
@@ -6756,7 +6765,7 @@
         <segment><source>The import has no rows with data.</source></segment>
       </unit>
       <unit id="import.rows.status_imported">
-        <segment><source>Imported</source></segment>
+        <segment><source>To import</source></segment>
       </unit>
       <unit id="import.rows.status_free">
         <segment><source>Free address</source></segment>
