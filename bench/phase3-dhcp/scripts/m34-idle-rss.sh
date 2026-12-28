@@ -278,7 +278,12 @@ for entry in "${HOMES[@]}"; do
     "{\"values\": [{\"code\": 3, \"data\": \"$(hex4 "$4" "$5" "$6" 1)\"}, {\"code\": 6, \"data\": \"$(hex4 "$4" "$5" "$6" 53)\"}, {\"code\": 42, \"data\": \"$(hex4 "$4" "$5" "$6" 123)\"}]}" \
     "If-Match: 0" || die "options of $1"
 done
-[ "$WITH_DHCP" -eq 0 ] || note "three scopes with pools of 100 addresses and the options 3, 6 and 42"
+if [ "$WITH_DHCP" -eq 1 ]; then
+  # The load client is a relay agent on loopback, and the Home profile trusts none unless listed.
+  api PUT /dhcp/settings '{"trusted_relays": [{"relay": "127.0.0.1/32", "links": ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"]}]}' ||
+    die "the trusted relay"
+  note "three scopes with pools of 100 addresses and the options 3, 6 and 42"
+fi
 sleep 3 # the role takes the scopes from the feed
 
 # ---- the leases ---------------------------------------------------------------------------
@@ -306,6 +311,7 @@ if [ "$WITH_DHCP" -eq 1 ]; then
     [ -n "$cursor" ] || break
   done
   note "leases listed by GET /dhcp/leases: $listed"
+  [ "$listed" -eq "$LEASES" ] || die "$listed of $LEASES leases: the idle figure would be another measurement's"
 fi
 sample load-end
 note "peak during start-up, setup and the fill: VmHWM $LAST_HWM MiB (now RSS $LAST_RSS MiB, anon $LAST_ANON MiB, file $LAST_FILE MiB)"
