@@ -160,6 +160,15 @@ impl Lab {
             .expect("write");
     }
 
+    /// The export of the default scope without its SOA line, whose serial moves.
+    async fn export(&self, zone: &Zone) -> String {
+        let cx = cx();
+        let file = self.zones.export(&cx, zone.id, &ScopeName::DEFAULT);
+        let text = file.await.expect("export").text;
+        let lines = text.lines().filter(|line| !line.contains(" IN SOA "));
+        lines.flat_map(|line| [line, "\n"]).collect()
+    }
+
     async fn audit(&self) -> Vec<AuditRecord> {
         let view = self.zones.view(None).await.expect("view");
         view.scan_typed(
@@ -500,6 +509,84 @@ $ORIGIN 2.0.192.in-addr.arpa.
     }
     assert_eq!(listed(&preview), ["20.2.0.192.in-addr.arpa/PTR"]);
     assert_eq!(preview.claimable_names[0].claimant, "WS01$");
+}
+
+/// A file as Windows writes it, with DHCID records in base64 (RFC 4701, section 3.2) in one
+/// token and split in parentheses: every record comes in, a name with a DHCID is held back
+/// like any name with another record, and the export of it imports and exports the same.
+#[tokio::test]
+async fn a_windows_file_with_dhcid_records_comes_in_whole_and_goes_out_the_same() {
+    let forward = "\
+;
+;  Database file corp.example.test.dns for corp.example.test zone.
+;      Zone version:  42
+;
+
+@                       IN  SOA ns1.corp.example.test. hostmaster.corp.example.test. (
+                        \t\t42           ; serial number
+                        \t\t900          ; refresh
+                        \t\t600          ; retry
+                        \t\t86400        ; expire
+                        \t\t3600       ) ; default TTL
+
+@                       NS\tns1.corp.example.test.
+pc01                    [AGE:3660412]\t1200\tA\t192.0.2.21
+                        [AGE:3660412]\t1200\tDHCID\tAAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=
+pc02                    [AGE:3660412]\t1200\tA\t192.0.2.22
+                        [AGE:3660412]\t1200\tDHCID\t( AAEBOSD+XR3Os/0LozeXVqcNc7FwCfQdW
+                        \t\tL3b/NaiUDlW2No= )
+ws01                    [AGE:3660412]\t1200\tA\t192.0.2.23
+";
+    let reverse = "\
+@                       NS\tns1.corp.example.test.
+21                      [AGE:3660412]\t1200\tPTR\tpc01.corp.example.test.
+                        [AGE:3660412]\t1200\tDHCID\tAAABxLmlskllE0MVjd57zHcWmEH3pCQ6VytcKD//7es/deY=
+23                      [AGE:3660412]\t1200\tPTR\tws01.corp.example.test.
+";
+    for (apex, file, dhcids, offered, kept) in [
+        (
+            APEX,
+            forward,
+            &[
+                "pc01 1200 IN DHCID AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=\n",
+                "pc02 1200 IN DHCID AAEBOSD+XR3Os/0LozeXVqcNc7FwCfQdWL3b/NaiUDlW2No=\n",
+            ][..],
+            "ws01.corp.example.test/A",
+            &["pc01.corp.example.test/A", "pc02.corp.example.test/A"][..],
+        ),
+        (
+            REVERSE,
+            reverse,
+            &["21 1200 IN DHCID AAABxLmlskllE0MVjd57zHcWmEH3pCQ6VytcKD//7es/deY=\n"][..],
+            "23.2.0.192.in-addr.arpa/PTR",
+            &["21.2.0.192.in-addr.arpa/PTR"][..],
+        ),
+    ] {
+        let first = lab();
+        let zone = first.zone(apex).await;
+        let preview = first.preview(&zone, file, ClaimRequest::default()).await;
+        assert_eq!(preview.losses, []);
+        assert_eq!(listed(&preview), [offered]);
+        let expect = kept
+            .iter()
+            .map(|key| ((*key).to_owned(), HeldReason::OtherData));
+        assert_eq!(held(&preview), expect.collect());
+        let approval = approve(&preview, ClaimRule::default());
+        first.import(&zone, file, approval).await.expect("import");
+        let exported = first.export(&zone).await;
+        for line in dhcids {
+            assert!(exported.contains(line), "{line}: {exported}");
+        }
+
+        let second = lab();
+        let zone = second.zone(apex).await;
+        let report = second
+            .import(&zone, &exported, ClaimRequest::default())
+            .await
+            .expect("import of the export");
+        assert_eq!(report.losses, []);
+        assert_eq!(second.export(&zone).await, exported);
+    }
 }
 
 /// A protected name stays static: a built-in service name, a first label of the zone's own

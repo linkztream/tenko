@@ -2,8 +2,8 @@
 //!
 //! Names are absolute (with the trailing dot), character strings are quoted with `"` and
 //! `\` escaped and every octet outside printable ASCII as `\DDD`, binary fields are upper
-//! case hex (DS, TLSA, NSEC3 salts), base64 (DNSKEY, RRSIG) or base32hex (NSEC3), RRSIG
-//! times are seconds. A type the writer has no form for, and a value its form cannot
+//! case hex (DS, TLSA, NSEC3 salts), base64 (DNSKEY, RRSIG, DHCID) or base32hex (NSEC3),
+//! RRSIG times are seconds. A type the writer has no form for, and a value its form cannot
 //! carry (an empty digest, key or signature; opaque data that does not parse as its
 //! type), is written in the generic form of RFC 3597 (`\# length hex`).
 
@@ -375,8 +375,8 @@ fn opaque(rtype: Rtype, data: &[u8]) -> Option<String> {
             }
             out.push_str(&encoding::base64_encode(key));
         }
-        // OPENPGPKEY
-        61 => {
+        // DHCID, OPENPGPKEY
+        49 | 61 => {
             let key = wire.rest();
             if key.is_empty() {
                 return None;
