@@ -11,6 +11,7 @@ import { Icon } from "../../components/Icon";
 import { Notice } from "../../components/Notice";
 import { DataGrid } from "../../grid/DataGrid";
 import type { Column } from "../../grid/types";
+import { messageArgs } from "../../api/problem";
 import { t, tDynamic } from "../../i18n";
 import { toCsv } from "../../ipam/address/csv";
 import { warningText } from "../../ipam/plan/describe";
@@ -223,7 +224,7 @@ export function PreviewStep(props: {
             <Show when={preview().plan_error}>
               {(e) => (
                 <Notice kind="bad" role="alert">
-                  {tDynamic(`errors.${e().code}`, e().params ?? {}) ?? e().detail}
+                  {tDynamic(`errors.${e().code}`, messageArgs(e().params)) ?? e().detail}
                 </Notice>
               )}
             </Show>
@@ -233,7 +234,7 @@ export function PreviewStep(props: {
                   <For each={blockersOf(props.state)}>
                     {(code) => (
                       <li data-testid="import-blocker" data-key={code} data-code={code}>
-                        {tDynamic(`errors.${code}`, code === UNACKNOWLEDGED_BLOCKER ? { codes: unacknowledged(props.state).join(", ") } : {}) ?? code}
+                        {tDynamic(`errors.${code}`, code === UNACKNOWLEDGED_BLOCKER ? { codes: unacknowledged(props.state).join(", ") } : messageArgs(preview().plan_error?.params)) ?? code}
                       </li>
                     )}
                   </For>

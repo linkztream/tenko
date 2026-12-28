@@ -5,7 +5,7 @@
 // Messages that come from the server (job titles, step summaries, manual tasks, errors) are
 // keys, because the server owns the jobs but not the language. A key this UI does not know yet
 // is shown as it is, which is readable enough to report; it never breaks a page.
-import { errorMessage, isApiError } from "../api/problem";
+import { errorMessage, isApiError, messageArgs } from "../api/problem";
 import type { CodedError, JobState, JobSummary, ManualTask, StepPreview, StepRecord, StepStateKind } from "../api/types";
 import { t, tDynamic } from "../i18n";
 import { countdownParts, manualOf } from "./model";
@@ -272,13 +272,6 @@ export function taskText(task: ManualTask, undo = false): string {
 
 // ---------------------------------------------------------------------------------
 // Errors
-
-/** Numeric strings become numbers so number and plural arguments format correctly. */
-function messageArgs(params: Readonly<Record<string, string>> | undefined): Record<string, string | number> {
-  const out: Record<string, string | number> = {};
-  for (const [k, v] of Object.entries(params ?? {})) out[k] = /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v;
-  return out;
-}
 
 /** `jobs.step.failed` is read from `jobs.error.step_failed`: the job codes have a home of their own. */
 function jobErrorKey(code: string): string {

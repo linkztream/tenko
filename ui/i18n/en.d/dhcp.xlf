@@ -1607,7 +1607,7 @@
         <segment><source>This address or this client is reserved twice.</source></segment>
       </unit>
       <unit id="errors.dhcp.reservation.leased">
-        <segment><source>{ip} is in use by another device until {until}. Until then the reserved device keeps or gets another address from the pool. After that it moves to {ip} at its next renewal, or when its current lease ends if the scope is not authoritative.</source></segment>
+        <segment><source>{ip} is in use by another device, until {until} at the latest. {family, select, v6 {The other device leaves at its next renewal. The new device gets {ip} at its first renewal after {until}.} other {If you reserve it anyway, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to {ip} at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.}}</source></segment>
       </unit>
       <unit id="errors.dhcp.store_refused">
         <segment><source>The store refused the lease write. Try again shortly.</source></segment>

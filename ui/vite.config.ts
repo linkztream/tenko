@@ -39,7 +39,8 @@ const MESSAGE_PACKS: Record<string, readonly string[]> = {
     "errors.connect.guardrail.",
   ],
   // The adoption policy of a prefix is part of the prefix pane, with its error texts.
-  ipam: ["ipam.", "hosts.", "move.", "errors.ipam.adoption."],
+  // Any IPAM form that gives a reserved host an address may warn of another device's lease.
+  ipam: ["ipam.", "hosts.", "move.", "errors.ipam.adoption.", "errors.dhcp.reservation.leased"],
   audit: ["audit."],
   dashboard: ["dashboard."],
   import: ["import."],

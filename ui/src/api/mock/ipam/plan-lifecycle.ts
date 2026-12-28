@@ -5,6 +5,7 @@
 import type { Address, Host, ObjectRef, ReleasedAddress } from "../../types";
 import { Problem, fieldError } from "../reply";
 import { Body, type Json } from "./input";
+import { heldBy } from "./plan-leases";
 import type { Workspace } from "./workspace";
 
 const MAX_REASON_BYTES = 1024;
@@ -85,7 +86,7 @@ export function reinstateHost(ws: Workspace, args: Json): ObjectRef {
   for (const release of decommission.released ?? []) {
     const address = ws.get("address", release.address);
     const iface = ws.get("interface", release.interface);
-    const skip = (cause: "deleted" | "assigned" | "interface_gone") =>
+    const skip = (cause: "deleted" | "assigned" | "interface_gone" | "leased") =>
       ws.warn(
         "ipam.host.reinstate_skipped",
         `${address?.ip ?? release.address} was not bound to ${before.name} again (${cause})`,
@@ -95,6 +96,7 @@ export function reinstateHost(ws: Workspace, args: Json): ObjectRef {
     if (!address || address.meta.deleted) skip("deleted");
     else if (address.interface) skip("assigned");
     else if (!iface || iface.meta.deleted || iface.host !== id) skip("interface_gone");
+    else if (before.mode !== "dynamic" && before.mode !== "reserved" && heldBy(ws.data, { ...address, interface: iface.id })?.named) skip("leased");
     else {
       const after: Address = structuredClone(address);
       after.interface = release.interface;

@@ -8,8 +8,8 @@ use tenko_core::{
     Action, ObjectKind, PrefixId, Principal, SystemComponent, Timestamp,
     audit::AuditRecord,
     dhcp::{
-        DdnsPolicy, Lease, LeaseTimes, Scope,
-        tables::{LEASES, SCOPES},
+        DdnsPolicy, Lease, Lease6, LeaseTimes, Scope,
+        tables::{LEASES, LEASES6, SCOPES},
     },
     ipam::{RangeRole, Stamp},
 };
@@ -278,7 +278,8 @@ async fn an_address_another_reserved_host_holds_is_a_409() {
     assert_eq!(reply.body["params"]["address"], "192.0.2.27");
 }
 
-/// Writes a lease row of `state` at `addr` for the MAC `chaddr` (hexadecimal), ending in a day.
+/// Writes a lease row of `state` at `addr` for the MAC `chaddr` (hexadecimal; empty: no client),
+/// ending in a day. A DHCPv6 row has the DUID-LL of the MAC.
 async fn lease_at(api: &Api, prefix: PrefixId, addr: &str, chaddr: &str, state: &str) -> Timestamp {
     let view = api
         .store()
@@ -294,15 +295,28 @@ async fn lease_at(api: &Api, prefix: PrefixId, addr: &str, chaddr: &str, state: 
     let ends = now
         .checked_add(std::time::Duration::from_secs(86_400))
         .expect("a time");
-    let lease: Lease = serde_json::from_value(json!({
+    let mut row = json!({
         "addr": addr, "vrf": vrf, "scope": prefix, "client": { "htype": 1, "chaddr": chaddr },
         "state": state, "cltt": now, "ends": ends, "node": 1
-    }))
-    .expect("a lease");
+    });
     let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
-    batch
-        .put_typed(&LEASES, &(lease.vrf, lease.addr), &lease)
-        .expect("lease");
+    if addr.contains(':') {
+        for (key, value) in [
+            ("prefix_len", json!(128)),
+            ("kind", json!("na")),
+            ("iaid", json!(1)),
+        ] {
+            row[key] = value;
+        }
+        row["duid"] = json!(format!("00030001{chaddr}"));
+        row["preferred_ends"] = json!(ends);
+        let lease: Lease6 = serde_json::from_value(row).expect("a lease");
+        batch.put_typed(&LEASES6, &(lease.vrf, lease.addr6()), &lease)
+    } else {
+        let lease: Lease = serde_json::from_value(row).expect("a lease");
+        batch.put_typed(&LEASES, &(lease.vrf, lease.addr), &lease)
+    }
+    .expect("lease");
     api.store().propose(batch).await.expect("commit");
     ends
 }
@@ -332,16 +346,18 @@ async fn an_address_inside_a_pool_is_reserved_and_a_live_lease_warns() {
         api.get(&format!("/hosts/{host_id}")).await.body["mode"],
         "reserved"
     );
-    // The client's own lease warns of nothing; an abandoned row blocks every client.
+    // The client's own lease warns of nothing, nor does a probe's mark that names it: the
+    // engine gives it the address. An abandoned row that names nobody blocks every client.
     for (ip, chaddr, state, warned) in [
         ("192.0.2.151", "02005e100009", "active", false),
-        ("192.0.2.152", "02005e10000a", "abandoned", true),
+        ("192.0.2.152", "02005e10000a", "abandoned", false),
+        ("192.0.2.153", "", "abandoned", true),
     ] {
         lease_at(&api, prefix, ip, chaddr, state).await;
         let reply = api
             .post(
                 "/addresses/reserve",
-                &json!({ "ip": ip, "new_host": format!("dev{}", &ip[10..]), "mac": format!("02:00:5e:10:00:{}", &chaddr[10..]) }),
+                &json!({ "ip": ip, "new_host": format!("dev{}", &ip[10..]), "mac": format!("02:00:5e:10:00:{}", chaddr.get(10..).unwrap_or("0b")) }),
             )
             .await;
         reply.assert_json(200);
@@ -476,4 +492,68 @@ async fn the_route_asks_for_the_ipam_writes_it_makes_and_nothing_else() {
             (Action::Update, ObjectKind::Address),
         ]
     );
+}
+
+/// T2: both routes and both families save a reservation over a row that keeps the address from
+/// its device, and say until when; the page's box is made of the dry run's warning.
+#[tokio::test]
+async fn t2_both_routes_warn_of_a_row_that_keeps_the_address_from_its_new_device() {
+    // In DHCPv6 an abandoned row names the client that declined the address.
+    let (leased, abandoned) = ("dhcp.reservation.leased", "ipam.address.abandoned");
+    for (net, host, mark) in [
+        ("192.0.2.0/24", "192.0.2.", ""),
+        ("2001:db8:1::/64", "2001:db8:1::", "00005e005399"),
+    ] {
+        let api = Api::new();
+        let prefix = api.make_prefix(None, net).await;
+        add_scope(&api, prefix).await;
+        for (n, state, chaddr, code) in [
+            (20, "active", "00005e005399", leased),
+            (21, "active", "00005e005399", leased),
+            (30, "abandoned", mark, abandoned),
+            (31, "abandoned", mark, abandoned),
+        ] {
+            let ip = format!("{host}{n}");
+            let mut body =
+                json!({ "new_host": format!("dev{n}"), "mac": format!("02:00:5e:10:00:{n}") });
+            let mut path = "/addresses/reserve".to_owned();
+            if n % 2 == 0 {
+                body["ip"] = json!(ip);
+            } else {
+                let id = address(&api, &json!({ "ip": ip })).await;
+                path = format!("/addresses/{id}/reserve");
+            }
+            let ends = lease_at(&api, prefix, &ip, chaddr, state).await;
+            for query in ["?dry_run=true", ""] {
+                let reply = api.post(&format!("{path}{query}"), &body).await;
+                reply.assert_json(200);
+                let warnings = reply.body["warnings"].as_array().expect("warnings");
+                let ours = |w: &&Value| w["code"] == leased || w["code"] == abandoned;
+                let ours: Vec<_> = warnings.iter().filter(ours).collect();
+                assert_eq!(ours.len(), 1, "{ip}{query}: {warnings:?}");
+                assert_eq!(ours[0]["code"], code, "{ip}{query}");
+                assert_eq!(ours[0]["params"], json!({ "ip": ip, "until": ends }));
+                assert_eq!(ours[0]["requires_ack"], false);
+            }
+        }
+    }
+}
+
+/// T1 over HTTP: the dry run and the write answer the same 409 with the field, and nothing is
+/// written.
+#[tokio::test]
+async fn t1_an_address_another_device_leases_is_a_409_on_its_field() {
+    let (api, prefix) = network(true).await;
+    let ends = lease_at(&api, prefix, "192.0.2.40", "00005e005399", "active").await;
+    let before = audit_count(&api).await;
+    for path in ["/addresses?dry_run=true", "/addresses"] {
+        let reply = api.post(path, &json!({ "ip": "192.0.2.40" })).await;
+        reply.assert_problem(409, "ipam.address.leased");
+        assert_eq!(
+            reply.body["params"],
+            json!({ "ip": "192.0.2.40", "until": ends })
+        );
+        assert_eq!(reply.body["errors"][0]["field"], "ip", "{}", reply.body);
+    }
+    assert_eq!(audit_count(&api).await, before);
 }

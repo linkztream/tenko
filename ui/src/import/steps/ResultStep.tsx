@@ -7,6 +7,7 @@ import type { JobDetail } from "../../api/types";
 import { paths } from "../../app/paths";
 import { Icon } from "../../components/Icon";
 import { Notice } from "../../components/Notice";
+import { messageArgs } from "../../api/problem";
 import { t, tDynamic } from "../../i18n";
 import { actionWord, kindWord } from "../../ipam/words";
 import type { ItemKey } from "../api";
@@ -108,7 +109,7 @@ export function ResultStep(props: { state: WizardState; job: JobDetail | null; o
       </Show>
       <Show when={props.state.step === "done" && props.state.succeeded === false}>
         <Notice kind="bad" role="alert" title={t("import.result.failed")}>
-          {job()?.error ? (tDynamic(`errors.${job()!.error!.code}`, job()!.error!.params ?? {}) ?? job()!.error!.detail) : t("import.result.rolled_back")}
+          {job()?.error ? (tDynamic(`errors.${job()!.error!.code}`, messageArgs(job()!.error!.params)) ?? job()!.error!.detail) : t("import.result.rolled_back")}
         </Notice>
       </Show>
       <div class="import-actions">

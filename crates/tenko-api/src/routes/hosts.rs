@@ -13,12 +13,12 @@
 //! | `GET /hosts` | 200 page of hosts | 400 `sys.invalid_query`, `sys.invalid_cursor` |
 //! | `POST /hosts` | 201 write response, 200 for a dry run or a replay | 400, 403, 409 `ipam.name_taken`, `ipam.reference_missing`, 422 `ipam.idempotency_mismatch` |
 //! | `GET /hosts/{id}` | 200 host with `ETag` | 404 `ipam.not_found` |
-//! | `PATCH /hosts/{id}` | 200 write response | 404, 409 `ipam.name_taken`, 412 `ipam.revision_mismatch`, 423 `ipam.host.locked` |
+//! | `PATCH /hosts/{id}` | 200 write response | 404, 409 `ipam.name_taken`, `ipam.address.leased`, 412 `ipam.revision_mismatch`, 423 `ipam.host.locked` |
 //! | `DELETE /hosts/{id}` | 200 write response with the deleted host | 404, 409 `ipam.in_use`, 412, 423 |
 //! | `GET /hosts/{id}/interfaces` | 200 page of the host's interfaces | 400, 404 |
 //! | `POST /hosts/{id}/interfaces` | 201 write response | 400 (`host` in the body is another host), 409 `ipam.reference_missing`, `ipam.name_taken`, 423 |
 //! | `GET /interfaces/{id}` | 200 interface with `ETag` | 404 |
-//! | `PATCH /interfaces/{id}` | 200 write response | 404, 409 `ipam.name_taken`, 412, 423 |
+//! | `PATCH /interfaces/{id}` | 200 write response | 404, 409 `ipam.name_taken`, `ipam.address.leased`, 412, 423 |
 //! | `DELETE /interfaces/{id}` | 200 write response with the deleted interface | 404, 409 `ipam.in_use`, 412, 423 |
 //!
 //! # Hosts
@@ -217,7 +217,7 @@ async fn get_host(
         (status = 400, description = "Invalid body or parameter, or `If-Match` is malformed (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed, or automation tried to lock or unlock (`auth.forbidden`, `ipam.host.lock_manual_only`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such host (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The name is taken in the tenant, the site is missing, or the host is deleted (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The name is taken in the tenant, the site is missing, the host is deleted, or the new mode fixes an address that another device has on DHCP lease (`ipam.address.leased`, `ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "`If-Match` is stale (`ipam.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 423, description = "The host is locked against automation (`ipam.host.locked`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 415, description = "The body is not JSON (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
@@ -421,7 +421,7 @@ async fn get_interface(
         (status = 400, description = "Invalid body or parameter, or `If-Match` is malformed (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such interface (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The name is taken on the host, or the interface is deleted (`ipam.name_taken`, `ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The name is taken on the host, the interface is deleted, or it loses the identity that reserves an address another device has on DHCP lease (`ipam.address.leased`, `ipam.name_taken`, `ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "`If-Match` is stale (`ipam.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 423, description = "The host is locked against automation (`ipam.host.locked`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 415, description = "The body is not JSON (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),

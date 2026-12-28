@@ -18,6 +18,14 @@
         <notes><note category="description">Error under the address field when the typed address is not inside the network; {ip} is the text typed, {cidr} the network.</note></notes>
         <segment><source>{ip} is not in {cidr}.</source><target>{ip} ligger inte i {cidr}.</target></segment>
       </unit>
+      <unit id="ipam.claim.reserve">
+        <notes><note category="description">Button in the address dialog after a refusal because another device has the address on lease: open the dialog that reserves it in DHCP.</note></notes>
+        <segment><source>Reserve it for a device instead</source><target>Reservera den för en enhet i stället</target></segment>
+      </unit>
+      <unit id="ipam.address.reserve_first">
+        <notes><note category="description">Hint after the refusal of an address edit or of a host mode because another device has the address on lease. Reserved is the assignment mode of a host.</note></notes>
+        <segment><source>Set the host to Reserved first.</source><target>Sätt värden till Reserverad först.</target></segment>
+      </unit>
       <unit id="ipam.map.hint_claim">
         <notes><note category="description">Hint under the address map for a person who may claim addresses in the network.</note></notes>
         <segment><source>Hover or focus a cell for its address; Enter opens it, or claims it when it is free.</source><target>Hovra över eller fokusera en ruta för att se adressen; Enter öppnar den, eller tar den om den är ledig.</target></segment>

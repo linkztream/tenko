@@ -1,14 +1,17 @@
 // Claiming the next free address of a network, or an address the operator chose, and carving the
 // next free prefix out of a supernet (IPAM-07). A small form says what to create and from where,
 // then the plan dialog shows what the server found (the address or network it would take) before
-// anything is written.
-import { createMemo, createSignal, For, Show, untrack } from "solid-js";
+// anything is written. A chosen address that another device has on lease is refused; the dialog
+// then offers to reserve it for a device instead.
+import { createMemo, createSignal, For, lazy, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
 import type { components } from "../../api/generated/schema";
 import { createLiveQuery } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
+import { isApiError } from "../../api/problem";
 import type { Address, AddressInput, AllocPolicy, NextFreeAddress, NextFreePrefix, Prefix, PrefixRole, Range, Status, WriteResponse } from "../../api/types";
-import { t, tx } from "../../i18n";
+import { mayWriteDhcp } from "../../dhcp/access";
+import { t, tx, withPacks } from "../../i18n";
 import { normalizeDnsName } from "../address/AddressForm";
 import {
   Field,
@@ -25,6 +28,8 @@ import {
 import { bitsOf, containsIp, parseCidr, parseIp } from "../ip";
 import { writeQuery } from "../plan/describe";
 import { kindWord, prefixRoleWord, rangeRoleWord } from "../words";
+
+const ReserveDialog = lazy(withPacks(["dhcp"], () => import("../../dhcp/reservations/ReserveDialog")));
 
 const POLICIES: readonly AllocPolicy[] = ["lowest", "highest"];
 
@@ -55,6 +60,8 @@ export function NextFreeAddressDialog(props: {
   const [ip, setIp] = createSignal(chosen ?? "");
   const [ipTouched, setIpTouched] = createSignal(false);
   const byAddress = () => policy() === "address";
+  const [reserving, setReserving] = createSignal(false);
+  let reserved: Address | null | undefined;
 
   const dnsName = createMemo(() => (dns().trim() === "" ? undefined : normalizeDnsName(dns())));
   // Only what the dialog knows by itself; the server says whether the address is free and usable.
@@ -82,7 +89,7 @@ export function NextFreeAddressDialog(props: {
   const title = () =>
     byAddress() ? t("ipam.claim.title", { cidr: prefix.cidr }) : t("ipam.next_free.address_title", { cidr: prefix.cidr });
 
-  return (
+  const form = () => (
     <WriteForm<Address>
       name="next-free-address"
       title={title()}
@@ -192,9 +199,23 @@ export function NextFreeAddressDialog(props: {
               )}
             </Field>
           </Show>
+          <Show when={isApiError(flow.error(), "ipam.address.leased") && mayWriteDhcp()}>
+            <button type="button" class="btn" data-testid="claim-reserve" onClick={() => setReserving(true)}>
+              {t("ipam.claim.reserve")}
+            </button>
+          </Show>
         </>
       )}
     </WriteForm>
+  );
+  return (
+    <Show when={reserving()} fallback={form()}>
+      <ReserveDialog
+        source={{ at: { ip: ip().trim(), vrf: prefix.vrf, prefix: prefix.id } }}
+        onDone={(result) => (reserved = result.address)}
+        onClose={() => (reserved ? props.onDone(reserved) : setReserving(false))}
+      />
+    </Show>
   );
 }
 

@@ -28778,7 +28778,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The address exists in the VRF, no prefix contains it, it is a network or broadcast address, a delegation pool covers it for a reserved host, the VRF or interface is missing, or the identifier is in use (`ipam.address.duplicate`, `ipam.address.no_prefix`, `ipam.address.network_or_broadcast`, `ipam.address.in_dhcp_pool`, `ipam.reference_missing`, `ipam.id_taken`) */
+            /** @description The address exists in the VRF, no prefix contains it, it is a network or broadcast address, a delegation pool covers it for a reserved host, another device has it on DHCP lease and it would be fixed (`params`: `ip`, at most twenty separated by commas, `more`, the count of the rest, and `until`, the latest end), the VRF or interface is missing, the identifier is in use, or a takeover holds the DHCP scope of its pool (`ipam.address.duplicate`, `ipam.address.no_prefix`, `ipam.address.network_or_broadcast`, `ipam.address.in_dhcp_pool`, `ipam.address.leased`, `ipam.reference_missing`, `ipam.id_taken`, `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -29228,7 +29228,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The new address exists in the VRF or no prefix contains it, the status change is not allowed, the interface is missing, or the address is deleted (`ipam.address.duplicate`, `ipam.address.no_prefix`, `ipam.status.transition`, `ipam.reference_missing`, `ipam.object_deleted`) */
+            /** @description The new address exists in the VRF or no prefix contains it, another device has it on DHCP lease and it becomes fixed, the status change is not allowed, the interface is missing, the address is deleted, or a takeover holds the DHCP scope of its pool (`ipam.address.duplicate`, `ipam.address.no_prefix`, `ipam.address.leased`, `migrate.takeover.running`, `ipam.status.transition`, `ipam.reference_missing`, `ipam.object_deleted`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -29483,7 +29483,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -43046,7 +43046,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The name is taken in the tenant, the site is missing, or the host is deleted (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`) */
+            /** @description The name is taken in the tenant, the site is missing, the host is deleted, or the new mode fixes an address that another device has on DHCP lease (`ipam.address.leased`, `ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -43836,7 +43836,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -45723,7 +45723,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The name is taken on the host, or the interface is deleted (`ipam.name_taken`, `ipam.object_deleted`) */
+            /** @description The name is taken on the host, the interface is deleted, or it loses the identity that reserves an address another device has on DHCP lease (`ipam.address.leased`, `ipam.name_taken`, `ipam.object_deleted`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -45871,7 +45871,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51402,7 +51402,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No free address (`ipam.address.full`) or a conflict (`ipam.id_taken`, `ipam.reference_missing`, `ipam.object_deleted`) */
+            /** @description No free address: all are taken or on lease to other devices (`ipam.address.full`), or a conflict (`ipam.id_taken`, `ipam.reference_missing`, `ipam.object_deleted`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51785,7 +51785,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -53230,7 +53230,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -55908,7 +55908,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -57747,7 +57747,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -60015,7 +60015,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -60626,7 +60626,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.address.leased`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;

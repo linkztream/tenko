@@ -65,8 +65,6 @@ export interface ReserveContext {
   scope: { cidr: string; enabled: boolean };
   /** Whether the dhcp role of this server serves. */
   serving: boolean;
-  /** The client holding the lease on the address now, if any: its MAC address. */
-  leaseMac?: string | undefined;
 }
 
 /** A sentence of the preview: a message key and its arguments. */
@@ -250,9 +248,6 @@ export function preview(draft: ReserveDraft, ctx: ReserveContext): Sentence[] {
   if (!ctx.scope.enabled) out.push({ key: "dhcp.reserve.will.scope_disabled", args: { cidr: ctx.scope.cidr } });
   else if (!ctx.serving) out.push({ key: "dhcp.reserve.will.not_serving", args: { cidr: ctx.scope.cidr } });
   else out.push({ key: "dhcp.reserve.will.scope_served", args: { cidr: ctx.scope.cidr } });
-  if (ctx.leaseMac && mac && !clientId && hexDigits(ctx.leaseMac) !== hexDigits(mac)) {
-    out.push({ key: "dhcp.reserve.will.lease_other", args: { ip, mac: ctx.leaseMac } });
-  }
   if (changes === 0) out.unshift({ key: "dhcp.reserve.will.nothing" });
   return out;
 }

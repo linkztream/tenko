@@ -707,6 +707,21 @@ pub fn forward_hold() -> Option<(Duration, Timestamp)> {
     }
 }
 
+/// The time by which a DHCP binding of client time `cltt` is judged at `now`. While the guard
+/// holds what expires, a binding whose client time is not later than the look that saw the last
+/// step, nor than a start since, is judged earlier by the distance to the clock's lowest place in
+/// the hold ([`forward_hold`]), also after the clock came back: it can be from that slower clock,
+/// so the step ends it no sooner. A binding written since is judged at `now`, however long the
+/// hold lasts. A time out of range reads as the Unix epoch.
+pub fn reuse_now(now: Timestamp, cltt: Timestamp) -> Timestamp {
+    match forward_hold() {
+        Some((forward, read)) if cltt <= read => {
+            now.checked_sub(forward).unwrap_or(Timestamp::UNIX_EPOCH)
+        }
+        _ => now,
+    }
+}
+
 /// Whether [`trusted_now`]'s jump is a step this process saw ([`Guard::stepped`]), as of the last
 /// look.
 pub fn stepped() -> bool {

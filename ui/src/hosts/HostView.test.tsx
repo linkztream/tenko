@@ -5,6 +5,7 @@ import { api, ANY_REVISION } from "../api/client";
 import { HOST_IDS, INTERFACE_IDS, IPAM_IDS, ipamState } from "../api/mock/ipam/api";
 import { server } from "../api/mock/node";
 import { putServices } from "../api/mock/reconcile-store";
+import { grantMockLease } from "../api/mock/routes-dhcp-leases";
 import { SEED_SECRET_VALUES } from "../api/mock/secrets-store";
 import type { Address, Host, HostInput } from "../api/types";
 import { paths } from "../app/paths";
@@ -267,6 +268,27 @@ describe("changing the mode", () => {
     await waitFor(() => expect(headingMode()).toBe("static"));
     expect(currentMode()?.textContent).toContain("static");
     expect(await screen.findByText("thermostat-1 is now static")).toBeTruthy();
+  });
+
+  // Reserved first keeps the address for the host while the other device leaves; it is no advice
+  // for a host that is Reserved, or that is to be and has no MAC address.
+  it.each([
+    ["laptop-ak", "static", true],
+    ["thermostat-1", "static", false],
+    ["laptop-ak", "reserved", false],
+  ])("says for %s to %s whether Reserved first helps against another device's lease: %s", async (name, mode, helps) => {
+    const data = ipamState().data;
+    const iface = INTERFACE_IDS[name] as string;
+    if (mode === "reserved") data.interface.set(iface, { ...data.interface.get(iface)!, mac: null, client_id: null });
+    const address = [...data.address.values()].find((a) => a.interface === iface && !a.ip.includes(":"));
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: address?.ip ?? "" });
+    const before = stored(name)?.mode;
+    await openHost(name);
+    await chooseMode(mode);
+    const dialog = await screen.findByTestId(MODE_DIALOG);
+    expect((await within(dialog).findByRole("alert")).dataset.code).toBe("ipam.address.leased");
+    expect(within(dialog).queryByText("Set the host to Reserved first.") !== null).toBe(helps);
+    expect(stored(name)?.mode).toBe(before);
   });
 
   it("opens the mode menu with Shift+M and does not offer the current mode", async () => {

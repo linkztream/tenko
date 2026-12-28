@@ -29,6 +29,7 @@ use crate::{
 
 mod fields;
 mod hosts;
+mod leases;
 pub(crate) mod lifecycle;
 mod reserve;
 mod space;
@@ -179,6 +180,7 @@ impl<'v> Planner<'v> {
         for check in self.options.reservation.clone() {
             self.check_reservation(&check, &mut clients)?;
         }
+        self.check_leases()?;
 
         if let Some(key) = receipt_key
             && self.ws.has_writes()

@@ -533,6 +533,7 @@ export default function HostView() {
                         confirmLabel={t("hosts.mode.change", { mode: modeWord(d.mode) })}
                         intro={<p class="muted">{modeHint(d.mode)}</p>}
                         testid="dialog-host-mode"
+                        reserveFirst={![h().mode, d.mode].includes("reserved")}
                         send={(o) =>
                           api.patch("/api/v1/hosts/{id}", {
                             path: { id: h().id },

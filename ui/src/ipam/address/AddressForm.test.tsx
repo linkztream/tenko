@@ -2,7 +2,9 @@ import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { ADDRESS_IDS, IPAM_IDS, ipamState } from "../../api/mock/ipam/api";
-import type { Address } from "../../api/types";
+import { expandAddress } from "../../api/mock/ipam/expand";
+import { grantMockLease } from "../../api/mock/routes-dhcp-leases";
+import type { Address, WriteResponse } from "../../api/types";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
@@ -10,6 +12,8 @@ import { applied, choose, confirmPlan, noteOf, recordWrites, submitForm, typeInt
 import { AddressForm, normalizeDnsName } from "./AddressForm";
 
 const address = (ip: string) => ipamState().data.address.get(ADDRESS_IDS[ip] as string) as Address;
+/** The address as the page reads it, with its host. */
+const withHost = (ip: string) => expandAddress(ipamState().data, address(ip));
 
 beforeEach(async () => {
   await signInAlex();
@@ -26,6 +30,38 @@ describe("address form", () => {
     expect((screen.getByTestId("field-status") as HTMLSelectElement).value).toBe("active");
     expect(screen.getByTestId("form-submit").textContent).toBe("Save changes");
     expect((screen.getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("says what to do first when another device has the new address on lease", async () => {
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.77" });
+    renderRoute(() => <AddressForm address={withHost("192.0.2.30")} onDone={() => {}} onClose={() => {}} />);
+    await screen.findByTestId("dialog-address-form");
+    typeInto("field-ip", "192.0.2.77");
+    submitForm();
+    expect(await screen.findByText("Set the host to Reserved first.")).toBeTruthy();
+    expect(noteOf("field-ip")).toMatch(/^Taken by another device, until .* at the latest: 192\.0\.2\.77\./);
+    expect(address("192.0.2.30").ip).toBe("192.0.2.30");
+  });
+
+  it("gives no such advice for an address of a reserved host, nor for one without a host", async () => {
+    // thermostat-1 is reserved; its address, once deprecated, is reserved for nobody.
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.41" });
+    const view = renderRoute(() => <AddressForm address={withHost("192.0.2.41")} onDone={() => {}} onClose={() => {}} />);
+    await screen.findByTestId("dialog-address-form");
+    choose("field-status", "deprecated");
+    submitForm();
+    await waitFor(() => expect(noteOf("field-ip")).toMatch(/^Taken by another device/));
+    expect(screen.queryByText("Set the host to Reserved first.")).toBeNull();
+    view.unmount();
+
+    const { item } = (await api.post("/api/v1/addresses", { body: { ip: "192.0.2.78" } as never })) as WriteResponse<Address>;
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.77" });
+    renderRoute(() => <AddressForm address={expandAddress(ipamState().data, item as Address)} onDone={() => {}} onClose={() => {}} />);
+    await screen.findByTestId("dialog-address-form");
+    typeInto("field-ip", "192.0.2.77");
+    submitForm();
+    await waitFor(() => expect(noteOf("field-ip")).toMatch(/^Taken by another device/));
+    expect(screen.queryByText("Set the host to Reserved first.")).toBeNull();
   });
 
   it("sends only the changed fields with the revision it was opened with", async () => {

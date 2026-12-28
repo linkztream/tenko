@@ -2,20 +2,21 @@
 //! DHCP right over all networks: the plan check refuses a principal whose rights are
 //! limited to some prefixes with `auth.out_of_scope` on the prefix, and the queue drain
 //! refuses the same change with the author's rights when it settles, with or without the
-//! anchors index. A network without a scope, and an edit that keeps the network, stay open
-//! to the limited principal.
+//! anchors index. A network without a scope, an edit that keeps the network, and a write
+//! that puts the scope's row back unchanged stay open to the limited principal.
 
 mod common;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use common::*;
+use serde_json::json;
 use tenko_core::{
     Action, AuthStrength, Authorizer, Denied, DenyReason, NodeId, ObjectKind, ObjectRef, PrefixId,
     Principal, RequestCtx, Revision, ScopeFilter, ScopeRule, SessionId, SystemComponent, Timestamp,
     UserId,
-    dhcp::{DdnsPolicy, LeaseTimes, Scope, tables as dhcp_tables},
-    ipam::{Prefix, Stamp},
+    dhcp::{DdnsPolicy, Lease, LeaseTimes, Scope, tables as dhcp_tables},
+    ipam::{AssignmentMode, Prefix, RangeRole, Stamp},
     testing::TempDir,
 };
 use tenko_ipam::{
@@ -327,6 +328,106 @@ async fn a_limited_edit_that_keeps_the_network_of_a_scope_passes() {
         .index
         .check_plan(auth.as_ref(), &world.author, &plan)
         .expect("the network stays");
+}
+
+/// A fixed address taken in the pool or over an old lease row, a pool that loses addresses and
+/// the end of a reservation write the scope's row again with the same content (issue 205). The
+/// network stays, so the rights over the prefix are enough: in the dry run, the write and the
+/// queue.
+#[tokio::test]
+async fn a_limited_write_that_puts_the_scope_row_back_unchanged_is_saved() {
+    let world = World::new(true).await;
+    let auth = Switch::new(world.limited());
+    let pool = range(
+        world.with_scope,
+        "192.0.2.100",
+        "192.0.2.199",
+        RangeRole::DhcpPool,
+    );
+    let applied = run(&world.service, vec![IpamCommand::CreateRange(pool)]).await;
+    let pool = applied.results[0].id;
+    let vrf = fetch::<Prefix>(&world.service, world.with_scope).await.vrf;
+    let now = Timestamp::now();
+    let lease: Lease = serde_json::from_value(json!({
+        "addr": "192.0.2.20", "vrf": vrf, "scope": world.with_scope, "state": "released",
+        "client": { "htype": 1, "chaddr": "00005e005309" }, "cltt": now, "ends": now, "node": 1
+    }))
+    .expect("a lease");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+    (batch.put_typed(&dhcp_tables::LEASES, &(vrf, lease.addr), &lease)).expect("a row");
+    world.store.propose(batch).await.expect("commit");
+    let mac = Some("00:00:5e:00:53:01");
+    let (reserved, interface) = host("printer01", AssignmentMode::Reserved, mac);
+    let mut at = address(None, "192.0.2.50");
+    at.interface = Some(interface);
+    let setup = vec![
+        IpamCommand::CreateHost(reserved),
+        IpamCommand::CreateAddress(at),
+    ];
+    let reservation = run(&world.service, setup).await.results[1].id;
+
+    let take = |ip: &str| IpamCommand::CreateAddress(address(None, ip));
+    let smaller =
+        json!({ "op": "update_range", "args": { "id": pool, "patch": { "last": "192.0.2.180" } } });
+    let gone = json!({ "op": "delete", "args": { "object": applied.results[0] } });
+    // The host keeps its address: one without any lies outside the limited rights.
+    let ended = json!({ "op": "update_address", "args": { "id": reservation, "patch": { "status": "deprecated" } } });
+    let cx = RequestCtx::new(world.author.clone());
+    let options = PlanOptions::default();
+    for (what, commands) in [
+        ("an address in the pool", vec![take("192.0.2.150")]),
+        ("an address over a released row", vec![take("192.0.2.20")]),
+        (
+            "an address in the pool beside a resize of the other network",
+            vec![
+                take("192.0.2.151"),
+                resize(world.without_scope, "198.51.100.0/25"),
+            ],
+        ),
+        (
+            "a smaller pool",
+            vec![serde_json::from_value(smaller).expect("a command")],
+        ),
+        (
+            "no pool",
+            vec![serde_json::from_value(gone).expect("a command")],
+        ),
+        (
+            "the end of a reservation outside every pool",
+            vec![serde_json::from_value(ended).expect("a command")],
+        ),
+    ] {
+        let (auth, ipam) = (auth.as_ref(), world.service.as_ref());
+        let before = world.scope_revision().await;
+        (world
+            .index
+            .preview_checked(ipam, auth, &commands, &cx, &options))
+        .await
+        .unwrap_or_else(|error| panic!("{what}, dry run: {error:?}"));
+        assert_eq!(world.scope_revision().await, before, "{what}, dry run");
+        (world
+            .index
+            .execute_checked(ipam, auth, &commands, &cx, &options))
+        .await
+        .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        assert_ne!(world.scope_revision().await, before, "{what}");
+    }
+
+    let pool = range(
+        world.with_scope,
+        "192.0.2.100",
+        "192.0.2.199",
+        RangeRole::DhcpPool,
+    );
+    run(&world.service, vec![IpamCommand::CreateRange(pool)]).await;
+    for (with_index, ip) in [(false, "192.0.2.152"), (true, "192.0.2.153")] {
+        let item = world.item(vec![take(ip)]).await;
+        world.queue.add(&item).expect("queue");
+        let before = world.scope_revision().await;
+        let report = (world.drainer(&auth, with_index).drain().await).expect("drain");
+        assert_eq!(report.applied, vec![item.id], "index {with_index}");
+        assert_ne!(world.scope_revision().await, before, "index {with_index}");
+    }
 }
 
 // ----- the queue drain ---------------------------------------------------------------------

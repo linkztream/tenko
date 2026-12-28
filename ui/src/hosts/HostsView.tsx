@@ -454,6 +454,7 @@ export default function HostsView() {
                   confirmLabel={bulkTitle(d.bulk, d.hosts.length)}
                   send={bulkSend(d.bulk, d.hosts)}
                   testid="dialog-hosts-bulk"
+                  reserveFirst={d.bulk.kind === "mode" && ![d.bulk.mode, ...d.hosts.map((h) => h.mode)].includes("reserved")}
                   onClose={() => setDialog(null)}
                   onDone={(r) => {
                     setDialog(null);

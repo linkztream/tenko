@@ -1,7 +1,7 @@
 // Errors of the API: RFC 9457 problem details with a stable `code` and `params`
 // (API-08). The UI never shows the server's English text when it has a translation:
 // the message comes from the key `errors.<code>` with the problem's params as arguments.
-import { hasMessage, t, tDynamic } from "../i18n";
+import { formatDateTime, hasMessage, t, tDynamic } from "../i18n";
 
 export interface FieldError {
   /** The field path, for example `cidr` or `interfaces[0].mac`. */
@@ -94,11 +94,15 @@ export function toProblem(status: number, body: unknown): ProblemDetails {
   return { status, code, title: "", detail: "", params: { status: String(status) } };
 }
 
-/** Numeric strings become numbers so plural and number arguments format correctly. */
-function messageArgs(params: Readonly<Record<string, string>> | undefined): Record<string, string | number> {
-  const out: Record<string, string | number> = {};
+/**
+ * The arguments of a server message: numeric strings become numbers, so that plurals format, and
+ * `until` local time. A message may also ask for `more` (what a list left out) and `family`, that
+ * of `ip`, which the server does not send.
+ */
+export function messageArgs(params: Readonly<Record<string, string>> | null | undefined): Record<string, string | number> {
+  const out: Record<string, string | number> = { more: 0, family: params?.ip?.includes(":") ? "v6" : "v4" };
   for (const [k, v] of Object.entries(params ?? {})) {
-    out[k] = /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v;
+    out[k] = k === "until" && Date.parse(v) ? formatDateTime(v) : /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v;
   }
   return out;
 }

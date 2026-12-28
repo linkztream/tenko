@@ -19,8 +19,8 @@ export const routes: AppRoute[] = [
   { path: "/dhcp/classes", component: lazy(withPacks(GRID, () => import("./classes/ClassesPage"))), title: "dhcp.classes.title" },
   { path: "/dhcp/policies", component: lazy(withPacks(GRID, () => import("./policies/PoliciesPage"))), title: "dhcp.policies.title" },
   { path: "/dhcp/filters", component: lazy(withPacks(GRID, () => import("./filters/FiltersPage"))), title: "dhcp.filters.title" },
-  // WP7.5: the leases and the history.
-  { path: "/dhcp/leases", component: lazy(withPacks(GRID, () => import("./leases/LeasesPage"))), title: "dhcp.leases.title" },
+  // WP7.5: the leases and the history. The leases' reserve dialog previews an IPAM plan.
+  { path: "/dhcp/leases", component: lazy(withPacks([...GRID, "ipam"], () => import("./leases/LeasesPage"))), title: "dhcp.leases.title" },
   { path: "/dhcp/history", component: lazy(withPacks(GRID, () => import("./history/HistoryPage"))), title: "dhcp.history.title" },
   { path: "/dhcp/*rest", component: placeholder, title: "dhcp.title" },
 ];

@@ -65,6 +65,10 @@ pub mod codes {
     /// an address pool (409, IPAM-23); a warning for an address of a host that is not
     /// `reserved`. Params: `ip`, `range`.
     pub const ADDRESS_IN_DHCP_POOL: &str = "ipam.address.in_dhcp_pool";
+    /// Another device has the address on DHCP lease, so it is not given to a host with a fixed
+    /// address (409). Params: `ip` (at most twenty, separated by commas), `more` (how many more),
+    /// `until` (the latest end of the leases).
+    pub const ADDRESS_LEASED: &str = "ipam.address.leased";
     /// No free address in the prefix or range (409). Params: `cidr`.
     pub const ADDRESS_FULL: &str = "ipam.address.full";
     /// The VLAN id exists at the site already (409). Params: `vid`.
@@ -124,9 +128,12 @@ pub mod codes {
     pub const WARN_DUPLICATE_MAC: &str = "ipam.interface.duplicate_mac";
     /// Warning: the address lies inside a reserved or infrastructure range.
     pub const WARN_ADDRESS_IN_RANGE: &str = "ipam.address.in_range";
+    /// Warning: a device answered at the address or a client declined it, so DHCP gives it to
+    /// nobody. Params: `ip`, `until`.
+    pub const WARN_ADDRESS_ABANDONED: &str = "ipam.address.abandoned";
     /// Warning: a reinstated host could not take back an address it released, because the
-    /// address is gone, assigned elsewhere, or its interface is gone. Params: `address`,
-    /// `ip`, `cause` (`deleted`, `assigned`, `interface_gone`).
+    /// address is gone, assigned elsewhere or on lease to another device, or its interface is
+    /// gone. Params: `address`, `ip`, `cause` (`deleted`, `assigned`, `interface_gone`, `leased`).
     pub const WARN_REINSTATE_SKIPPED: &str = "ipam.host.reinstate_skipped";
     // Backlog: the import's supernet step.
     /// Warning (needs acknowledgment): an import turns an existing network into a

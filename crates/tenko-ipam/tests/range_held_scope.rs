@@ -16,6 +16,9 @@
 //! | the update commits, then the start | a pool range updated | accepted; the scope held afterwards |
 //! | no takeover | the pool writes | accepted |
 //! | a held scope, the scope row written again between the plan and the apply | writes of an infrastructure range | accepted in one proposal |
+//! | no takeover | a fixed address in the pool or over a lease row; a pool made smaller | the scope row written again, unchanged |
+//! | a held scope | a fixed address in the pool | 409 as above; outside every pool accepted |
+//! | a held scope, switched off or on | the end of a reservation outside every pool | accepted; the scope row written again when it is on |
 
 mod common;
 
@@ -27,12 +30,15 @@ use std::{
     time::Duration,
 };
 
-use common::range;
+use common::{address, fetch, range};
 use tenko_core::{
     JobId, MessageKey, ObjectRef, PrefixId, Principal, RangeId, RequestCtx, Revision,
     SystemComponent, Timestamp,
-    dhcp::{DdnsPolicy, Scope, tables::SCOPES},
-    ipam::{RangeRole, Stamp},
+    dhcp::{
+        DdnsPolicy, Scope,
+        tables::{LEASES, SCOPES},
+    },
+    ipam::{AssignmentMode, Prefix, RangeRole, Stamp},
     migrate::{codes::TAKEOVER_RUNNING, jobs::TAKEOVER},
 };
 use tenko_ipam::{
@@ -489,5 +495,115 @@ async fn ranges_of_another_role_in_a_held_scope_expect_no_scope_row() {
             1,
             "{what}: one proposal, no scope row expected"
         );
+    }
+}
+
+/// The fixed addresses and the pool writes of T13, and whether each writes the scope's row
+/// again: an address taken in a pool or over a lease row does, and a pool that loses addresses.
+fn takes(world: &World) -> Vec<(&'static str, IpamCommand, bool)> {
+    let take = |ip| IpamCommand::CreateAddress(address(None, ip));
+    let described = RangePatch {
+        description: Some(Some("the same pool".to_owned())),
+        ..RangePatch::default()
+    };
+    let mut takes = vec![
+        ("an address in the pool", take("192.0.2.150"), true),
+        ("an address over a released lease", take("192.0.2.60"), true),
+        ("an address outside the pools", take("192.0.2.50"), false),
+        ("a description", update(world.pool, described), false),
+    ];
+    let smaller = pool_writes(world).into_iter().filter(|(what, _)| {
+        [
+            "update a pool",
+            "delete a pool",
+            "turn a pool into another range",
+        ]
+        .contains(what)
+    });
+    takes.extend(smaller.map(|(what, command)| (what, command, true)));
+    takes
+}
+
+/// T13: the row is written again with the same content, `updated` included, so a lease decided
+/// before fails; every other write leaves it alone, so no lease under way fails for nothing.
+#[tokio::test]
+async fn t13_a_taken_address_or_a_smaller_pool_writes_the_scope_row_again_unchanged() {
+    let mut wrong = Vec::new();
+    for n in 0..takes(&world().await).len() {
+        let world = world().await;
+        let (what, command, again) = takes(&world).swap_remove(n);
+        let vrf = fetch::<Prefix>(&world.ipam, world.prefix).await.vrf;
+        let released = serde_json::from_value(serde_json::json!({
+            "addr": "192.0.2.60", "vrf": vrf, "scope": world.prefix, "state": "released",
+            "client": { "htype": 1, "chaddr": "00005e005309" }, "cltt": at(), "ends": at(), "node": 1
+        }));
+        let key = (vrf, "192.0.2.60".parse().expect("ip"));
+        let mut batch = WriteBatch::new(principal(), at());
+        (batch.put_typed(&LEASES, &key, &released.expect("a lease"))).expect("a row");
+        world.racing.propose(batch).await.expect("the lease row");
+        let row = async || {
+            let row = world.view().await.get_typed(&SCOPES, &world.prefix);
+            row.expect("read").expect("the scope")
+        };
+        let (before, old) = row().await;
+        world.run(command).await.expect(what);
+        let (after, new) = row().await;
+        assert_eq!(after, before, "{what}: the same content");
+        if (new != old) != again {
+            wrong.push(what);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "written again or not, against the rule: {wrong:?}"
+    );
+}
+
+#[tokio::test]
+async fn t13_a_held_scope_refuses_a_fixed_address_in_its_pool() {
+    let world = world().await;
+    world.start().await;
+    let take = |ip| world.run(IpamCommand::CreateAddress(address(None, ip)));
+    take("192.0.2.50").await.expect("outside the pools");
+    assert_held(take("192.0.2.150").await, "an address in the pool");
+}
+
+/// Freeing an address is never refused. A takeover's window expects the row of its scope, which is
+/// off and gives no lease, so the end of a reservation leaves that row alone.
+#[tokio::test]
+async fn a_reservation_ends_in_a_held_scope() {
+    for on in [false, true] {
+        let world = world().await;
+        let (host, interface) = common::host(
+            "printer01",
+            AssignmentMode::Reserved,
+            Some("00:00:5e:00:53:01"),
+        );
+        let mut reserved = address(None, "192.0.2.50");
+        reserved.interface = Some(interface);
+        world
+            .run(IpamCommand::CreateHost(host))
+            .await
+            .expect("the host");
+        let reserved = world.run(IpamCommand::CreateAddress(reserved)).await;
+        let reserved = reserved.expect("the reservation").results[0];
+        let row = async || {
+            let row = world.view().await.get_typed(&SCOPES, &world.prefix);
+            row.expect("read").expect("the scope")
+        };
+        let (mut scope, _) = row().await;
+        scope.enabled = on;
+        let mut batch = WriteBatch::new(principal(), at());
+        (batch.put_typed(&SCOPES, &world.prefix, &scope)).expect("scope");
+        world.racing.inner.propose(batch).await.expect("the switch");
+        world.start().await;
+        let (_, before) = row().await;
+        let delete = IpamCommand::Delete {
+            object: reserved,
+            expected: None,
+            cascade: false,
+        };
+        world.run(delete).await.expect("the reservation ends");
+        assert_eq!(row().await.1 != before, on, "switched on: {on}");
     }
 }

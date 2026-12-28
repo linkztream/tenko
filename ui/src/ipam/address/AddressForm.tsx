@@ -1,9 +1,10 @@
 // Editing an address (IPAM-04): renumber it, name it in DNS, change its status, description,
 // tags and custom values. The address stays in its VRF; the server picks the prefix that
 // holds the new address. Only the fields that changed are sent, with the revision the person saw.
-import { createMemo, createSignal, untrack } from "solid-js";
+import { createMemo, createSignal, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
-import type { Address, AddressPatch, CustomValue, Status, WriteResponse } from "../../api/types";
+import { isApiError } from "../../api/problem";
+import type { Address, AddressPatch, AddressRow, CustomValue, Status, WriteResponse } from "../../api/types";
 import { t } from "../../i18n";
 import { CustomFieldsEditor, customPatch, TagsInput } from "../fields/CustomFieldsEditor";
 import { customFieldErrors, Field, FieldRow, sameTags, SelectInput, serverFieldMessage, statusOptions, tracked, WriteForm } from "../formKit";
@@ -27,7 +28,7 @@ export function normalizeDnsName(text: string): string | null {
   return name;
 }
 
-export function AddressForm(props: { address: Address; onDone: (address: Address) => void; onClose: () => void }) {
+export function AddressForm(props: { address: AddressRow; onDone: (address: Address) => void; onClose: () => void }) {
   // The form works on the address the person opened it with: its revision is what the edit is checked against.
   const original = untrack(() => props.address);
   const [ip, setIp] = createSignal(original.ip);
@@ -41,6 +42,8 @@ export function AddressForm(props: { address: Address; onDone: (address: Address
   const [customProblems, setCustomProblems] = createSignal<Record<string, string>>({});
 
   const kind = () => kindWord("address");
+  // A host that is Reserved already, or none, gets no advice to set it to Reserved.
+  const reserveFirst = !!original.host && original.host.mode !== "reserved";
   const parsed = createMemo(() => parseIp(ip()));
   const dnsName = createMemo(() => (dns().trim() === "" ? undefined : normalizeDnsName(dns())));
 
@@ -117,6 +120,9 @@ export function AddressForm(props: { address: Address; onDone: (address: Address
               />
             )}
           </Field>
+          <Show when={reserveFirst && isApiError(flow.error(), "ipam.address.leased")}>
+            <p class="muted">{t("ipam.address.reserve_first")}</p>
+          </Show>
           <Field
             name="dns_name"
             label={t("ipam.col.dns_name")}

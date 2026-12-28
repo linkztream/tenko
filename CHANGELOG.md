@@ -4,6 +4,12 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Changed
+
+- An API call or a script that gives an address to a host with a fixed address can get a new answer, 409 `ipam.address.leased`: another device has that address on DHCP lease, and nothing was written. `params.ip` names the address (at most twenty, separated by commas, and `params.more` the count of the rest) and `params.until` the latest end of the leases. Do not repeat the same request. Reserve the address, take another one or wait until that time. Next free passes over such addresses by itself.
+- **Reserve in DHCP** and **Reserve this address** ask before they save when another device has the address, name that device, and write nothing until you choose **Reserve anyway**. The dialog no longer fills in the MAC address or the name of the device that has the address, unless you opened it from that device's lease. When **Claim** is refused, the button **Reserve it for a device instead** takes you to the same dialog.
+- The warning `dhcp.reservation.leased` also comes for DHCPv6, and whenever a host gets a reservation, not only from the two reserve routes. When a device answered at the address or a client declined it, the warning is `ipam.address.abandoned` instead.
+
 ### Fixed
 
 - The import preview names what a long file changes. It listed the changes of the first 200 rows, so one changed device among 2,000 was a number without a name. When a file changes some of what is stored, the page now reads the other rows by itself, up to 20,000, and shows how far it has come. A change that no row of the file names, such as the interface of a file without an interface column, has a line of its own; a new site, VRF or tenant is not listed yet.
@@ -17,6 +23,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - A save of a DHCP scope, a pool, a policy or the server settings no longer deletes a renewal time (T1) or a rebinding time (T2) that stands alone, set through the API. It did so also when only the description was changed, and said nothing. The two now stay as they are while the lease times are the same. When you change the lease times, each of the two stays while it fits, and the page names the one that goes before you save.
 - Provisioning a VLAN that the network controller already has no longer switches off the DHCP relay of the network when the request does not mention it. `POST /api/v1/vlans/provision` without `dhcp_relay`, and the dialog in the web UI with an empty field, now leave the network's DHCP setting on the controller as it is, also when the controller serves DHCP there itself. The dialog and its preview say so. An empty list (`"dhcp_relay": []`) switches the controller's DHCP off, as before; when a relay goes, the preview says so in the new warning `ipam.vlan.relay_off`, which names the network and, when the controller reports them, the servers it relayed to. A script that left the list out to switch the controller's DHCP off must now send the empty list. The dialog has no choice for off yet: use the API, or the controller itself.
 - A zone file import reads DHCID records in base64, the text form of the standard (RFC 4701 section 3.2) and the form in a file that Windows DNS exported (`dnscmd /ZoneExport`); before, it listed each one as a loss and left it out. An export writes them in base64 too, and the generic form (`\# length hex`) is still read.
+- Tenko no longer gives one address to two devices when you register a host with a fixed address that another device has on DHCP lease. The versions 0.0.3 to 0.0.15 saved such an address (for DHCPv6 0.0.6 to 0.0.15) and said only that it lies in a pool; both devices then used it. It is now refused, in the web UI, on the command line, in an import and in the API, until the lease ends, also when the lease is given at the same moment (for DHCPv6 that last case is still open). An address that such a version already saved stays as it is: compare the leases with your fixed addresses, and give one of the two devices another address.
+- An error that names a time shows it in your local time, as the warnings do, and a refused import shows the text of the error instead of its code.
 
 ## [0.0.15] - 2026-12-27
 

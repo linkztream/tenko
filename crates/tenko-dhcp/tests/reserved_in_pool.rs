@@ -10,6 +10,7 @@
 //! (that client renews, the others wait for the end).
 //! Explicit times, no sleep, no port. Documentation addresses (RFC 5737) and MACs (RFC 7042).
 
+mod engine6_world;
 mod engine_world;
 
 use std::{
@@ -30,7 +31,10 @@ use tenko_core::{
 };
 use tenko_dhcp::{
     allocator::SingleNode,
-    config::{ConfigService, image, load, scopes::NewScope},
+    config::{
+        ConfigService, image, load,
+        scopes::{NewScope, ScopeChange},
+    },
     guard::{DhcpProfile, Guard},
     image::ConfigImage,
     lease::{
@@ -784,4 +788,110 @@ async fn a_takeover_works_from_another_link_of_the_shared_network() {
     let got = dora_with(&mut server, 0x20, &other_link, at(30), &mut scratch);
     assert_eq!(got, Some(reserved));
     assert_eq!(server.holder(reserved), Form::Os.identity(0x20));
+}
+
+/// T17, a scope that is not authoritative, after case (c) of an authoritative one: the server
+/// refuses nobody aloud. :50's renewal of the address reserved for :21 gets no answer; once :50
+/// asks anew its old row ends at once. :21 keeps its own address until its own lease ends, and
+/// then gets the reserved one.
+#[tokio::test]
+async fn t17_in_a_scope_that_is_not_authoritative_the_new_device_waits_for_its_own_lease() {
+    let (rows, _) = Rows::new(false).await;
+    let mut scratch = Scratch::new();
+    let held = ip("192.0.2.102");
+    let quiet = ScopeChange {
+        authoritative: Some(false),
+        ..ScopeChange::default()
+    };
+    let scope = rows.image().await.select(held).expect("the scope").prefix;
+    (ConfigService::with_direct_jobs(Arc::clone(&rows.store)))
+        .update_scope(&person(), scope, quiet, None, true)
+        .await
+        .expect("the scope");
+    let mut server = Server::new(rows.image().await);
+    let old = dora(&mut server, 0x50, Some("192.0.2.102"), at(0), &mut scratch);
+    assert_eq!(old, Some(held));
+    let own = dora(&mut server, 0x21, None, at(900), &mut scratch).expect("a pool address");
+    rows.reserve("scanner", 0x21, "192.0.2.102", None).await;
+    server.image = rows.image().await;
+
+    let answer = server.run(&renew(0x50, held), at(1_800), &mut scratch);
+    assert_eq!(reply(&answer, &scratch), None, "no NAK");
+    let anew = dora(&mut server, 0x50, None, at(1_900), &mut scratch).expect("another address");
+    assert_ne!(anew, held);
+    let row = server
+        .leases
+        .lease(server.vrf(), held)
+        .expect("the old row");
+    assert_eq!((row.state, row.ends), (BindingState::Expired, at(1_900)));
+
+    let answer = server.run(&renew(0x21, own), at(2_700), &mut scratch);
+    assert_eq!(reply(&answer, &scratch), None, "neither an ACK nor a NAK");
+    assert_eq!(server.ends(own), at(900 + 3_600), "its own lease runs out");
+    let next = dora(&mut server, 0x21, None, at(4_501), &mut scratch);
+    assert_eq!(next, Some(held));
+}
+
+/// T17, DHCPv6: the old device leaves at its renewal, with another address and lifetime 0 on
+/// this one; the new device gets it at its first renewal after the old lease's end.
+#[test]
+fn t17_in_dhcpv6_the_new_device_gets_the_address_after_the_old_lease_ends() {
+    use engine6_world::{SERVER_DUID, World6, addresses, client_options, ia_na, message, relay1};
+    use tenko_dhcp::v6::{MessageType as Type, code, image::Reservation6Key};
+    let ask = |world: &mut World6, kind: Type, duid: &[u8], addr| {
+        let bytes = message(kind, 7, |b| {
+            client_options(b, duid);
+            if kind != Type::Solicit {
+                b.option(code::SERVERID, &SERVER_DUID).expect("server id");
+            }
+            ia_na(b, 1, addr);
+        });
+        let (_, reply) = world.exchange(&relay1(&bytes));
+        // The addresses with their valid lifetimes, 4,000 s for a granted one.
+        let got = addresses(&reply.expect("a reply")).into_iter();
+        got.map(|(_, addr, _, valid)| (addr, valid))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut world = World6::new();
+    let start = world.now;
+    let after = |secs| {
+        start
+            .checked_add(std::time::Duration::from_secs(secs))
+            .expect("a time")
+    };
+    let [old, new] = [0x50, 0x21].map(|k| engine6_world::duid_ll(mac(k)));
+    let [held, own] = [&old, &new].map(|duid| {
+        let offered = ask(&mut world, Type::Solicit, duid, None)
+            .into_keys()
+            .next();
+        let granted = ask(&mut world, Type::Request, duid, offered);
+        assert_eq!(
+            granted.into_iter().next(),
+            offered.map(|addr| (addr, 4_000))
+        );
+        offered.expect("an address")
+    });
+    let (one, two) = (world.prefix1, world.prefix2);
+    let key = Reservation6Key::Duid(new.clone());
+    world.image = engine6_world::image(one, two, |_, _, reservations| {
+        reservations.push(engine6_world::reservation(one, &held.to_string(), key));
+    });
+
+    world.now = after(2_000);
+    let got = ask(&mut world, Type::Renew, &old, Some(held));
+    assert_eq!(got.get(&held), Some(&0), "{got:?}");
+    assert_eq!(
+        got.values().filter(|valid| **valid == 4_000).count(),
+        1,
+        "{got:?}"
+    );
+    let got = ask(&mut world, Type::Renew, &new, Some(own));
+    assert_eq!(
+        got,
+        BTreeMap::from([(own, 4_000)]),
+        "the old lease still runs"
+    );
+    world.now = after(4_001);
+    let got = ask(&mut world, Type::Renew, &new, Some(own));
+    assert_eq!(got, BTreeMap::from([(own, 0), (held, 4_000)]));
 }

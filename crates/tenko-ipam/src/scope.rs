@@ -1052,7 +1052,7 @@ impl ScopeIndex {
     /// scope for the change's action and kind is narrower than everything, the object must
     /// lie inside it before and after the change ([`AnchorMode::All`]), and an interface or
     /// an address needs the right to change its host before and after as well. A plan that
-    /// writes a DHCP scope row needs the DHCP right over every network.
+    /// resizes a prefix with a DHCP scope needs the DHCP right over every network.
     ///
     /// # Errors
     ///
@@ -1181,23 +1181,31 @@ impl ScopeIndex {
         Self::check_dhcp_scopes(authorizer, principal, plan)
     }
 
-    /// Refuses a plan that writes a DHCP scope row (a prefix with a scope resized) unless
+    /// Refuses a plan that resizes a prefix with a DHCP scope (it writes the scope's row) unless
     /// the principal holds the DHCP right over every network: the server picks a scope by
     /// its network alone, so a resized one may take clients of networks outside the grants.
+    /// A plan that keeps the network only puts the row back unchanged (`rewrite_dhcp_scope`).
     pub(crate) fn check_dhcp_scopes(
         authorizer: &dyn Authorizer,
         principal: &Principal,
         plan: &IpamPlan,
     ) -> Result<(), Denied> {
         let scopes = &tenko_core::dhcp::tables::SCOPES;
-        let Some(key) = plan.mutations.iter().find_map(|mutation| match mutation {
-            Mutation::Put { table, key, .. } | Mutation::Delete { table, key }
-                if table == scopes.name() =>
-            {
-                Some(key)
-            }
-            _ => None,
-        }) else {
+        let has_scope = |id: &PrefixId| {
+            let row = scopes.key(id);
+            plan.mutations.iter().any(|mutation| {
+                matches!(mutation, Mutation::Put { table, key, .. } | Mutation::Delete { table, key }
+                    if table == scopes.name() && *key == row)
+            })
+        };
+        let resized =
+            (plan.changes.iter()).find_map(|change| match (&change.before, &change.after) {
+                (Some(IpamObject::Prefix(was)), Some(IpamObject::Prefix(is))) => {
+                    (was.cidr != is.cidr && has_scope(&is.id)).then_some(is.id)
+                }
+                _ => None,
+            });
+        let Some(prefix) = resized else {
             return Ok(());
         };
         if authorizer
@@ -1208,9 +1216,7 @@ impl ScopeIndex {
         }
         Err(Denied {
             action: Action::Update,
-            object: scopes
-                .decode_key(key)
-                .map_or_else(|_| new_object(ObjectKind::Prefix), ObjectRef::from),
+            object: prefix.into(),
             reason: DenyReason::OutOfScope,
         })
     }

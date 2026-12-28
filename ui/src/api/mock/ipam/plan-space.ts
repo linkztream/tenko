@@ -26,6 +26,7 @@ import { Body, normalizeDnsName, readMeta, readUpdate, type Json, type MetaInput
 import { bounds, cidrOf, ipOf } from "./net";
 import { invalid, inUse } from "./problems";
 import { defaultVrf } from "./plan-tenancy";
+import { heldRows } from "./plan-leases";
 import { findFreeAddress, findFreePrefix, VrfView } from "./tree";
 import type { Workspace } from "./workspace";
 
@@ -849,7 +850,7 @@ export function allocateAddress(ws: Workspace, args: Json): ObjectRef {
     range = ws.liveRef("range", rangeId, "range");
     if (range.prefix !== prefix.id) throw invalid("range", `range ${rangeId} does not belong to prefix ${prefix.cidr}`);
   }
-  const value = findFreeAddress(ws.data, prefix, { policy: policy ?? prefix.alloc ?? "lowest", range });
+  const value = findFreeAddress(ws.data, prefix, { policy: policy ?? prefix.alloc ?? "lowest", range, leased: heldRows(prefix.vrf).map((l) => ipOf(l.addr)) });
   if (value === null) {
     throw new Problem("ipam.address.full", {
       status: 409,

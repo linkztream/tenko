@@ -104,7 +104,7 @@
       </unit>
       <unit id="dhcp.reserve.field.mac_help">
         <notes><note category="description">Help of the MAC address field.</note></notes>
-        <segment><source>Prefilled from the interface, the lease on the address or what discovery saw.</source></segment>
+        <segment><source>Prefilled from the interface or from the lease you opened; from what discovery saw when nothing has the address on lease.</source></segment>
       </unit>
       <unit id="dhcp.reserve.field.client_id">
         <notes><note category="description">Label: the DHCP client identifier (option 61), optional.</note></notes>
@@ -153,6 +153,14 @@
       <unit id="dhcp.reserve.save">
         <notes><note category="description">Button: write the reservation.</note></notes>
         <segment><source>Reserve</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.anyway">
+        <notes><note category="description">Button of the box that asks before the save: another device has the address, and the person reserves it all the same.</note></notes>
+        <segment><source>Reserve anyway</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.holder">
+        <notes><note category="description">In the same box: the device that has the address now. {device} is its host name and MAC address, as far as they are known.</note></notes>
+        <segment><source>The other device: {device}.</source></segment>
       </unit>
       <unit id="dhcp.reserve.check.ip">
         <notes><note category="description">The typed address is not an IP address.</note></notes>
@@ -257,10 +265,6 @@
       <unit id="dhcp.reserve.will.not_serving">
         <notes><note category="description">Preview: the dhcp role of this server does not serve.</note></notes>
         <segment><source>The dhcp role of this server does not serve {cidr} at the moment; the reservation waits for it.</source></segment>
-      </unit>
-      <unit id="dhcp.reserve.will.lease_other">
-        <notes><note category="description">Preview: the lease on the address is held by another client than the one reserved.</note></notes>
-        <segment><source>The lease on {ip} is held by {mac}, another client; it keeps the address until its lease ends.</source></segment>
       </unit>
       <unit id="dhcp.reserve.check.windows_same">
         <notes><note category="description">Warning: the typed client identifier is the interface's Windows key itself.</note></notes>

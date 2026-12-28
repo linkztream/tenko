@@ -32,6 +32,8 @@ use tenko_store::{StoreError, WriteBatch};
 
 use super::{PendingChange, table::IndexUpdate};
 
+pub(crate) use tenko_core::clock::reuse_now;
+
 /// Why a change was not turned into a batch.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BuildError {
@@ -101,21 +103,6 @@ pub fn put_history(
     }
     batch.put_typed(&tables::HISTORY, &(event.at, event.vrf, event.addr), &row)?;
     Ok(())
-}
-
-/// The time by which a binding of client time `cltt` is judged at `now`. While the clock guard
-/// holds what expires, a binding whose client time is not later than the look that saw the last
-/// step, nor than a start since, is judged earlier by the distance to the clock's lowest place in
-/// the hold (`tenko_core::clock::forward_hold`), also after the clock came back: it can be from
-/// that slower clock, so the step ends it no sooner. A binding written since is judged at `now`,
-/// however long the hold lasts. A time out of range reads as the Unix epoch.
-pub(crate) fn reuse_now(now: Timestamp, cltt: Timestamp) -> Timestamp {
-    match tenko_core::clock::forward_hold() {
-        Some((forward, read)) if cltt <= read => {
-            now.checked_sub(forward).unwrap_or(Timestamp::UNIX_EPOCH)
-        }
-        _ => now,
-    }
 }
 
 /// Whether `previous` stops `change`: another client's binding (or abandoned address) that

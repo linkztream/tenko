@@ -588,6 +588,16 @@ impl Planner<'_> {
         Ok(())
     }
 
+    // Addresses leave a pool of `prefix`, or a fixed one is taken there: held as above, and the DHCP
+    // scope row is written again unchanged, so a lease decided before this plan fails its commit.
+    pub(super) fn rewrite_dhcp_scope(&mut self, prefix: &Prefix) -> IpamResult<()> {
+        if let Some(scope) = self.held_scope(prefix.id, prefix.cidr, false)? {
+            let scopes = &tenko_core::dhcp::tables::SCOPES;
+            self.ws.put_typed(scopes, &prefix.id, &scope)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn delete_prefix(
         &mut self,
         id: PrefixId,
@@ -840,7 +850,12 @@ impl Planner<'_> {
         if let Some(role) = patch.role {
             after.role = role;
         }
-        self.hold_dhcp_pool(&prefix, &[before.role, after.role])?;
+        let less = after.first > before.first || after.last < before.last;
+        if before.role == RangeRole::DhcpPool && (less || after.role != before.role) {
+            self.rewrite_dhcp_scope(&prefix)?;
+        } else {
+            self.hold_dhcp_pool(&prefix, &[before.role, after.role])?;
+        }
         if let Some(lease_secs) = patch.lease_secs {
             after.lease_secs = lease_secs;
         }
@@ -878,7 +893,7 @@ impl Planner<'_> {
         if before.role == RangeRole::DhcpPool
             && let Some((prefix, _)) = self.ws.get_typed(&PREFIXES, &before.prefix, false)?
         {
-            self.hold_dhcp_pool(&prefix, &[before.role])?;
+            self.rewrite_dhcp_scope(&prefix)?;
         }
         self.ws.expect_and_bump(&alloc_counter(before.prefix))?;
         self.soft_delete(before, derived)
@@ -1267,12 +1282,22 @@ impl Planner<'_> {
             }
             None => (host_lo, host_hi, self.blocked_in(&prefix)?),
         };
+        let interface = match alloc.interface {
+            Some(id) => self.try_load::<Interface>(id)?.map(|(row, _)| row),
+            None => None,
+        };
+        // Tracked below for the address that is given alone: the skipped leases renew all the time.
+        let leased = |p: &mut Self, ip| -> IpamResult<bool> {
+            let row = p.lease_at(vrf, ip, interface.as_ref(), false)?;
+            Ok(row.is_some_and(|row| row.stands))
+        };
         let hinted = match alloc.hint {
             Some(hint) if Family::of(hint) == family => {
                 let value = ip_to_u128(hint);
                 (lo..=hi).contains(&value)
                     && !inside(&crate::alloc::merge(blocked.clone()), value)
                     && !self.ws.exists(&ADDRESS_IPS, &(vrf, hint), false)?
+                    && !leased(self, hint)?
             }
             _ => false,
         };
@@ -1284,7 +1309,15 @@ impl Planner<'_> {
                     .into_iter()
                     .map(|(ip, _)| (ip_to_u128(ip), ip_to_u128(ip))),
             );
-            first_free(lo, hi, blocked, policy)
+            loop {
+                blocked = crate::alloc::merge(blocked);
+                match first_free(lo, hi, blocked.clone(), policy) {
+                    Some(value) if leased(self, u128_to_ip(family, value))? => {
+                        blocked.push((value, value));
+                    }
+                    value => break value,
+                }
+            }
         };
         let Some(value) = value else {
             return Err(IpamError::new(
@@ -1296,6 +1329,7 @@ impl Planner<'_> {
             .param("cidr", prefix.cidr));
         };
         let ip = u128_to_ip(family, value);
+        self.lease_at(vrf, ip, interface.as_ref(), true)?;
         let input = AddressInput {
             id: alloc.id,
             vrf: Some(vrf),
