@@ -47,7 +47,8 @@ describe("delete dialog", () => {
     deletePrefix();
     const dialog = await screen.findByTestId("dialog-delete");
     const alert = await within(dialog).findByRole("alert");
-    expect(alert.textContent).toContain("still in use (2 references)");
+    // The preview of the server does not say how many things use it.
+    expect(alert.textContent).toBe("The prefix is still in use. Delete with its dependants or remove them first.");
     expect((within(dialog).getByTestId("plan-confirm") as HTMLButtonElement).disabled).toBe(true);
     expect(lan()?.meta.deleted).toBeFalsy();
     // The check box is off: the dry run did not ask for the dependants to go.

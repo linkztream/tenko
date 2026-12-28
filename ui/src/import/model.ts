@@ -196,6 +196,21 @@ export function nextRows(state: WizardState): number {
   return Math.min(preview.total_rows, after);
 }
 
+/** The most rows the preview page reads by itself: twenty of the largest pages. The person asks for what follows. */
+export const READ_ON_ROWS = 20 * MAX_ROWS_PAGE;
+
+/**
+ * Whether the preview page reads the next page of rows by itself. The summary only counts; which
+ * object changes stands in the rows, and the API has no order or filter that puts a changed row
+ * first. A file of new objects alone, or one that changes nothing, hides no difference.
+ */
+export function readsOn(state: WizardState): boolean {
+  const preview = state.preview;
+  if (!preview || allRowsListed(state) || preview.rows.length >= READ_ON_ROWS) return false;
+  const { counts } = preview.summary;
+  return counts.some((c) => c.action !== "unchanged") && counts.some((c) => c.action !== "create");
+}
+
 /** Every source row of the preview is listed. */
 export function allRowsListed(state: WizardState): boolean {
   return !state.preview || state.preview.rows.length >= state.preview.total_rows;

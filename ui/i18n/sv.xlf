@@ -1033,7 +1033,7 @@
         <segment><source>The referenced {kind} is missing or deleted.</source><target>Det refererade objektet ({kind}) saknas eller är borttaget.</target></segment>
       </unit>
       <unit id="errors.ipam.in_use">
-        <segment><source>The {kind} is still in use ({count, number} references). Delete with its dependants or remove them first.</source><target>Objektet ({kind}) används fortfarande ({count, number} referenser). Ta bort det med allt som hör till eller ta bort det först.</target></segment>
+        <segment><source>The {kind} is still in use. Delete with its dependants or remove them first.</source><target>Objektet ({kind}) används fortfarande. Ta bort det med allt som hör till eller ta bort det först.</target></segment>
       </unit>
       <unit id="errors.ipam.prefix.overlap">
         <segment><source>{cidr} overlaps {existing} in this VRF.</source><target>{cidr} överlappar {existing} i denna VRF.</target></segment>
@@ -1171,7 +1171,7 @@
         <segment><source>An active object lies inside a planned or deprecated parent.</source><target>Ett aktivt objekt ligger inuti en planerad eller utfasad förälder.</target></segment>
       </unit>
       <unit id="errors.ipam.interface.duplicate_mac">
-        <segment><source>Another interface has the same MAC address.</source><target>Ett annat gränssnitt har samma MAC-adress.</target></segment>
+        <segment><source>Another interface has the same MAC address, {mac}.</source><target>Ett annat gränssnitt har samma MAC-adress, {mac}.</target></segment>
       </unit>
       <unit id="errors.ipam.address.in_range">
         <segment><source>The address lies in a reserved or infrastructure range.</source><target>Adressen ligger i ett reserverat intervall eller ett infrastrukturintervall.</target></segment>
@@ -3313,7 +3313,7 @@
         <segment><source>Loading more rows…</source><target>Läser in fler rader…</target></segment>
       </unit>
       <unit id="grid.rows">
-        <notes><note category="description">Follows the row count in the grid footer, for example 1.2K rows.</note></notes>
+        <notes><note category="description">Follows the row count in the grid footer, for example 1,234 rows.</note></notes>
         <segment><source>{count, plural, one {row} other {rows}}</source><target>{count, plural, one {rad} other {rader}}</target></segment>
       </unit>
       <unit id="grid.more">
@@ -6441,7 +6441,7 @@
         <segment><source>rows with data</source><target>rader med data</target></segment>
       </unit>
       <unit id="import.preview.rows_imported">
-        <segment><source>imported</source><target>importeras</target></segment>
+        <segment><source>to import</source><target>att importera</target></segment>
       </unit>
       <unit id="import.preview.rows_free">
         <segment><source>free addresses (address only)</source><target>lediga adresser (bara adress)</target></segment>
@@ -6479,22 +6479,22 @@
         <segment><source>{count, plural, one {Apply the import (# row)} other {Apply the import (# rows)}}</source><target>{count, plural, one {Tillämpa importen (# rad)} other {Tillämpa importen (# rader)}}</target></segment>
       </unit>
       <unit id="import.action.create">
-        <segment><source>created</source><target>skapas</target></segment>
+        <segment><source>to create</source><target>att skapa</target></segment>
       </unit>
       <unit id="import.action.update">
-        <segment><source>updated</source><target>uppdateras</target></segment>
+        <segment><source>to update</source><target>att uppdatera</target></segment>
       </unit>
       <unit id="import.action.unchanged">
         <segment><source>unchanged</source><target>oförändrade</target></segment>
       </unit>
       <unit id="import.action.kept">
-        <segment><source>kept (conflict)</source><target>behålls (konflikt)</target></segment>
+        <segment><source>to keep (conflict)</source><target>att behålla (konflikt)</target></segment>
       </unit>
       <unit id="import.credentials.title">
         <segment><source>Credentials</source><target>Inloggningsuppgifter</target></segment>
       </unit>
       <unit id="import.credentials.statement">
-        <segment><source>{hosts, plural, one {# host has} other {# hosts have}} a login or password in the files. They become secrets in the vault, attached to their host, never IPAM fields: {created, number} new, {changed, number} replaced, {unchanged, number} unchanged.</source><target>{hosts, plural, one {# värd har} other {# värdar har}} inloggning eller lösenord i filerna. De blir hemligheter i valvet, knutna till sin värd, aldrig IPAM-fält: {created, number} nya, {changed, number} ersätts, {unchanged, number} oförändrade.</target></segment>
+        <segment><source>{hosts, plural, one {# host has} other {# hosts have}} a login or password in the files. They become secrets in the vault, attached to their host, never IPAM fields: {created, number} new, {changed, number} to replace, {unchanged, number} unchanged.</source><target>{hosts, plural, one {# värd har} other {# värdar har}} inloggning eller lösenord i filerna. De blir hemligheter i valvet, knutna till sin värd, aldrig IPAM-fält: {created, number} nya, {changed, number} att ersätta, {unchanged, number} oförändrade.</target></segment>
       </unit>
       <unit id="import.credentials.not_allowed">
         <segment><source>This account may not store secrets now. Leave the credentials out or sign in with a stronger method.</source><target>Detta konto får inte spara hemligheter nu. Utelämna inloggningsuppgifterna eller logga in med en starkare metod.</target></segment>
@@ -6514,6 +6514,14 @@
       <unit id="import.changes.first_rows">
         <segment><source>Showing the changes of the first {shown, number} of {total, number} rows.</source><target>Visar ändringarna för de första {shown, number} av {total, number} rader.</target></segment>
       </unit>
+      <unit id="import.changes.unnamed">
+        <notes><note category="description">A planned change that no row of the file names, for example interfaces: 3 to create. The argument action is one of the words to create, to update, to keep (conflict).</note></notes>
+        <segment><source>{kind}: {count, number} {action}, not named by the rows of the file</source><target>{kind}: {count, number} {action}, namnges inte av raderna i filen</target></segment>
+      </unit>
+      <unit id="import.changes.reading">
+        <notes><note category="description">Shown while the preview reads the rest of the file's rows by itself. Arguments: shown is how many rows are read, total how many the file has.</note></notes>
+        <segment><source>Reading every row to find the changes: {shown, number} of {total, number}.</source><target>Läser alla rader för att hitta ändringarna: {shown, number} av {total, number}.</target></segment>
+      </unit>
       <unit id="import.changes.group">
         <segment><source>{kind}: {count, number} {action}</source><target>{kind}: {count, number} {action}</target></segment>
       </unit>
@@ -6524,7 +6532,7 @@
         <segment><source>{error, number} errors, {warning, number} warnings, {info, number} notes</source><target>{error, number} fel, {warning, number} varningar, {info, number} noteringar</target></segment>
       </unit>
       <unit id="import.loss.none">
-        <segment><source>Nothing was lost: every value is imported.</source><target>Inget gick förlorat: alla värden importeras.</target></segment>
+        <segment><source>Nothing will be lost: every value will be imported.</source><target>Inget kommer att gå förlorat: alla värden kommer att importeras.</target></segment>
       </unit>
       <unit id="import.loss.download">
         <segment><source>Download as CSV</source><target>Ladda ned som CSV</target></segment>
@@ -6646,8 +6654,9 @@
       <unit id="import.result.done">
         <segment><source>The import is applied</source><target>Importen är tillämpad</target></segment>
       </unit>
-      <unit id="import.result.count">
-        <segment><source>{kind}: {count, number} {action}</source><target>{kind}: {count, number} {action}</target></segment>
+      <unit id="import.result.nothing">
+        <notes><note category="description">Result of an import whose preview had nothing to create or update. It speaks of the preview, not of what was written. The argument count is how many rows the files have.</note></notes>
+        <segment><source>The preview found nothing to change ({count, plural, one {# row read} other {# rows read}}).</source><target>Förhandsgranskningen hittade inget att ändra ({count, plural, one {# rad läst} other {# rader lästa}}).</target></segment>
       </unit>
       <unit id="import.result.created">
         <segment><source>Created</source><target>Skapat</target></segment>
@@ -6714,7 +6723,7 @@
         <segment><source>Rows</source><target>Rader</target></segment>
       </unit>
       <unit id="import.sheets.imported">
-        <segment><source>Imported</source><target>Importerade</target></segment>
+        <segment><source>To import</source><target>Att importera</target></segment>
       </unit>
       <unit id="import.sheets.free">
         <segment><source>Free</source><target>Lediga</target></segment>
@@ -6756,7 +6765,7 @@
         <segment><source>The import has no rows with data.</source><target>Importen har inga rader med data.</target></segment>
       </unit>
       <unit id="import.rows.status_imported">
-        <segment><source>Imported</source><target>Importerad</target></segment>
+        <segment><source>To import</source><target>Att importera</target></segment>
       </unit>
       <unit id="import.rows.status_free">
         <segment><source>Free address</source><target>Ledig adress</target></segment>

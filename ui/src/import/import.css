@@ -24,7 +24,7 @@
 .target-cell { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
 .target-cell .iface { width: 140px; }
 .import-actions { display: flex; align-items: center; gap: var(--sp-4); justify-content: flex-end; }
-.import-actions.sticky { position: sticky; bottom: 0; padding: var(--sp-4) 0; background: var(--bg); border-top: 1px solid var(--line); }
+.import-actions.sticky { position: sticky; bottom: 0; z-index: var(--z-sticky); padding: var(--sp-4) 0; background: var(--bg); border-top: 1px solid var(--line); }
 .import-facts { display: flex; flex-wrap: wrap; gap: var(--sp-8); color: var(--ink-2); }
 .import-facts .big { font-size: var(--fs-18); font-weight: var(--fw-semibold); color: var(--ink); }
 .import-counts { max-width: 640px; }

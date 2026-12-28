@@ -4,6 +4,16 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Fixed
+
+- The import preview names what a long file changes. It listed the changes of the first 200 rows, so one changed device among 2,000 was a number without a name. When a file changes some of what is stored, the page now reads the other rows by itself, up to 20,000, and shows how far it has come. A change that no row of the file names, such as the interface of a file without an interface column, has a line of its own; a new site, VRF or tenant is not listed yet.
+- The import page speaks of what is to come until the import is applied ("to create", "to update"), and after it of what was done. When the preview found nothing to change, the result says so.
+- The import warning about a MAC address that another interface has names the address.
+- The header of the row list no longer covers **Apply the import** when the page is scrolled.
+- The result of an import links to everything it created also when you apply while the page still reads rows. Some of the links could be missing.
+- The lists write their count in full, such as 2,046 hosts instead of 2.0K, with a plus sign (200+) while more rows can load.
+- Deleting something that is still in use, such as a host with an address, says so in words. The dialog showed `errors.ipam.in_use`.
+
 ## [0.0.15] - 2026-12-27
 
 ### Added

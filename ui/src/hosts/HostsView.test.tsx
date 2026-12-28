@@ -119,6 +119,20 @@ describe("the hosts list", () => {
     expect(count.getAttribute("title")).toContain("Hosts, not addresses: a host can have several addresses");
   });
 
+  it("says in words that a host with an address is in use, and deletes it with what it contains", async () => {
+    renderList();
+    await listed();
+    fireEvent.click(rowOf("laptop-ak").querySelector(".row-menu") as HTMLElement);
+    fireEvent.click((await screen.findByTestId("row-menu")).querySelector("[data-item='delete']") as HTMLElement);
+    const dialog = await screen.findByTestId("dialog-delete");
+    const refused = await within(dialog).findByTestId("error-notice");
+    expect(refused.dataset.code).toBe("ipam.in_use");
+    expect(refused.textContent).toBe("The host is still in use. Delete with its dependants or remove them first.");
+    fireEvent.click(within(dialog).getByTestId("delete-cascade"));
+    expect((await confirmPlan({ dialog: "dialog-delete" })).textContent).toContain("Host: 1 deleted");
+    await waitFor(() => expect(names()).not.toContain("laptop-ak"));
+  });
+
   it("narrows the list when a name is typed and brings it back when the filter is cleared", async () => {
     const view = renderList();
     await listed();

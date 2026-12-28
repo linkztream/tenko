@@ -102,6 +102,15 @@ describe("import wizard", () => {
     await waitFor(() => expect(columnRow("E").dataset.target).toBe("ignore"));
 
     const summary = await preview();
+    // Nothing is done yet: what the page says about it lies ahead.
+    expect(within(summary).getByRole("columnheader", { name: "to create" })).toBeTruthy();
+    expect(within(summary).getByRole("columnheader", { name: "to update" })).toBeTruthy();
+    expect(screen.getByTestId("import-rows-imported").parentElement?.textContent).toBe("3 to import");
+    const hosts = screen.getAllByTestId("import-group").find((g) => g.dataset.key === "host:create");
+    expect(hosts?.querySelector("summary")?.textContent).toBe("hosts: 3 to create");
+    for (const part of ["import-summary", "import-outcomes", "import-changes", "import-rows"]) {
+      expect(screen.getByTestId(part).textContent, part).not.toMatch(/created|updated|imported|kept/i);
+    }
     const kinds = within(summary).getAllByRole("row").map((row) => row.getAttribute("data-kind"));
     expect(kinds).toEqual(expect.arrayContaining(["host", "interface", "address"]));
     const losses = screen.getAllByTestId("import-loss-entry");
@@ -115,6 +124,10 @@ describe("import wizard", () => {
     const result = await screen.findByTestId("import-result");
     await waitFor(() => expect(within(result).getByTestId("import-again")).toBeTruthy());
 
+    // Now it is done.
+    const counts = within(result).getByTestId("import-result-counts");
+    expect(within(counts).getByText("hosts: 3 created")).toBeTruthy();
+    expect(within(result).queryByTestId("import-result-nothing")).toBeNull();
     // What was created is linked, and the job that did it.
     const created = await screen.findByTestId("import-created");
     const links = within(created).getAllByRole("link");
@@ -125,6 +138,37 @@ describe("import wizard", () => {
     expect(job?.job.state).toBe("succeeded");
     expect(jobLink.getAttribute("href")).toContain(job?.job.id ?? "missing");
     expect([...ipamState().data.host.values()].some((h) => h.name === "app01")).toBe(true);
+  });
+
+  it("says that nothing changed when the file matches what is stored", async () => {
+    const first = await stage("ip-plan.csv", PLAN_CSV);
+    await api.post("/api/v1/imports/{id}/apply", { path: { id: first.id }, body: { acknowledge: [] }, idempotencyKey: "apply-1" });
+    open();
+    await upload("ip-plan.csv", PLAN_CSV);
+    await preview();
+    fireEvent.click(screen.getByTestId("import-apply"));
+    expect((await screen.findByTestId("import-result-nothing")).textContent).toBe("The preview found nothing to change (3 rows read).");
+    expect(screen.queryByTestId("import-created")).toBeNull();
+  });
+
+  // The counts by kind leave a new site, VRF or tenant out; the plan has them.
+  it("does not say that nothing changed when a file with kept objects alone brings a new site", async () => {
+    open();
+    await upload("networks.csv", "network,site\n192.0.2.0/24,branch-9\n");
+    fireEvent.change(screen.getByTestId("import-option-conflict"), { target: { value: "skip" } });
+    const summary = await preview();
+    expect(within(summary).getAllByRole("row").map((row) => row.getAttribute("data-kind"))).toEqual([null, "prefix"]);
+    fireEvent.click(screen.getByTestId("import-apply"));
+    await screen.findByText("The import is applied");
+    expect([...ipamState().data.site.values()].some((s) => s.name === "branch-9")).toBe(true);
+    expect(screen.queryByTestId("import-result-nothing")).toBeNull();
+  });
+
+  it("names the MAC address that another interface has", async () => {
+    open();
+    await upload("macs.csv", ["IP,Name,MAC", "192.0.2.201,app01,00-00-5E-00-53-E1", "192.0.2.202,app02,00-00-5E-00-53-E1"].join("\r\n"));
+    await preview();
+    expect(screen.getByText("Another interface has the same MAC address, 00:00:5e:00:53:e1.")).toBeTruthy();
   });
 
   it("lists the warning that needs an acknowledgment and keeps apply off until it is given", async () => {
@@ -246,6 +290,8 @@ describe("import wizard", () => {
     const first = open(`/ipam/import?id=${view.id}`);
     const result = await screen.findByTestId("import-result");
     expect(within(result).getByTestId("import-open-job").getAttribute("href")).toContain(accepted.job_id);
+    // The counts came with the preview, which is gone: the page does not say that nothing changed.
+    expect(within(result).queryByTestId("import-result-nothing")).toBeNull();
     first.unmount();
 
     open("/ipam/import?id=0190d1c2-0000-7000-8000-00000000ffff");

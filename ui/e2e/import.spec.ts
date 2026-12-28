@@ -9,7 +9,8 @@
 // session of password strength or more (IAM-07): the main test raises the password session of
 // `signedIn` with an authenticator app first. A second test shows the blocker of an operator
 // who signs in with a PIN (an administrator never does) and the choice to skip credentials; a
-// third one the acknowledgment of a plan warning.
+// third one the acknowledgment of a plan warning. A long list of devices shows what a person
+// reads when the file has more rows than one page lists.
 //
 // What the fixture does not exercise: no warning of the workbook needs an acknowledgment,
 // so `import-ack` appears in the third test only (a network on a nibble boundary).
@@ -597,6 +598,84 @@ test("networks inside an existing network turn it into a supernet after an ackno
   for (const cidr of ["192.0.2.0/26", "192.0.2.64/26"]) {
     expect(prefixes.find((p) => p.cidr === cidr)?.role, cidr).toBe("network");
   }
+});
+
+/** The devices of the long list: more than one request of rows lists (1,000), so the page reads several. */
+const DEVICES = 1050;
+const device = (n: number) => `node${String(n).padStart(4, "0")}`;
+
+/** One address, host and interface a line; only the first device has a MAC address, and device 901 the one given. */
+function deviceList(mac901: string): { name: string; mimeType: string; buffer: Buffer } {
+  const mac = (n: number) => (n === 1 ? "00-00-5E-00-53-01" : n === 901 ? mac901 : "");
+  const lines = Array.from({ length: DEVICES }, (_, i) => `2001:db8:0:10::${(0x1000 + i).toString(16)},${device(i + 1)},eth0,${mac(i + 1)}`);
+  return { name: "devices.csv", mimeType: "text/csv", buffer: Buffer.from(["IP,Name,Interface,MAC", ...lines].join("\r\n")) };
+}
+
+/** Scrolls the header of the row list to the height of "Apply the import" and tells what lies on top there. */
+async function applyUnderRowHeader(page: Page): Promise<{ meets: boolean; onTop: boolean }> {
+  return page.evaluate(() => {
+    const byId = (id: string) => document.querySelector(`[data-testid="${id}"]`) as HTMLElement;
+    const middle = (el: Element) => el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2;
+    const apply = byId("import-apply");
+    const header = byId("grid-import-rows").querySelector("thead") as HTMLElement;
+    byId("page-import").scrollTop += middle(header) - middle(apply);
+    const box = apply.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width / 2, middle(apply));
+    return { meets: Math.abs(middle(header) - middle(apply)) < 2, onTop: apply.contains(hit) };
+  });
+}
+
+test("a long list says what it changes, past the first page of rows, and that every device is there", async ({ page, api, signedIn }) => {
+  expect(signedIn.session.strength).toBe("password");
+  await api.post("/prefixes", { cidr: "2001:db8:0:10::/64" });
+  const changes = page.getByTestId("import-changes");
+
+  // Every row is a new device: the preview speaks of what is to come, and Apply is never covered.
+  await upload(page, deviceList(""));
+  await openPreview(page);
+  await expect(withKey(changes, "import-group", "host:create").locator("summary")).toHaveText("hosts: 200 to create");
+  await expect(page.getByTestId("import-changes-shown")).toHaveText("Showing the changes of the first 200 of 1,050 rows.");
+  for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }, { width: 1024, height: 768 }]) {
+    await page.setViewportSize(size);
+    expect(await applyUnderRowHeader(page), `${size.width}x${size.height}`).toEqual({ meets: true, onTop: true });
+  }
+  const applied = await applyAndWaitForResult(page);
+  await expect(applied.getByTestId("import-result-counts")).toContainText("hosts: 1,050 created");
+
+  // The hosts list writes its count in full, and with a plus sign until it has them all.
+  await page.goto("/ipam/hosts");
+  const count = page.getByTestId("grid-count");
+  await expect(count).toContainText("200+ hosts");
+  await page.getByTestId("row").first().locator(".row-menu").click();
+  await page.getByTestId("row-menu").locator("[data-item='delete']").click();
+  await expect(page.getByTestId("error-notice")).toHaveText("The host is still in use. Delete with its dependants or remove them first.");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("dialog-delete")).toHaveCount(0);
+  await expect(async () => {
+    await page.getByTestId("grid-hosts").locator(".grid-wrap").evaluate((el) => el.scrollTo(0, el.scrollHeight));
+    expect(await count.innerText()).toBe("1,050 hosts");
+  }).toPass();
+
+  // The same list with one MAC address more, on line 901: the page names that interface by itself, and the address it shares.
+  await upload(page, deviceList("00-00-5E-00-53-01"));
+  const summary = await openPreview(page);
+  expect(await shownCounts(summary)).toEqual({
+    "address:unchanged": DEVICES,
+    "host:unchanged": DEVICES,
+    "interface:unchanged": DEVICES - 1,
+    "interface:update": 1,
+  });
+  await expect(withKey(changes, "import-group", "interface:update").getByTestId("import-change")).toHaveText([`${device(901)} eth0`]);
+  await expect(page.getByTestId("import-changes-shown")).toHaveCount(0);
+  await expect(page.getByTestId("import-preview-page")).toContainText("Another interface has the same MAC address, 00:00:5e:00:53:01.");
+  await page.getByTestId("import-apply").click();
+  await expect(page.getByTestId("import-result-counts")).toHaveText("interface: 1 updated");
+
+  // Once more: nothing is left to change, and the page says so.
+  await upload(page, deviceList("00-00-5E-00-53-01"));
+  await openPreview(page);
+  await page.getByTestId("import-apply").click();
+  await expect(page.getByTestId("import-result-nothing")).toHaveText("The preview found nothing to change (1,050 rows read).");
 });
 
 test("an import resumes from its URL and can be discarded", async ({ page, api, signedIn }) => {

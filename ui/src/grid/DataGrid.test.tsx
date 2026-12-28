@@ -160,11 +160,26 @@ describe("DataGrid", () => {
       return <DataGrid id="t7" label="Addresses" columns={columns} rows={visible()} rowId={(r) => r.id} />;
     });
     expect(within(table()).getAllByTestId("row").length).toBeLessThan(60);
-    expect(screen.getByTestId("grid-foot").textContent).toContain("66K rows");
+    expect(screen.getByTestId("grid-foot").textContent).toContain("65,536 rows");
     setText(".255");
     expect(within(table()).getAllByTestId("row")[0]?.dataset.id).toBe("r255");
     expect(within(table()).getAllByTestId("row").length).toBeLessThan(60);
     expect(screen.getByTestId("grid-foot").textContent).toContain("256 rows");
+  });
+
+  it("counts in full in its footer, with a plus sign while more rows can load", () => {
+    const [more, setMore] = createSignal(true);
+    const [count, setCount] = createSignal<{ value: number; noun: string } | undefined>();
+    render(() => <DataGrid id="t7b" label="Addresses" columns={columns} rows={rows(2046)} rowId={(r) => r.id} hasMore={more()} count={count()} />);
+    const foot = () => screen.getByTestId("grid-count").textContent;
+    expect(foot()).toBe("2,046+ rows More rows load as you scroll.");
+    setMore(false);
+    expect(foot()).toBe("2,046 rows");
+    // What a list counts itself is written the same way.
+    setCount({ value: 1046, noun: "hosts" });
+    expect(foot()).toBe("1,046 hosts");
+    setMore(true);
+    expect(foot()).toBe("1,046+ hosts More rows load as you scroll.");
   });
 
   it("lifts the selected rows when one of them is dragged", () => {

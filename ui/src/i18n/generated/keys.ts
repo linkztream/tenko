@@ -5255,7 +5255,9 @@ export type MessageKey =
   | "import.action.update"
   | "import.changes.first_rows"
   | "import.changes.group"
+  | "import.changes.reading"
   | "import.changes.title"
+  | "import.changes.unnamed"
   | "import.columns.column"
   | "import.columns.credential_option"
   | "import.columns.header"
@@ -5368,11 +5370,11 @@ export type MessageKey =
   | "import.proposals.title"
   | "import.result.again"
   | "import.result.back"
-  | "import.result.count"
   | "import.result.created"
   | "import.result.done"
   | "import.result.failed"
   | "import.result.more"
+  | "import.result.nothing"
   | "import.result.progress"
   | "import.result.rolled_back"
   | "import.result.running"
@@ -9743,7 +9745,8 @@ export interface MessageArgs {
   "errors.ipam.host.locked": { host: string | number };
   "errors.ipam.host.reinstate_skipped": { cause: string; ip: string | number };
   "errors.ipam.immutable": { field: string | number };
-  "errors.ipam.in_use": { count: number; kind: string | number };
+  "errors.ipam.in_use": { kind: string | number };
+  "errors.ipam.interface.duplicate_mac": { mac: string | number };
   "errors.ipam.invalid_filter": { name: string | number };
   "errors.ipam.move.controller_unavailable": { connector: string | number; error: string | number };
   "errors.ipam.move.l2_refused": { host: string | number; rule: string | number };
@@ -9847,6 +9850,8 @@ export interface MessageArgs {
   "hosts.unlocked": { name: string | number };
   "import.changes.first_rows": { shown: number; total: number };
   "import.changes.group": { action: string | number; count: number; kind: string | number };
+  "import.changes.reading": { shown: number; total: number };
+  "import.changes.unnamed": { action: string | number; count: number; kind: string | number };
   "import.columns.credential_option": { target: string | number };
   "import.columns.interface": { column: string | number };
   "import.columns.label": { sheet: string | number };
@@ -9858,8 +9863,8 @@ export interface MessageArgs {
   "import.preview.apply": { count: number };
   "import.preview.supernet_step": { cidr: string | number; networks: number };
   "import.proposals.holds": { count: number; row: string | number; sheet: string | number };
-  "import.result.count": { action: string | number; count: number; kind: string | number };
   "import.result.more": { count: number };
+  "import.result.nothing": { count: number };
   "import.result.progress": { done: number; total: number };
   "import.result.show_all": { count: number };
   "import.rows.count": { shown: number; total: number };
@@ -15878,7 +15883,9 @@ export const messageKeys: readonly MessageKey[] = [
   "import.action.update",
   "import.changes.first_rows",
   "import.changes.group",
+  "import.changes.reading",
   "import.changes.title",
+  "import.changes.unnamed",
   "import.columns.column",
   "import.columns.credential_option",
   "import.columns.header",
@@ -15991,11 +15998,11 @@ export const messageKeys: readonly MessageKey[] = [
   "import.proposals.title",
   "import.result.again",
   "import.result.back",
-  "import.result.count",
   "import.result.created",
   "import.result.done",
   "import.result.failed",
   "import.result.more",
+  "import.result.nothing",
   "import.result.progress",
   "import.result.rolled_back",
   "import.result.running",
