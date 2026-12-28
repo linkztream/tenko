@@ -73,6 +73,7 @@ import {
   updateHost,
   updateInterface,
 } from "./plan-hosts";
+import { checkLeases } from "./plan-leases";
 import { decommissionHost, reinstateHost } from "./plan-lifecycle";
 import { invalid, planUnacknowledged } from "./problems";
 import { lookup, store, type Kind } from "./state";
@@ -287,6 +288,7 @@ export function planCommands(commands: readonly RawCommand[], options: PlanOptio
   const results = commands.map((command) => runCommand(ws, command));
   checkReservations(ws);
   options.check?.(ws);
+  checkLeases(ws);
   const acknowledge = new Set(options.acknowledge ?? []);
   for (const warning of ws.warnings) warning.acknowledged = warning.requires_ack === true && acknowledge.has(warning.code);
   return {

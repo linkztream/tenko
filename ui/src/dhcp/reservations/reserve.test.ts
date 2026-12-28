@@ -139,9 +139,8 @@ describe("the sentences", () => {
     expect(sentences[1]?.args).toEqual({ name: "eth0", mac: "02:00:5e:10:00:09", old: "02:00:5e:10:00:01" });
   });
 
-  it("warn when another client holds the lease on the address", () => {
-    expect(keys(draft(), ctx({ leaseMac: "02:00:5e:10:00:77" }))).toContain("dhcp.reserve.will.lease_other");
-    expect(keys(draft(), ctx({ leaseMac: "02:00:5e:10:00:01", serving: false }))).toEqual(expect.arrayContaining(["dhcp.reserve.will.not_serving"]));
+  it("say that the server does not serve the scope now", () => {
+    expect(keys(draft(), ctx({ serving: false }))).toContain("dhcp.reserve.will.not_serving");
   });
 });
 

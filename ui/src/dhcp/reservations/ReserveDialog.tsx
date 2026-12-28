@@ -3,11 +3,11 @@
 // IPAM's rows, so the dialog collects them: the host (the address's, the lease's client's, or a
 // new one with a name prefilled from the address's DNS name, the lease's host name or what the
 // observations saw), the interface (one of the host's, or a new one), the MAC address (prefilled
-// from the interface, the lease on the address or the observations) and an optional client
-// identifier, and the status (an active address stays active). Before the save it says in
-// sentences what will change. An address inside a DHCP pool is reserved as any other: the pool
-// keeps it for its client (IPAM-23), and after the save the dialog shows the plan's warnings, such
-// as another client's lease that holds the address until it ends. The save is one request (`POST /addresses/{id}/reserve`, or
+// from the interface, the lease the dialog was opened from or, where no lease is, the observations)
+// and an optional client identifier, and the status (an active address stays active). Before the
+// save it says in sentences what will change, and asks when another device has the address: the
+// save is tried as a dry run first. An address inside a DHCP pool is reserved as any other: the
+// pool keeps it for its client (IPAM-23). The save is one request (`POST /addresses/{id}/reserve`, or
 // `POST /addresses/reserve` for an address IPAM does not hold yet) that writes every row in one
 // batch, so a refusal changes nothing. Afterwards the dialog shows the reservation as the host
 // page does, with the scope and the host. Callers show the dialog only to principals who may
@@ -16,7 +16,7 @@ import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, on, Show } from "solid-js";
 import { api } from "../../api/client";
 import { fetchAll } from "../../api/paginate";
-import { ApiError } from "../../api/problem";
+import { ApiError, isApiError } from "../../api/problem";
 import type { AddressRow, Host, Interface } from "../../api/types";
 import { paths } from "../../app/paths";
 import { Dialog } from "../../components/Dialog";
@@ -25,10 +25,11 @@ import { toast } from "../../components/toast";
 import { getSubject } from "../../discovery/api";
 import { t, tDynamic } from "../../i18n";
 import { containsIp, parseCidr, parseIp } from "../../ipam/ip";
-import { warningText } from "../../ipam/plan/describe";
+import { warningText, writeQuery } from "../../ipam/plan/describe";
+import { PlanDialog, type SendOptions } from "../../ipam/plan/PlanDialog";
 import { listScopes, type Scope } from "../api";
 import type { Lease } from "../leases/model";
-import { clientIdOf, macOf } from "../leases/model";
+import { clientIdOf, clientMac, macOf } from "../leases/model";
 import { describedBy, Field } from "../Parts";
 import { dhcpPaths } from "../paths";
 import HostReservations, { optional, roleServes } from "./HostReservations";
@@ -52,11 +53,18 @@ import {
 import "../dhcp.css";
 import "./reservations.css";
 
-/** Where the dialog was opened: an IPAM address (read with `expand=host`), or a lease. */
+/** Where the dialog was opened: an IPAM address (read with `expand=host`), a lease, or an address IPAM does not hold. */
 export interface ReserveSource {
   address?: AddressRow | undefined;
   lease?: Lease | undefined;
+  at?: { ip: string; vrf: string; prefix: string } | undefined;
 }
+
+/** The address a source names. */
+const placeOf = (s: ReserveSource) => s.address ?? s.at ?? { ip: s.lease?.addr ?? "", vrf: s.lease?.vrf ?? "", prefix: s.lease?.scope ?? "" };
+
+/** The warnings the dialog asks about before it writes: another device has the address. */
+const ASKS: readonly string[] = ["dhcp.reservation.leased", "ipam.address.abandoned"];
 
 /** What the dialog reads once when it opens. */
 interface Loaded {
@@ -70,6 +78,8 @@ interface Loaded {
   leaseMac: string | undefined;
   leaseClientId: string | undefined;
   leaseHostname: string | undefined;
+  /** The device that has the address now, when the person may read leases. */
+  holder: string | undefined;
   observedMac: string | undefined;
   observedName: string | undefined;
 }
@@ -90,15 +100,15 @@ async function findAddress(ip: string, vrf: string): Promise<AddressRow | undefi
 
 async function load(source: ReserveSource): Promise<Loaded> {
   const lease = source.lease;
-  const ip = source.address?.ip ?? lease?.addr ?? "";
-  const vrf = source.address?.vrf ?? lease?.vrf ?? "";
+  const { ip, vrf, ...place } = placeOf(source);
   const address = source.address ?? (await optional(findAddress(ip, vrf)));
-  const prefix = address?.prefix ?? lease?.scope ?? "";
+  const prefix = address?.prefix ?? place.prefix;
   const signal = new AbortController().signal;
   const [scopes, serving, current, observed, leaseHost] = await Promise.all([
     listScopes(),
     optional(roleServes(signal)),
-    lease ? Promise.resolve(lease) : optional(api.get("/api/v1/dhcp/leases/{addr}", { path: { addr: ip }, query: { vrf } })),
+    // null: no lease; undefined: not known.
+    lease ?? api.get("/api/v1/dhcp/leases/{addr}", { path: { addr: ip }, query: { vrf } }).catch((err: unknown) => (isApiError(err, "dhcp.lease.not_found") ? null : undefined)),
     optional(getSubject(ip)),
     lease?.host ? optional(api.get("/api/v1/hosts/{id}", { path: { id: lease.host } })) : Promise.resolve(undefined),
   ]);
@@ -106,6 +116,8 @@ async function load(source: ReserveSource): Promise<Loaded> {
   const own = address?.host;
   if (own) hosts.push({ id: own.id, name: own.name, mode: own.mode });
   if (leaseHost && !leaseHost.meta.deleted && !hosts.some((h) => h.id === leaseHost.id)) hosts.push({ id: leaseHost.id, name: leaseHost.name, mode: leaseHost.mode });
+  // Never the device that has the address: a quick yes would reserve it for the old one.
+  const seen = lease || (current === null && !address?.interface) ? observed?.summary : undefined;
   return {
     ip,
     vrf,
@@ -113,18 +125,20 @@ async function load(source: ReserveSource): Promise<Loaded> {
     scope: scopes.items.find((s) => s.prefix === prefix),
     serving: serving ?? false,
     hosts,
-    leaseMac: current ? macOf(current.client) : undefined,
+    leaseMac: macOf(lease?.client),
     leaseClientId: lease ? clientIdOf(lease.client) : undefined,
-    leaseHostname: current?.hostname ?? undefined,
-    observedMac: observed?.summary.macs[0],
-    observedName: observed?.summary.names[0],
+    leaseHostname: lease?.hostname ?? undefined,
+    // A DHCPv6 row that is abandoned names the client that declined, not the device.
+    holder: current && (current.family === "v4" || current.state === "active") ? [current.hostname, clientMac(current)].filter(Boolean).join(" ") : undefined,
+    observedMac: seen?.macs[0],
+    observedName: seen?.names[0],
   };
 }
 
 export default function ReserveDialog(props: { source: ReserveSource; onClose: () => void; onDone?: (result: ReserveResponse) => void }) {
   const [loaded] = createResource(() => load(props.source));
   const [done, setDone] = createSignal<ReserveResponse>();
-  const ip = () => props.source.address?.ip ?? props.source.lease?.addr ?? "";
+  const ip = () => placeOf(props.source).ip;
   return (
     <Dialog label={t("dhcp.reserve.title", { ip: ip() })} onClose={props.onClose} class="dialog wide dhcp-dialog" testid="dialog-reserve">
       <h2 class="dialog-title">{t("dhcp.reserve.title", { ip: ip() })}</h2>
@@ -146,7 +160,7 @@ export default function ReserveDialog(props: { source: ReserveSource; onClose: (
               {(data) => (
                 <ReserveForm
                   data={data}
-                  fromLease={!props.source.address}
+                  fromLease={!props.source.address && !props.source.at}
                   onClose={props.onClose}
                   onSaved={(result) => {
                     setDone(result);
@@ -263,7 +277,6 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
       interfaces: choices(),
       scope: { cidr: s.cidr, enabled: s.enabled !== false },
       serving: data.serving,
-      leaseMac: data.leaseMac,
     };
   });
   const ipNow = () => address()?.ip ?? draft().ip.trim();
@@ -285,20 +298,29 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   });
   const blocked = () => !ctx() || outside() || (draft().host !== "new" && interfaces.loading);
 
+  const [asking, setAsking] = createSignal(false);
+  const send = (o: SendOptions): Promise<ReserveResponse> => {
+    const request = reserveRequest(draft(), ctx()!);
+    const query = writeQuery(o.dryRun, o.acknowledge);
+    return request.address
+      ? api.post("/api/v1/addresses/{id}/reserve", { path: { id: request.address }, query, body: request.body })
+      : api.post("/api/v1/addresses/reserve", { query, body: request.body });
+  };
+  const saved = (result: ReserveResponse) => {
+    toast({ kind: "ok", title: t("dhcp.reserve.saved", { ip: result.address?.ip ?? ipNow(), host: result.host?.name ?? "" }) });
+    props.onSaved(result);
+  };
+
   const save = async (event: Event) => {
     event.preventDefault();
     setChecked(true);
-    const c = ctx();
-    if (busy() || !c || blocked() || Object.keys(problems()).length > 0) return;
-    const request = reserveRequest(draft(), c);
+    if (busy() || blocked() || Object.keys(problems()).length > 0) return;
     setBusy(true);
     setError(undefined);
     try {
-      const result = request.address
-        ? await api.post("/api/v1/addresses/{id}/reserve", { path: { id: request.address }, body: request.body })
-        : await api.post("/api/v1/addresses/reserve", { body: request.body });
-      toast({ kind: "ok", title: t("dhcp.reserve.saved", { ip: result.address?.ip ?? ipNow(), host: result.host?.name ?? "" }) });
-      props.onSaved(result);
+      const tried = await send({ dryRun: true, acknowledge: [] });
+      if (tried.warnings.some((w) => ASKS.includes(w.code))) setAsking(true);
+      else saved(await send({ dryRun: false, acknowledge: [] }));
     } catch (err) {
       setError(err);
     } finally {
@@ -464,6 +486,16 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
         </ul>
       </section>
 
+      <Show when={asking()}>
+        <PlanDialog
+          title={t("dhcp.reserve.title", { ip: ipNow() })}
+          confirmLabel={t("dhcp.reserve.anyway")}
+          intro={<Show when={ipNow() === data.ip && data.holder}>{(device) => <p data-testid="reserve-holder">{t("dhcp.reserve.holder", { device: device() })}</p>}</Show>}
+          send={send}
+          onDone={saved}
+          onClose={() => setAsking(false)}
+        />
+      </Show>
       <ErrorNotice error={error()} />
       <Show when={error() instanceof ApiError && (error() as ApiError).status === 412}>
         <p class="muted">{t("dhcp.reserve.stale")}</p>

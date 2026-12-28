@@ -2461,6 +2461,7 @@ export type MessageKey =
   | "dhcp.reservations.windows_mirrored"
   | "dhcp.reservations.windows_mirrors_unreadable"
   | "dhcp.reservations.windows_replace"
+  | "dhcp.reserve.anyway"
   | "dhcp.reserve.check.client_id"
   | "dhcp.reserve.check.host_name"
   | "dhcp.reserve.check.identity"
@@ -2479,6 +2480,7 @@ export type MessageKey =
   | "dhcp.reserve.field.new_host"
   | "dhcp.reserve.field.new_interface"
   | "dhcp.reserve.field.status"
+  | "dhcp.reserve.holder"
   | "dhcp.reserve.host_new"
   | "dhcp.reserve.host_option"
   | "dhcp.reserve.interface_new"
@@ -2518,7 +2520,6 @@ export type MessageKey =
   | "dhcp.reserve.will.interface_new_mac"
   | "dhcp.reserve.will.keyed_client_id"
   | "dhcp.reserve.will.keyed_mac"
-  | "dhcp.reserve.will.lease_other"
   | "dhcp.reserve.will.not_serving"
   | "dhcp.reserve.will.nothing"
   | "dhcp.reserve.will.scope_disabled"
@@ -4795,11 +4796,13 @@ export type MessageKey =
   | "errors.import.upload.too_large"
   | "errors.import.upload.unreadable"
   | "errors.import.upload.unsupported"
+  | "errors.ipam.address.abandoned"
   | "errors.ipam.address.duplicate"
   | "errors.ipam.address.full"
   | "errors.ipam.address.in_dhcp_pool"
   | "errors.ipam.address.in_range"
   | "errors.ipam.address.in_supernet"
+  | "errors.ipam.address.leased"
   | "errors.ipam.address.network_or_broadcast"
   | "errors.ipam.address.no_prefix"
   | "errors.ipam.adoption.invalid"
@@ -5539,6 +5542,7 @@ export type MessageKey =
   | "ipam.address.interface"
   | "ipam.address.not_found"
   | "ipam.address.renamed"
+  | "ipam.address.reserve_first"
   | "ipam.address.unanswered"
   | "ipam.address.unassigned"
   | "ipam.addresses.claim"
@@ -5621,6 +5625,7 @@ export type MessageKey =
   | "ipam.children.no_description"
   | "ipam.children.no_vlan"
   | "ipam.claim.outside"
+  | "ipam.claim.reserve"
   | "ipam.claim.submit"
   | "ipam.claim.title"
   | "ipam.col.address"
@@ -9298,6 +9303,7 @@ export interface MessageArgs {
   "dhcp.ra.state.unavailable": { reason: string | number };
   "dhcp.reservations.lease_ends": { when: string | number };
   "dhcp.reservations.lease_other": { client: string | number };
+  "dhcp.reserve.holder": { device: string | number };
   "dhcp.reserve.host_option": { mode: string | number; name: string | number };
   "dhcp.reserve.no_scope": { ip: string | number };
   "dhcp.reserve.open_host": { host: string | number };
@@ -9324,7 +9330,6 @@ export interface MessageArgs {
   "dhcp.reserve.will.interface_new_mac": { mac: string | number; name: string | number };
   "dhcp.reserve.will.keyed_client_id": { value: string | number };
   "dhcp.reserve.will.keyed_mac": { value: string | number };
-  "dhcp.reserve.will.lease_other": { ip: string | number; mac: string | number };
   "dhcp.reserve.will.not_serving": { cidr: string | number };
   "dhcp.reserve.will.scope_disabled": { cidr: string | number };
   "dhcp.reserve.will.scope_served": { cidr: string | number };
@@ -9729,7 +9734,7 @@ export interface MessageArgs {
   "errors.dhcp.lease_times.invalid": { field: string | number };
   "errors.dhcp.option_def.in_use": { by: string | number };
   "errors.dhcp.policy.invalid": { field: string | number };
-  "errors.dhcp.reservation.leased": { ip: string | number; until: string | number };
+  "errors.dhcp.reservation.leased": { family: string; ip: string | number; until: string | number };
   "errors.dhcp.scope.invalid": { field: string | number };
   "errors.dhcp.settings.invalid": { field: string | number };
   "errors.dhcp.shared_network.in_use": { count: number };
@@ -9742,9 +9747,11 @@ export interface MessageArgs {
   "errors.dns.record.origin": { name: string | number; type: string | number };
   "errors.dns.view.in_use": { by: string | number };
   "errors.dns.zone.invalid": { field: string | number };
+  "errors.ipam.address.abandoned": { ip: string | number; until: string | number };
   "errors.ipam.address.duplicate": { ip: string | number };
   "errors.ipam.address.full": { cidr: string | number };
   "errors.ipam.address.in_dhcp_pool": { ip: string | number; range: string | number };
+  "errors.ipam.address.leased": { ip: string | number; more: number; until: string | number };
   "errors.ipam.address.network_or_broadcast": { cidr: string | number; ip: string | number };
   "errors.ipam.address.no_prefix": { ip: string | number };
   "errors.ipam.adoption.invalid": { field: string | number };
@@ -13099,6 +13106,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reservations.windows_mirrored",
   "dhcp.reservations.windows_mirrors_unreadable",
   "dhcp.reservations.windows_replace",
+  "dhcp.reserve.anyway",
   "dhcp.reserve.check.client_id",
   "dhcp.reserve.check.host_name",
   "dhcp.reserve.check.identity",
@@ -13117,6 +13125,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.field.new_host",
   "dhcp.reserve.field.new_interface",
   "dhcp.reserve.field.status",
+  "dhcp.reserve.holder",
   "dhcp.reserve.host_new",
   "dhcp.reserve.host_option",
   "dhcp.reserve.interface_new",
@@ -13156,7 +13165,6 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.will.interface_new_mac",
   "dhcp.reserve.will.keyed_client_id",
   "dhcp.reserve.will.keyed_mac",
-  "dhcp.reserve.will.lease_other",
   "dhcp.reserve.will.not_serving",
   "dhcp.reserve.will.nothing",
   "dhcp.reserve.will.scope_disabled",
@@ -15433,11 +15441,13 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.import.upload.too_large",
   "errors.import.upload.unreadable",
   "errors.import.upload.unsupported",
+  "errors.ipam.address.abandoned",
   "errors.ipam.address.duplicate",
   "errors.ipam.address.full",
   "errors.ipam.address.in_dhcp_pool",
   "errors.ipam.address.in_range",
   "errors.ipam.address.in_supernet",
+  "errors.ipam.address.leased",
   "errors.ipam.address.network_or_broadcast",
   "errors.ipam.address.no_prefix",
   "errors.ipam.adoption.invalid",
@@ -16177,6 +16187,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.address.interface",
   "ipam.address.not_found",
   "ipam.address.renamed",
+  "ipam.address.reserve_first",
   "ipam.address.unanswered",
   "ipam.address.unassigned",
   "ipam.addresses.claim",
@@ -16259,6 +16270,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.children.no_description",
   "ipam.children.no_vlan",
   "ipam.claim.outside",
+  "ipam.claim.reserve",
   "ipam.claim.submit",
   "ipam.claim.title",
   "ipam.col.address",

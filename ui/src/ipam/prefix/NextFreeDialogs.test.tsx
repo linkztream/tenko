@@ -2,10 +2,12 @@ import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { IPAM_IDS, ipamState } from "../../api/mock/ipam/api";
+import { grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import type { Address, Prefix, Range } from "../../api/types";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
+import { formatDateTime } from "../../i18n";
 import { applied, choose, confirmPlan, noteOf, recordWrites, submitForm, typeInto } from "../testkit";
 import { NextFreeAddressDialog, NextFreePrefixDialog, nibbleLengths } from "./NextFreeDialogs";
 
@@ -104,6 +106,43 @@ describe("next free address", () => {
 });
 
 describe("a chosen address", () => {
+  it("offers to reserve an address that another device has on lease", async () => {
+    const lease = grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.77" });
+    const until = formatDateTime(lease.ends);
+    const writes = recordWrites();
+    const done = vi.fn();
+    const lan = prefix(IPAM_IDS.prefix.lan);
+    renderRoute(() => <NextFreeAddressDialog prefix={lan} ranges={[]} ip="192.0.2.77" onDone={done} onClose={() => {}} />);
+    await screen.findByTestId("dialog-next-free-address");
+    submitForm();
+    const reserve = await screen.findByTestId("claim-reserve");
+    expect(noteOf("field-ip")).toBe(
+      `Taken by another device, until ${until} at the latest: 192.0.2.77. Reserve the address, choose another one, or wait. If it is this device, enter its MAC address first (IPv6: its DUID). Last resort: release the lease. The device can go on using the address until ${until}, also after a release.`,
+    );
+    expect(reserve.textContent).toBe("Reserve it for a device instead");
+    fireEvent.click(reserve);
+    await screen.findByTestId("reserve-form");
+    expect(screen.getByTestId("reserve-address").textContent).toBe("192.0.2.77");
+    expect((screen.getByTestId("field-reserve-mac") as HTMLInputElement).value).toBe("");
+    // Cancel comes back to the claim with the address in it.
+    fireEvent.click(screen.getByTestId("form-cancel"));
+    await screen.findByTestId("dialog-next-free-address");
+    expect((screen.getByTestId("field-ip") as HTMLInputElement).value).toBe("192.0.2.77");
+
+    submitForm();
+    fireEvent.click(await screen.findByTestId("claim-reserve"));
+    await screen.findByTestId("reserve-form");
+    typeInto("field-reserve-new-host", "nas01");
+    typeInto("field-reserve-mac", "02:00:5e:10:00:77");
+    submitForm();
+    await confirmPlan();
+    await screen.findByTestId("reserve-done");
+    expect(applied(writes()).map((w) => w.url)).toEqual(["/api/v1/addresses/reserve"]);
+    fireEvent.click(screen.getByTestId("reserve-close"));
+    expect((done.mock.calls[0]?.[0] as Address).ip).toBe("192.0.2.77");
+    expect(addressNamed("192.0.2.77")?.interface).toBeTruthy();
+  });
+
   it("claims the address it opens with, asking what the next free address asks", async () => {
     const writes = recordWrites();
     const done = vi.fn();

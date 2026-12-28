@@ -3,6 +3,7 @@ import { http, HttpResponse } from "msw";
 import { beforeEach, describe, expect, it } from "vitest";
 import { HOST_IDS, INTERFACE_IDS, ipamState } from "../api/mock/ipam/api";
 import { server } from "../api/mock/node";
+import { grantMockLease } from "../api/mock/routes-dhcp-leases";
 import { paths } from "../app/paths";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
@@ -267,6 +268,21 @@ describe("bulk actions on the selection", () => {
     expect(modeOf("ha")).toBe("reserved");
     expect(screen.queryByTestId("actionbar")).toBeNull();
     expect(await screen.findByText("Set 2 hosts to static")).toBeTruthy();
+  });
+
+  it.each([
+    [["laptop-ak"], true],
+    // ap-hall is Reserved, and the refusal does not say whose address it is.
+    [["laptop-ak", "ap-hall"], false],
+  ])("says for %s whether Reserved first helps against another device's lease: %s", async (hosts, helps) => {
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.20" });
+    renderList();
+    await listed();
+    select(...hosts);
+    await chooseMode("static");
+    const dialog = await screen.findByTestId(BULK_DIALOG);
+    expect((await within(dialog).findByRole("alert")).dataset.code).toBe("ipam.address.leased");
+    expect(within(dialog).queryByText("Set the host to Reserved first.") !== null).toBe(helps);
   });
 
   it("leaves the hosts alone when the dialog is canceled", async () => {

@@ -4,7 +4,7 @@
 // dialog previews and applies; Cancel there comes back to the form with its values intact).
 import { createMemo, createResource, createSignal, createUniqueId, For, Show, splitProps, type Accessor, type JSX, type Setter } from "solid-js";
 import { fetchAll } from "../api/paginate";
-import { ApiError } from "../api/problem";
+import { ApiError, messageArgs } from "../api/problem";
 import type { Site, Status, Vlan, WriteResponse } from "../api/types";
 import { STATUSES } from "../api/types";
 import { Dialog } from "../components/Dialog";
@@ -17,13 +17,6 @@ import "./forms.css";
 
 // ---------------------------------------------------------------------------------
 // Messages of server field errors
-
-/** Numeric strings become numbers so plural and number arguments format correctly. */
-function messageArgs(params: Record<string, string>): Record<string, string | number> {
-  const out: Record<string, string | number> = {};
-  for (const [key, value] of Object.entries(params)) out[key] = /^-?\d+(\.\d+)?$/.test(value) ? Number(value) : value;
-  return out;
-}
 
 /**
  * The translated message of a field error. The arguments are those of the field error and of

@@ -393,6 +393,8 @@ export interface FreeAddressSearch {
   range?: Range | null;
   /** Take this host offset when it is free. */
   preferOffset?: bigint | undefined;
+  /** The addresses that DHCP leases hold. */
+  leased?: readonly Ip[] | undefined;
 }
 
 /**
@@ -421,7 +423,8 @@ export function findFreeAddress(data: IpamData, prefix: Prefix, search: FreeAddr
     const value = ipOf(a.ip).value;
     return [value, value] as Interval;
   });
-  const all = [...blocked, ...used];
+  const leased = (search.leased ?? []).filter((ip) => ip.version === version).map((ip) => [ip.value, ip.value] as Interval);
+  const all = [...blocked, ...used, ...leased];
   if (search.preferOffset !== undefined) {
     const wanted = node.first + search.preferOffset;
     if (wanted >= lo && wanted <= hi && !merge(all).some(([a, b]) => a <= wanted && wanted <= b)) return wanted;

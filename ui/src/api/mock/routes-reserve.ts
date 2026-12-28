@@ -6,8 +6,8 @@
 // planned; created by the value route when IPAM does not hold it) change together or not at all.
 // After the commands the plan checks what the server checks: a DHCP scope on the address's prefix
 // (404 `dhcp.scope.not_found`), a client identity (409 `dhcp.reservation.no_identity`) and no other
-// reserved host with that identity in the scope (409 `dhcp.reservation.conflict`), and it warns of
-// another client's lease at the address (`dhcp.reservation.leased`). Operators and
+// reserved host with that identity in the scope (409 `dhcp.reservation.conflict`); the planner
+// warns of another device's lease at the address (ipam/plan-leases.ts). Operators and
 // administrators write; the lease list asks `leaseReservation` whether a lease is its client's
 // reservation and which host IPAM knows for the client.
 import type { HttpHandler } from "msw";
@@ -24,7 +24,6 @@ import type { Workspace } from "./ipam/workspace";
 import { ok, Problem } from "./reply";
 import { route } from "./route";
 import { dhcpState } from "./routes-dhcp";
-import { dhcpLeaseState } from "./routes-dhcp-leases";
 import { mockUpdates } from "./routes-updates";
 import { randomId } from "./util";
 
@@ -63,7 +62,7 @@ function leaseIdentity(lease: Pick<Lease, "client">): string | undefined {
   return client.client_id ? client.client_id.toLowerCase() : `01${client.chaddr.toLowerCase()}`;
 }
 
-function digits(text: string | null | undefined): string {
+export function digits(text: string | null | undefined): string {
   return (text ?? "").replace(/[^0-9a-f]/gi, "").toLowerCase();
 }
 
@@ -73,7 +72,7 @@ function interfaceHoldsLease6(iface: Pick<Interface, "duid" | "mac">, lease: Pic
   return digits(iface.mac) !== "" && digits(iface.mac) === digits(lease.mac);
 }
 
-function reserves(status: Status): boolean {
+export function reserves(status: Status): boolean {
   return status === "active" || status === "planned";
 }
 
@@ -110,13 +109,6 @@ function checkReservation(ws: Workspace, addressId: string): void {
       errors: [{ field: "mac", code: "dhcp.reservation.conflict" }],
     });
   }
-  // IPAM-23: another client's lease, or an abandoned one, holds the address until it ends. The
-  // lease is the interface's as the engine matches it: by client identifier when the interface has one, else by MAC.
-  const own = (l: Lease) => (iface.client_id ? l.client?.client_id?.toLowerCase() === parseHex(iface.client_id) : digits(l.client?.chaddr) === digits(iface.mac));
-  const held = dhcpLeaseState().leases.find(
-    (l) => l.family === "v4" && l.addr === address.ip && Date.parse(l.ends) > Date.now() && (l.state === "abandoned" || (l.state === "active" && !own(l))),
-  );
-  if (held) ws.warn("dhcp.reservation.leased", `${address.ip} is in use by another client until ${held.ends}; the reserved client is served from the pool until then and moves to the address at its next renewal after that, or when its current lease ends in a scope that is not authoritative`, { kind: "address", id: address.id }, { ip: address.ip, until: held.ends });
 }
 
 /** The default VRF, when it exists. */

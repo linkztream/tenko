@@ -4,17 +4,16 @@
 //! Every object the check reads is read with tracking, and the allocation counter of the
 //! address's prefix is expected, so a concurrent change of another reservation in the scope
 //! (a host's mode, an interface's identity, an address created, moved or rebound) makes the
-//! plan stale and the service plans again. The lease row at the address is read untracked: it
-//! only warns, and the `dhcp` role commits leases all the time.
+//! plan stale and the service plans again.
 
-use std::{collections::HashMap, net::IpAddr, ops::Bound};
+use std::{collections::HashMap, ops::Bound};
 
 use tenko_core::{
     AddressId, HostId, PrefixId,
     dhcp::{
-        BindingState, ClientKey, codes as dhcp_codes,
-        lease::{WINDOWS_KEY_TAG, reserved_key, windows_key},
-        tables::{LEASES, SCOPES},
+        codes as dhcp_codes,
+        lease::{WINDOWS_KEY_TAG, reserved_key},
+        tables::SCOPES,
     },
     ipam::{Address, AssignmentMode, Host, Interface, Prefix, Status},
     serde_util::to_hex,
@@ -118,22 +117,6 @@ impl Planner<'_> {
             .param("hosts", sorted_pair(host.id, other.id))
             .field("mac", dhcp_codes::RESERVATION_CONFLICT));
         }
-        // IPAM-23: another client's lease (or an abandoned row) keeps the address from the
-        // reserved client, which is served from the pool until it ends. Read untracked: a lease
-        // commit must not stale the plan.
-        if let IpAddr::V4(ip) = address.ip
-            && let Some((lease, _)) = self.ws.get_typed(&LEASES, &(address.vrf, ip), false)?
-            && lease.blocks(self.cx.now)
-            && (lease.state == BindingState::Abandoned || !holds(&interface, &lease.client))
-        {
-            self.warn(
-                dhcp_codes::RESERVATION_LEASED,
-                format!("{ip} is in use by another client until {}; the reserved client is served from the pool until then and moves to the address at its next renewal after that, or when its current lease ends in a scope that is not authoritative", lease.ends),
-                Some(address.id.into()),
-                &[("ip", ip.to_string()), ("until", lease.ends.to_string())],
-                false,
-            );
-        }
         Ok(())
     }
 
@@ -190,20 +173,8 @@ fn client_group(identity: &[u8], family: Family) -> Vec<u8> {
     }
 }
 
-/// Whether the lease's client is the interface's as the engine keys the reservation: by its
-/// client identifier when the interface has one, else by its MAC address, else by Windows'
-/// key equal to the client's.
-fn holds(interface: &Interface, client: &ClientKey) -> bool {
-    match (&interface.client_id, interface.mac, &interface.windows_key) {
-        (Some(id), ..) => client.client_id.as_ref() == Some(id),
-        (None, Some(mac), _) => client.mac() == Some(mac.octets()),
-        (None, None, Some(key)) => windows_key(&client.identity()) == Some(key.0.as_slice()),
-        (None, None, None) => false,
-    }
-}
-
 /// The statuses of an address that make a reservation.
-fn reserves(status: Status) -> bool {
+pub(super) fn reserves(status: Status) -> bool {
     matches!(status, Status::Active | Status::Planned)
 }
 

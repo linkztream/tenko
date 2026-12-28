@@ -10,7 +10,8 @@
 //! A reinstatement clears the state and binds back every released address that is still
 //! live and unassigned, on an interface of the host that is still live, with the DNS name
 //! it lost (when it has none now). An address that cannot come back is a warning
-//! (`ipam.host.reinstate_skipped`), not an error: the host is reinstated either way.
+//! (`ipam.host.reinstate_skipped`), not an error: the host is reinstated either way. So is
+//! one that another device has on lease meanwhile and that DHCP would not reserve for the host.
 //!
 //! The host's change is audited as `ipam.host.decommission` or `ipam.host.reinstate`; the
 //! address changes are audited as the address updates they are.
@@ -21,7 +22,7 @@ use tenko_core::{
     ipam::{Address, Decommission, Host, Interface, ReleasedAddress},
 };
 
-use super::Planner;
+use super::{Planner, leases::Use};
 use crate::{
     command::{AddressPatch, DecommissionHost, UpdateAddress},
     error::{IpamError, IpamResult, codes},
@@ -115,11 +116,18 @@ impl Planner<'_> {
                 self.skipped(released, Some(&address), "assigned");
                 continue;
             }
-            let interface_live = self
-                .try_load::<Interface>(released.interface)?
-                .is_some_and(|(interface, _)| !interface.meta.is_deleted() && interface.host == id);
-            if !interface_live {
+            let interface = (self.try_load::<Interface>(released.interface)?)
+                .map(|(interface, _)| interface)
+                .filter(|interface| !interface.meta.is_deleted() && interface.host == id);
+            let Some(interface) = interface else {
                 self.skipped(released, Some(&address), "interface_gone");
+                continue;
+            };
+            let row = self.lease_at(address.vrf, address.ip, Some(&interface), true)?;
+            if row.is_some_and(|row| row.stands && row.named)
+                && Use::of(&address, Some((&interface, before.mode))) == Use::Fixed
+            {
+                self.skipped(released, Some(&address), "leased");
                 continue;
             }
             let dns_name = released

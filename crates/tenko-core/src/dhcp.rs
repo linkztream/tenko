@@ -218,9 +218,9 @@ pub mod codes {
     /// Two reservations claim one address or one client in a scope (409, IPAM-23).
     /// Params: `address` or `client`, `hosts`.
     pub const RESERVATION_CONFLICT: &str = "dhcp.reservation.conflict";
-    /// A warning: another client's lease, or an abandoned row, holds the reserved address
-    /// until `until`; the reserved client is served from the pool until then (IPAM-23).
-    /// Params: `ip`, `until`.
+    /// A warning: another client's lease holds the reserved address until `until` at the
+    /// latest; the reserved client is served from the pool until then (IPAM-23). Params:
+    /// `ip`, `until`.
     pub const RESERVATION_LEASED: &str = "dhcp.reservation.leased";
     /// The store refused the lease write (503, P3-Q14): the client is not answered with a
     /// promise that is not durable. Params: `reason`.

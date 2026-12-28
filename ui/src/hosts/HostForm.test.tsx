@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import { ipamState } from "../api/mock/ipam/api";
+import { grantMockLease } from "../api/mock/routes-dhcp-leases";
 import type { Host, Interface } from "../api/types";
 import { renderRoute } from "../app/testing/render";
 import { signInAlex } from "../auth/account/testkit";
@@ -65,6 +66,20 @@ describe("host form custom values", () => {
     await save(done);
     expect(applied(writes())[0]?.body).toEqual({ description: "Storage server in the hall" });
     expect(host("nas").meta.custom).toEqual({ asset_tag: { type: "text", value: "A-0042" } });
+  });
+});
+
+describe("host form mode", () => {
+  it.each([
+    ["laptop-ak", true],
+    ["thermostat-1", false],
+  ])("says for %s whether Reserved first helps against another device's lease: %s", async (name, helps) => {
+    for (const addr of ["192.0.2.20", "192.0.2.41"]) grantMockLease({ mac: "00:00:5e:00:53:77", addr });
+    await edit(name);
+    fireEvent.click(screen.getAllByTestId("field-mode").find((radio) => radio.dataset.key === "static") as HTMLElement);
+    submitForm();
+    expect((await screen.findByRole("alert")).dataset.code).toBe("ipam.address.leased");
+    expect(screen.queryByText("Set the host to Reserved first.") !== null).toBe(helps);
   });
 });
 

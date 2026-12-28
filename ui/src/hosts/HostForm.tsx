@@ -253,6 +253,7 @@ export function HostForm(props: { host?: Host; onDone: (host: Host) => void; onC
       <PlanDialog
         title={title()}
         confirmLabel={host ? t("hosts.form.save") : t("hosts.form.create")}
+        reserveFirst={![host?.mode, mode()].includes("reserved")}
         send={send}
         onClose={() => setPlanning(false)}
         onDone={(r) => {

@@ -1080,6 +1080,14 @@
       <unit id="errors.ipam.address.in_dhcp_pool">
         <segment><source>{ip} lies in the DHCP pool {range}.</source></segment>
       </unit>
+      <unit id="errors.ipam.address.leased">
+        <notes><note category="description">A write is refused: other devices have these addresses on DHCP lease. {ip} is one address or at most twenty, {more} how many more, {until} the latest end of the leases, a date and time.</note></notes>
+        <segment><source>Taken by another device, until {until} at the latest: {ip}{more, plural, =0 {} other { and # more}}. Reserve the address, choose another one, or wait. If it is this device, enter its MAC address first (IPv6: its DUID). Last resort: release the lease. The device can go on using the address until {until}, also after a release.</source></segment>
+      </unit>
+      <unit id="errors.ipam.address.abandoned">
+        <notes><note category="description">Warning: a device answered at the address when Tenko tested it, or a client declined it, so DHCP holds it back until {until}.</note></notes>
+        <segment><source>A device answered at {ip}, or reported it as taken. Tenko gives it to nobody until {until}. Find that device first: if its address is typed by hand, it does not leave.</source></segment>
+      </unit>
       <unit id="errors.ipam.address.full">
         <segment><source>No free address is left in {cidr}.</source></segment>
       </unit>

@@ -1080,6 +1080,12 @@
       <unit id="errors.ipam.address.in_dhcp_pool">
         <segment><source>{ip} lies in the DHCP pool {range}.</source><target>{ip} ligger i DHCP-poolen {range}.</target></segment>
       </unit>
+      <unit id="errors.ipam.address.leased">
+        <segment><source>Taken by another device, until {until} at the latest: {ip}{more, plural, =0 {} other { and # more}}. Reserve the address, choose another one, or wait. If it is this device, enter its MAC address first (IPv6: its DUID). Last resort: release the lease. The device can go on using the address until {until}, also after a release.</source><target>Upptagen av en annan enhet, längst till {until}: {ip}{more, plural, =0 {} other { och # till}}. Reservera adressen, välj en annan eller vänta. Är det just den här enheten: ange dess MAC-adress först (IPv6: dess DUID). Sista utväg: frisläpp lånet. Enheten kan fortsätta att använda adressen till {until}, även efter en frisläppning.</target></segment>
+      </unit>
+      <unit id="errors.ipam.address.abandoned">
+        <segment><source>A device answered at {ip}, or reported it as taken. Tenko gives it to nobody until {until}. Find that device first: if its address is typed by hand, it does not leave.</source><target>En enhet svarade på {ip}, eller rapporterade adressen som upptagen. Tenko delar inte ut den till någon före {until}. Leta upp den enheten först: är adressen inskriven för hand lämnar enheten den inte.</target></segment>
+      </unit>
       <unit id="errors.ipam.address.full">
         <segment><source>No free address is left in {cidr}.</source><target>Det finns ingen ledig adress kvar i {cidr}.</target></segment>
       </unit>

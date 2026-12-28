@@ -469,7 +469,8 @@ describe("next free address", () => {
     const highest = await post<Write<Address>>(`${V}/prefixes/${P.lan}/next-free-address`, { policy: "highest" });
     expect(highest.body.item?.ip).toBe("192.0.2.254");
     const pool = await post<Write<Address>>(`${V}/prefixes/${P.lan}/next-free-address`, { range: IPAM_IDS.range.pool });
-    expect(pool.body.item?.ip).toBe("192.0.2.100");
+    // The seeded leases hold .100 to .108.
+    expect(pool.body.item?.ip).toBe("192.0.2.109");
     expect(pool.body.warnings.map((w) => w.code)).toEqual(["ipam.address.in_dhcp_pool"]);
     const infrastructure = await post<Write<Address>>(`${V}/prefixes/${P.lan}/next-free-address`, {
       range: IPAM_IDS.range.infrastructure,

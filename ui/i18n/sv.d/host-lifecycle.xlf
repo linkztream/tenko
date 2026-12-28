@@ -187,8 +187,8 @@
         <segment><source>The host is not decommissioned.</source><target>Värden är inte avvecklad.</target></segment>
       </unit>
       <unit id="errors.ipam.host.reinstate_skipped">
-        <notes><note category="description">Warning of a reinstatement: an address the host released was not bound to it again; the cause is deleted, assigned or interface_gone.</note></notes>
-        <segment><source>{ip} was not bound to the host again: {cause, select, deleted {the address is deleted} assigned {the address is assigned to another host} interface_gone {the interface is gone} other {{cause}}}.</source><target>{ip} kunde inte bindas till värden igen: {cause, select, deleted {adressen är borttagen} assigned {adressen är tilldelad en annan värd} interface_gone {gränssnittet finns inte längre} other {{cause}}}.</target></segment>
+        <notes><note category="description">Warning of a reinstatement: an address the host released was not bound to it again; the cause is deleted, assigned, interface_gone or leased.</note></notes>
+        <segment><source>{ip} was not bound to the host again: {cause, select, deleted {the address is deleted} assigned {the address is assigned to another host} interface_gone {the interface is gone} leased {another device has the address on lease} other {{cause}}}.</source><target>{ip} kunde inte bindas till värden igen: {cause, select, deleted {adressen är borttagen} assigned {adressen är tilldelad en annan värd} interface_gone {gränssnittet finns inte längre} leased {en annan enhet har adressen på lån} other {{cause}}}.</target></segment>
       </unit>
       <unit id="errors.ipam.proposal.not_keepable">
         <notes><note category="description">Keeping both claims is refused because the proposal is not an address conflict.</note></notes>

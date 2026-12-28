@@ -41,7 +41,10 @@ use tenko_dhcp::{
 };
 use tenko_ipam::{
     IpamCommand, IpamService, PlanOptions,
-    command::{AddressInput, HostInput, InterfaceInput, PrefixInput, RangeInput},
+    command::{
+        AddressInput, HostInput, InterfaceInput, InterfacePatch, PrefixInput, RangeInput,
+        UpdateInterface,
+    },
 };
 use tenko_store::{MemStore, ReadConsistency, ReadViewExt as _, Store};
 
@@ -1014,7 +1017,7 @@ async fn host(
     (name, mode): (&str, AssignmentMode),
     k: u8,
     at: (Ipv4Addr, Option<&str>),
-) {
+) -> InterfaceId {
     let interface = InterfaceId::generate();
     let commands = vec![
         IpamCommand::CreateHost(HostInput {
@@ -1036,6 +1039,7 @@ async fn host(
         .execute(&commands, &person(), &PlanOptions::default())
         .await
         .expect("the host");
+    interface
 }
 
 /// The DDNS fields per row kind: an adopted name carries the scope's policy with the zone
@@ -1229,7 +1233,9 @@ async fn a_second_run_skips_the_same_leases_outside_the_pool() {
 
 /// The address of a lease the job adopted is judged again: a host a person registers there in
 /// IPAM after step 3 takes it from the client, so the delta lists the lease, also when the push
-/// gives the end the row holds. A reservation for the client itself changes nothing.
+/// gives the end the row holds. A reservation for the client itself changes nothing. IPAM refuses
+/// the address to a static host of another device (`ipam.address.leased`), so the host is the
+/// client's first and then gets the MAC address of `k`.
 #[tokio::test]
 async fn a_lease_the_job_adopted_is_judged_again() {
     let own = BTreeSet::from([ip(93)]);
@@ -1245,7 +1251,21 @@ async fn a_lease_the_job_adopted_is_judged_again() {
         lab.commit(&first).await;
         assert_eq!(first.counts.leases_adopted, 1, "step 3");
 
-        host(&lab, ("later", mode), k, (ip(93), None)).await;
+        let interface = host(&lab, ("later", mode), 5, (ip(93), None)).await;
+        let patch = InterfacePatch {
+            mac: Some(Some(MacAddr::new(mac(k)))),
+            ..InterfacePatch::default()
+        };
+        let update = IpamCommand::UpdateInterface(UpdateInterface {
+            id: interface,
+            expected: None,
+            patch,
+        });
+        IpamService::with_direct_jobs(Arc::clone(&lab.store))
+            .expect("ipam")
+            .execute(&[update], &person(), &PlanOptions::default())
+            .await
+            .expect("another MAC address");
         let delta = lab.adopt(pushes, &none(), &own).await;
         let skipped = code.map(|code| ("192.0.2.93".to_owned(), code.to_owned()));
         assert_eq!(codes(&delta), Vec::from_iter(skipped), "{mode:?} {k:#x}");

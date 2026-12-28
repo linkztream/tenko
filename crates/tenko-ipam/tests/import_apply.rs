@@ -7,7 +7,9 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use tenko_core::{
     Action, AuthStrength, Authorizer, Denied, DenyReason, ImportId, JobId, ObjectKind, ObjectRef,
-    Principal, RequestCtx, ScopeFilter, SessionId, UserId, serde_util::HexBytes,
+    PrefixId, Principal, RequestCtx, ScopeFilter, SessionId, UserId,
+    dhcp::{Lease, tables::LEASES},
+    serde_util::HexBytes,
     testing::wait_until_async,
 };
 use tenko_ipam::{
@@ -794,4 +796,56 @@ async fn a_held_clock_keeps_a_touched_expired_session() {
     drop(held);
     env.imports.get(&now, id).await.expect_err("expired");
     assert_eq!(staged_chunks(&env.store).await, 0);
+}
+
+/// Writes a lease of another device, a day long, at each address of 192.0.2.0/24 in `last`.
+async fn lease_to_another(env: &Env, last: &[u8]) {
+    let vrf = tenko_ipam::takeover::default_vrf(view(&env.store).await.as_ref());
+    let vrf = vrf.expect("read").expect("a VRF");
+    let cx = person();
+    let ends = cx.now.checked_add(Duration::from_secs(86_400));
+    let mut batch = tenko_store::WriteBatch::for_request(&cx);
+    for last in last {
+        let lease: Lease = serde_json::from_value(serde_json::json!({
+            "addr": format!("192.0.2.{last}"), "vrf": vrf, "scope": PrefixId::generate(),
+            "client": { "htype": 1, "chaddr": "00005e005309" }, "state": "active",
+            "cltt": cx.now, "ends": ends.expect("a time"), "node": 1
+        }))
+        .expect("a lease");
+        (batch.put_typed(&LEASES, &(vrf, lease.addr), &lease)).expect("a row");
+    }
+    env.store.propose(batch).await.expect("the leases");
+}
+
+/// T11: the preview plans the whole file, so it names every leased address; a lease that comes
+/// after it stops the chunk with the same code, and nothing of the file is written.
+#[tokio::test]
+async fn t11_an_import_takes_no_address_another_device_has_on_lease() {
+    let env = fresh();
+    let cx = person();
+    let defaults = env.imports.ipam().ensure_defaults(&cx).await;
+    defaults.expect("the VRF of the leases");
+    lease_to_another(&env, &[5, 6, 7]).await;
+    let file = "address,host\n192.0.2.5,a\n192.0.2.6,b\n192.0.2.7,c\n192.0.2.8,d\n";
+    let (_, preview) = import(&env, &cx, vec![csv("leased.csv", file)]).await;
+    assert!(!preview.can_apply, "three of the addresses are leased");
+    assert_eq!(preview.blockers, ["ipam.address.leased"]);
+    let problem = preview.plan_error.expect("the refusal");
+    let mut named: Vec<_> = problem.params["ip"].split(',').map(str::trim).collect();
+    named.sort_unstable();
+    assert_eq!(named, ["192.0.2.5", "192.0.2.6", "192.0.2.7"]);
+
+    let file = csv("free.csv", "address,host\n192.0.2.20,e\n192.0.2.21,f\n");
+    let (id, preview) = import(&env, &cx, vec![file]).await;
+    assert!(preview.can_apply, "{:?}", preview.blockers);
+    let (request, gate) = (ApplyRequest::default(), CredentialGate::Allowed);
+    let prepared = env.imports.prepare_apply(&cx, id, &request, &gate).await;
+    lease_to_another(&env, &[21]).await;
+    let job = env.engine.submit(prepared.expect("a job"), &cx).await;
+    let job = wait(&env.engine, job.expect("submitted")).await;
+    let error = job.error.expect("the chunk fails");
+    let expected = (JobState::RolledBack, "ipam.address.leased");
+    assert_eq!((job.state, error.code.as_ref()), expected, "{error:?}");
+    let written = count(view(&env.store).await.as_ref(), &ADDRESS_IPS);
+    assert_eq!(written, 0, "nothing of the file is written");
 }

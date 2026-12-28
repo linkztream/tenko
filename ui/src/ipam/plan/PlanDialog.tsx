@@ -43,6 +43,8 @@ export function PlanDialog<R extends WriteLike>(props: {
   describe?: (preview: R) => JSX.Element;
   /** The confirm label once the preview is known ("Claim 192.0.2.6"). */
   confirmFor?: (preview: R) => string;
+  /** Whether Reserved for the host is the way on when another device has the address on lease. */
+  reserveFirst?: boolean;
   send: Send<R>;
   onDone: (result: R) => void;
   onClose: () => void;
@@ -118,6 +120,9 @@ export function PlanDialog<R extends WriteLike>(props: {
           )}
         </Show>
         <ErrorNotice error={error()} />
+        <Show when={props.reserveFirst && isApiError(error(), "ipam.address.leased")}>
+          <p class="muted">{t("ipam.address.reserve_first")}</p>
+        </Show>
         <Show when={preview() && blocking().length > 0}>
           <p class="muted">{t("ipam.plan.ack_needed")}</p>
         </Show>

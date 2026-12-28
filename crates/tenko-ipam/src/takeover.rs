@@ -16,9 +16,11 @@
 //! expects the scope row's revision is stale after it, plans again and is refused: a scope's
 //! update and deletion, an exclusion, a pool's settings and their deletion, the option set of
 //! the scope, of a pool in it or of a policy of it, set or cleared, a policy of the scope,
-//! IPAM's renumbering and its writes of a `dhcp_pool` range of the prefix, and the chunks of
-//! the takeover's prepare that write or delete reservations. A zone's own row is not written
-//! by the start: a zone write after it is judged by the window's later checks.
+//! IPAM's renumbering, its writes of a `dhcp_pool` range of the prefix and a fixed address it
+//! takes in such a pool or over a lease row, and the chunks of the takeover's prepare that
+//! write or delete reservations. The end of a reservation expects the row too, but is saved when
+//! planned again: freeing an address is never refused. A zone's own row is not written by the
+//! start: a zone write after it is judged by the window's later checks.
 
 use ipnet::IpNet;
 use tenko_core::{

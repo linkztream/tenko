@@ -457,6 +457,29 @@ async fn a_windows_rows_own_lease_raises_no_leased_warning() {
     );
 }
 
+/// T4: a row a takeover adopted has no hardware address; it is the device's own all the same.
+#[tokio::test]
+async fn an_adopted_rows_own_reservation_raises_no_leased_warning() {
+    let (service, store, scope) = scoped().await;
+    let vrf = fetch::<Prefix>(&service, scope).await.vrf;
+    let now = Timestamp::now();
+    let ends = now.checked_add(std::time::Duration::from_secs(86_400));
+    let lease: Lease = serde_json::from_value(serde_json::json!({
+        "addr": "192.0.2.10", "vrf": vrf, "scope": scope, "state": "active", "cltt": now,
+        "ends": ends.expect("a time"), "node": 1,
+        "client": { "htype": 0, "chaddr": "", "client_id": "0102504c000114" },
+        "adopted": { "mirror": tenko_core::MirrorId::generate(), "sequence": 1, "guessed": true }
+    }))
+    .expect("a lease");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+    (batch.put_typed(&LEASES, &(vrf, lease.addr), &lease)).expect("a row");
+    store.propose(batch).await.expect("commit");
+    let (warnings, _) = reserve_new(&service, "192.0.2.10", "adopted01", by_mac(S))
+        .await
+        .expect("reserved");
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
 /// `addresses.csv` carries Windows' key in its last column, octets in hexadecimal; the
 /// client identifier column before it stays empty.
 #[tokio::test]

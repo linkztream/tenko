@@ -765,7 +765,7 @@ async fn delete_prefix(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal may not create addresses", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such prefix (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "No free address (`ipam.address.full`) or a conflict (`ipam.id_taken`, `ipam.reference_missing`, `ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "No free address: all are taken or on lease to other devices (`ipam.address.full`), or a conflict (`ipam.id_taken`, `ipam.reference_missing`, `ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "The `Idempotency-Key` was used for another request (`ipam.idempotency_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     )

@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Address, BulkResponse, Host, Page, WriteResponse } from "../../types";
 import { resetMockDb } from "../db";
 import { putAddressConflict, RECONCILE_IDS, reconcileState } from "../reconcile-store";
+import { grantMockLease } from "../routes-dhcp-leases";
 import { ADDRESS_IDS, HOST_IDS, ipamState } from "./api";
 
 interface Answer<T> {
@@ -116,6 +117,16 @@ describe("POST /hosts/{id}/reinstate", () => {
     expect(answer.status).toBe(200);
     expect(answer.body.warnings.map((w) => [w.code, w.params?.cause, w.params?.ip])).toEqual([["ipam.host.reinstate_skipped", "assigned", "192.0.2.20"]]);
     expect(addressOf("192.0.2.20").interface).toBe(other?.id);
+  });
+
+  it("leaves an address that another device has on lease", async () => {
+    const id = HOST_IDS["printer-1"];
+    await post(`${V}/hosts/${id}/decommission`, { keep_dns: false });
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
+    const answer = await post<WriteResponse<Host>>(`${V}/hosts/${id}/reinstate`);
+    expect(answer.status).toBe(200);
+    expect(answer.body.warnings.map((w) => [w.code, w.params?.cause, w.params?.ip])).toEqual([["ipam.host.reinstate_skipped", "leased", "192.0.2.30"]]);
+    expect(addressOf("192.0.2.30").interface).toBeNull();
   });
 
   it("refuses an active host", async () => {
