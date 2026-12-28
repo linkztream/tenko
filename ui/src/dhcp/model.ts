@@ -28,6 +28,8 @@ const UNIT_SECS: Readonly<Record<LeaseUnit, number>> = { minutes: 60, hours: 360
 export interface Span {
   value: string;
   unit: LeaseUnit;
+  /** The seconds the form filled the field in from: they are its time for as long as it shows them. */
+  filled?: number;
 }
 
 /** Seconds in the largest unit that divides them; a time that is not a whole minute shows as minutes with decimals. */
@@ -38,15 +40,28 @@ export function spanOf(secs: number): Span {
   return { value: String(Math.round((secs / 60) * 1000) / 1000), unit: "minutes" };
 }
 
-/** The seconds of a span; null when the number is not positive. */
-export function secsOf(span: Span): number | null {
-  const text = span.value.trim().replace(",", ".");
-  if (!/^\d+(\.\d+)?$/.test(text)) return null;
-  const secs = Math.round(Number(text) * UNIT_SECS[span.unit]);
-  return Number.isSafeInteger(secs) && secs > 0 ? secs : null;
+/** A number that can be read in two ways: 1,440 and 1.440 are 1440 in one language and 1.44 in another. */
+const TWO_WAYS = /^0*[1-9]\d{0,2}[.,]\d{3}$/;
+
+/** The seconds a typed number and its unit say, or why the number cannot be read. */
+export function readSpan(span: Span): number | "number" | "separator" {
+  const typed = span.value.trim();
+  if (TWO_WAYS.test(typed)) return "separator";
+  const text = typed.replace(",", ".");
+  return /^\d+(\.\d+)?$/.test(text) ? Math.round(Number(text) * UNIT_SECS[span.unit]) : "number";
 }
 
-/** The three times the forms edit; T1 and T2 are kept as the server has them. */
+/** The seconds of a span; null when the number is not positive, or can be read in two ways. */
+export function secsOf(span: Span): number | null {
+  if (span.filled) {
+    const own = spanOf(span.filled);
+    if (span.value === own.value && span.unit === own.unit) return span.filled;
+  }
+  const secs = readSpan(span);
+  return typeof secs === "number" && Number.isSafeInteger(secs) && secs > 0 ? secs : null;
+}
+
+/** The three times the forms edit; T1 and T2 have no field (`leaseOfDraft` keeps them). */
 export interface LeaseDraft {
   default: Span;
   min: Span;
@@ -54,13 +69,18 @@ export interface LeaseDraft {
 }
 
 export type LeaseField = keyof LeaseDraft;
-export type LeaseProblem = "number" | "order" | "year";
+export type LeaseProblem = "number" | "separator" | "order" | "year";
 
 export function draftOfLease(lease: LeaseTimes): LeaseDraft {
-  return { default: spanOf(lease.default_secs), min: spanOf(lease.min_secs), max: spanOf(lease.max_secs) };
+  const fill = (secs: number): Span => ({ ...spanOf(secs), filled: secs });
+  return { default: fill(lease.default_secs), min: fill(lease.min_secs), max: fill(lease.max_secs) };
 }
 
-/** `0 < min <= default <= max <= one year`, checked before anything is sent. T1 and T2 of `keep` stay while they still fit. */
+/**
+ * `0 < min <= default <= max <= one year`, checked before anything is sent. The stored times
+ * (`keep`) go back as they are while the three are the same; else T1 and T2 each stay while they
+ * fit by the server's rule (`LeaseTimes::validate`), and `droppedTimes` names the one that does not.
+ */
 export function leaseOfDraft(
   draft: LeaseDraft,
   keep?: LeaseTimes | null,
@@ -68,20 +88,26 @@ export function leaseOfDraft(
   const def = secsOf(draft.default);
   const min = secsOf(draft.min);
   const max = secsOf(draft.max);
-  if (min === null) return { ok: false, field: "min", problem: "number" };
-  if (def === null) return { ok: false, field: "default", problem: "number" };
-  if (max === null) return { ok: false, field: "max", problem: "number" };
+  const unread = (span: Span): LeaseProblem => (readSpan(span) === "separator" ? "separator" : "number");
+  if (min === null) return { ok: false, field: "min", problem: unread(draft.min) };
+  if (def === null) return { ok: false, field: "default", problem: unread(draft.default) };
+  if (max === null) return { ok: false, field: "max", problem: unread(draft.max) };
+  if (keep && min === keep.min_secs && def === keep.default_secs && max === keep.max_secs) return { ok: true, lease: keep };
   if (min > def) return { ok: false, field: "min", problem: "order" };
   if (def > max) return { ok: false, field: "default", problem: "order" };
   if (max > MAX_LEASE_SECS) return { ok: false, field: "max", problem: "year" };
   const lease: LeaseTimes = { default_secs: def, min_secs: min, max_secs: max };
   const t1 = keep?.t1_secs ?? undefined;
   const t2 = keep?.t2_secs ?? undefined;
-  if (t1 !== undefined && t2 !== undefined && t1 < t2 && t2 < def) {
-    lease.t1_secs = t1;
-    lease.t2_secs = t2;
-  }
+  if (t2 !== undefined && t2 < def) lease.t2_secs = t2;
+  if (t1 !== undefined && t1 < (lease.t2_secs ?? Math.floor(def / 8) * 7)) lease.t1_secs = t1;
   return { ok: true, lease };
+}
+
+/** The stored T1 and T2 that a save of the draft removes, since they do not fit its times. */
+export function droppedTimes(draft: LeaseDraft, keep: LeaseTimes | null | undefined): ("t1" | "t2")[] {
+  const parsed = leaseOfDraft(draft, keep);
+  return (["t1", "t2"] as const).filter((time) => parsed.ok && typeof keep?.[`${time}_secs`] === "number" && parsed.lease[`${time}_secs`] === undefined);
 }
 
 export function sameLease(a: LeaseTimes | null | undefined, b: LeaseTimes | null | undefined): boolean {

@@ -40,6 +40,18 @@ describe("lease time", () => {
     expect(checkLease("0.5", "minutes")).toEqual({ ok: false, reason: "range" });
     expect(checkLease("abc", "hours")).toEqual({ ok: false, reason: "number" });
     expect(checkLease("-1", "hours")).toEqual({ ok: false, reason: "number" });
+    expect(checkLease("0", "hours")).toEqual({ ok: false, reason: "range" });
+  });
+  it("is refused when the number can be read in two ways", () => {
+    for (const [value, unit] of [["1,440", "minutes"], ["1.440", "minutes"], ["1,440", "hours"], ["10,080", "minutes"]] as const) {
+      expect(checkLease(value, unit), `${value} ${unit}`).toEqual({ ok: false, reason: "separator" });
+    }
+  });
+  it("is read back as the seconds it was shown from", () => {
+    for (const secs of [61, 86, 1000, 100_001, 31_535_999]) {
+      const shown = leaseParts(secs);
+      expect(checkLease(shown.value, shown.unit), shown.value).toEqual({ ok: true, secs });
+    }
   });
 });
 
@@ -133,6 +145,25 @@ describe("range form: create", () => {
     typeInto("field-lease", "");
     submitForm();
     expect(await screen.findByTestId("dialog-plan")).toBeTruthy();
+  });
+
+  it("refuses 1,440 minutes with a sentence that says how to write it", async () => {
+    const writes = recordWrites();
+    renderRoute(() => <RangeForm prefix={lan()} onDone={() => {}} onClose={() => {}} />);
+    await screen.findByTestId("dialog-range-form");
+    typeInto("field-first", "192.0.2.200");
+    typeInto("field-last", "192.0.2.220");
+    typeInto("field-lease", "1,440");
+    choose("field-lease-unit", "minutes");
+    submitForm();
+    expect(noteOf("field-lease")).toBe("This number can mean thousands or decimals. Write thousands without a separator, such as 1440, or use one or two decimals, such as 1.5.");
+    expect(screen.queryByTestId("dialog-plan")).toBeNull();
+    typeInto("field-lease", "1440");
+    submitForm();
+    await confirmPlan();
+    await waitFor(() => expect(applied(writes())).toHaveLength(1));
+    // The refused number was never sent, not as a dry run either.
+    for (const w of writes()) expect(w.body).toMatchObject({ lease_secs: 86_400 });
   });
 
   it("shows an overlap under the first address and keeps the values", async () => {

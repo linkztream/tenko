@@ -1870,6 +1870,7 @@ export type MessageKey =
   | "dhcp.check.history_days"
   | "dhcp.check.lease_number"
   | "dhcp.check.lease_order"
+  | "dhcp.check.lease_separator"
   | "dhcp.check.lease_year"
   | "dhcp.check.limits_range"
   | "dhcp.check.mac"
@@ -2117,6 +2118,8 @@ export type MessageKey =
   | "dhcp.join.and"
   | "dhcp.join.or"
   | "dhcp.lease.default"
+  | "dhcp.lease.dropped_t1"
+  | "dhcp.lease.dropped_t2"
   | "dhcp.lease.history_link"
   | "dhcp.lease.host_missing"
   | "dhcp.lease.inherit"
@@ -5700,6 +5703,7 @@ export type MessageKey =
   | "ipam.field.lease_help"
   | "ipam.field.lease_number"
   | "ipam.field.lease_range"
+  | "ipam.field.lease_separator"
   | "ipam.field.lease_unit"
   | "ipam.field.none"
   | "ipam.field.option_invalid"
@@ -9220,6 +9224,8 @@ export interface MessageArgs {
   "dhcp.filter.deleted": { mac: string | number };
   "dhcp.filter.edit_title": { mac: string | number };
   "dhcp.filter.saved": { mac: string | number };
+  "dhcp.lease.dropped_t1": { time: string | number };
+  "dhcp.lease.dropped_t2": { time: string | number };
   "dhcp.lease.release_body": { addr: string | number; mac: string | number };
   "dhcp.lease.release_title": { addr: string | number };
   "dhcp.lease.released": { addr: string | number };
@@ -12498,6 +12504,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.check.history_days",
   "dhcp.check.lease_number",
   "dhcp.check.lease_order",
+  "dhcp.check.lease_separator",
   "dhcp.check.lease_year",
   "dhcp.check.limits_range",
   "dhcp.check.mac",
@@ -12745,6 +12752,8 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.join.and",
   "dhcp.join.or",
   "dhcp.lease.default",
+  "dhcp.lease.dropped_t1",
+  "dhcp.lease.dropped_t2",
   "dhcp.lease.history_link",
   "dhcp.lease.host_missing",
   "dhcp.lease.inherit",
@@ -16328,6 +16337,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.field.lease_help",
   "ipam.field.lease_number",
   "ipam.field.lease_range",
+  "ipam.field.lease_separator",
   "ipam.field.lease_unit",
   "ipam.field.none",
   "ipam.field.option_invalid",

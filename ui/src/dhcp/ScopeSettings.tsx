@@ -167,6 +167,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
             onInherit={toggleInherit}
             value={lease()}
             onChange={setLease}
+            keep={shown().lease}
             disabled={!writable()}
             errors={{ ...leaseErrors(), ...(errorFor(errors(), "lease") && !leaseErrors().default ? { default: errorFor(errors(), "lease") } : {}) }}
             serverWords={t("dhcp.lease.server_now", { lease: leaseWords(serverLease()) })}

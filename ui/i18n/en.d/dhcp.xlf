@@ -245,11 +245,20 @@
       <unit id="dhcp.lease.words">
         <segment><source>default {default}, between {min} and {max}</source></segment>
       </unit>
+      <unit id="dhcp.lease.dropped_t1">
+        <segment><source>The stored renewal time (T1, {time}) does not fit these lease times. It is removed when you save, and the server works the time out from the lease time.</source></segment>
+      </unit>
+      <unit id="dhcp.lease.dropped_t2">
+        <segment><source>The stored rebinding time (T2, {time}) does not fit these lease times. It is removed when you save, and the server works the time out from the lease time.</source></segment>
+      </unit>
       <unit id="dhcp.tri.inherit">
         <segment><source>Follow the server</source></segment>
       </unit>
       <unit id="dhcp.check.lease_number">
         <segment><source>Enter a positive number.</source></segment>
+      </unit>
+      <unit id="dhcp.check.lease_separator">
+        <segment><source>This number can mean thousands or decimals. Write thousands without a separator, such as 1440, or use one or two decimals, such as 1.5.</source></segment>
       </unit>
       <unit id="dhcp.check.lease_order">
         <segment><source>The shortest time must not exceed the default, and the default must not exceed the longest.</source></segment>

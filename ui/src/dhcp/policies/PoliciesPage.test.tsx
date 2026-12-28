@@ -138,6 +138,24 @@ describe("the policies", () => {
     await waitFor(() => expect(within(dialog).getByTestId("field-error").textContent).toBe("The policy is not valid (name)."));
   });
 
+  it("names the T1 of a policy that a new lease time removes, and sends it back when the time is as it was", async () => {
+    const lease = { default_secs: 3600, min_secs: 600, max_secs: 7200, t1_secs: 1500 };
+    dhcpState().policies[0]!.action = { lease };
+    const writes = recordIfMatch();
+    open();
+    await loaded("dhcp-policies");
+    await rowAction(row("dhcp-policies", "pxe-boot"), "edit");
+    const dialog = within(await screen.findByTestId("dialog-policy-form"));
+    fireEvent.input(dialog.getByTestId("field-lease-default"), { target: { value: "0.25" } });
+    expect(dialog.getByTestId("lease-dropped-t1").textContent).toContain("(T1, 25 min)");
+    fireEvent.input(dialog.getByTestId("field-lease-default"), { target: { value: "1" } });
+    expect(dialog.queryByTestId("lease-dropped-t1")).toBeNull();
+    fireEvent.input(dialog.getByTestId("field-description"), { target: { value: "Changed" } });
+    fireEvent.click(dialog.getByTestId("form-submit"));
+    await waitFor(() => expect(dhcpState().policies[0]?.description).toBe("Changed"));
+    expect(writes().find((w) => w.method === "PATCH")?.body?.action).toEqual({ lease });
+  });
+
   it("edits a policy with the revision read, without changing its scope", async () => {
     const writes = recordIfMatch();
     open();
