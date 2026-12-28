@@ -28,10 +28,13 @@
 //! (`ipam.vlan.controller_ambiguous`, a warning to acknowledge). A connector with writes
 //! off gets a manual step with the planned diff shown (`ipam.vlan.controller_read_only`,
 //! a warning to acknowledge). A plan that changes a network the controller already has
-//! (another name on the VLAN) needs an acknowledgment (`ipam.vlan.network_changes`). The
-//! guardrails of the connector host refuse the management VLAN (CONN-09): the preview and
-//! the submit answer the refusal (409 `connect.guardrail.protected_vlan`), and
-//! `manual: true` creates the VLAN in IPAM without touching the controller.
+//! (another name on the VLAN) needs an acknowledgment (`ipam.vlan.network_changes`). A
+//! request that does not mention `dhcp_relay` leaves the DHCP setting of such a network as it
+//! is; an empty list switches it off, and a relay that goes is named by a warning of its own
+//! (`ipam.vlan.relay_off`). The guardrails of the connector host refuse the management VLAN
+//! (CONN-09): the preview and the submit answer the refusal (409
+//! `connect.guardrail.protected_vlan`), and `manual: true` creates the VLAN in IPAM without
+//! touching the controller.
 //!
 //! The submit computes the preview again and runs what was previewed or nothing: a request
 //! that names the preview's `fingerprint` as `expect_fingerprint` gets 409
@@ -112,6 +115,8 @@ pub mod codes {
     pub const CONTROLLER_READ_ONLY: &str = "ipam.vlan.controller_read_only";
     /// Warning (needs acknowledgment): the write changes a network the controller has.
     pub const NETWORK_CHANGES: &str = "ipam.vlan.network_changes";
+    /// Warning: the plan switches off the DHCP relay of a network the controller has.
+    pub const RELAY_OFF: &str = "ipam.vlan.relay_off";
     /// The plan differs from the confirmed preview (`expect_fingerprint`) (409).
     pub const PLAN_CHANGED: &str = "ipam.vlan.plan_changed";
     /// The write changes a network the controller has and the request names no
@@ -178,11 +183,12 @@ pub struct VlanProvisionRequest {
     /// The network name on the controller; the VLAN name when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_name: Option<String>,
-    /// DHCP relay targets of the network (Tenko serves DHCP); the controller's DHCP is off
-    /// when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// DHCP relay targets of the network (Tenko serves DHCP). Absent: a network that the
+    /// controller has keeps its DHCP setting, and a new one gets no DHCP from the controller.
+    /// Empty: the controller's DHCP for the network is switched off, its relay included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Vec<String>)]
-    pub dhcp_relay: Vec<IpAddr>,
+    pub dhcp_relay: Option<Vec<IpAddr>>,
     /// Warning codes the caller acknowledges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acknowledge: Vec<String>,

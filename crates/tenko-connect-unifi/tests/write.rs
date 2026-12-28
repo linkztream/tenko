@@ -267,6 +267,38 @@ async fn an_existing_network_is_renamed_and_its_dhcp_restored_by_the_undo() {
 }
 
 #[tokio::test]
+async fn a_relay_is_kept_when_asked_for_and_put_back_by_the_undo_when_switched_off() {
+    let fake = FakeController::start(Flavor::SelfHosted).await;
+    let ctx = fake.context();
+    let relay = |dhcp| L2Change::EnsureNetwork {
+        vlan: 60,
+        name: "Relay".to_owned(),
+        dhcp,
+    };
+    // The controller does not say where it relays to, so the topology's relay has no servers.
+    let kept = relay(ControllerDhcp::RelayTo(Vec::new()));
+    let plan = Unifi.plan(&ctx, &kept).await.expect("plan");
+    assert_eq!(plan.diff.len(), 0, "{:?}", plan.diff);
+
+    let plan = Unifi
+        .plan(&ctx, &relay(ControllerDhcp::Disabled))
+        .await
+        .expect("plan");
+    assert_eq!(plan.diff.len(), 1, "{:?}", plan.diff);
+    let receipt = Unifi
+        .apply(&ctx, &plan, WriteMode::Apply)
+        .await
+        .expect("write");
+    let network = network_named(&fake, "Relay").expect("the network");
+    assert_eq!(network["dhcp_relay_enabled"], false);
+    assert_eq!(receipt.undo, [kept]);
+    Unifi.revert(&ctx, &receipt).await.expect("undo");
+    let network = network_named(&fake, "Relay").expect("the network");
+    assert_eq!(network["dhcp_relay_enabled"], true);
+    assert_eq!(network["dhcpd_enabled"], false);
+}
+
+#[tokio::test]
 async fn a_port_profile_is_written_with_the_other_overrides_kept() {
     let fake = FakeController::start(Flavor::SelfHosted).await;
     let ctx = fake.context();

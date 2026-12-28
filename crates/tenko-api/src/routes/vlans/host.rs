@@ -175,20 +175,22 @@ fn codec(error: &tenko_core::codec::CodecError) -> CodedError {
     CodedError::internal(format!("a controller plan does not encode: {error}"))
 }
 
-/// The change that makes the controller have the network of `spec`.
-pub fn change_of(spec: &NetworkSpec) -> L2Change {
+/// The change that makes the controller have the network of `spec`. `current` is the DHCP
+/// setting of the network the controller has on the VLAN (none for a new network): a spec
+/// that does not mention the relay keeps it.
+pub fn change_of(spec: &NetworkSpec, current: Option<&ControllerDhcp>) -> L2Change {
     L2Change::EnsureNetwork {
         vlan: spec.vid,
         name: spec.name.clone(),
-        dhcp: if spec.dhcp_relay.is_empty() {
-            ControllerDhcp::Disabled
-        } else {
-            ControllerDhcp::RelayTo(spec.dhcp_relay.clone())
+        dhcp: match &spec.dhcp_relay {
+            Some(relays) if !relays.is_empty() => ControllerDhcp::RelayTo(relays.clone()),
+            Some(_) => ControllerDhcp::Disabled,
+            None => current.cloned().unwrap_or(ControllerDhcp::Disabled),
         },
     }
 }
 
-/// The plan IPAM sees, with the host's plan as its token.
+/// The plan IPAM sees, with the host's plan as its token and the relay it switches off.
 ///
 /// # Errors
 ///
@@ -196,6 +198,7 @@ pub fn change_of(spec: &NetworkSpec) -> L2Change {
 pub fn plan_of(
     connector: ConnectorId,
     spec: &NetworkSpec,
+    relay_off: Option<Vec<IpAddr>>,
     plan: &L2Plan,
 ) -> Result<NetworkPlan, CodedError> {
     Ok(NetworkPlan {
@@ -212,6 +215,7 @@ pub fn plan_of(
                 after: line.after.clone(),
             })
             .collect(),
+        relay_off,
         warnings: plan.warnings.clone(),
         token: HexBytes(to_cbor(plan).map_err(|e| codec(&e))?.to_vec()),
     })
@@ -547,17 +551,35 @@ impl NetworkControllers for HostControllers {
         on_behalf_of: Option<UserId>,
     ) -> PortFuture<'a, NetworkPlan> {
         Box::pin(async move {
+            // The change of a plugin always names a DHCP mode, so a relay that is kept, or that
+            // goes, is read here: the topology that `plan_l2` reads stays inside the host.
+            let current = if spec.dhcp_relay.as_ref().is_none_or(Vec::is_empty) {
+                self.host
+                    .topology(connector, on_behalf_of)
+                    .await
+                    .map_err(coded)?
+                    .networks
+                    .into_iter()
+                    .find(|network| network.vlan == Some(spec.vid))
+                    .map(|network| network.dhcp)
+            } else {
+                None
+            };
             let plan = self
                 .host
                 .plan_l2(
                     connector,
-                    &change_of(spec),
+                    &change_of(spec, current.as_ref()),
                     &self.guardrails(),
                     on_behalf_of,
                 )
                 .await
                 .map_err(coded)?;
-            plan_of(connector, spec, &plan)
+            let relay_off = match (&spec.dhcp_relay, current) {
+                (Some(_), Some(ControllerDhcp::RelayTo(relays))) => Some(relays),
+                _ => None,
+            };
+            plan_of(connector, spec, relay_off, &plan)
         })
     }
 
@@ -810,25 +832,55 @@ mod tests {
         NetworkSpec {
             vid: 30,
             name: "IoT".to_owned(),
-            dhcp_relay: if relay {
+            dhcp_relay: Some(if relay {
                 vec!["192.0.2.53".parse().expect("ip")]
             } else {
                 Vec::new()
-            },
+            }),
         }
     }
 
     #[test]
     fn a_network_spec_becomes_an_ensure_network_change() {
-        let L2Change::EnsureNetwork { vlan, name, dhcp } = change_of(&spec(true)) else {
+        let L2Change::EnsureNetwork { vlan, name, dhcp } = change_of(&spec(true), None) else {
             panic!("an ensure-network change");
         };
         assert_eq!((vlan, name.as_str()), (30, "IoT"));
-        assert_eq!(relays_of(&dhcp), spec(true).dhcp_relay);
-        let L2Change::EnsureNetwork { dhcp, .. } = change_of(&spec(false)) else {
+        assert_eq!(Some(relays_of(&dhcp)), spec(true).dhcp_relay);
+        let L2Change::EnsureNetwork { dhcp, .. } = change_of(&spec(false), None) else {
             panic!("an ensure-network change");
         };
         assert_eq!(dhcp, ControllerDhcp::Disabled);
+    }
+
+    #[test]
+    fn a_spec_that_does_not_mention_the_relay_keeps_what_the_controller_has() {
+        let relays = |last| ControllerDhcp::RelayTo(vec![IpAddr::from([198, 51, 100, last])]);
+        let dhcp = |spec: &NetworkSpec, current: Option<&ControllerDhcp>| {
+            let L2Change::EnsureNetwork { dhcp, .. } = change_of(spec, current) else {
+                panic!("an ensure-network change");
+            };
+            dhcp
+        };
+        let silent = NetworkSpec {
+            dhcp_relay: None,
+            ..spec(false)
+        };
+        for current in [
+            relays(9),
+            // UniFi does not say where a network relays to.
+            ControllerDhcp::RelayTo(Vec::new()),
+            ControllerDhcp::Server,
+            ControllerDhcp::Disabled,
+        ] {
+            assert_eq!(dhcp(&silent, Some(&current)), current);
+            assert_eq!(dhcp(&spec(false), Some(&current)), ControllerDhcp::Disabled);
+        }
+        assert_eq!(dhcp(&silent, None), ControllerDhcp::Disabled, "a new one");
+        assert_eq!(
+            Some(relays_of(&dhcp(&spec(true), Some(&relays(9))))),
+            spec(true).dhcp_relay
+        );
     }
 
     #[test]
@@ -836,7 +888,7 @@ mod tests {
         let connector = ConnectorId::generate();
         let at: Timestamp = "2026-10-10T12:00:00Z".parse().expect("time");
         let l2 = L2Plan {
-            change: change_of(&spec(false)),
+            change: change_of(&spec(false), None),
             read_at: at,
             fingerprint: "abc".to_owned(),
             diff: vec![DiffLine {
@@ -847,7 +899,7 @@ mod tests {
             warnings: vec!["DHCP relay is off".to_owned()],
             undo: Vec::new(),
         };
-        let plan = plan_of(connector, &spec(false), &l2).expect("plan");
+        let plan = plan_of(connector, &spec(false), None, &l2).expect("plan");
         assert_eq!(plan.diff[0].after.as_deref(), Some("30"));
         assert_eq!(plan.read_at, at);
         assert_eq!(from_cbor::<L2Plan>(&plan.token.0).expect("token"), l2);
@@ -856,7 +908,7 @@ mod tests {
             mode: WriteMode::Apply,
             applied_at: at,
             verified: true,
-            undo: vec![change_of(&spec(true))],
+            undo: vec![change_of(&spec(true), None)],
         };
         let receipt = receipt_of(connector, &l2_receipt).expect("receipt");
         assert!(!receipt.dry_run);

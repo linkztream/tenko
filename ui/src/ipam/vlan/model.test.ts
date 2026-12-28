@@ -190,6 +190,11 @@ describe("buildRequest", () => {
     expect(request).toEqual({ create: { vid: 60, name: "Guests" }, manual: true, network_name: "Visitors" });
   });
 
+  it("does not mention the relay when the field is empty, since an empty list switches a relay off", () => {
+    expect(buildRequest(filled())).not.toHaveProperty("dhcp_relay");
+    expect(buildRequest(filled({ dhcpRelay: " , " }))).not.toHaveProperty("dhcp_relay");
+  });
+
   it("lists the acknowledged warning codes", () => {
     expect(buildRequest(filled(), ["ipam.vlan.network_changes"]).acknowledge).toEqual(["ipam.vlan.network_changes"]);
     expect(buildRequest(filled(), []).acknowledge).toBeUndefined();
@@ -298,6 +303,16 @@ describe("the warnings of the network step", () => {
       "The controller already has a network on VLAN 30. The write changes it as shown above.",
     );
     expect(networkWarningText(warning("ipam.vlan.controller_ambiguous", { count: "2" }))).toMatch(/Several network controllers are configured/);
+  });
+
+  it("names the network whose relay goes, and the relay when the controller says where it relays to", () => {
+    const params = { vid: "30", name: "IoT" };
+    expect(networkWarningText(warning("ipam.vlan.relay_off", { ...params, relay: "192.0.2.53, 2001:db8::53" }, false))).toBe(
+      "The DHCP relay of the network IoT on VLAN 30 to 192.0.2.53, 2001:db8::53 is switched off. Its clients get no address until another DHCP server answers there.",
+    );
+    expect(networkWarningText(warning("ipam.vlan.relay_off", params, false))).toBe(
+      "The DHCP relay of the network IoT on VLAN 30 is switched off. Its clients get no address until another DHCP server answers there.",
+    );
   });
 
   it("reads as the server's English when a value is missing, and for a warning of another kind", () => {

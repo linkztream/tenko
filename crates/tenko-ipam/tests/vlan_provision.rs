@@ -11,6 +11,7 @@ use common::*;
 use tenko_core::{
     CodedError, JobId, RequestCtx, Timestamp, VlanId,
     ipam::{Prefix, Status, Vlan},
+    observe::NetworkDhcp,
 };
 use tenko_ipam::{
     IpamCommand, IpamConfig, IpamService, query,
@@ -131,7 +132,7 @@ fn request(vid: u16, cidr: Option<&str>) -> VlanProvisionRequest {
         connector: None,
         manual: false,
         network_name: None,
-        dhcp_relay: vec!["192.0.2.53".parse().expect("ip")],
+        dhcp_relay: Some(vec!["192.0.2.53".parse().expect("ip")]),
         acknowledge: Vec::new(),
         expect_fingerprint: None,
     }
@@ -1014,16 +1015,19 @@ async fn the_fingerprint_covers_what_is_written_but_not_in_the_diff() {
     let memory = MemoryControllers::new(vec![MemoryController::new("lab")]);
     let world = World::new(Some(memory));
     let base = VlanProvisionRequest {
-        dhcp_relay: vec![
+        dhcp_relay: Some(vec![
             "192.0.2.53".parse().expect("ip"),
             "192.0.2.54".parse().expect("ip"),
-        ],
+        ]),
         ..request(75, Some("198.51.100.0/24"))
     };
     let seen = world.preview(&base).await.expect("preview");
     // The order of the relays has no meaning; the acknowledgments are not the plan.
     let reordered = VlanProvisionRequest {
-        dhcp_relay: base.dhcp_relay.iter().rev().copied().collect(),
+        dhcp_relay: base
+            .dhcp_relay
+            .clone()
+            .map(|relays| relays.into_iter().rev().collect()),
         acknowledge: vec![codes::NETWORK_CHANGES.to_owned()],
         ..base.clone()
     };
@@ -1046,7 +1050,7 @@ async fn the_fingerprint_covers_what_is_written_but_not_in_the_diff() {
         .expect("prefix")
         .description = Some("other".to_owned());
     let relay = VlanProvisionRequest {
-        dhcp_relay: vec!["198.51.100.9".parse().expect("ip")],
+        dhcp_relay: Some(vec!["198.51.100.9".parse().expect("ip")]),
         ..base.clone()
     };
     for (what, other) in [
@@ -1067,6 +1071,97 @@ async fn the_fingerprint_covers_what_is_written_but_not_in_the_diff() {
         .await
         .expect_err("another relay than previewed");
     assert_eq!(refused.code_str(), codes::PLAN_CHANGED);
+}
+
+fn dhcp(memory: &MemoryControllers, vid: u16) -> Option<NetworkDhcp> {
+    memory.snapshot()[0]
+        .networks
+        .iter()
+        .find(|n| n.vlan == Some(vid))
+        .and_then(|n| n.dhcp)
+}
+
+/// [`overwrite_world`] with a DHCP relay on the network of the controller.
+async fn relaying_world() -> (World, MemoryControllers, VlanProvisionRequest) {
+    let (world, memory, id, push) = overwrite_world().await;
+    memory.update(id, |c| {
+        for network in c.networks.iter_mut().filter(|n| n.vlan == Some(70)) {
+            network.dhcp = Some(NetworkDhcp::Relay);
+        }
+    });
+    (world, memory, push)
+}
+
+#[tokio::test]
+async fn a_request_that_does_not_mention_the_relay_leaves_it() {
+    let (world, memory, push) = relaying_world().await;
+    let silent = VlanProvisionRequest {
+        dhcp_relay: None,
+        ..push
+    };
+    let seen = world.preview(&silent).await.expect("preview");
+    let paths: Vec<&str> = seen
+        .controller
+        .diff
+        .iter()
+        .map(|line| line.path.as_str())
+        .collect();
+    assert_eq!(paths, ["networks/vlan-70/name"]);
+    assert!(seen.warnings.iter().all(|w| w.code != codes::RELAY_OFF));
+    assert_eq!(seen.controller.network.dhcp_relay, None);
+    let submitted = world
+        .submit(&confirming(&silent, &seen.fingerprint), &person())
+        .await
+        .expect("submit");
+    let job = world.drive(submitted.job_id).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(network_name(&memory, 70).as_deref(), Some("IoT"));
+    assert_eq!(dhcp(&memory, 70), Some(NetworkDhcp::Relay));
+}
+
+#[tokio::test]
+async fn a_relay_that_goes_has_a_warning_of_its_own_and_no_acknowledgment_of_its_own() {
+    let (world, memory, push) = relaying_world().await;
+    let off = VlanProvisionRequest {
+        dhcp_relay: Some(Vec::new()),
+        ..push
+    };
+    let seen = world.preview(&off).await.expect("preview");
+    let warning = seen
+        .warnings
+        .iter()
+        .find(|w| w.code == codes::RELAY_OFF)
+        .expect("a warning about the relay");
+    assert_eq!(warning.params["vid"], "70");
+    assert_eq!(warning.params["name"], "IoT");
+    assert!(!warning.requires_ack);
+    assert_eq!(seen.unacknowledged, Vec::<String>::new());
+    let submitted = world
+        .submit(&confirming(&off, &seen.fingerprint), &person())
+        .await
+        .expect("submit");
+    let job = world.drive(submitted.job_id).await;
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert_eq!(dhcp(&memory, 70), Some(NetworkDhcp::Disabled));
+    // A network that relays no more has nothing to warn about.
+    let again = world.preview(&off).await.expect("preview");
+    assert_eq!(again.controller.mode, ControllerMode::Unchanged);
+    assert_eq!(again.warnings, Vec::new());
+}
+
+#[tokio::test]
+async fn a_network_made_by_hand_says_nothing_about_a_relay_nobody_read() {
+    let world = World::new(None);
+    for dhcp_relay in [None, Some(Vec::new())] {
+        let request = VlanProvisionRequest {
+            dhcp_relay: dhcp_relay.clone(),
+            ..request(77, None)
+        };
+        let preview = world.preview(&request).await.expect("preview");
+        assert_eq!(preview.controller.mode, ControllerMode::Manual);
+        assert_eq!(preview.controller.network.dhcp_relay, dhcp_relay);
+        assert_eq!(preview.warnings, Vec::new());
+    }
 }
 
 /// Allows everything but `Execute` on a connector.

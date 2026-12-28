@@ -240,8 +240,8 @@ pub enum ControllerDhcp {
     Disabled,
     /// Relay to these servers.
     RelayTo(Vec<IpAddr>),
-    /// The controller serves DHCP itself (reported, and restored by undo steps; Tenko never
-    /// asks for it).
+    /// The controller serves DHCP itself (reported, and restored by undo steps; Tenko asks for
+    /// it only to keep it on a network that has it).
     Server,
 }
 

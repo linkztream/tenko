@@ -67497,7 +67497,7 @@
       },
       "NetworkSpec": {
         "type": "object",
-        "description": "The network Tenko asks a controller to have for a VLAN: the controller's DHCP off, or\nrelaying to the given servers (Tenko serves DHCP).",
+        "description": "The network Tenko asks a controller to have for a VLAN: the controller's DHCP off,\nrelaying to the given servers (Tenko serves DHCP), or left as it is.",
         "required": [
           "vid",
           "name"
@@ -67508,7 +67508,7 @@
             "items": {
               "type": "string"
             },
-            "description": "DHCP relay targets; empty means the controller's DHCP is off."
+            "description": "DHCP relay targets; empty means the controller's DHCP is off. Absent, a network that\nthe controller has keeps its DHCP setting and a new one gets no DHCP from it."
           },
           "name": {
             "type": "string",
@@ -92988,7 +92988,7 @@
             "items": {
               "type": "string"
             },
-            "description": "DHCP relay targets of the network (Tenko serves DHCP); the controller's DHCP is off\nwhen empty."
+            "description": "DHCP relay targets of the network (Tenko serves DHCP). Absent: a network that the\ncontroller has keeps its DHCP setting, and a new one gets no DHCP from the controller.\nEmpty: the controller's DHCP for the network is switched off, its relay included."
           },
           "expect_fingerprint": {
             "type": [

@@ -6060,7 +6060,7 @@ export type MessageKey =
   | "ipam.vlan.provision.controller_manual"
   | "ipam.vlan.provision.controller_manual_help"
   | "ipam.vlan.provision.controller_none"
-  | "ipam.vlan.provision.dhcp_off"
+  | "ipam.vlan.provision.dhcp_kept"
   | "ipam.vlan.provision.dhcp_relay"
   | "ipam.vlan.provision.dhcp_relay_help"
   | "ipam.vlan.provision.diff.absent"
@@ -6115,6 +6115,8 @@ export type MessageKey =
   | "ipam.vlan.provision.warning.controller_ambiguous"
   | "ipam.vlan.provision.warning.controller_read_only"
   | "ipam.vlan.provision.warning.network_changes"
+  | "ipam.vlan.provision.warning.relay_off"
+  | "ipam.vlan.provision.warning.relay_off_to"
   | "ipam.vlan.provision.will_exist"
   | "ipam.vlan.provision.with_prefix"
   | "ipam.vlan.provision.with_prefix_help"
@@ -10061,6 +10063,8 @@ export interface MessageArgs {
   "ipam.vlan.provision.title_existing": { vid: string | number };
   "ipam.vlan.provision.warning.controller_read_only": { connector: string | number };
   "ipam.vlan.provision.warning.network_changes": { vid: string | number };
+  "ipam.vlan.provision.warning.relay_off": { name: string | number; vid: string | number };
+  "ipam.vlan.provision.warning.relay_off_to": { name: string | number; relay: string | number; vid: string | number };
   "ipam.vlan.step.activate": { vid: string | number };
   "ipam.vlan.step.controller": { name: string | number; vid: string | number };
   "ipam.vlan.step.intent": { name: string | number; vid: string | number };
@@ -16694,7 +16698,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.vlan.provision.controller_manual",
   "ipam.vlan.provision.controller_manual_help",
   "ipam.vlan.provision.controller_none",
-  "ipam.vlan.provision.dhcp_off",
+  "ipam.vlan.provision.dhcp_kept",
   "ipam.vlan.provision.dhcp_relay",
   "ipam.vlan.provision.dhcp_relay_help",
   "ipam.vlan.provision.diff.absent",
@@ -16749,6 +16753,8 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.vlan.provision.warning.controller_ambiguous",
   "ipam.vlan.provision.warning.controller_read_only",
   "ipam.vlan.provision.warning.network_changes",
+  "ipam.vlan.provision.warning.relay_off",
+  "ipam.vlan.provision.warning.relay_off_to",
   "ipam.vlan.provision.will_exist",
   "ipam.vlan.provision.with_prefix",
   "ipam.vlan.provision.with_prefix_help",

@@ -11,6 +11,9 @@
 //! untagged network; a per-client VLAN override moves a wireless client. A port without a
 //! profile on record gives a receipt without undo steps, as the UniFi plugin does.
 //!
+//! A network's DHCP mode is planned, written and undone where the test gave the network one
+//! ([`ControllerNetwork::dhcp`]); the relay targets are not kept.
+//!
 //! Every call is recorded ([`MemoryControllers::calls`]), and a test can make the next call
 //! of a kind fail ([`MemoryControllers::fail_next`]).
 //!
@@ -32,6 +35,7 @@ use sha2::{Digest as _, Sha256};
 use tenko_core::{
     CodedError, ConnectorId, Timestamp, UserId,
     codec::{from_cbor, to_cbor},
+    observe::NetworkDhcp,
     serde_util::{HexBytes, to_hex},
 };
 
@@ -216,6 +220,8 @@ impl MemoryController {
                 hasher.update(network.id.as_bytes());
                 hasher.update([0]);
                 hasher.update(network.name.as_bytes());
+                hasher.update([0]);
+                hasher.update(network.dhcp.map_or("-", dhcp_text).as_bytes());
             }
             None => hasher.update(b"absent"),
         }
@@ -237,12 +243,26 @@ impl MemoryController {
                     after: Some(spec.vid.to_string()),
                 },
             ],
-            Some(network) if network.name != spec.name => vec![DiffEntry {
-                path: path("name"),
-                before: Some(network.name.clone()),
-                after: Some(spec.name.clone()),
-            }],
-            Some(_) => Vec::new(),
+            Some(network) => {
+                let mut lines = Vec::new();
+                if network.name != spec.name {
+                    lines.push(DiffEntry {
+                        path: path("name"),
+                        before: Some(network.name.clone()),
+                        after: Some(spec.name.clone()),
+                    });
+                }
+                if let (Some(before), Some(after)) = (network.dhcp, wanted_dhcp(spec))
+                    && before != after
+                {
+                    lines.push(DiffEntry {
+                        path: path("dhcp"),
+                        before: Some(dhcp_text(before).to_owned()),
+                        after: Some(dhcp_text(after).to_owned()),
+                    });
+                }
+                lines
+            }
         }
     }
 
@@ -446,6 +466,25 @@ impl MemoryController {
     }
 }
 
+/// The DHCP mode a network is asked to have; none when it is left as it is.
+fn wanted_dhcp(spec: &NetworkSpec) -> Option<NetworkDhcp> {
+    spec.dhcp_relay.as_ref().map(|relays| {
+        if relays.is_empty() {
+            NetworkDhcp::Disabled
+        } else {
+            NetworkDhcp::Relay
+        }
+    })
+}
+
+fn dhcp_text(dhcp: NetworkDhcp) -> &'static str {
+    match dhcp {
+        NetworkDhcp::Disabled => "disabled",
+        NetworkDhcp::Relay => "relay",
+        NetworkDhcp::Server => "server",
+    }
+}
+
 fn missing(detail: String) -> CodedError {
     CodedError::new("connect.not_found", 404, detail)
 }
@@ -460,7 +499,7 @@ enum Undo {
     Network {
         vid: u16,
         /// The network before the write; `None` when the write created it.
-        before: Option<(String, String)>,
+        before: Option<ControllerNetwork>,
         /// The controller's fingerprint of the network after the write; the undo refuses
         /// when it differs. Absent from tokens of older versions.
         #[serde(default)]
@@ -602,6 +641,9 @@ impl MemoryControllers {
             read_at: Timestamp::now(),
             fingerprint: controller.fingerprint(spec.vid),
             diff: controller.diff(spec),
+            relay_off: (wanted_dhcp(spec) == Some(NetworkDhcp::Disabled)
+                && controller.network(spec.vid).and_then(|n| n.dhcp) == Some(NetworkDhcp::Relay))
+            .then(Vec::new),
             warnings: Vec::new(),
             token: HexBytes(Vec::new()),
         };
@@ -646,9 +688,7 @@ impl MemoryControllers {
                 "the controller changed since the plan was made",
             ));
         }
-        let before = controller
-            .network(plan.spec.vid)
-            .map(|n| (n.id.clone(), n.name.clone()));
+        let before = controller.network(plan.spec.vid).cloned();
         let mut undo_steps = 0;
         if !dry_run && !plan.diff.is_empty() {
             let written_name = if controller.drift_after_write {
@@ -661,7 +701,10 @@ impl MemoryControllers {
                 .iter_mut()
                 .find(|n| n.vlan == Some(plan.spec.vid))
             {
-                Some(network) => network.name = written_name,
+                Some(network) => {
+                    network.name = written_name;
+                    network.dhcp = wanted_dhcp(&plan.spec).or(network.dhcp);
+                }
                 None => controller.networks.push(ControllerNetwork {
                     id: format!("net-{next}"),
                     name: written_name,
@@ -724,9 +767,9 @@ impl MemoryControllers {
         }
         match before {
             None => controller.networks.retain(|n| n.vlan != Some(vid)),
-            Some((id, name)) => {
-                if let Some(network) = controller.networks.iter_mut().find(|n| n.id == id) {
-                    network.name = name;
+            Some(before) => {
+                if let Some(network) = controller.networks.iter_mut().find(|n| n.id == before.id) {
+                    *network = before;
                 }
             }
         }
@@ -1069,7 +1112,7 @@ mod tests {
         NetworkSpec {
             vid,
             name: name.to_owned(),
-            dhcp_relay: Vec::new(),
+            dhcp_relay: None,
         }
     }
 

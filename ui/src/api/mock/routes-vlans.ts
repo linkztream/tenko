@@ -89,7 +89,8 @@ interface Request {
   connector: string | null;
   manual: boolean;
   network_name: string | null;
-  dhcp_relay: string[];
+  /** Null: the request does not mention the relay. */
+  dhcp_relay: string[] | null;
   acknowledge: string[];
   expect_fingerprint: string | null;
 }
@@ -181,10 +182,12 @@ function readRequest(raw: Record<string, unknown>): Request {
     connector: uuidOf(body.connector, "connector"),
     manual: body.manual === true,
     network_name: textOf(body.network_name, "network_name"),
-    dhcp_relay: listOf(body.dhcp_relay, "dhcp_relay").map((ip) => {
-      const parsed = parseIp(ip.trim());
-      return parsed ? formatIp(parsed) : malformed("`dhcp_relay` must list IP addresses");
-    }),
+    dhcp_relay: present(body.dhcp_relay)
+      ? listOf(body.dhcp_relay, "dhcp_relay").map((ip) => {
+          const parsed = parseIp(ip.trim());
+          return parsed ? formatIp(parsed) : malformed("`dhcp_relay` must list IP addresses");
+        })
+      : null,
     acknowledge: listOf(body.acknowledge, "acknowledge"),
     expect_fingerprint: textOf(body.expect_fingerprint, "expect_fingerprint"),
   };
@@ -213,7 +216,7 @@ function validate(request: Request): void {
       throw invalid(`the network name must have 1 to ${MAX_NETWORK_NAME} characters`, "network_name");
     }
   }
-  if (request.dhcp_relay.length > MAX_RELAYS) throw invalid(`at most ${MAX_RELAYS} DHCP relay targets`, "dhcp_relay");
+  if (request.dhcp_relay !== null && request.dhcp_relay.length > MAX_RELAYS) throw invalid(`at most ${MAX_RELAYS} DHCP relay targets`, "dhcp_relay");
   if (request.manual && request.connector !== null) throw invalid("a manual network step names no connector", "connector");
 }
 
@@ -242,7 +245,7 @@ function planPrint(
   const { acknowledge: _ack, expect_fingerprint: _print, ...rest } = request;
   const diff = [...(controller.diff ?? [])].map((l) => [l.path, l.before ?? null, l.after ?? null]).sort((a, b) => (fingerprint(a) < fingerprint(b) ? -1 : 1));
   const text = fingerprint({
-    request: { ...rest, dhcp_relay: [...new Set(rest.dhcp_relay)].sort() },
+    request: { ...rest, dhcp_relay: rest.dhcp_relay && [...new Set(rest.dhcp_relay)].sort() },
     vlan: [target.vid, target.name, target.site ?? null, target.status],
     cidr: prefix?.cidr ?? null,
     connector: controller.connector?.id ?? null,
@@ -272,16 +275,20 @@ function planChanged(preview: VlanProvisionPreview): Problem {
 // ---------------------------------------------------------------------------------
 // The network controller
 
-function warning(code: string, message: string, vlan: string, params: Record<string, string>, request: Request): PlanWarning {
+function warning(code: string, message: string, vlan: string, params: Record<string, string>, request: Request, requiresAck = true): PlanWarning {
   return {
     code,
     message,
     object: { kind: "vlan", id: vlan },
     params,
-    requires_ack: true,
+    requires_ack: requiresAck,
     acknowledged: request.acknowledge.includes(code),
   };
 }
+
+/** The DHCP mode a network is asked to have; undefined when the request leaves it as it is. */
+const wantedDhcp = (spec: NetworkSpec): "disabled" | "relay" | undefined =>
+  spec.dhcp_relay && (spec.dhcp_relay.length > 0 ? "relay" : "disabled");
 
 /** The controller's plan for a network: refuses the management VLAN, diffs against what it has. */
 function planNetwork(spec: NetworkSpec): DiffEntry[] {
@@ -297,7 +304,11 @@ function planNetwork(spec: NetworkSpec): DiffEntry[] {
       { path: path("vlan"), after: String(spec.vid) },
     ];
   }
-  return have.name !== spec.name ? [{ path: path("name"), before: have.name, after: spec.name }] : [];
+  const dhcp = wantedDhcp(spec);
+  return [
+    ...(have.name !== spec.name ? [{ path: path("name"), before: have.name, after: spec.name }] : []),
+    ...(dhcp && have.dhcp && have.dhcp !== dhcp ? [{ path: path("dhcp"), before: have.dhcp, after: dhcp }] : []),
+  ];
 }
 
 interface Resolved {
@@ -368,6 +379,19 @@ function resolveController(request: Request, spec: NetworkSpec, vlan: string): R
         vlan,
         { vid: String(spec.vid) },
         request,
+      ),
+    );
+  }
+  if (wantedDhcp(spec) === "disabled" && mockVlanController.networks.some((n) => n.vlan === spec.vid && n.dhcp === "relay")) {
+    // The mock controller does not say where it relays to, like UniFi.
+    warnings.push(
+      warning(
+        "ipam.vlan.relay_off",
+        `the plan switches off the DHCP relay of the network ${spec.name} on VLAN ${spec.vid}: clients there get no address until another DHCP server answers`,
+        vlan,
+        { vid: String(spec.vid), name: spec.name },
+        request,
+        false,
       ),
     );
   }
@@ -475,7 +499,7 @@ function compute(request: Request): Computed {
   const spec: NetworkSpec = {
     vid: target.vid,
     name: request.network_name !== null ? request.network_name.trim() : target.name,
-    ...(request.dhcp_relay.length > 0 ? { dhcp_relay: request.dhcp_relay } : {}),
+    ...(request.dhcp_relay !== null ? { dhcp_relay: request.dhcp_relay } : {}),
   };
   const resolved = resolveController(request, spec, target.id);
 
@@ -599,10 +623,10 @@ subscribeEvents((event) => {
   for (const id of [...settling.keys()]) settle(id);
 });
 
-/** Puts the network on the mock controller: renames the one the VLAN has, or adds one. */
+/** Puts the network on the mock controller: changes the one the VLAN has, or adds one. */
 function writeNetwork(spec: NetworkSpec): void {
   const have = mockVlanController.networks.find((n) => n.vlan === spec.vid);
-  if (have) have.name = spec.name;
+  if (have) Object.assign(have, { name: spec.name, dhcp: wantedDhcp(spec) ?? have.dhcp });
   else mockVlanController.networks.push({ id: `net-${randomId().slice(0, 8)}`, name: spec.name, vlan: spec.vid, management: false });
 }
 
