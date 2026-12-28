@@ -169,7 +169,7 @@ describe("the preview of a new VLAN with a network", () => {
     expect(within(controller).getByTestId("vlan-provision-mode").textContent).toBe("Automatic");
     expect(within(controller).getByTestId("vlan-provision-connector").textContent).toContain(CONTROLLER);
     expect(within(controller).getByTestId("vlan-provision-network").textContent).toBe("Guests");
-    expect(within(controller).getByTestId("vlan-provision-relays").textContent).toMatch(/DHCP service of the controller stays off/);
+    expect(within(controller).getByTestId("vlan-provision-relays").textContent).toMatch(/a new one gets no DHCP from the controller/);
     expect(within(controller).queryByTestId("vlan-provision-reason")).toBeNull();
     const lines = within(controller).getAllByTestId("diff-line");
     expect(lines.map((l) => l.dataset.key)).toEqual(["networks/vlan-60/name", "networks/vlan-60/vlan"]);
@@ -703,6 +703,8 @@ describe("an existing VLAN", () => {
     const prev = await preview();
     const controller = within(prev).getByTestId("vlan-provision-controller");
     expect(controller.dataset.mode).toBe("unchanged");
+    // The network relays DHCP; the form said nothing about it, so it goes on.
+    expect(within(controller).getByTestId("vlan-provision-relays").textContent).toMatch(/keeps its DHCP setting/);
     expect(within(controller).getByTestId("vlan-provision-unchanged").textContent).toBe("The controller already has the network as asked. Nothing is written.");
     expect(within(controller).queryByTestId("vlan-provision-diff")).toBeNull();
     expect(within(prev).getByTestId("vlan-provision-step").textContent).toContain(`Check that ${CONTROLLER} has the network IoT on VLAN 30.`);
@@ -725,7 +727,7 @@ describe("an existing VLAN", () => {
     fireEvent.click(within(prev).getByTestId("plan-ack"));
     click("vlan-provision-confirm");
     await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
-    expect(mockVlanController.networks.find((n) => n.vlan === 30)?.name).toBe("Things");
+    expect(mockVlanController.networks.find((n) => n.vlan === 30)).toMatchObject({ name: "Things", dhcp: "relay" });
   });
 
   it("can also create a network for the VLAN in IPAM", async () => {

@@ -614,7 +614,7 @@ mod tests {
             network: NetworkSpec {
                 vid: 30,
                 name: "IoT".to_owned(),
-                dhcp_relay: vec!["192.0.2.53".parse().expect("ip")],
+                dhcp_relay: Some(vec!["192.0.2.53".parse().expect("ip")]),
             },
             expected_diff: vec![DiffEntry {
                 path: "networks/vlan-30/name".to_owned(),

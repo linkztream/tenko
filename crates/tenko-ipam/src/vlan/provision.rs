@@ -89,7 +89,11 @@ fn validate(request: &VlanProvisionRequest) -> IpamResult<()> {
             ));
         }
     }
-    if request.dhcp_relay.len() > MAX_RELAYS {
+    if request
+        .dhcp_relay
+        .as_ref()
+        .is_some_and(|relays| relays.len() > MAX_RELAYS)
+    {
         return Err(invalid(
             format!("at most {MAX_RELAYS} DHCP relay targets"),
             "dhcp_relay",
@@ -266,6 +270,28 @@ fn planned(
             request,
         ));
     }
+    if let Some(relays) = &plan.relay_off {
+        let mut params = vec![("vid", spec.vid.to_string()), ("name", spec.name.clone())];
+        let mut to = String::new();
+        if !relays.is_empty() {
+            let relays: Vec<String> = relays.iter().map(ToString::to_string).collect();
+            to = format!(" to {}", relays.join(", "));
+            params.push(("relay", relays.join(", ")));
+        }
+        warnings.push(warning(
+            codes::RELAY_OFF,
+            format!(
+                "the plan switches off the DHCP relay of the network {} on VLAN {}{to}: clients \
+                 there get no address until another DHCP server answers",
+                spec.name, spec.vid
+            ),
+            vlan,
+            &params,
+            // The changed network is what needs the acknowledgment.
+            false,
+            request,
+        ));
+    }
     let reason = (mode == ControllerMode::Manual).then(|| codes::CONTROLLER_READ_ONLY.to_owned());
     let automatic = (mode != ControllerMode::Manual).then(|| chosen.clone());
     (
@@ -318,8 +344,10 @@ fn fingerprint(
         ..request.clone()
     };
     // The relays are targets of one network; their order has no meaning.
-    request.dhcp_relay.sort_unstable();
-    request.dhcp_relay.dedup();
+    if let Some(relays) = &mut request.dhcp_relay {
+        relays.sort_unstable();
+        relays.dedup();
+    }
     let mut diff: Vec<&DiffEntry> = preview.controller.diff.iter().collect();
     diff.sort_by(|a, b| (&a.path, &a.before, &a.after).cmp(&(&b.path, &b.before, &b.after)));
     let value = Fingerprinted {
@@ -855,4 +883,47 @@ fn job_spec(computed: &Computed, cx: &RequestCtx) -> IpamResult<JobSpec> {
         idempotency,
         node: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vlan::controllers::NetworkPlan;
+
+    #[test]
+    fn the_warning_about_a_relay_that_goes_names_the_servers_the_controller_reports() {
+        let request: VlanProvisionRequest =
+            serde_json::from_str(r#"{"dhcp_relay": []}"#).expect("a request");
+        let controller = crate::vlan::memory::MemoryController::new("lab").info;
+        let spec = NetworkSpec {
+            vid: 30,
+            name: "IoT".to_owned(),
+            dhcp_relay: request.dhcp_relay.clone(),
+        };
+        let plan = NetworkPlan {
+            connector: controller.id,
+            spec: spec.clone(),
+            read_at: "2026-10-10T12:00:00Z".parse().expect("time"),
+            fingerprint: String::new(),
+            diff: Vec::new(),
+            relay_off: Some(vec![
+                "192.0.2.53".parse().expect("ip"),
+                "2001:db8::53".parse().expect("ip"),
+            ]),
+            warnings: Vec::new(),
+            token: HexBytes(Vec::new()),
+        };
+        let vlan = VlanId::generate();
+        let (_, warnings, _) = planned(controller, Vec::new(), plan, &spec, vlan, &request);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, codes::RELAY_OFF);
+        assert_eq!(warnings[0].params["relay"], "192.0.2.53, 2001:db8::53");
+        assert!(
+            warnings[0]
+                .message
+                .contains("the network IoT on VLAN 30 to 192.0.2.53, 2001:db8::53:"),
+            "{}",
+            warnings[0].message
+        );
+    }
 }

@@ -157,8 +157,8 @@ message ControllerDhcp {
 
 message DhcpDisabled {}
 
-// The controller serves DHCP itself. Tenko never asks for it; it appears in topologies and in
-// undo steps that restore a network as it was.
+// The controller serves DHCP itself. Tenko asks for it only to keep it on a network that has
+// it; it also appears in topologies and in undo steps that restore a network as it was.
 message DhcpServer {}
 
 message DhcpRelay {

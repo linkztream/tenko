@@ -508,7 +508,7 @@ export function ProvisionDialog(props: {
             <div>
               <dt>{t("ipam.vlan.provision.dhcp_relay")}</dt>
               <dd class="mono" data-testid="vlan-provision-relays">
-                <Show when={relays().length > 0} fallback={<span class="muted">{t("ipam.vlan.provision.dhcp_off")}</span>}>
+                <Show when={relays().length > 0} fallback={<span class="muted">{t("ipam.vlan.provision.dhcp_kept")}</span>}>
                   {relays().join(", ")}
                 </Show>
               </dd>

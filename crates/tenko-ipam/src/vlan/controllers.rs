@@ -69,18 +69,19 @@ pub struct ControllerInfo {
     pub kick: bool,
 }
 
-/// The network Tenko asks a controller to have for a VLAN: the controller's DHCP off, or
-/// relaying to the given servers (Tenko serves DHCP).
+/// The network Tenko asks a controller to have for a VLAN: the controller's DHCP off,
+/// relaying to the given servers (Tenko serves DHCP), or left as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct NetworkSpec {
     /// The VLAN id.
     pub vid: u16,
     /// The network name on the controller.
     pub name: String,
-    /// DHCP relay targets; empty means the controller's DHCP is off.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// DHCP relay targets; empty means the controller's DHCP is off. Absent, a network that
+    /// the controller has keeps its DHCP setting and a new one gets no DHCP from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Vec<String>)]
-    pub dhcp_relay: Vec<IpAddr>,
+    pub dhcp_relay: Option<Vec<IpAddr>>,
 }
 
 /// One line of a read-back diff: what the controller has and what the change would set.
@@ -109,6 +110,10 @@ pub struct NetworkPlan {
     pub fingerprint: String,
     /// What would change; empty when the controller already has the network as asked.
     pub diff: Vec<DiffEntry>,
+    /// The servers of the DHCP relay that the change switches off (empty when the controller
+    /// does not name them); absent when it switches none off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_off: Option<Vec<IpAddr>>,
     /// English warnings of the plugin.
     #[serde(default)]
     pub warnings: Vec<String>,

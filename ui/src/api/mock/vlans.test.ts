@@ -292,6 +292,22 @@ describe("the preview of an existing VLAN", () => {
     expect(acknowledged.unacknowledged ?? []).toEqual([]);
   });
 
+  it("switches the relay of a network off only for an empty list, with a warning of its own", async () => {
+    const body = { vlan: IPAM_IDS.vlan.v30, dhcp_relay: [] };
+    const p = await preview(body);
+    expect(p.controller.diff).toEqual([{ path: "networks/vlan-30/dhcp", before: "relay", after: "disabled" }]);
+    expect(p.warnings?.map((w) => [w.code, w.requires_ack])).toEqual([
+      ["ipam.vlan.network_changes", true],
+      ["ipam.vlan.relay_off", false],
+    ]);
+    expect(p.warnings?.[1]?.params).toEqual({ vid: "30", name: "IoT" });
+    expect(p.unacknowledged).toEqual(["ipam.vlan.network_changes"]);
+    // Null reads as absent, as on the server.
+    expect((await preview({ ...body, dhcp_relay: null })).controller.mode).toBe("unchanged");
+    await submit({ ...body, acknowledge: ["ipam.vlan.network_changes"], expect_fingerprint: p.fingerprint });
+    expect(network(30)).toMatchObject({ name: "IoT", dhcp: "disabled" });
+  });
+
   it("links an existing VLAN to a new prefix: the intent creates the prefix only", async () => {
     const p = await preview({ vlan: IPAM_IDS.vlan.v20, prefix: { cidr: FREE_NET } });
     expect(p.plan?.changes.map((c) => [c.object.kind, c.action])).toEqual([["prefix", "create"]]);

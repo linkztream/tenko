@@ -4550,7 +4550,7 @@
         <segment><source>DHCP relay addresses</source><target>DHCP-reläadresser</target></segment>
       </unit>
       <unit id="ipam.vlan.provision.dhcp_relay_help">
-        <segment><source>Addresses of the Tenko DHCP servers, separated by commas or spaces. Leave empty to keep the DHCP service of the controller off for this network.</source><target>Adresser till Tenkos DHCP-servrar, avgränsade med kommatecken eller blanksteg. Lämna tomt om kontrollerns DHCP ska vara av för det här nätet.</target></segment>
+        <segment><source>Addresses of the Tenko DHCP servers, separated by commas or spaces. Leave empty to change nothing: a network that the controller already has keeps its DHCP setting, and a new one gets no DHCP from the controller.</source><target>Adresser till Tenkos DHCP-servrar, avgränsade med kommatecken eller blanksteg. Lämna tomt för att inte ändra något: ett nät som kontrollern redan har behåller sin DHCP-inställning, och ett nytt får ingen DHCP från kontrollern.</target></segment>
       </unit>
       <unit id="ipam.vlan.provision.relay_invalid">
         <segment><source>{address} is not a valid IPv4 or IPv6 address.</source><target>{address} är ingen giltig IPv4- eller IPv6-adress.</target></segment>
@@ -4579,8 +4579,8 @@
       <unit id="ipam.vlan.provision.controller_none">
         <segment><source>No network controller</source><target>Ingen nätverkskontroller</target></segment>
       </unit>
-      <unit id="ipam.vlan.provision.dhcp_off">
-        <segment><source>None, the DHCP service of the controller stays off</source><target>Inga, kontrollerns DHCP-tjänst är av</target></segment>
+      <unit id="ipam.vlan.provision.dhcp_kept">
+        <segment><source>None given: a network that the controller already has keeps its DHCP setting, and a new one gets no DHCP from the controller</source><target>Inga angivna: ett nät som kontrollern redan har behåller sin DHCP-inställning, och ett nytt får ingen DHCP från kontrollern</target></segment>
       </unit>
       <unit id="ipam.vlan.provision.read_only">
         <segment><source>Read only</source><target>Skrivskyddad</target></segment>
@@ -4679,6 +4679,12 @@
       </unit>
       <unit id="ipam.vlan.provision.warning.network_changes">
         <segment><source>The controller already has a network on VLAN {vid}. The write changes it as shown above.</source><target>Kontrollern har redan ett nät på VLAN {vid}. Skrivningen ändrar det som visas ovan.</target></segment>
+      </unit>
+      <unit id="ipam.vlan.provision.warning.relay_off">
+        <segment><source>The DHCP relay of the network {name} on VLAN {vid} is switched off. Its clients get no address until another DHCP server answers there.</source><target>DHCP-reläet för nätet {name} på VLAN {vid} stängs av. Klienterna där får ingen adress förrän en annan DHCP-server svarar.</target></segment>
+      </unit>
+      <unit id="ipam.vlan.provision.warning.relay_off_to">
+        <segment><source>The DHCP relay of the network {name} on VLAN {vid} to {relay} is switched off. Its clients get no address until another DHCP server answers there.</source><target>DHCP-reläet för nätet {name} på VLAN {vid} till {relay} stängs av. Klienterna där får ingen adress förrän en annan DHCP-server svarar.</target></segment>
       </unit>
       <unit id="ipam.vlan.provision.start">
         <segment><source>Start</source><target>Starta</target></segment>

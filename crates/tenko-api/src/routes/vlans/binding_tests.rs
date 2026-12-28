@@ -16,7 +16,7 @@ use axum::{
 use serde_json::{Value, json};
 use tenko_core::{
     Action, Authorizer, CodedError, Denied, DenyReason, JobId, ObjectKind, ObjectRef, Principal,
-    RequestCtx, ScopeFilter, SystemComponent,
+    RequestCtx, ScopeFilter, SystemComponent, observe::NetworkDhcp,
 };
 use tenko_ipam::{
     IpamCommand, IpamConfig, IpamService, PlanOptions,
@@ -420,6 +420,55 @@ async fn a_repeated_idempotency_key_answers_the_first_result_after_the_equipment
 }
 
 #[tokio::test]
+async fn an_empty_relay_list_is_another_request_than_one_that_does_not_mention_the_relay() {
+    let api = Api::new(one_controller());
+    api.set_on_equipment(70, "IoT");
+    let id = api.connector(0);
+    api.memory.update(id, |c| {
+        for network in &mut c.networks {
+            network.dhcp = Some(NetworkDhcp::Relay);
+        }
+    });
+    let vlan = api
+        .run(json!([{ "op": "create_vlan", "args": { "vid": 70, "name": "IoT" } }]))
+        .await
+        .remove(0);
+    let silent = json!({ "vlan": vlan });
+    let mut off = json!({ "vlan": vlan, "dhcp_relay": [] });
+
+    let kept = api.preview(&silent).await;
+    assert_eq!(kept.body["controller"]["mode"], "unchanged");
+    assert_eq!(kept.body["warnings"], Value::Null, "{}", kept.body);
+    let goes = api.preview(&off).await;
+    assert_eq!(
+        goes.body["warnings"][1]["code"],
+        codes::RELAY_OFF,
+        "{}",
+        goes.body
+    );
+    assert_differ(&kept, &goes, "an absent and an empty list");
+    // The relay goes only in a write that names what was previewed.
+    off["acknowledge"] = json!([codes::NETWORK_CHANGES]);
+    api.submit(&off)
+        .await
+        .assert_problem(422, FINGERPRINT_REQUIRED);
+    api.submit(&bound(&off, &seen(&kept)))
+        .await
+        .assert_problem(409, PLAN_CHANGED);
+
+    let key = [("Idempotency-Key", "vlan-relay-1")];
+    let first = api.post(PROVISION, &silent, &key).await;
+    first.assert_json(202);
+    let again = api.post(PROVISION, &silent, &key).await;
+    again.assert_json(202);
+    assert_eq!(again.body["replayed"], true, "{}", again.body);
+    assert_eq!(again.body["job_id"], first.body["job_id"]);
+    api.post(PROVISION, &bound(&off, &seen(&goes)), &key)
+        .await
+        .assert_problem(422, "ipam.idempotency_mismatch");
+}
+
+#[tokio::test]
 async fn a_change_already_made_by_somebody_refuses_and_the_new_preview_has_nothing_to_do() {
     let (api, request) = overwrite().await;
     let preview = api.preview(&request).await;
@@ -527,7 +576,7 @@ async fn the_in_memory_controller_refuses_an_undo_over_a_later_change() {
     let spec = NetworkSpec {
         vid: 70,
         name: "IoT".to_owned(),
-        dhcp_relay: Vec::new(),
+        dhcp_relay: None,
     };
     let plan = memory.plan_network(id, &spec, None).await.expect("plan");
     let receipt = memory

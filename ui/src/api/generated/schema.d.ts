@@ -16141,11 +16141,14 @@ export interface components {
          */
         NetworkRef: string;
         /**
-         * @description The network Tenko asks a controller to have for a VLAN: the controller's DHCP off, or
-         *     relaying to the given servers (Tenko serves DHCP).
+         * @description The network Tenko asks a controller to have for a VLAN: the controller's DHCP off,
+         *     relaying to the given servers (Tenko serves DHCP), or left as it is.
          */
         NetworkSpec: {
-            /** @description DHCP relay targets; empty means the controller's DHCP is off. */
+            /**
+             * @description DHCP relay targets; empty means the controller's DHCP is off. Absent, a network that
+             *     the controller has keeps its DHCP setting and a new one gets no DHCP from it.
+             */
             dhcp_relay?: string[];
             /** @description The network name on the controller. */
             name: string;
@@ -26545,8 +26548,9 @@ export interface components {
             connector?: components["schemas"]["ConnectorId"] | null;
             create?: components["schemas"]["NewVlan"] | null;
             /**
-             * @description DHCP relay targets of the network (Tenko serves DHCP); the controller's DHCP is off
-             *     when empty.
+             * @description DHCP relay targets of the network (Tenko serves DHCP). Absent: a network that the
+             *     controller has keeps its DHCP setting, and a new one gets no DHCP from the controller.
+             *     Empty: the controller's DHCP for the network is switched off, its relay included.
              */
             dhcp_relay?: string[];
             /**

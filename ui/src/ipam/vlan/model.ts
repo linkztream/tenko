@@ -160,7 +160,8 @@ export function problemText(problem: FieldProblem): string {
  * The request of a provision from the form: an existing VLAN (`vlan`) or a new one (`create`),
  * the network prefix when asked for, `manual` for a network made by hand (no connector then,
  * the server refuses both), the network name and the relay addresses of an automatic step, and
- * the warning codes acknowledged so far. Empty optional values are left out.
+ * the warning codes acknowledged so far. Empty optional values are left out; an empty relay list
+ * above all, since the server takes it as "switch the relay off".
  */
 export function buildRequest(form: ProvisionForm, acknowledge: readonly string[] = []): VlanProvisionRequest {
   const request: VlanProvisionRequest = {};
@@ -292,11 +293,16 @@ interface NetworkWarning {
   params: readonly string[];
 }
 
-/** The warnings of the network step, which the server words in English only. */
-const NETWORK_WARNINGS: Readonly<Record<string, NetworkWarning>> = {
-  "ipam.vlan.controller_ambiguous": { key: "ipam.vlan.provision.warning.controller_ambiguous", params: [] },
-  "ipam.vlan.controller_read_only": { key: "ipam.vlan.provision.warning.controller_read_only", params: ["connector"] },
-  "ipam.vlan.network_changes": { key: "ipam.vlan.provision.warning.network_changes", params: ["vid"] },
+/** The warnings of the network step, which the server words in English only: the first text whose values are all there. */
+const NETWORK_WARNINGS: Readonly<Record<string, readonly NetworkWarning[]>> = {
+  "ipam.vlan.controller_ambiguous": [{ key: "ipam.vlan.provision.warning.controller_ambiguous", params: [] }],
+  "ipam.vlan.controller_read_only": [{ key: "ipam.vlan.provision.warning.controller_read_only", params: ["connector"] }],
+  "ipam.vlan.network_changes": [{ key: "ipam.vlan.provision.warning.network_changes", params: ["vid"] }],
+  // Some controllers do not say where they relay to.
+  "ipam.vlan.relay_off": [
+    { key: "ipam.vlan.provision.warning.relay_off_to", params: ["name", "vid", "relay"] },
+    { key: "ipam.vlan.provision.warning.relay_off", params: ["name", "vid"] },
+  ],
 };
 
 /** Whether the warning is about the network step rather than the IPAM plan. */
@@ -314,8 +320,8 @@ export function splitWarnings(warnings: readonly PlanWarning[]): { plan: PlanWar
 
 /** The translated text of a warning of the network step; the plan's warnings read as everywhere else. */
 export function networkWarningText(warning: PlanWarning): string {
-  const known = NETWORK_WARNINGS[warning.code];
   const params = warning.params ?? {};
-  if (!known || !known.params.every((name) => params[name] !== undefined)) return warningText(warning);
+  const known = NETWORK_WARNINGS[warning.code]?.find((text) => text.params.every((name) => params[name] !== undefined));
+  if (!known) return warningText(warning);
   return tDynamic(known.key, Object.fromEntries(known.params.map((name) => [name, params[name]]))) ?? warningText(warning);
 }
