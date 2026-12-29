@@ -28,7 +28,9 @@ code reachable and never changes what the product does.
 ## Running a target
 
 Fuzzing needs a nightly toolchain and `cargo-fuzz`, on Linux or macOS (libFuzzer's sanitizer
-runtime; on Windows use WSL). From the root of the repository:
+runtime; on Windows use WSL). CI uses the nightly of a named day (`FUZZ_TOOLCHAIN` in
+`.github/workflows/ci.yml`): when today's does not build a dependency, use that one in place of
+`nightly` below. From the root of the repository:
 
 ```sh
 cargo install cargo-fuzz
