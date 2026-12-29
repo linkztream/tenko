@@ -52,13 +52,13 @@ row_fuzz_targets() {
   # "$src" in the same line is unbound under `set -u` and ends the round.
   local budget="${FUZZ_RELEASE_SECS:-120}" src="${SOURCE:-$repo}"
   local fuzz_dir="$src/fuzz"
-  if ! command -v cargo >/dev/null 2>&1 || ! fuzz_builder cargo +nightly fuzz --help >/dev/null 2>&1; then
+  if ! command -v cargo >/dev/null 2>&1 || ! fuzz_builder cargo "+${FUZZ_TOOLCHAIN:-nightly}" fuzz --help >/dev/null 2>&1; then
     row_skip="cargo-fuzz or a nightly toolchain is not available (it runs in CI)"
     return 0
   fi
-  row_version="$(fuzz_builder cargo +nightly fuzz --version 2>/dev/null | head -n 1)"
+  row_version="$(fuzz_builder cargo "+${FUZZ_TOOLCHAIN:-nightly}" fuzz --version 2>/dev/null | head -n 1)"
   local targets
-  targets="$(cd "$fuzz_dir" && fuzz_builder cargo +nightly fuzz list 2>/dev/null | LC_ALL=C sort)"
+  targets="$(cd "$fuzz_dir" && fuzz_builder cargo "+${FUZZ_TOOLCHAIN:-nightly}" fuzz list 2>/dev/null | LC_ALL=C sort)"
   if [[ -z "$targets" ]]; then
     row_reason="cargo fuzz list printed no targets"
     return 1
@@ -83,7 +83,7 @@ row_fuzz_targets() {
       max_len="$(awk -v t="$target" '$1 == t { print $2 }' fuzz/limits.txt)"
       fuzz_builder mkdir -p "fuzz/corpus/$target"
       [[ -d "fuzz/seeds/$target" ]] && corpus+=("fuzz/seeds/$target")
-      fuzz_builder cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" \
+      fuzz_builder cargo "+${FUZZ_TOOLCHAIN:-nightly}" fuzz run --target x86_64-unknown-linux-gnu "$target" \
         "${corpus[@]}" -- -max_total_time="$budget" \
         -rss_limit_mb=2048 -malloc_limit_mb=1024 -max_len="$max_len" \
         >"$EVIDENCE/fuzz/$target.log" 2>&1

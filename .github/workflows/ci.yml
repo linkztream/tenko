@@ -788,13 +788,17 @@ jobs:
       TENKO_UI_STUB: "1"
       FUZZ_SHARDS: "6"
       FUZZ_SHARD: ${{ matrix.shard }}
+      # The compiler of a named day, not of today: the nightly of 2026-12-28 no longer built a
+      # dependency (asn1-rs 0.7.2), and every shard was red with no change of ours. Move the day
+      # on now and then; security-round.yml has the same one, and a test compares them.
+      FUZZ_TOOLCHAIN: nightly-2026-12-27
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: nightly
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-fuzz
@@ -807,7 +811,7 @@ jobs:
       - name: Run this shard's targets for 60 seconds each
         run: |
           set -euo pipefail
-          all="$(cargo +nightly fuzz list | LC_ALL=C sort)"
+          all="$(cargo "+$FUZZ_TOOLCHAIN" fuzz list | LC_ALL=C sort)"
           if [ -z "$all" ]; then
             echo "::error::cargo fuzz list printed no targets."
             exit 1
@@ -868,7 +872,7 @@ jobs:
             # the build peaks near 8 GiB. The memory limits of a run: 2 GiB resident, and 1 GiB
             # for one allocation, so that an allocation sized by the input rather than by a
             # parser's own limit is a crash.
-            if cargo +nightly fuzz run --codegen-units 16 \
+            if cargo "+$FUZZ_TOOLCHAIN" fuzz run --codegen-units 16 \
               --target x86_64-unknown-linux-gnu "$target" "${corpus[@]}" -- \
               -max_total_time=60 -rss_limit_mb=2048 -malloc_limit_mb=1024 -max_len="$max_len"; then
               result="ok"

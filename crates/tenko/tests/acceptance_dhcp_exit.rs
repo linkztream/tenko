@@ -281,8 +281,30 @@ fn e31_api_14_the_dhcp_fuzz_targets_are_in_the_weekly_fuzz_smoke() {
     let workflow = std::fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
         .expect("the CI workflow");
     assert!(
-        workflow.contains("Fuzz smoke") && workflow.contains("cargo +nightly fuzz list"),
+        workflow.contains("Fuzz smoke")
+            && workflow.contains(r#"cargo "+$FUZZ_TOOLCHAIN" fuzz list"#),
         "E31 (API-15): the CI workflow has no fuzz smoke that runs every listed target"
+    );
+    let toolchain = |text: &str| {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("FUZZ_TOOLCHAIN: "))
+            .map(str::to_owned)
+    };
+    let round = std::fs::read_to_string(
+        root.join(".github")
+            .join("workflows")
+            .join("security-round.yml"),
+    )
+    .expect("the security round's workflow");
+    let named = toolchain(&workflow).expect("the CI workflow names the fuzz compiler");
+    assert!(
+        named.starts_with("nightly-20"),
+        "the fuzz compiler is the nightly of a named day: {named}"
+    );
+    assert_eq!(
+        toolchain(&round),
+        Some(named),
+        "the release's fuzz rows and the weekly ones use the same compiler"
     );
 }
 
