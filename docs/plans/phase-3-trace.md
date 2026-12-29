@@ -13,7 +13,7 @@ This file is generated. It lists every Phase 3 requirement of `docs/REQUIREMENTS
 
 | ID | Priority | Tests | Measurements | Documents |
 |---|---|---|---|---|
-| DHCP-01 | Must | `ui/src/dhcp/reservations/ReserveDialog.test.tsx` | - | `crates/tenko-api/src/routes/dhcp.rs`<br>`crates/tenko-api/src/routes/reserve.rs`<br>`crates/tenko-api/src/routes/reserve/tests.rs`<br>`crates/tenko-core/src/dhcp.rs`<br>`crates/tenko-dhcp/src/config/networks.rs`<br>and 7 more |
+| DHCP-01 | Must | `crates/tenko-dhcp/tests/import_reservations.rs`<br>`ui/src/dhcp/reservations/ReserveDialog.test.tsx` | - | `crates/tenko-api/src/routes/dhcp.rs`<br>`crates/tenko-api/src/routes/reserve.rs`<br>`crates/tenko-api/src/routes/reserve/tests.rs`<br>`crates/tenko-core/src/dhcp.rs`<br>`crates/tenko-dhcp/src/config/networks.rs`<br>and 7 more |
 | DHCP-02 | Must | - | - | `crates/tenko-core/src/dhcp/option.rs`<br>`crates/tenko-dhcp/src/config/options.rs`<br>`docs/CONFORMANCE.md`<br>`docs/ROADMAP.md`<br>`docs/dhcp.md`<br>and 5 more |
 | DHCP-03 | Must | `crates/tenko-dhcp/tests/classes.rs` | - | `crates/tenko-core/src/dhcp/class.rs`<br>`crates/tenko-dhcp/src/class.rs`<br>`crates/tenko-dhcp/src/config/classes.rs`<br>`docs/CONFORMANCE.md`<br>`docs/ROADMAP.md`<br>and 3 more |
 | DHCP-04 | Must | - | - | `crates/tenko-core/src/dhcp.rs`<br>`crates/tenko-dhcp/src/config/networks.rs`<br>`docs/CONFORMANCE.md`<br>`docs/ROADMAP.md`<br>`docs/SECURITY-PROFILES.md`<br>and 5 more |
