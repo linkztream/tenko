@@ -222,6 +222,8 @@ pub struct Reconciled {
     /// The supernet steps: existing networks the slice turns into supernets, with the
     /// number of imported networks inside each.
     pub supernet_steps: BTreeMap<PrefixId, usize>,
+    /// The VRFs that the slice names, by [`vrf_key`], stored and new.
+    pub vrfs: HashMap<String, Option<VrfId>>,
 }
 
 /// Reconciles `items` of `model` against `view`.
@@ -239,6 +241,7 @@ pub fn reconcile(
     for item in items {
         r.item(item)?;
     }
+    r.out.vrfs = r.vrfs;
     Ok(r.out)
 }
 

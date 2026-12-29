@@ -118,6 +118,17 @@ impl<'v> Workspace<'v> {
             .insert((table.name().clone(), table.key(key)), None);
     }
 
+    /// Stages the writes of a plan.
+    pub(crate) fn stage(&mut self, mutations: &[Mutation]) {
+        for mutation in mutations {
+            if let Mutation::Put { table, key, value } = mutation {
+                (self.staged).insert((table.clone(), key.clone()), Some(value.clone()));
+            } else if let Mutation::Delete { table, key } = mutation {
+                self.staged.insert((table.clone(), key.clone()), None);
+            }
+        }
+    }
+
     /// Every entry of `range` in key order, staged writes applied. Records nothing.
     pub(crate) fn scan(
         &self,

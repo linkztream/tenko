@@ -6,33 +6,82 @@
 //! (a host's mode, an interface's identity, an address created, moved or rebound) makes the
 //! plan stale and the service plans again.
 
-use std::{collections::HashMap, ops::Bound};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    net::IpAddr,
+    ops::Bound,
+};
 
 use tenko_core::{
-    AddressId, HostId, PrefixId,
+    HostId, MacAddr, PrefixId, RequestCtx, VrfId,
     dhcp::{
         codes as dhcp_codes,
         lease::{WINDOWS_KEY_TAG, reserved_key},
         tables::SCOPES,
     },
-    ipam::{Address, AssignmentMode, Host, Interface, Prefix, Status},
+    ipam::{Address, AssignmentMode, Host, Interface, Prefix, Status, Vrf},
+    ir::{LossEntry, SourceLocation},
     serde_util::to_hex,
 };
-use tenko_store::KeyRange;
+use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
-use super::Planner;
+use super::{DEFAULT_NAME, IpamPlan, PlanOptions, Planner, status_name};
 use crate::{
     error::{IpamError, IpamResult},
+    import::codes::{NOT_AS_FILE, RESERVATION_CHANGED},
     net::{Family, bounds, u128_to_ip},
-    reserve::{ReservationCheck, identity},
-    tables::{ADDRESS_IPS, alloc_counter},
+    reserve::{Client, ReservationCheck, client, identity, mac_in},
+    tables::{ADDRESS_IPS, INTERFACES, alloc_counter},
 };
 
 /// The client identities of each prefix a plan checked, from [`Planner::clients_of`].
 pub(in crate::plan) type Clients = HashMap<PrefixId, Holders>;
 
-/// The reserved hosts of one prefix by [`client_group`], with the address and the identity.
-type Holders = HashMap<Vec<u8>, Vec<(Host, AddressId, Vec<u8>)>>;
+/// A reservation: the reserved host, the address and the client.
+type Held = (Host, Address, Client);
+
+/// The reservations of one prefix by [`client_group`].
+type Holders = HashMap<Vec<u8>, Vec<Held>>;
+
+/// What a row of an import says of a client: the address that it gives the client, if any, with
+/// the name of the VRF; and the client by IPv4 and by IPv6.
+pub(crate) type Ask = (
+    SourceLocation,
+    Option<(String, IpAddr)>,
+    [Option<Client>; 2],
+);
+
+/// The reservations of some prefixes, as the server gives them out.
+#[derive(Default)]
+struct Reservations {
+    held: BTreeMap<(VrfId, IpAddr), Held>,
+    /// The addresses in a prefix by identity, and those of the identifiers beside a MAC
+    /// address by [`BESIDE`] and that address.
+    named: HashMap<(PrefixId, Vec<u8>), BTreeSet<IpAddr>>,
+}
+
+/// The tag of a MAC address with an identifier beside it; no identity has it.
+const BESIDE: &[u8] = &[3];
+
+impl Reservations {
+    /// The address that a client gets in the prefix, `at` if it may be that one. The order is
+    /// the server's: the identifier that the client sends, for a client known by a MAC address
+    /// alone the one beside that address; for IPv4 Windows' key; the MAC address.
+    fn gets(&self, prefix: PrefixId, client: &Client, at: IpAddr) -> Option<IpAddr> {
+        let family = Family::of(at);
+        let identifies = identifies(&client.0, family);
+        let by_mac: &[u8] = if family == Family::V4 { &[0, 1] } else { &[1] };
+        let beside = macs(client, family, BESIDE).into_iter();
+        // Without option 79 the DHCPv6 server knows no MAC address of a client but its identity's.
+        let shown = (client.0.clone(), client.1.filter(|_| family == Family::V4));
+        let named = (beside.filter(|_| !identifies))
+            .chain(identifies.then(|| client.0.clone()))
+            .chain([client_group(&client.0, family)])
+            .chain(macs(&shown, family, by_mac))
+            .find_map(|name| self.named.get(&(prefix, name)))?;
+        named.get(&at).or(named.first()).copied()
+    }
+}
 
 impl Planner<'_> {
     /// Fails unless the address is a reservation the `dhcp` role derives on its own: a live
@@ -98,10 +147,10 @@ impl Planner<'_> {
         // is S (all of one group).
         let windows = |identity: &[u8]| identity.first() == Some(&WINDOWS_KEY_TAG);
         let group = clients[&prefix.id].get(&client_group(&key, family));
-        let other = group.into_iter().flatten().find(|(other, at, identity)| {
+        let other = group.into_iter().flatten().find(|(other, at, (its, _))| {
             other.id != host.id
-                && *at != address.id
-                && (*identity == key || windows(&key) || windows(identity))
+                && at.id != address.id
+                && (*its == key || windows(&key) || windows(its))
         });
         if let Some((other, ..)) = other {
             return Err(IpamError::new(
@@ -155,12 +204,178 @@ impl Planner<'_> {
             {
                 continue;
             }
-            if let Some(key) = identity(&interface, family) {
-                (out.entry(client_group(&key, family)).or_default()).push((owner, address.id, key));
+            if let Some(client) = client(&interface, family) {
+                let group = out.entry(client_group(&client.0, family)).or_default();
+                group.push((owner, address, client));
             }
         }
         Ok(out)
     }
+
+    /// The reservations of the prefixes that have a scope. A plan can put another device's MAC
+    /// address beside an identifier that stays, so the two are one client only when they stood
+    /// together before it or a row has both.
+    fn reservations(
+        &mut self,
+        prefixes: &BTreeSet<PrefixId>,
+        rows: &HashSet<&Client>,
+    ) -> IpamResult<Reservations> {
+        let mut out = Reservations::default();
+        for id in prefixes {
+            if !self.ws.exists(&SCOPES, id, false)? {
+                continue;
+            }
+            let (prefix, _) = self.load::<Prefix>(*id)?;
+            let family = Family::of(prefix.cidr.addr());
+            let mut held: Vec<_> = self.clients_of(&prefix)?.into_values().flatten().collect();
+            // The server takes the first of each identity.
+            held.sort_by_key(|(host, at, _)| (host.id, at.interface, at.id));
+            for (host, at, mut held) in held {
+                let on = (at.interface).map(|on| self.ws.view().get_typed(&INTERFACES, &on));
+                let on = on.transpose()?.flatten();
+                let stood = on.and_then(|(on, _)| client(&on, family));
+                if stood.as_ref() != Some(&held) && !rows.contains(&held) {
+                    held.1 = None;
+                }
+                let first = !out.named.contains_key(&(*id, held.0.clone()));
+                let beside = macs(&held, family, BESIDE).into_iter();
+                let beside = beside.filter(|_| identifies(&held.0, family));
+                for name in beside.chain([held.0.clone()]).filter(|_| first) {
+                    out.named.entry((*id, name)).or_default().insert(at.ip);
+                }
+                out.held.insert((at.vrf, at.ip), (host, at, held));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Who has the reservation of an address, or why nobody has it.
+    fn whom(&mut self, all: &Reservations, address: &Address) -> IpamResult<String> {
+        let host = self.host_of_address(address)?;
+        let why = match (all.held.get(&(address.vrf, address.ip)), host) {
+            (Some(held), _) => {
+                let other = all.gets(address.prefix, &held.2, address.ip);
+                let Some(other) = other.filter(|other| *other != address.ip) else {
+                    return Ok(holder(held));
+                };
+                format!("{} gets {other} in the same network", holder(held))
+            }
+            _ if !reserves(address.status) => {
+                let status = status_name(address.status);
+                format!("the DHCP server gives out no address of status `{status}`")
+            }
+            (_, Some(host)) if host.mode == AssignmentMode::Reserved => {
+                let what = "has no MAC address or other identity for DHCP";
+                format!("its interface on host {} {what}", host.name)
+            }
+            (_, Some(host)) => format!("the mode of host {} is not `reserved`", host.name),
+            _ => "it is on no host".to_owned(),
+        };
+        Ok(format!("nobody, because {why}"))
+    }
+}
+
+/// What a plan does to the DHCP reservations, for the loss report of an import. It reads the
+/// outcome and not the cause: which address each client gets before the plan and after it, in
+/// the networks that the plan touches or a row names.
+pub(crate) fn reservations_told(
+    view: &dyn ReadView,
+    cx: &RequestCtx,
+    plan: &IpamPlan,
+    asks: &[Ask],
+    vrfs: &HashMap<String, Option<VrfId>>,
+) -> IpamResult<Vec<LossEntry>> {
+    let options = PlanOptions::default();
+    let [mut before, mut after] = [(); 2].map(|()| Planner::new(view, cx, &options));
+    after.ws.stage(&plan.mutations);
+    after.changes.clone_from(&plan.changes);
+    let mut addresses = after.addresses_in_changes()?;
+    let mut asked = Vec::new();
+    for (row, given, [v4, v6]) in asks {
+        // An address that is not imported has an entry of its own.
+        if let Some((vrf, ip)) = given
+            && let Some(client) = if ip.is_ipv4() { v4 } else { v6 }
+            && let Some(Some(vrf)) = vrfs.get(vrf)
+            && let Some((id, _)) = after.ws.get_typed(&ADDRESS_IPS, &(*vrf, *ip), false)?
+        {
+            addresses.insert(id);
+            asked.push((row, client, id));
+        }
+    }
+    let mut prefixes = BTreeSet::new();
+    for id in addresses {
+        for planner in [&mut before, &mut after] {
+            prefixes.extend((planner.try_load::<Address>(id)?).map(|(at, _)| at.prefix));
+        }
+    }
+    let rows = asks.iter().flat_map(|ask| ask.2.iter().flatten());
+    let rows = rows.collect();
+    let was = before.reservations(&prefixes, &rows)?;
+    let now = after.reservations(&prefixes, &rows)?;
+    let mut told = Vec::new();
+    for old @ (_, at, client) in was.held.values() {
+        let gets = |all: &Reservations| all.gets(at.prefix, client, at.ip) == Some(at.ip);
+        if gets(&was) && !gets(&now) {
+            let what = format!("is reserved for {}", holder(old));
+            told.push((SourceLocation::default(), RESERVATION_CHANGED, at.id, what));
+        }
+    }
+    for (row, client, id) in asked {
+        let (at, _) = after.load::<Address>(id)?;
+        let host = after.host_of_address(&at)?;
+        if host.is_some_and(|host| host.mode == AssignmentMode::Reserved)
+            && after.ws.exists(&SCOPES, &at.prefix, false)?
+            && now.gets(at.prefix, client, at.ip) != Some(at.ip)
+        {
+            let what = client_name(client, Family::of(at.ip)) + " in the file";
+            told.push((row.clone(), NOT_AS_FILE, id, format!("is for {what}")));
+        }
+    }
+    (told.into_iter())
+        .map(|(location, code, id, what)| {
+            let (address, _) = after.load::<Address>(id)?;
+            let (ip, whom) = (address.ip, after.whom(&now, &address)?);
+            let vrf =
+                Some(after.load::<Vrf>(address.vrf)?.0.name).filter(|name| name != DEFAULT_NAME);
+            let vrf = vrf.map_or_else(String::new, |name| format!(" in VRF {name}"));
+            Ok(LossEntry {
+                location,
+                code: code.into(),
+                detail: format!("{ip}{vrf} {what}; after the import it is reserved for {whom}"),
+            })
+        })
+        .collect()
+}
+
+/// Whether an identity is an identifier that the client sends, a client identifier or a DUID,
+/// and not a MAC address or Windows' key.
+fn identifies(identity: &[u8], family: Family) -> bool {
+    identity[0] == u8::from(family == Family::V4)
+}
+
+/// `tag` and each MAC address that a client is known by: the one beside its identity and the
+/// one in it.
+fn macs((identity, mac): &Client, family: Family, tag: &[u8]) -> Vec<Vec<u8>> {
+    let beside = mac.map(|mac| mac.octets().to_vec());
+    let inside = mac_in(identity, family).map(<[u8]>::to_vec);
+    let macs = beside.into_iter().chain(inside);
+    macs.map(|mac| [tag, &mac].concat()).collect()
+}
+
+/// A client as a person knows it: by the MAC address that is its identity, or the identifier.
+fn client_name((identity, _): &Client, family: Family) -> String {
+    let mac = mac_in(identity, family).filter(|_| !identifies(identity, family));
+    let mac = mac.and_then(|mac| <[u8; 6]>::try_from(mac).ok());
+    match (mac, family) {
+        (Some(mac), _) => format!("MAC address {}", MacAddr::new(mac)),
+        (None, Family::V4) => format!("client identifier {}", to_hex(&identity[1..])),
+        (None, Family::V6) => format!("DUID {}", to_hex(&identity[1..])),
+    }
+}
+
+fn holder((host, address, client): &Held) -> String {
+    let client = client_name(client, Family::of(address.ip));
+    format!("{client} (host {})", host.name)
 }
 
 /// The group of a reserved identity among which IPAM-23 compares: for IPv4 the tag of

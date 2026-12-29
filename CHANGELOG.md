@@ -8,6 +8,11 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 - The import of a Windows zone file keeps a PTR record static (`other_data`) when a name it points at holds a DHCID record, the mark of a DHCP server, in a zone that Tenko holds. Import the forward zone before its reverse zones (`docs/dns.md` section 4).
 
+### Fixed
+
+- `tenko import` counts all rows of the file. With more than 200 it said `rows: 200 read`.
+- The preview of an import tells which DHCP reservations the import ends or gives to another device, and which rows give an address to a device that does not get it. Until now it said nothing of them. `tenko import` prints these entries before it asks, and counts the entries of the loss report instead of its sheets.
+
 ## [0.0.16] - 2026-12-29
 
 ### Changed

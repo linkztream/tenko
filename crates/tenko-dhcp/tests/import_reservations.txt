@@ -1,0 +1,380 @@
+## A list of hosts gives a client identifier, a list of addresses the address
+a.csv address,host,mode,mac | 192.0.2.10,nas,reserved,{A}
+---
+hosts.csv host,mode,client_id | nas,reserved,01aa
+addresses.csv address,host | 192.0.2.10,nas
+---
+hosts.csv host,mode,client_id | nas,reserved,01aa
+addresses.csv address,host | 192.0.2.10,nas
+
+## A pin: a device by its MAC address, another by its client identifier, the first again
+pins.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,pin-192-0-2-10,{A},
+---
+pins.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,pin-192-0-2-10,,00112233
+---
+pins.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,pin-192-0-2-10,{A},
+
+## A pin: a device by its client identifier, another by its MAC address, the first again
+pins.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,pin-192-0-2-10,,00112233
+---
+pins.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,pin-192-0-2-10,{B},
+---
+pins.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,pin-192-0-2-10,,00112233
+
+## Two pins change places
+pins.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,pin-192-0-2-10,{A}, | 192.0.2.11,eth0,reserved,pin-192-0-2-11,,00112233
+---
+pins.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,pin-192-0-2-10,,00112233 | 192.0.2.11,eth0,reserved,pin-192-0-2-11,{A},
+
+## A list without an interface column and without a client
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,host | 192.0.2.10,nas
+
+## A list without an interface column gives another device, twice
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{A},01aa
+---
+b.csv address,host,mac | 192.0.2.10,nas,{B}
+---
+b.csv address,host,mac | 192.0.2.10,nas,{B}
+
+## A list without an interface column gives both families of one card, twice
+a.csv address,interface,mode,host,mac,duid | 192.0.2.10,eth0,reserved,nas,{A},{DA} | 2001:db8::10,eth0,reserved,nas,{A},{DA}
+---
+b.csv address,host,mac,duid | 192.0.2.10,nas,{A},{DA} | 2001:db8::10,nas,{A},{DA}
+---
+b.csv address,host,mac,duid | 192.0.2.10,nas,{A},{DA} | 2001:db8::10,nas,{A},{DA}
+
+## The IPv6 row names another DUID
+a.csv address,interface,mode,host,mac,duid | 192.0.2.10,nic1,reserved,nas,{A}, | 2001:db8::10,nic2,reserved,nas,,{DA}
+---
+b.csv address,host,duid | 2001:db8::10,nas,{DB}
+
+## The second file holds the second address alone
+a.csv address,mode,host,mac,client_id | 192.0.2.10,reserved,nas,{A},01aa | 192.0.2.11,reserved,nas,{B},01bb
+---
+b.csv address,host,mac | 192.0.2.11,nas,{B}
+
+## The same rows in another order, by MAC address where a client identifier decides
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,nic1,reserved,nas,{A},01aa | 192.0.2.11,nic2,reserved,nas,{B},01bb
+---
+b.csv address,host,mac | 192.0.2.11,nas,{B} | 192.0.2.10,nas,{A}
+
+## A row gives the MAC address where a client identifier decides
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{A},01aa
+---
+b.csv address,interface,host,mac | 192.0.2.10,eth0,nas,{A}
+
+## The same rows in another order, by DUID
+a.csv address,interface,mode,host,duid | 2001:db8::10,nic1,reserved,nas,{DA} | 2001:db8::11,nic2,reserved,nas,{DB}
+---
+b.csv address,host,duid | 2001:db8::11,nas,{DB} | 2001:db8::10,nas,{DA}
+
+## Two rows for one address: the MAC address in one, a client identifier in the other
+a.csv address,mode,host,mac,client_id | 192.0.2.10,reserved,nas,{A}, | 192.0.2.10,reserved,nas,,01aa
+
+## Two rows for one address with two client identifiers
+a.csv address,interface,mode,host,client_id | 192.0.2.10,eth0,reserved,nas,01aa | 192.0.2.10,eth0,reserved,nas,01bb
+
+## Two rows of two addresses for one interface with two client identifiers
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{A},01aa
+---
+b.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{B}, | 192.0.2.11,eth0,reserved,nas,,01aa
+
+## A row without a host gives a client, of a new address and of a reserved one
+a.csv address,mac,client_id | 192.0.2.10,{A},01aa
+b.csv address,interface,mode,host,mac | 192.0.2.11,eth0,reserved,nas,{A}
+---
+a.csv address,mac | 192.0.2.10,{B} | 192.0.2.11,{B}
+
+## A row gives another client identifier and no DUID
+a.csv address,interface,mode,host,mac,client_id,duid | 192.0.2.10,eth0,reserved,nas,,01aa,{DA} | 2001:db8::10,eth0,reserved,nas,,01aa,{DA}
+---
+b.csv address,interface,host,mac,client_id | 192.0.2.10,eth0,nas,{B},01bb
+
+## Device rows with one address, and with two and a client identifier
+a.csv Name,mode,Nic1,Nic2,MAC,client_id,DUID | nas,reserved,192.0.2.10,,{A},01aa,{DA}
+---
+a.csv Name,mode,Nic1,Nic2,MAC,client_id | nas,reserved,192.0.2.10,192.0.2.11,,01bb
+
+## The network address with a client
+a.csv address,interface,mode,host,client_id | 192.0.2.0,eth0,reserved,nas,01aa | 192.0.2.10,eth1,reserved,nas,01bb
+
+## One client for two addresses
+a.csv address,mode,host,client_id | 192.0.2.10,reserved,nas,01aa | 192.0.2.11,reserved,nas,01aa
+
+## A list of hosts gives a client identifier, a list of addresses an IPv6 address
+a.csv address,host,mode,duid | 2001:db8::10,nas,reserved,{DA}
+---
+hosts.csv host,mode,client_id | nas,reserved,01aa
+addresses.csv address,host | 2001:db8::10,nas
+
+## A list of hosts alone gives a named interface another MAC address
+a.csv address,interface,mode,host,mac,duid | 192.0.2.10,eth0,reserved,nas,{A},{DA} | 2001:db8::10,eth0,reserved,nas,{A},{DA}
+---
+hosts.csv host,mode,interfaces | nas,reserved,eth0={B}
+
+## A DUID moves the IPv6 reservation of another card
+a.csv address,interface,mode,host,mac,duid | 192.0.2.10,nic1,reserved,nas,{A},{DA} | 2001:db8::10,nic1,reserved,nas,{A},{DA} | 2001:db8::11,nic2,reserved,nas,{B},{DB}
+---
+b.csv address,host,duid | 2001:db8::11,nas,{DB}
+
+## A range with a MAC address
+a.csv address,name,mac | 192.0.2.20-21,printers,{A}
+
+## A list with interface names and one without, for one address
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,nic1,reserved,nas,{A},0000445566
+---
+f0.csv address,interface,host,mac | 192.0.2.10,nic1,nas,{B}
+f1.csv address,host,client_id | 192.0.2.10,nas,0000445566
+
+## A list of hosts gives one of two cards, a list of addresses the other card's address
+f0.csv address,mode,host,mac | 192.0.2.9,reserved,nas,{A} | 192.0.2.10,reserved,nas,{B}
+---
+f0.csv host,mode,mac | nas,reserved,{A}
+f1.csv address,host | 192.0.2.10,nas
+
+## A row without a client comes before the row with the card
+f0.csv host,mode,mac | nas,reserved,{A}
+f1.csv address,host,mac | 192.0.2.10,nas, | 192.0.2.11,nas,{A}
+
+## A row contradicts the list of hosts
+f0.csv host,mode,mac | nas,reserved,{A}
+f1.csv address,host,mac | 192.0.2.10,nas,{B}
+
+## A list of hosts gives a new card, a list of addresses both cards
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+hosts.csv host,mode,mac | nas,reserved,{B}
+list.csv address,host,mac | 192.0.2.10,nas,{A} | 192.0.2.11,nas,{B}
+
+## One card with two addresses, the second gets another device
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A} | 192.0.2.11,eth0,reserved,nas,{A}
+---
+b.csv address,interface,host,mac | 192.0.2.11,eth0,nas,{B}
+
+## A new DUID of the same card
+a.csv address,interface,mode,host,mac,duid | 192.0.2.10,eth0,reserved,nas,{A},{DA} | 2001:db8::10,eth0,reserved,nas,{A},{DA}
+---
+b.csv address,interface,host,duid | 2001:db8::10,eth0,nas,{DB}
+
+## A client identifier for the IPv4 address alone, both families known by the MAC address
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A} | 2001:db8::10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,host,client_id | 192.0.2.10,eth0,nas,01bb
+
+## An address goes to an interface without a client
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,host | 192.0.2.10,eth1,nas
+
+## An address goes to another host with another device
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,mode,host,mac | 192.0.2.10,reserved,pc,{B}
+
+## An address goes to another host with the same device
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,mode,host,mac | 192.0.2.10,reserved,pc,{A}
+
+## An address goes to a new host that is not reserved
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,host,mac | 192.0.2.10,pc,{B}
+
+## An address goes to a stored host whose card has no address
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+h.csv host,mode,interfaces | pc,reserved,eth0={B}
+---
+b.csv address,interface,host | 192.0.2.10,eth0,pc
+
+## Two addresses of two hosts change places
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A} | 192.0.2.11,eth0,reserved,pc,{B}
+---
+b.csv address,interface,host | 192.0.2.10,eth0,pc | 192.0.2.11,eth0,nas
+
+## Two devices change places inside one host
+a.csv address,interface,mode,host,mac | 192.0.2.10,nic1,reserved,nas,{A} | 192.0.2.11,nic2,reserved,nas,{B}
+---
+b.csv address,host,mac | 192.0.2.10,nas,{B} | 192.0.2.11,nas,{A}
+
+## A device gets a second address, the first is not in the file
+a.csv address,interface,mode,host,mac | 192.0.2.10,nic1,reserved,nas,{A} | 192.0.2.11,nic2,reserved,nas,{B}
+---
+b.csv address,host,mac | 192.0.2.11,nas,{A}
+
+## The client of a stored host on another host
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{A}, | 192.0.2.11,eth0,reserved,tv,,01aa
+---
+b.csv address,mode,host,mac,client_id | 192.0.2.20,reserved,pc,{A}, | 192.0.2.21,reserved,set,,01aa
+
+## An older host takes the client of an address that the file does not name
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,mode,host,mac | 192.0.2.11,eth0,reserved,pc,{B}
+---
+c.csv address,interface,host,mac | 192.0.2.10,eth0,nas,{B}
+
+## Two hosts of one name in two tenants, a row without a tenant
+a.csv address,interface,mode,host,tenant,mac | 192.0.2.10,eth0,reserved,nas,ta,{A}
+---
+c.csv address,interface,mode,host,tenant,mac | 192.0.2.11,eth0,reserved,nas,tb,{B}
+---
+b.csv address,host | 192.0.2.11,nas
+
+## Two hosts of one name in two tenants in one file
+a.csv address,mode,host,tenant,mac | 192.0.2.10,reserved,nas,ta,{A} | 192.0.2.11,reserved,nas,tb,{B}
+
+## Two hosts name one address
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,mode,host,mac | 192.0.2.10,reserved,pc,{B} | 192.0.2.10,reserved,nas,{A}
+
+## The mode of the host becomes dynamic
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,host,mode,mac | 192.0.2.10,eth0,nas,dynamic,{B}
+
+## The status of the address becomes deprecated, then active
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,host,mac,status | 192.0.2.10,eth0,nas,{A},deprecated
+---
+c.csv address,interface,host,mac | 192.0.2.10,eth0,nas,{A}
+---
+d.csv address,interface,host,mac,status | 192.0.2.10,eth0,nas,{A},active
+
+## The status of a new address is reserved
+a.csv address,interface,mode,host,mac,status | 192.0.2.10,eth0,reserved,nas,{A},reserved
+
+## The same address in another VRF
+a.csv address,interface,mode,host,mac,vrf | 192.0.2.10,eth0,reserved,nas,{A},default
+---
+b.csv address,host,mac,vrf | 192.0.2.10,nas,{B},blue
+
+## The file has another name for the interface
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,host,mac | 192.0.2.10,lan,nas,{A}
+
+## The same card with the client identifier that Windows makes of its MAC address
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A} | 2001:db8::10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,host,client_id | 192.0.2.10,eth0,nas,0100005e00530a
+---
+c.csv address,interface,host,mac | 192.0.2.10,eth0,nas,{A}
+
+## A client identifier that differs in its type octet alone
+a.csv address,interface,mode,host,client_id | 192.0.2.10,eth0,reserved,nas,01aabbcc
+---
+b.csv address,interface,host,client_id | 192.0.2.10,eth0,nas,00aabbcc
+
+## The policy keeps the stored values
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+conflict skip
+b.csv address,interface,host,mac | 192.0.2.10,eth0,nas,{B} | 192.0.2.11,eth0,nas,{B}
+
+## A client identifier where the interface has another MAC address
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{A},01aa
+---
+b.csv address,interface,host,mac | 192.0.2.10,eth0,nas,{B}
+---
+b.csv address,interface,host,mac | 192.0.2.10,eth0,nas,{B}
+
+## A network without a scope
+a.csv address,interface,mode,host,mac | 198.51.100.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,host,mac | 198.51.100.10,eth0,nas,{B} | 198.51.100.11,eth0,nas,{B}
+
+## A second address for a device that has one
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,mode,host,mac | 192.0.2.11,eth0,reserved,pc,{A}
+
+## The DUID of the MAC address that a device is known by, and one real change
+a.csv address,interface,mode,host,mac | 2001:db8::10,eth0,reserved,nas,{A} | 2001:db8::11,eth0,reserved,pc,{B}
+---
+b.csv address,interface,host,mac,duid | 2001:db8::10,eth0,nas,,{DA} | 2001:db8::11,eth0,pc,00005e00530c,0003000100005e00530c
+
+## A DUID with a time for the MAC address of a device, on an interface without that address
+a.csv address,interface,mode,host,mac | 2001:db8::10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,mode,host,duid | 2001:db8::10,eth1,reserved,nas,000100012233445500005e00530a
+---
+c.csv address,host,mac | 2001:db8::10,nas,{A}
+
+## A list without an interface column gives the MAC addresses beside client identifiers, and one real change
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{A},01aa | 192.0.2.11,eth0,reserved,pc,{B},01bb
+---
+b.csv address,host,mac | 192.0.2.10,nas,{A} | 192.0.2.11,pc,00005e00530c
+
+## The client identifier that Windows makes of a MAC address, for another address
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,mode,host,client_id | 192.0.2.11,eth0,reserved,pc,0100005e00530a
+
+## A MAC address with a client identifier, for another address
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,mode,host,mac,client_id | 192.0.2.11,eth0,reserved,pc,{A},01aa
+
+## The DUID of a MAC address, for another address
+a.csv address,interface,mode,host,mac | 2001:db8::10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,mode,host,duid | 2001:db8::11,eth0,reserved,pc,{DA}
+
+## A client identifier goes to another address, its MAC address stays
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{A},01aa
+---
+b.csv address,host,mac | 192.0.2.10,nas,{A}
+c.csv address,interface,mode,host,client_id | 192.0.2.11,eth0,reserved,pc,01aa
+
+## Another MAC address beside a DUID that stays
+a.csv address,interface,mode,host,mac,duid | 2001:db8::10,eth0,reserved,nas,{A},{DA}
+---
+b.csv address,interface,host,mac | 2001:db8::10,eth0,nas,{B}
+
+## The MAC address of a reserved device on an interface whose client identifier stays
+a.csv address,interface,mode,host,mac,client_id | 192.0.2.10,eth0,reserved,nas,{A}, | 192.0.2.11,eth0,reserved,pc,{B},01bb
+---
+b.csv address,interface,host,mac | 192.0.2.11,eth0,pc,{A}
+---
+c.csv address,interface,host | 192.0.2.10,eth0,pc
+
+## A client identifier with the DUID of a MAC address, for another address
+a.csv address,interface,mode,host,mac | 192.0.2.10,eth0,reserved,nas,{A}
+---
+b.csv address,interface,mode,host,client_id,duid | 192.0.2.11,eth0,reserved,pc,01aa,{DA}
+
+## An IPv4 row gives an interface the DUID of its MAC address, a list of hosts another one
+a.csv address,interface,mode,host,mac | 2001:db8::10,eth0,reserved,nas,{A} | 2001:db8::11,eth0,reserved,pc,{B}
+---
+b.csv address,interface,host,mac,duid | 192.0.2.10,eth0,nas,{A},00020000000901aa
+hosts.csv host,interfaces | pc,eth0=={DB}
+
+## A list of hosts gives the MAC address of an interface and its DUID, and one real change
+a.csv address,interface,mode,host,mac | 2001:db8::10,eth0,reserved,nas,{A} | 2001:db8::11,eth0,reserved,pc,{B}
+---
+hosts.csv host,interfaces | nas,eth0={A}=00020000000901aa | pc,eth0=00005e00530c=00020000000901bb
+
+## Two client identifiers beside one MAC address, and the device may keep the higher address
+a.csv address,interface,mode,host,mac | 192.0.2.11,eth0,reserved,nas,{A}
+---
+b.csv address,interface,mode,host,mac,client_id | 192.0.2.11,eth0,reserved,nas,{A},01aa | 192.0.2.10,eth0,reserved,pc,{A},01bb
+
+## A list without an interface column gives the MAC addresses beside DUIDs: only the third DUID holds its address
+a.csv address,interface,mode,host,mac,duid | 2001:db8::10,eth0,reserved,nas,{A},00020000000901aa | 2001:db8::11,eth0,reserved,pc,{B},000100012233445500005e00530c | 2001:db8::12,eth0,reserved,tv,00005e00530d,000100012233445500005e00530d
+---
+b.csv address,host,mac | 2001:db8::10,nas,{A} | 2001:db8::11,pc,{B} | 2001:db8::12,tv,00005e00530d
+
+## A list without an interface column gives the MAC addresses and the DUIDs: only the third DUID holds its address
+a.csv address,interface,mode,host,mac,duid | 2001:db8::10,eth0,reserved,nas,{A},00020000000901aa | 2001:db8::11,eth0,reserved,pc,{B},000100012233445500005e00530c | 2001:db8::12,eth0,reserved,tv,00005e00530d,000100012233445500005e00530d
+---
+b.csv address,host,mac,duid | 2001:db8::10,nas,{A},00020000000901aa | 2001:db8::11,pc,{B},000100012233445500005e00530c | 2001:db8::12,tv,00005e00530d,000100012233445500005e00530d
+
+## Another name for the interface, with the MAC addresses beside DUIDs: only the third DUID holds its address
+a.csv address,interface,mode,host,mac,duid | 2001:db8::10,eth0,reserved,nas,{A},00020000000901aa | 2001:db8::11,eth0,reserved,pc,{B},000100012233445500005e00530c | 2001:db8::12,eth0,reserved,tv,00005e00530d,000100012233445500005e00530d
+---
+b.csv address,interface,host,mac | 2001:db8::10,lan,nas,{A} | 2001:db8::11,lan,pc,{B} | 2001:db8::12,lan,tv,00005e00530d

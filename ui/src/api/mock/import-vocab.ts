@@ -278,6 +278,8 @@ export const LOSS = {
   conflictKept: "import.conflict.kept",
   hostLocked: "import.host.locked",
   prefixInNetwork: "import.prefix.in_network",
+  reservationChanged: "import.reservation.changed",
+  reservationNotAsFile: "import.reservation.not_as_file",
 } as const;
 
 export type Severity = "info" | "warning" | "error";
@@ -300,6 +302,8 @@ const INFOS: ReadonlySet<string> = new Set([
   LOSS.nameNormalized,
   LOSS.prefixProposed,
   LOSS.prefixHostBits,
+  LOSS.reservationChanged,
+  LOSS.reservationNotAsFile,
 ]);
 
 /** The severity of a loss code. */

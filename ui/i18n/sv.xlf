@@ -6591,6 +6591,12 @@
       <unit id="import.loss.prefix.in_network">
         <segment><source>The network lies in a network that stays a network, so it is not created; its addresses go to that network</source><target>Nätverket ligger i ett nätverk som förblir ett nätverk och skapas därför inte; dess adresser går till det nätverket</target></segment>
       </unit>
+      <unit id="import.loss.reservation.changed">
+        <segment><source>The DHCP reservation of an address ends or goes to another device</source><target>DHCP-reservationen av en adress upphör eller går till en annan enhet</target></segment>
+      </unit>
+      <unit id="import.loss.reservation.not_as_file">
+        <segment><source>The row gives the address to a device that does not get it</source><target>Raden ger adressen till en enhet som inte får den</target></segment>
+      </unit>
       <unit id="import.loss.sheet.empty">
         <segment><source>The sheet is empty</source><target>Bladet är tomt</target></segment>
       </unit>

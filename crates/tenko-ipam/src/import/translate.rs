@@ -42,9 +42,10 @@ use std::{
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tenko_core::{
-    ipam::{FieldKey, PrefixRole},
+    ipam::{FieldKey, PrefixRole, Status},
     ir::{LossReport, SourceLocation},
     net::{Fqdn, HostName},
+    serde_util::{HexBytes, from_hex},
 };
 use utoipa::ToSchema;
 use zeroize::Zeroizing;
@@ -63,6 +64,7 @@ use super::{
     shape, transform,
     vocab::{self, Target, WINDOWS_KEY_COLUMN},
 };
+use crate::{net::Family, plan::reserve::Ask, reserve::client_of};
 
 /// Most addresses one range cell is split into.
 pub const MAX_RANGE: u128 = 1024;
@@ -275,6 +277,8 @@ pub struct Translation {
     pub proposals: Vec<Proposal>,
     /// Credential values, by host. Never serialized.
     pub credentials: CredentialValues,
+    /// What rows say of the clients of their addresses.
+    pub(super) asks: Vec<Ask>,
 }
 
 /// The VRF key of an item: its own VRF, else the import's, else `default`, lowercase.
@@ -404,6 +408,7 @@ struct Builder<'m> {
     address_vlans: Vec<((String, IpAddr), u16, SourceLocation)>,
     credentials: BTreeMap<HostName, (ModelCredential, CredentialValue)>,
     pending: Vec<PendingInterface>,
+    asks: Vec<Ask>,
     sheets: Vec<SheetOutcome>,
     rows: Vec<RowOutcome>,
     has_index: bool,
@@ -435,6 +440,7 @@ impl<'m> Builder<'m> {
             address_vlans: Vec::new(),
             credentials: BTreeMap::new(),
             pending: Vec::new(),
+            asks: Vec::new(),
             sheets: Vec::new(),
             rows: Vec::new(),
             has_index: false,
@@ -1210,6 +1216,7 @@ impl<'m> Builder<'m> {
             }
         }
         let key = (vrf, ip);
+        self.ask(row, column, &key);
         self.record_length(&key, length);
         if self.merge_address(address, &row.location(Some(column))) {
             items.push(address_key(&key));
@@ -1371,6 +1378,7 @@ impl<'m> Builder<'m> {
             address.status = status;
             address.dns_name.clone_from(&dns_name);
             let key = (vrf.clone(), ip);
+            self.ask(row, column, &key);
             self.record_length(&key, length);
             if self.merge_address(address, &row.location(Some(column))) {
                 items.push(address_key(&key));
@@ -1389,6 +1397,21 @@ impl<'m> Builder<'m> {
             status: RowStatus::Imported,
             items,
         }
+    }
+
+    /// Keeps what a row says of the client of its address. The model drops some of these values
+    /// without a word.
+    fn ask(&mut self, row: &Row<'_>, column: usize, key: &(String, IpAddr)) {
+        let value = |target| row.get(&target).map(|(value, _)| value);
+        let mac = value(Target::Mac).and_then(shape::parse_mac);
+        let client_id = (value(Target::ClientId).and_then(transform::client_id))
+            .and_then(|id| from_hex(&id).map(HexBytes));
+        let duid = value(Target::Duid).and_then(shape::parse_duid);
+        let clients = [Family::V4, Family::V6]
+            .map(|family| client_of(mac, client_id.as_ref(), duid.as_ref(), None, family));
+        let status = value(Target::Status).and_then(transform::status);
+        let given = (status != Some(Status::Deprecated)).then(|| key.clone());
+        self.asks.push((row.location(Some(column)), given, clients));
     }
 
     /// The MAC address and DNS name of a device row: they belong to one address, so they
@@ -1491,6 +1514,11 @@ impl<'m> Builder<'m> {
                 client_id: None,
                 origin: row.location(None),
             });
+        }
+        for on in &update.interfaces {
+            let clients = [Family::V4, Family::V6]
+                .map(|family| client_of(on.mac, None, on.duid.as_ref(), None, family));
+            self.asks.push((row.location(None), None, clients));
         }
         self.merge_host(update, &row.location(None));
         if let Some(item) = self.credentials(row, Some(&host)) {
@@ -1609,6 +1637,7 @@ impl<'m> Builder<'m> {
             rows: self.rows,
             proposals,
             credentials,
+            asks: self.asks,
         }
     }
 
@@ -2128,8 +2157,6 @@ fn u128_to_ip(family: IpAddr, value: u128) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
-
-    use tenko_core::ipam::Status;
 
     use super::*;
     use crate::import::{

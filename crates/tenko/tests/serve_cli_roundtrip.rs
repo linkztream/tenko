@@ -7,7 +7,7 @@
 
 mod serve_support;
 
-use std::{fs, path::Path};
+use std::{fmt::Write as _, fs, path::Path};
 
 use serve_support::{ADMIN, Node, PASSWORD, Transport, run_tenko, wait_for_setup_token};
 
@@ -346,6 +346,20 @@ fn exported_prefixes_import_into_a_fresh_instance() {
     // Importing what is already there changes nothing.
     target.client(&["import", file, "--yes"]).assert_code(0);
     assert_prefixes(&target, &wanted);
+
+    // The command counts the rows of the whole file, not those the preview lists first.
+    let mut hosts = "address,host,interface\n".to_owned();
+    for last in 1..=250 {
+        writeln!(hosts, "192.0.2.{last},host{last},eth0").expect("text");
+    }
+    hosts.push_str("x,host251,eth0\ny,host252,eth0\n");
+    let file = target.root().join("hosts.csv");
+    fs::write(&file, hosts).expect("the list of hosts");
+    target
+        .client(&["import", file.to_str().expect("UTF-8 path"), "--dry-run"])
+        .assert_code(0)
+        .assert_stdout_contains("rows: 252 read (250 imported, 2 skipped)")
+        .assert_stdout_contains("loss report: 2 entries\n  import.address.unparsable  2\n");
 
     first.stop().assert_graceful_shutdown();
     second.stop().assert_graceful_shutdown();

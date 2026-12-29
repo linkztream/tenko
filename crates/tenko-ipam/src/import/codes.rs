@@ -85,6 +85,10 @@ pub const HOST_LOCKED: &str = "import.host.locked";
 /// DHCP scope serves it, or it has ranges); the network is not created and its addresses
 /// go to the existing one.
 pub const PREFIX_IN_NETWORK: &str = "import.prefix.in_network";
+/// The DHCP reservation of an address ends or gets another client.
+pub const RESERVATION_CHANGED: &str = "import.reservation.changed";
+/// A row gives an address a client that does not get its reservation.
+pub const NOT_AS_FILE: &str = "import.reservation.not_as_file";
 
 /// The severity of a loss code.
 pub fn severity(code: &str) -> Severity {
@@ -92,9 +96,8 @@ pub fn severity(code: &str) -> Severity {
         ADDRESS_UNPARSABLE | NAME_INVALID | NAME_MISSING | ADDRESS_NO_PREFIX
         | PREFIX_UNPARSABLE | ADDRESS_DUPLICATE | RANGE_TOO_LARGE | CREDENTIAL_NO_HOST
         | ADDRESS_MISSING | CUSTOM_UNDEFINED => Severity::Error,
-        PREFIX_UNLISTED | SHEET_EMPTY | NAME_NORMALIZED | PREFIX_PROPOSED | PREFIX_HOST_BITS => {
-            Severity::Info
-        }
+        PREFIX_UNLISTED | SHEET_EMPTY | NAME_NORMALIZED | PREFIX_PROPOSED | PREFIX_HOST_BITS
+        | RESERVATION_CHANGED | NOT_AS_FILE => Severity::Info,
         _ => Severity::Warning,
     }
 }
@@ -147,5 +150,7 @@ mod tests {
         assert_eq!(severity(CREDENTIAL_NUMERIC), Severity::Warning);
         assert_eq!(severity(PREFIX_UNLISTED), Severity::Info);
         assert_eq!(severity(SHEET_EMPTY), Severity::Info);
+        assert_eq!(severity(RESERVATION_CHANGED), Severity::Info);
+        assert_eq!(severity(NOT_AS_FILE), Severity::Info);
     }
 }

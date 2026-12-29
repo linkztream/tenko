@@ -6593,6 +6593,12 @@
       <unit id="import.loss.prefix.in_network">
         <segment><source>The network lies in a network that stays a network, so it is not created; its addresses go to that network</source></segment>
       </unit>
+      <unit id="import.loss.reservation.changed">
+        <segment><source>The DHCP reservation of an address ends or goes to another device</source></segment>
+      </unit>
+      <unit id="import.loss.reservation.not_as_file">
+        <segment><source>The row gives the address to a device that does not get it</source></segment>
+      </unit>
       <unit id="import.loss.sheet.empty">
         <segment><source>The sheet is empty</source></segment>
       </unit>

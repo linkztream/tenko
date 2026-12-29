@@ -10,8 +10,8 @@
 //!    choices of `--sheet`, `--header-row`, `--vrf` and `--acknowledge` are applied to it, and
 //!    `PUT /imports/{id}/mapping` stores it.
 //! 4. `GET /imports/{id}/preview` is rendered on standard output: changes per kind and
-//!    action, row counts, warnings and the totals of the loss report. With `--json` the
-//!    preview body is printed instead.
+//!    action, row counts, warnings, the totals of the loss report and its entries about DHCP
+//!    reservations. With `--json` the preview body is printed instead.
 //! 5. `--dry-run` stops here, and so does a preview without changes. The staged upload is
 //!    deleted (`DELETE /imports/{id}`) unless `--keep` is given.
 //! 6. Otherwise `--yes`, or an answer on the terminal, confirms. Without a terminal and
@@ -49,8 +49,8 @@
 //!   `lines`; when none is there the preview counts as "has changes" and the server decides.
 //!   `warnings` may also be a list of `PlanWarning`. `rows` is a list of `RowOutcome`
 //!   (`tenko-ipam/src/import/translate.rs`, `RowOutcome`, `RowStatus`) and `proposals` of
-//!   `Proposal`. The loss report is `loss_report` (also `loss`) with `entries[].{code, ...}`
-//!   (`tenko-core/src/ir.rs`, `LossReport`), or a bare list of entries.
+//!   `Proposal`. The loss report is `loss`, a list of `SheetLoss`
+//!   (`tenko-ipam/src/import/dto.rs`): `entries[].{code, detail, ...}`.
 //! - **Apply answer.** `job_id` (also `job.id`, `id`).
 //! - **Job.** `GET /jobs/{id}` is a `JobDetail` (`tenko-jobs/src/query.rs`, `JobDetail`):
 //!   `job.state` (`JobState` in `tenko-jobs/src/model.rs`: `queued`, `running`, `waiting`,
@@ -970,35 +970,31 @@ fn blockers(preview: &Value) -> Vec<String> {
     }
 }
 
-/// Source rows by what became of them (`imported`, `free`, `skipped`).
+/// Source rows by what became of them (`imported`, `free`, `skipped`), as the server counted
+/// them over the whole file: the preview's own `rows` are only the first page.
 fn row_counts(preview: &Value) -> Option<BTreeMap<String, u64>> {
-    let rows = preview.get("rows")?.as_array()?;
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    for row in rows {
-        *counts
-            .entry(str_at(row, "status").unwrap_or("other").to_owned())
-            .or_default() += 1;
-    }
-    Some(counts)
+    let rows = plan_summary(preview)?.get("rows")?.as_object()?;
+    Some(
+        rows.iter()
+            .filter(|(status, _)| *status != "total")
+            .filter_map(|(status, count)| Some((status.clone(), count.as_u64()?)))
+            .filter(|(_, count)| *count > 0)
+            .collect(),
+    )
 }
 
-/// Loss report entries by code, `None` when the preview has no loss report.
-fn loss_counts(preview: &Value) -> Option<BTreeMap<String, u64>> {
-    let entries = [
-        "/loss_report/entries",
-        "/loss/entries",
-        "/loss_report",
-        "/loss",
-    ]
-    .iter()
-    .find_map(|pointer| preview.pointer(pointer)?.as_array())?;
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-    for entry in entries {
-        *counts
-            .entry(str_at(entry, "code").unwrap_or("unknown").to_owned())
-            .or_default() += 1;
+/// The texts of the loss report's entries by code; `None` when the preview has no loss report.
+fn losses(preview: &Value) -> Option<BTreeMap<&str, Vec<String>>> {
+    let mut losses: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for sheet in preview.get("loss")?.as_array()? {
+        let entries = sheet.get("entries").and_then(Value::as_array);
+        for entry in entries.into_iter().flatten() {
+            let detail = clean(str_at(entry, "detail").unwrap_or_default());
+            let code = str_at(entry, "code").unwrap_or("unknown");
+            losses.entry(code).or_default().push(detail);
+        }
     }
-    Some(counts)
+    Some(losses)
 }
 
 /// The summary of a preview for people.
@@ -1068,17 +1064,23 @@ fn render_preview(preview: &Value) -> String {
             list.join(", ")
         );
     }
-    match loss_counts(preview) {
+    match losses(preview) {
         Some(losses) if losses.is_empty() => out.push_str("loss report: empty\n"),
         Some(losses) => {
-            let total: u64 = losses.values().sum();
+            let total: usize = losses.values().map(Vec::len).sum();
             let _ = writeln!(
                 out,
                 "loss report: {total} entr{}",
                 if total == 1 { "y" } else { "ies" }
             );
-            for (code, count) in &losses {
-                let _ = writeln!(out, "  {}  {count}", clean(code));
+            for (code, entries) in &losses {
+                let _ = writeln!(out, "  {}  {}", clean(code), entries.len());
+                // Who loses an address is told before the import is confirmed.
+                if code.starts_with("import.reservation.") {
+                    for entry in entries {
+                        let _ = writeln!(out, "    {entry}");
+                    }
+                }
             }
         }
         None => {}
@@ -1287,18 +1289,23 @@ mod tests {
                 "warnings": {"ipam.address.is_network": 2},
                 "unacknowledged": [],
                 "lines": ["12 addresses created"],
+                "rows": {"total": 304, "free": 1, "imported": 302, "skipped": 1},
                 "mutations": 40
             },
+            // The first page of the 304.
             "rows": [
                 {"status": "imported"}, {"status": "imported"}, {"status": "free"},
                 {"status": "skipped"}
             ],
             "proposals": [{"cidr": "198.51.100.64/26", "accepted": true}],
-            "loss_report": {"entries": [
-                {"code": "import.address.unparsable", "detail": "x"},
-                {"code": "import.column.unmapped", "detail": "y"},
-                {"code": "import.column.unmapped", "detail": "z"}
-            ]}
+            "loss": [
+                {"sheet": "hosts", "entries": [
+                    {"row": 2, "column": "A", "code": "import.address.unparsable", "detail": "x"},
+                    {"code": "import.column.unmapped", "detail": "y"},
+                    {"code": "import.column.unmapped", "detail": "z"}
+                ]},
+                {"entries": [{"code": "import.reservation.changed", "detail": "192.0.2.10 is"}]}
+            ]
         })
     }
 
@@ -1536,19 +1543,22 @@ mod tests {
              \x20 address  create  12\n\
              \x20 prefix   create  3\n\
              \x20 host     update  1\n\
-             rows: 4 read (1 free, 2 imported, 1 skipped)\n\
+             rows: 304 read (1 free, 302 imported, 1 skipped)\n\
              proposed prefixes: 198.51.100.64/26 (accepted)\n\
              warnings: 2\n\
              \x20 ipam.address.is_network  2\n\
-             loss report: 3 entries\n\
+             loss report: 4 entries\n\
              \x20 import.address.unparsable  1\n\
-             \x20 import.column.unmapped  2\n"
+             \x20 import.column.unmapped  2\n\
+             \x20 import.reservation.changed  1\n\
+             \x20   192.0.2.10 is\n"
         );
     }
 
     #[test]
     fn the_preview_summary_copes_with_other_shapes() {
-        let empty = json!({"summary": {"counts": []}, "rows": [], "loss": []});
+        let none = json!({"total": 0, "free": 0, "imported": 0, "skipped": 0});
+        let empty = json!({"summary": {"counts": [], "rows": none}, "rows": [], "loss": []});
         assert_eq!(
             render_preview(&empty),
             "changes: none\nloss report: empty\n"

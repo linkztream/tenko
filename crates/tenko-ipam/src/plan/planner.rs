@@ -31,7 +31,7 @@ mod fields;
 mod hosts;
 mod leases;
 pub(crate) mod lifecycle;
-mod reserve;
+pub(crate) mod reserve;
 mod space;
 mod tenancy;
 

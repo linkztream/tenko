@@ -31,6 +31,7 @@ use tenko_core::{
 use tenko_store::{Mutation, Precondition, ReadView, WriteBatch};
 use utoipa::ToSchema;
 
+pub(crate) use planner::reserve;
 pub use planner::{clean_description, is_automation, status_transition_allowed};
 
 use crate::{command::IpamCommand, error::IpamResult, history::ChangeAction, object::IpamObject};

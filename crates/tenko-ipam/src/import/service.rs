@@ -65,7 +65,7 @@ use super::{
 use crate::{
     IpamService,
     error::{IpamError, IpamResult},
-    plan::{IpamPlan, PlanOptions},
+    plan::{IpamPlan, PlanOptions, reserve},
 };
 
 /// Settings of the import service.
@@ -789,13 +789,15 @@ impl ImportService {
         plan_cx
     }
 
-    /// Translates, reconciles and plans an import. The work grows with the file, so it runs
-    /// like a read: on a thread of the blocking pool, at most [`MAX_PARSES`] at once.
+    /// Translates, reconciles and plans an import, and with `tell` tells what the plan does to
+    /// the DHCP reservations. The work grows with the file, so it runs like a read: on a
+    /// thread of the blocking pool, at most [`MAX_PARSES`] at once.
     async fn evaluate(
         &self,
         cx: &RequestCtx,
         files: &Arc<Vec<SourceFile>>,
         mapping: &Mapping,
+        tell: bool,
     ) -> IpamResult<Evaluation> {
         let view = self.view_at(ReadConsistency::Local).await?;
         let (files, mapping, cx) = (Arc::clone(files), mapping.clone(), Self::plan_context(cx));
@@ -805,7 +807,7 @@ impl ImportService {
             let known = reconcile::known_prefixes(view)?;
             let translation = translate::translate(&files, &mapping, &known, None);
             let items = reconcile::work_items(&translation.model, &mapping.options);
-            let reconciled =
+            let mut reconciled =
                 reconcile::reconcile(view, &translation.model, &mapping.options, &items)?;
             let options = PlanOptions {
                 acknowledge: mapping.options.acknowledge.clone(),
@@ -813,6 +815,11 @@ impl ImportService {
                 ..PlanOptions::default()
             };
             let plan = crate::plan::plan(view, &cx, &options, &reconciled.commands);
+            if let (true, Ok(plan)) = (tell, &plan) {
+                let (asks, vrfs) = (&translation.asks, &reconciled.vrfs);
+                let told = reserve::reservations_told(view, &cx, plan, asks, vrfs)?;
+                reconciled.issues.extend(told);
+            }
             IpamResult::Ok((translation, items, reconciled, plan))
         })
         .await??;
@@ -902,7 +909,7 @@ impl ImportService {
         let (session, _) = self.session(cx, id).await?;
         let files = self.files(&session).await?;
         let mapping = Self::effective_mapping(&session, &files);
-        let evaluation = self.evaluate(cx, &files, &mapping).await?;
+        let evaluation = self.evaluate(cx, &files, &mapping, true).await?;
         let limit = rows.unwrap_or(self.config.preview_rows);
         let (mut preview, all_rows) = self
             .build_preview(cx, id, &mapping, &evaluation, limit, gate)
@@ -1377,7 +1384,7 @@ impl ImportService {
             .options
             .acknowledge
             .extend(request.acknowledge.iter().cloned());
-        let evaluation = self.evaluate(cx, &files, &mapping).await?;
+        let evaluation = self.evaluate(cx, &files, &mapping, false).await?;
         let model = &evaluation.translation.model;
         self.check_apply(&mapping, &evaluation, gate)?;
         let model_digest = digest(model)?;

@@ -175,7 +175,7 @@ impl Planner<'_> {
 
     /// The addresses whose use the plan can change: those it changes, and those of a host whose
     /// mode or an interface's identity it changes. One bound there meanwhile makes it stale.
-    fn addresses_in_changes(&mut self) -> IpamResult<BTreeSet<AddressId>> {
+    pub(super) fn addresses_in_changes(&mut self) -> IpamResult<BTreeSet<AddressId>> {
         let keys = |i: &Interface| [Family::V4, Family::V6].map(|family| identity(i, family));
         let (mut addresses, mut hosts) = (BTreeSet::new(), BTreeSet::<HostId>::new());
         for change in &self.changes {

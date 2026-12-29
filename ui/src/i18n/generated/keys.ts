@@ -5331,6 +5331,8 @@ export type MessageKey =
   | "import.loss.prefix.proposed"
   | "import.loss.prefix.unlisted"
   | "import.loss.prefix.unparsable"
+  | "import.loss.reservation.changed"
+  | "import.loss.reservation.not_as_file"
   | "import.loss.severity"
   | "import.loss.sheet.empty"
   | "import.loss.sheet.skipped"
@@ -15976,6 +15978,8 @@ export const messageKeys: readonly MessageKey[] = [
   "import.loss.prefix.proposed",
   "import.loss.prefix.unlisted",
   "import.loss.prefix.unparsable",
+  "import.loss.reservation.changed",
+  "import.loss.reservation.not_as_file",
   "import.loss.severity",
   "import.loss.sheet.empty",
   "import.loss.sheet.skipped",

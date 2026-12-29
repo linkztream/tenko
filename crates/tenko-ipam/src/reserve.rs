@@ -33,11 +33,11 @@ use tenko_core::{
     codec::encode_key,
     dhcp::{
         codes as dhcp_codes,
-        lease::{MAX_IDENTITY, WINDOWS_KEY_TAG},
+        lease::{MAX_IDENTITY, WINDOWS_KEY_TAG, reserved_key},
         write_identity,
     },
     ipam::{Address, AssignmentMode, Host, Interface, Status},
-    net::HostName,
+    net::{Duid, HostName},
     serde_util::HexBytes,
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
@@ -162,24 +162,53 @@ pub fn reserve_counter(prefix: PrefixId) -> CounterKey {
 /// of whether it has one; the `dhcp` role's configuration image takes its reservations' keys
 /// from it.
 pub fn identity(interface: &Interface, family: Family) -> Option<Vec<u8>> {
-    match family {
-        Family::V4 => {
-            let mac = interface.mac.map(MacAddr::octets);
-            let client_id = interface.client_id.as_ref().map(|id| id.0.as_slice());
-            if client_id.is_none() && mac.is_none() {
-                let key = interface.windows_key.as_ref()?;
-                return Some([&[WINDOWS_KEY_TAG][..], &key.0].concat());
-            }
-            let mut out = [0u8; MAX_IDENTITY];
-            let chaddr = mac.as_ref().map_or(&[][..], |octets| octets.as_slice());
-            let len = write_identity(1, chaddr, client_id, &mut out);
-            Some(out[..len].to_vec())
+    client(interface, family).map(|(identity, _)| identity)
+}
+
+/// A client: its [`identity`], and the MAC address beside it.
+pub(crate) type Client = (Vec<u8>, Option<MacAddr>);
+
+/// The client of an interface.
+pub(crate) fn client(on: &Interface, family: Family) -> Option<Client> {
+    let (client_id, duid) = (on.client_id.as_ref(), on.duid.as_ref());
+    client_of(on.mac, client_id, duid, on.windows_key.as_ref(), family)
+}
+
+/// The client by these values, of an interface or of a row of an import. The MAC address of a
+/// DUID stands in for one that is not there.
+pub(crate) fn client_of(
+    mac: Option<MacAddr>,
+    client_id: Option<&HexBytes>,
+    duid: Option<&Duid>,
+    windows_key: Option<&HexBytes>,
+    family: Family,
+) -> Option<Client> {
+    let octets = mac.map(MacAddr::octets);
+    let by_duid = duid.map(|duid| [&[0u8][..], duid.as_bytes()].concat());
+    let in_duid = (by_duid.as_ref()).and_then(|duid| mac_in(duid, Family::V6)?.try_into().ok());
+    let identity = match family {
+        Family::V4 if client_id.is_none() && mac.is_none() => {
+            [&[WINDOWS_KEY_TAG][..], &windows_key?.0].concat()
         }
-        Family::V6 => match (&interface.duid, interface.mac) {
-            (Some(duid), _) => Some([&[0u8][..], duid.as_bytes()].concat()),
-            (None, Some(mac)) => Some([&[1u8][..], &mac.octets()[..]].concat()),
-            (None, None) => None,
-        },
+        Family::V4 => {
+            let client_id = client_id.map(|id| id.0.as_slice());
+            let mut out = [0u8; MAX_IDENTITY];
+            let chaddr = octets.as_ref().map_or(&[][..], |octets| octets.as_slice());
+            let len = write_identity(1, chaddr, client_id, &mut out);
+            out[..len].to_vec()
+        }
+        Family::V6 => by_duid.or_else(|| Some([&[1u8][..], &octets?[..]].concat()))?,
+    };
+    Some((identity, mac.or(in_duid.map(MacAddr::new))))
+}
+
+/// The MAC address in an identity, also in a DUID of type LL or LLT (RFC 8415 section 11), and
+/// Windows' key for IPv4.
+pub(crate) fn mac_in(identity: &[u8], family: Family) -> Option<&[u8]> {
+    match identity {
+        _ if family == Family::V4 => reserved_key(identity),
+        [1, m @ ..] | [0, 0, 3, 0, 1, m @ ..] | [0, 0, 1, 0, 1, _, _, _, _, m @ ..] => Some(m),
+        _ => None,
     }
 }
 
