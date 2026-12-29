@@ -19,7 +19,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Changed
 
-- The import of a Windows zone file keeps a PTR record static when its target holds a DHCID record, the mark of a DHCP server. Import the forward zone before its reverse zones (`docs/dns.md` section 4). PTR records that an earlier import left open stay open: **Make names static** on the zone's page closes them and changes no data. Do not import a zone in use again for this: the file's records, name servers and SOA replace yours.
+- The import of a Windows zone file keeps a PTR record static when its target holds a DHCID record, the mark of a DHCP server. Import the forward zone before its reverse zones (`docs/dns.md` section 4). Do not import a zone in use again: the file's records, name servers and SOA replace yours. PTR records that an earlier import left open stay open: `docs/dns.md` section 10.14 says when and how to close them.
 - The data format is the one of 0.0.16.
 
 ## [0.0.16] - 2026-12-29
