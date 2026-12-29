@@ -5,7 +5,11 @@
 //! The live store is only asked for a state copy ([`RaftStore::copy_state_to`]); a stopped
 //! store is copied file by file ([`format::copy_closed_store`]). Either copy is opened as a
 //! scratch store in a work directory beside the target, so the snapshot that goes into the
-//! backup never touches the live store's log or snapshot rotation. The work directory is
+//! backup never touches the live store's log or snapshot rotation. Before anything is
+//! written, the very keys that go into the file are tried on the copy: they must hold the
+//! installation's active key and open every secret, else there is an error and no file. No
+//! more is promised: an altered audit record is found by [`super::restore::check`], not here.
+//! The work directory is
 //! created by this process alone (mode 0700 on Unix, never an existing path, so no link
 //! planted under its name is followed), is removed whatever the outcome, and the backup
 //! appears under its final name only once it is complete and synced. The SHA-256 of the
@@ -41,6 +45,7 @@ use super::{
         PART_CONFIG, PART_KEKS, PART_LEASES, PART_SNAPSHOT, PART_TLS_CERT, PART_TLS_KEY,
         PartSource, SnapshotRecord,
     },
+    restore::{KEYS, memory_ring, missing_active, open_secrets},
 };
 
 /// The extension of a backup file.
@@ -357,6 +362,38 @@ fn export_ring(ring: &KekRing) -> Result<Vec<TransferredKek>, BackupError> {
         .collect()
 }
 
+/// Refuses `keys` that would not bring the state in `view` back: they must hold the active
+/// key, without which a restored node does not start even when it wraps no secret yet, and
+/// open every secret.
+fn check_keys(
+    view: &dyn tenko_store::ReadView,
+    keys: &[TransferredKek],
+) -> Result<(), BackupError> {
+    let ring = memory_ring(keys)?;
+    let opened = match missing_active(view, &ring)? {
+        Some(id) => Err(BackupError::check(
+            KEYS,
+            format!("the active key-encryption key {id} is not loaded"),
+        )),
+        None => open_secrets(view, &ring),
+    };
+    opened.map(drop).map_err(|error| {
+        let BackupError::CheckFailed { what, detail } = error else {
+            return error;
+        };
+        let advice = if what == KEYS {
+            "Beside a stopped server, give the command the server's own key settings, or start \
+             the server and back up online; on a cluster member, try again in a minute"
+        } else {
+            "The secret is damaged, and a new value for it is refused too: delete it, or the \
+             object it belongs to (its audit record vault.secret.create says which), and create \
+             it again; if it cannot be deleted, restore an earlier backup"
+        };
+        let refused = "no backup was written, since it would not bring the installation back";
+        BackupError::check(what, format!("{detail}; {refused}. {advice}"))
+    })
+}
+
 fn read_extra(path: &Path) -> Result<Zeroizing<Vec<u8>>, BackupError> {
     fs::read(path)
         .map(Zeroizing::new)
@@ -371,18 +408,18 @@ async fn from_copy(
     request: Request,
     started: Instant,
 ) -> Result<Created, BackupError> {
+    let generations = export_ring(ring)?;
     // Read and snapshotted only: no election, so the snapshot holds the source's applied
     // position and no entry of the copy's own. A stopped store's copy holds the state up to
     // the entry its log records as committed; entries after it are not committed here.
     let mut config = scratch_config(copy, node, false);
     config.elect = false;
     let scratch = RaftStore::open(config).await?;
-    let described = describe(&scratch, &work.0).await;
+    let described = describe(&scratch, &generations, &work.0).await;
     let _ = scratch.shutdown().await;
     drop(scratch);
     let (state, snapshot_file) = described?;
 
-    let generations = export_ring(ring)?;
     let keks = archive::encode_keks(&generations)?;
     drop(generations);
     let tls = match &request.extras.tls {
@@ -607,12 +644,17 @@ struct State {
     snapshot: SnapshotRecord,
 }
 
-/// Describes the scratch store and builds its snapshot; returns the snapshot file, moved
-/// into the work directory so that it outlives the scratch store.
-async fn describe(scratch: &RaftStore, work: &Path) -> Result<(State, PathBuf), BackupError> {
+/// Describes the scratch store, once `keys` open it, and builds its snapshot; returns the
+/// snapshot file, moved into the work directory so that it outlives the scratch store.
+async fn describe(
+    scratch: &RaftStore,
+    keys: &[TransferredKek],
+    work: &Path,
+) -> Result<(State, PathBuf), BackupError> {
     let digest = scratch.digest(None).await?;
     let status = scratch.status();
     let view = scratch.read(ReadConsistency::Local).await?;
+    check_keys(view.as_ref(), keys)?;
     let data_format = stored_format(view.as_ref())?;
     let ca_fingerprint = ca_fingerprint(view.as_ref())?;
     drop(view);

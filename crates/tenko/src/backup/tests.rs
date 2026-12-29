@@ -8,39 +8,43 @@ use std::{
 
 use sha2::Digest as _;
 use tenko_cluster::ca::{CaPolicy, InternalCa};
-use tenko_core::{NodeId, RequestCtx, TableName, principal::SystemComponent};
+use tenko_core::{
+    Coded as _, NodeId, RequestCtx, TableName, codec::key::encode_key, principal::SystemComponent,
+};
 use tenko_store::{
     KeyRange, ReadConsistency, ReadViewExt as _, Store, WriteBatch,
     raft::{RaftStore, RaftStoreConfig, fixture::InProcessCluster},
     testing::ConformanceConfig,
 };
 use tenko_vault::{
-    KekConfig, KekOptions, KekProtection, KekProvider, KekRing, SecretBytes, SecretPurpose,
-    SecretRef, SecretSpec, StoreVault, Vault as _, kek::LocalKek,
+    KekConfig, KekInit, KekOptions, KekProtection, KekProvider, KekRing, SecretBytes,
+    SecretPurpose, SecretRef, SecretSpec, StoreVault, Vault as _, VaultError, VaultStart,
+    kek::LocalKek, tables::SECRETS,
 };
 use zeroize::Zeroizing;
 
 use super::{
     BackupError,
-    archive::{KdfParams, OriginRecord, Unlock},
+    archive::{self, KdfParams, Lock, OriginRecord, Unlock},
+    cli,
     create::{self, Extras, KeyLock, Request, Target},
     keys::BackupKey,
     restore,
 };
+use crate::exit;
 
 const PASSPHRASE: &str = "correct horse battery staple";
 const ROWS: TableName = TableName::from_static("ipam.backup_test_rows");
 
+/// The key generation `mem-0000000<n>`.
+fn kek(n: u8) -> Arc<dyn KekProvider> {
+    let id = format!("mem-{n:08}");
+    Arc::new(LocalKek::new(id, KekProtection::Memory, &Zeroizing::new([n; 32])).expect("kek"))
+}
+
+/// Two generations, the second one active.
 fn ring() -> KekRing {
-    let keks: Vec<Arc<dyn KekProvider>> = [("mem-00000001", 1u8), ("mem-00000002", 2u8)]
-        .into_iter()
-        .map(|(id, byte)| {
-            Arc::new(
-                LocalKek::new(id, KekProtection::Memory, &Zeroizing::new([byte; 32])).expect("kek"),
-            ) as Arc<dyn KekProvider>
-        })
-        .collect();
-    KekRing::from_generations(keks).expect("ring")
+    KekRing::from_generations([kek(1), kek(2)]).expect("ring")
 }
 
 fn ctx() -> RequestCtx {
@@ -674,4 +678,392 @@ async fn a_leftover_notice_is_refused_before_anything_is_written() {
                 .join(restore::CONFIG_FILE)
         )
     );
+}
+
+/// Opens the vault as a start of the server does, which records the active key.
+async fn try_start_vault(store: &RaftStore, ring: KekRing) -> Result<StoreVault, VaultError> {
+    let start = VaultStart {
+        node: NodeId(1),
+        provider: "memory".to_owned(),
+    };
+    StoreVault::start(Arc::new(store.clone()), ring, &start).await
+}
+
+async fn start_vault(store: &RaftStore, ring: KekRing) -> StoreVault {
+    try_start_vault(store, ring)
+        .await
+        .expect("the vault starts")
+}
+
+/// The backup was refused because `key` is missing, which other key settings mend.
+fn assert_refused(result: Result<create::Created, BackupError>, key: &str, dir: &Path) {
+    let text = refusal(result, dir);
+    assert!(text.contains(key), "the refusal names {key}: {text}");
+    assert!(text.contains("key settings"), "and what helps: {text}");
+}
+
+/// The text of a refused backup, of which `dir` holds no file, no part of one and no work
+/// directory.
+fn refusal(result: Result<create::Created, BackupError>, dir: &Path) -> String {
+    let error = result.expect_err("the keys do not open the secrets");
+    assert_eq!(error.code(), "backup.check_failed", "{error}");
+    let left: Vec<_> = std::fs::read_dir(dir)
+        .expect("dir")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    assert!(left.is_empty(), "nothing is left behind: {left:?}");
+    error.to_string()
+}
+
+/// Checks a finished backup as `tenko backup verify` does; returns the secrets it opened.
+async fn verified(created: &create::Created, work: &Path) -> u64 {
+    restore::check(
+        &created.path,
+        Unlock::Passphrase(PASSPHRASE),
+        work,
+        NodeId(1),
+    )
+    .await
+    .expect("the backup verifies")
+    .envelopes
+}
+
+/// The second generation is active and wraps the secrets, and the loaded ring holds the first
+/// one alone. Neither a running nor a stopped node writes a file then, the store stays as it
+/// is, and with both keys both write one that verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_without_the_active_key_is_refused_and_leaves_nothing_behind() {
+    let root = tempfile::tempdir().expect("dir");
+    let backups = root.path().join("backups");
+    let store_dir = root.path().join("source");
+    let source = RaftStore::open(store_config(&store_dir, 1))
+        .await
+        .expect("source");
+    drop(start_vault(&source, ring()).await);
+    populate(Arc::new(source.clone()), &ring()).await;
+    let first_alone = KekRing::new(kek(1));
+    let before = source.digest(None).await.expect("digest");
+
+    let refused =
+        create::from_live(&source, &first_alone, request(Target::Dir(backups.clone()))).await;
+    assert_refused(refused, "mem-00000002", &backups);
+    let created = create::from_live(&source, &ring(), request(Target::Dir(backups.clone())))
+        .await
+        .expect("both keys are loaded");
+    assert!(verified(&created, root.path()).await >= 5);
+    let after = source.digest(None).await.expect("digest");
+    assert_eq!(
+        (after.revision, after.sha256),
+        (before.revision, before.sha256),
+        "a backup, refused or written, changes nothing in the store"
+    );
+    source.shutdown().await.expect("shutdown");
+    drop(source);
+
+    let offline = root.path().join("offline");
+    let refused = create::from_closed(
+        &store_dir,
+        NodeId(1),
+        &first_alone,
+        request(Target::Dir(offline.clone())),
+    )
+    .await;
+    assert_refused(refused, "mem-00000002", &offline);
+    let created = create::from_closed(
+        &store_dir,
+        NodeId(1),
+        &ring(),
+        request(Target::Dir(offline)),
+    )
+    .await
+    .expect("both keys are loaded");
+    assert!(verified(&created, root.path()).await >= 5);
+}
+
+/// A node without a single secret gets its backup, also when it holds a newer key that is not
+/// active yet. Without the active key it is refused although no secret names that key: a
+/// node restored from such a file would not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_without_a_secret_gets_a_backup_with_its_active_key() {
+    let root = tempfile::tempdir().expect("dir");
+    let backups = root.path().join("backups");
+    let source = RaftStore::open(store_config(&root.path().join("source"), 1))
+        .await
+        .expect("source");
+    drop(start_vault(&source, ring()).await);
+
+    let refused = create::from_live(
+        &source,
+        &KekRing::new(kek(1)),
+        request(Target::Dir(backups.clone())),
+    )
+    .await;
+    assert_refused(refused, "mem-00000002", &backups);
+    for healthy in [ring(), ring().with_newer(kek(3))] {
+        let created = create::from_live(&source, &healthy, request(Target::Dir(backups.clone())))
+            .await
+            .expect("the active key is loaded");
+        assert_eq!(verified(&created, root.path()).await, 0);
+    }
+    source.shutdown().await.expect("shutdown");
+}
+
+/// A cluster member that has not fetched the newest key yet writes no backup; once it holds
+/// the key it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_member_writes_a_backup_once_it_holds_the_newest_key() {
+    let cluster = InProcessCluster::start(3, &ConformanceConfig::default()).await;
+    let leader = cluster.wait_for_leader().await;
+    populate(Arc::new(leader.clone()), &ring()).await;
+    let vault = start_vault(&leader, ring()).await;
+    vault.rotate_kek(&ctx(), kek(3)).await.expect("rotated");
+    let follower = cluster.a_follower().await;
+    follower
+        .digest(Some(leader.status().revision))
+        .await
+        .expect("the follower catches up");
+    let root = tempfile::tempdir().expect("dir");
+    let backups = root.path().join("backups");
+
+    let refused =
+        create::from_live(&follower, &ring(), request(Target::Dir(backups.clone()))).await;
+    assert_refused(refused, "mem-00000003", &backups);
+    let created = create::from_live(
+        &follower,
+        &ring().with_newer(kek(3)),
+        request(Target::Dir(backups)),
+    )
+    .await
+    .expect("the key has arrived");
+    assert!(verified(&created, root.path()).await >= 5);
+    cluster.shutdown().await;
+}
+
+/// Every secret is opened, not one for each key: a single one that does not open (here the
+/// envelope of another row) stops the restore, so it stops the backup. The refusal names that
+/// secret and not the key settings, and what it says to do is what the vault allows: a new
+/// value is refused, a deletion is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_secret_that_does_not_open_refuses_the_backup() {
+    let root = tempfile::tempdir().expect("dir");
+    let backups = root.path().join("backups");
+    let source = RaftStore::open(store_config(&root.path().join("source"), 1))
+        .await
+        .expect("source");
+    let secrets = populate(Arc::new(source.clone()), &ring()).await;
+    let view = source.read(ReadConsistency::Local).await.expect("view");
+    let rows = view
+        .scan(&SECRETS, KeyRange::all(), 10, false)
+        .expect("scan");
+    let (damaged, _) = *secrets.last().expect("a last secret");
+    let key = encode_key(&damaged.secret);
+    assert_ne!(
+        rows[0].0, key,
+        "another secret under the same key opens first"
+    );
+    let mut batch = WriteBatch::for_request(&ctx());
+    batch.put(SECRETS, key, rows[0].1.value.clone());
+    source.propose(batch).await.expect("moved");
+
+    let refused = create::from_live(&source, &ring(), request(Target::Dir(backups.clone()))).await;
+    let text = refusal(refused, &backups);
+    let id = damaged.secret.to_string();
+    assert!(text.contains(&id), "the refusal names {id}: {text}");
+    assert!(!text.contains("key settings"), "every key is there: {text}");
+    assert!(text.contains("delete it"), "and what helps: {text}");
+
+    let vault = StoreVault::open(Arc::new(source.clone()), ring())
+        .await
+        .expect("vault");
+    let value = SecretBytes::new(b"a new value".to_vec());
+    let replaced = vault.replace(&ctx(), damaged, value).await;
+    assert_eq!(replaced, Err(VaultError::Integrity));
+    vault.delete(&ctx(), damaged).await.expect("deleted");
+    let created = create::from_live(&source, &ring(), request(Target::Dir(backups)))
+        .await
+        .expect("every secret opens again");
+    assert!(verified(&created, root.path()).await >= 4);
+    source.shutdown().await.expect("shutdown");
+}
+
+/// Writes the backup again without the key `id`, as a build that did not check the keys could
+/// write it.
+fn without_key(created: &create::Created, id: &str) -> PathBuf {
+    let input = std::fs::File::open(&created.path).expect("open");
+    let mut reader = archive::Reader::open(input, Unlock::Passphrase(PASSPHRASE)).expect("reader");
+    let mut manifest = reader.manifest().clone();
+    manifest.kek.generations.retain(|known| known != id);
+    manifest.kek.active = manifest.kek.generations.last().expect("a key").clone();
+    let mut parts = Vec::new();
+    for entry in &mut manifest.parts {
+        let mut bytes = Vec::new();
+        reader.next_part(&mut bytes).expect("part");
+        if entry.name == archive::PART_KEKS {
+            let mut keys = archive::decode_keks(&bytes).expect("keys");
+            keys.retain(|key| key.id != id);
+            bytes = archive::encode_keks(&keys).expect("keys").to_vec();
+            *entry = archive::entry_of(archive::PART_KEKS, &bytes);
+        }
+        parts.push(bytes);
+    }
+    let sources = manifest
+        .parts
+        .iter()
+        .cloned()
+        .zip(&parts)
+        .map(|(entry, bytes)| archive::PartSource {
+            entry,
+            reader: Box::new(bytes.as_slice()),
+        })
+        .collect();
+    let path = created.path.with_file_name(format!("without-{id}.tkbk"));
+    let out = std::fs::File::create(&path).expect("create");
+    let lock = Lock::Passphrase(PASSPHRASE, KdfParams::TEST);
+    archive::write(out, &[lock], &manifest, sources).expect("write");
+    path
+}
+
+/// The settings of the `file` provider with the key file of `active` and those of `retired`.
+fn key_files(root: &Path, active: u8, retired: &[u8]) -> KekConfig {
+    let file = |n: u8| {
+        let path = root.join(format!("key-{n}"));
+        std::fs::write(&path, [n; 32]).expect("key file");
+        path
+    };
+    KekConfig::File {
+        path: file(active),
+        retired: retired.iter().copied().map(file).collect(),
+    }
+}
+
+/// A backup of a node whose second key file took over at a start while every secret stayed
+/// under the first one.
+struct TwoKeys {
+    created: create::Created,
+    secrets: Vec<(SecretRef, Vec<u8>)>,
+    first: String,
+    active: String,
+}
+
+async fn backup_with_two_keys(root: &Path) -> TwoKeys {
+    let load = |kek: KekConfig| kek.load(KekInit::Require).expect("keys");
+    let source = RaftStore::open(store_config(&root.join("source"), 1))
+        .await
+        .expect("source");
+    let first = load(key_files(root, 1, &[]));
+    drop(start_vault(&source, first.clone()).await);
+    let secrets = populate(Arc::new(source.clone()), &first).await;
+    let both = load(key_files(root, 2, &[1]));
+    drop(start_vault(&source, both.clone()).await);
+    let created = create::from_live(&source, &both, request(Target::Dir(root.join("backups"))))
+        .await
+        .expect("backup");
+    source.shutdown().await.expect("shutdown");
+    TwoKeys {
+        created,
+        secrets,
+        first: first.active().id().to_owned(),
+        active: both.active().id().to_owned(),
+    }
+}
+
+/// Whether `text` says that the backup lacks `active` and what helps.
+fn says_what_helps(text: &str, active: &str) -> bool {
+    text.contains(active) && text.contains("does not start") && text.contains("kek.retired")
+}
+
+/// `tenko backup verify` of a file whose keys open every secret but that lacks the
+/// installation's active key fails and says why. One whose keys do not open the secrets is
+/// refused by verify and by restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_refuses_a_file_without_the_active_key() {
+    let root = tempfile::tempdir().expect("dir");
+    let two = backup_with_two_keys(root.path()).await;
+    assert!(verified(&two.created, root.path()).await >= 5);
+
+    let passphrase_file = root.path().join("passphrase");
+    std::fs::write(&passphrase_file, PASSPHRASE).expect("passphrase");
+    let args = cli::VerifyArgs {
+        file: without_key(&two.created, &two.active),
+        unlock: cli::UnlockArgs {
+            key_file: None,
+            passphrase: cli::PassphraseArgs {
+                passphrase_stdin: false,
+                passphrase_file: Some(passphrase_file),
+            },
+        },
+        work_dir: Some(root.path().to_path_buf()),
+        json: false,
+    };
+    let failure = tokio::task::spawn_blocking(move || cli::verify(&args))
+        .await
+        .expect("joined")
+        .expect_err("a node restored from the file does not start");
+    let message = &failure.message;
+    assert_eq!(failure.status, exit::INTEGRITY, "{message}");
+    assert!(message.contains("[backup.check_failed]"), "{message}");
+    assert!(says_what_helps(message, &two.active), "{message}");
+    assert_eq!(scratch_dirs(root.path()), 0);
+
+    let file = without_key(&two.created, &two.first);
+    let target = target(&root.path().join("refused"), 1);
+    let unlock = Unlock::Passphrase(PASSPHRASE);
+    for result in [
+        restore::check(&file, unlock, root.path(), NodeId(1)).await,
+        restore::restore(&file, unlock, &target, false).await,
+    ] {
+        let error = result.expect_err("the secrets do not open");
+        assert_eq!(error.code(), "backup.check_failed", "{error}");
+        assert!(error.to_string().contains(&two.first), "{error}");
+    }
+    assert!(!target.store_dir.exists(), "nothing restored stays");
+}
+
+/// A file without the installation's active key may be the last copy: a restore takes it and
+/// says in a note what it lacks. The node restored from it does not start as it is, and it
+/// starts with either of the key settings that the note names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_without_the_active_key_is_restored_with_a_note() {
+    let root = tempfile::tempdir().expect("dir");
+    let two = backup_with_two_keys(root.path()).await;
+    let file = without_key(&two.created, &two.active);
+    for (name, active, retired, starts) in [
+        ("the-old-key-alone", 1, &[][..], false),
+        ("a-new-key-alone", 3, &[][..], false),
+        ("a-new-key-with-the-old-one-retired", 3, &[1][..], true),
+        ("the-missing-key", 2, &[][..], true),
+    ] {
+        let data_dir = root.path().join(name);
+        let mut target = target(&data_dir, 1);
+        target.kek = key_files(root.path(), active, retired);
+        target.kek_options.file_dir = Some(data_dir.join("kek"));
+        for dry_run in [true, false] {
+            let report = restore::restore(&file, Unlock::Passphrase(PASSPHRASE), &target, dry_run)
+                .await
+                .expect("the file may be the last copy");
+            let notes = report.notes.join("\n");
+            assert!(says_what_helps(&notes, &two.active), "{name}: {notes}");
+        }
+        let store = RaftStore::open(store_config(&target.store_dir, 1))
+            .await
+            .expect("the restored store opens");
+        let ring = target
+            .kek
+            .load_with(KekInit::Require, &target.kek_options)
+            .expect("keys");
+        match try_start_vault(&store, ring).await {
+            Ok(vault) => {
+                assert!(starts, "{name} starts");
+                for (secret, value) in &two.secrets {
+                    let revealed = vault.get_system(&ctx(), *secret).await.expect("secret");
+                    assert_eq!(revealed.expose(), value.as_slice());
+                }
+            }
+            Err(error) => assert!(
+                !starts && matches!(error, VaultError::KekUnavailable { .. }),
+                "{name}: {error}"
+            ),
+        }
+        store.shutdown().await.expect("shutdown");
+    }
 }

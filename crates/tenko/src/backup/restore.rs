@@ -1,7 +1,7 @@
 //! Checking and restoring a backup (ADR 0016 items 6 to 8).
 //!
-//! [`check`] (`tenko backup verify`, `tenko backup restore --dry-run`) and [`restore`] run
-//! the same sequence; a check runs it in a temporary directory and removes it:
+//! [`check`] (`tenko backup verify`) and [`restore`] run the same sequence; a check and a
+//! dry run (`tenko backup restore --dry-run`) run it in a temporary directory and remove it:
 //!
 //! 1. open the file: the header, the key slot, the manifest (a wrong passphrase or key
 //!    fails here, before anything is written), and refuse a data format this build does
@@ -15,7 +15,8 @@
 //!    again as a single voter, which verifies the whole audit chain and elects it;
 //! 4. compare the store digest with the manifest, open every envelope of `vault.secrets`
 //!    with the key generations of the backup, compare the internal CA fingerprint and the
-//!    stored data format;
+//!    stored data format; a backup without the installation's active key fails a check, and
+//!    a restore, which may be from the last copy, says so in a note;
 //! 5. a restore then writes the restore notice into the store itself (`backup.restore_pending`),
 //!    seals the key generations with the provider of this host, writes the format marker,
 //!    the imported TLS files and the configuration (under `restored/`) and the restore
@@ -46,16 +47,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tenko_auth::encoding::hex_encode;
 use tenko_core::{
-    NodeId, RequestCtx, SystemComponent, Timestamp, secret::VaultEnvelope, table::TableDef,
+    NodeId, RequestCtx, SecretId, SystemComponent, Timestamp, codec::key::decode_key,
+    secret::VaultEnvelope, table::TableDef,
 };
 use tenko_store::{
-    KeyRange, ReadConsistency, Store as _, WriteBatch, format,
+    KeyRange, ReadConsistency, ReadView, Store as _, WriteBatch, format,
     raft::{RaftStore, network::SNAPSHOT_CHUNK, types::SnapshotMeta},
 };
 use tenko_vault::{
-    KekConfig, KekOptions, KekProtection, KekProvider, KekRing,
+    KekConfig, KekOptions, KekProtection, KekProvider, KekRing, VaultError,
     envelope::{self, RowBinding},
     kek::LocalKek,
+    kek_state,
     tables::SECRETS,
     transfer::TransferredKek,
 };
@@ -90,6 +93,10 @@ pub const CONFIG_FILE: &str = "tenko.toml";
 pub const TLS_CERT_FILE: &str = "tls-certificate.pem";
 /// The file a restore writes the imported TLS key to.
 pub const TLS_KEY_FILE: &str = "tls-key.pem";
+
+/// What [`BackupError::CheckFailed`] names when a key is missing; a secret that does not open
+/// although its key is there is damaged.
+pub(crate) const KEYS: &str = "key-encryption keys";
 
 /// What [`restore`] leaves for the first start (`restored.json` and [`PENDING`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,13 +215,24 @@ fn millis(duration: Duration) -> u64 {
 ///
 /// # Errors
 ///
-/// The first [`BackupError`] the check meets.
+/// The first [`BackupError`] the check meets; the last one is a missing active key.
 pub async fn check(
     file: &Path,
     unlock: Unlock<'_>,
     work_parent: &Path,
     node: NodeId,
 ) -> Result<Report, BackupError> {
+    let (report, lacks) = examine(file, unlock, work_parent, node).await?;
+    lacks.map_or(Ok(report), |detail| Err(BackupError::check(KEYS, detail)))
+}
+
+/// [`check`], with the missing active key of [`verify_store`] beside the report.
+async fn examine(
+    file: &Path,
+    unlock: Unlock<'_>,
+    work_parent: &Path,
+    node: NodeId,
+) -> Result<(Report, Option<String>), BackupError> {
     let started = Instant::now();
     let work = work_parent.join(format!(
         ".tenko-backup-check-{}",
@@ -226,22 +244,20 @@ pub async fn check(
     let ring = memory_ring(&unpacked.generations)?;
     let store_dir = work.join("store");
     let store = install(&store_dir, node, "", &report.manifest, &unpacked.snapshot).await?;
-    let checked = verify_store(&store, &report.manifest, &ring).await;
+    let checked = verify_store(&store, &mut report, &ring).await;
     let closed = store.shutdown().await;
     drop(store);
-    let (envelopes, fingerprint) = checked?;
+    let lacks = checked?;
     closed?;
-    report.digest_matches = true;
-    report.envelopes = envelopes;
-    report.ca_fingerprint = fingerprint;
     report.node = node.0;
     report.dry_run = true;
     report.duration_ms = millis(started.elapsed());
-    Ok(report)
+    Ok((report, lacks))
 }
 
 /// Restores a backup into `target`, or with `dry_run` checks that it would restore there
-/// and writes nothing into it.
+/// and writes nothing into it. A backup without the installation's active key is restored,
+/// and [`Report::notes`] says what the node then needs.
 ///
 /// # Errors
 ///
@@ -267,14 +283,15 @@ pub async fn restore(
             .parent()
             .filter(|parent| parent.is_dir())
             .map_or_else(std::env::temp_dir, Path::to_path_buf);
-        let mut report = match check(file, unlock, &parent, target.node).await {
+        let (mut report, lacks) = match examine(file, unlock, &parent, target.node).await {
             Err(BackupError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::PermissionDenied =>
             {
-                check(file, unlock, &std::env::temp_dir(), target.node).await?
+                examine(file, unlock, &std::env::temp_dir(), target.node).await?
             }
             checked => checked?,
         };
+        report.notes.extend(lacks);
         report.notes.push(format!(
             "dry run: nothing was written to {}; the key generations would be sealed with the \
              {} provider",
@@ -300,7 +317,7 @@ pub async fn restore(
     )
     .await?;
     let notice = Notice::of(file, &report);
-    let checked = match verify_store(&store, &report.manifest, &ring).await {
+    let checked = match verify_store(&store, &mut report, &ring).await {
         // The store is what the backup recorded: the notice goes into it, after the
         // digest was compared, so that the first start finds it even without the file.
         Ok(checked) => write_pending(&store, &notice).await.map(|()| checked),
@@ -308,7 +325,7 @@ pub async fn restore(
     };
     let closed = store.shutdown().await;
     drop(store);
-    let (envelopes, fingerprint) = checked?;
+    let lacks = checked?;
     closed?;
 
     // The store is complete: seal the key generations with this host's provider. The files
@@ -318,12 +335,10 @@ pub async fn restore(
     cleanup.disarm();
     let written = std::mem::take(&mut written.0);
 
-    report.digest_matches = true;
-    report.envelopes = envelopes;
-    report.ca_fingerprint = fingerprint;
     report.node = target.node.0;
     report.dry_run = false;
     report.written = written;
+    report.notes.extend(lacks);
     add_restore_notes(&mut report, target.node, protection);
     report.duration_ms = millis(started.elapsed());
     Ok(report)
@@ -660,7 +675,7 @@ pub fn filtered(text: &str) -> String {
 }
 
 /// A ring of the backup's generations in memory, the active one last.
-fn memory_ring(generations: &[TransferredKek]) -> Result<KekRing, BackupError> {
+pub(crate) fn memory_ring(generations: &[TransferredKek]) -> Result<KekRing, BackupError> {
     let keks = generations
         .iter()
         .map(|kek| {
@@ -762,13 +777,14 @@ async fn install_snapshot(
     Ok(())
 }
 
-/// The digest, envelope, CA and format checks; returns the envelopes opened and the CA
-/// fingerprint.
+/// The digest, envelope, CA and format checks, with what they found in `report`; returns what
+/// a missing active key means, when the backup lacks it.
 async fn verify_store(
     store: &RaftStore,
-    manifest: &Manifest,
+    report: &mut Report,
     ring: &KekRing,
-) -> Result<(u64, Option<String>), BackupError> {
+) -> Result<Option<String>, BackupError> {
+    let manifest = &report.manifest;
     let digest = store.digest(None).await?;
     let expected = &manifest.digest;
     if hex_encode(&digest.sha256) != expected.sha256
@@ -799,6 +815,35 @@ async fn verify_store(
             "the CA root differs from the one the backup recorded",
         ));
     }
+    report.envelopes = open_secrets(view.as_ref(), ring)?;
+    report.ca_fingerprint = fingerprint;
+    report.digest_matches = true;
+    Ok(missing_active(view.as_ref(), ring)?.map(|id| {
+        format!(
+            "the backup lacks the installation's active key-encryption key {}. Its secrets open, \
+             but a node restored from it does not start as it is. It starts when it is restored \
+             with key settings ([kek]) that hold the missing key, or, when every key of the \
+             backup ({}) is a key file, with a new key file as kek.path and those files listed \
+             in kek.retired",
+            filtered(&id),
+            ring.ids().collect::<Vec<_>>().join(", ")
+        )
+    }))
+}
+
+/// The installation's active key, when `ring` lacks it: a node with the keys of `ring` alone
+/// does not start then, even when they open every secret.
+pub(crate) fn missing_active(
+    view: &dyn ReadView,
+    ring: &KekRing,
+) -> Result<Option<String>, BackupError> {
+    let active = kek_state::read_state(view)?.map(|(state, _)| state.active);
+    Ok(active.filter(|id| !ring.contains(id)))
+}
+
+/// Opens every envelope of `vault.secrets` with `ring`; returns their count. The error names
+/// the secret that does not open, never its content.
+pub(crate) fn open_secrets(view: &dyn ReadView, ring: &KekRing) -> Result<u64, BackupError> {
     let mut envelopes = 0u64;
     let mut after = None;
     loop {
@@ -811,27 +856,28 @@ async fn verify_store(
         };
         after = Some(last.clone());
         for (key, versioned) in page {
+            let failed = |error: VaultError| {
+                let missing = matches!(error, VaultError::UnknownKek { .. });
+                let id = decode_key::<SecretId>(&key)
+                    .map_or_else(|_| hex_encode(&key), |id| id.to_string());
+                BackupError::check(
+                    if missing { KEYS } else { "secrets" },
+                    filtered(&format!("the secret {id} does not open: {error}")),
+                )
+            };
             let sealed = VaultEnvelope::from_bytes(&versioned.value)
-                .map_err(|error| BackupError::check("secrets", error))?;
+                .map_err(|error| failed(error.into()))?;
             let row = RowBinding {
                 table: &SECRETS,
                 key: &key,
             };
             // The value is zeroized when `opened` drops.
-            let opened = envelope::open(ring, row, &sealed).map_err(|error| {
-                BackupError::check(
-                    "secrets",
-                    format!(
-                        "an envelope wrapped by {} does not open: {error}",
-                        sealed.key_id
-                    ),
-                )
-            })?;
+            let opened = envelope::open(ring, row, &sealed).map_err(failed)?;
             drop(opened);
             envelopes += 1;
         }
     }
-    Ok((envelopes, fingerprint))
+    Ok(envelopes)
 }
 
 /// Writes `bytes` to a new file of this process alone (mode 0600 on Unix) and adds it to

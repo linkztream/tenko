@@ -14,10 +14,13 @@
 //! - A backup is refused the way the documentation says: a wrong passphrase (exit status 6),
 //!   a changed byte or a truncated file (9), a restore into a data directory that holds a
 //!   store (2).
+//! - An offline backup is written only with the keys that open it: with other key settings
+//!   than the server's it is refused, names the missing key and leaves no file.
 
 mod serve_support;
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Instant,
@@ -509,4 +512,89 @@ fn ops_07_a_wrong_passphrase_and_a_damaged_file_are_refused_and_nothing_is_resto
     let into_source = restore(&file, &source.node, &passphrase, &[]);
     into_source.assert_code(2);
     into_source.assert_stderr_contains("backup.restore.target_not_empty");
+}
+
+/// Every file under `dir`, with its bytes.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(dir).expect("a directory") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            let bytes = fs::read(&path).expect("a file");
+            found.insert(path, bytes);
+        }
+    }
+    found
+}
+
+/// OPS-07: beside a stopped server whose key was rotated, a command that loads the first key
+/// alone (its key settings are not the server's) writes no backup, says which key is missing
+/// and changes nothing. With the server's settings the backup is written and verifies.
+#[test]
+fn ops_07_an_offline_backup_without_the_active_key_is_refused_and_leaves_no_file() {
+    let mut source = source();
+    let passphrase = passphrase_file(&source.node);
+    source.server.stop().assert_graceful_shutdown();
+    let config = source.node.config_path();
+    let rotated = run_tenko(&["kek", "rotate", "--config", text(&config)], &[]);
+    rotated.assert_code(0);
+    let active = rotated
+        .stdout
+        .strip_prefix("rotated to ")
+        .and_then(|rest| rest.split(':').next())
+        .unwrap_or_else(|| panic!("the new key is named\n{}", rotated.diagnostics()))
+        .to_owned();
+
+    let out = source.node.root().join("offline");
+    fs::create_dir(&out).expect("the target directory");
+    let create = |env: &[(&str, &str)]| {
+        let args = [
+            "backup",
+            "create",
+            "--config",
+            text(&config),
+            "--out",
+            text(&out),
+            "--passphrase-file",
+            text(&passphrase),
+        ];
+        run_tenko(&args, env)
+    };
+    let before = files(&source.node.data_dir());
+    let elsewhere = source.node.root().join("other-keys");
+    let refused = create(&[("TENKO_KEK__DIR", text(&elsewhere))]);
+    refused.assert_code(9);
+    refused.assert_stderr_contains("backup.check_failed");
+    refused.assert_stderr_contains(&active);
+    assert!(files(&out).is_empty(), "{:?}", files(&out).keys());
+    assert_eq!(
+        fs::read_dir(&out).expect("the target directory").count(),
+        0,
+        "no work directory stays"
+    );
+    assert!(
+        before == files(&source.node.data_dir()),
+        "a refused backup changes nothing in the data directory"
+    );
+
+    create(&[]).assert_code(0);
+    let written: Vec<PathBuf> = files(&out).into_keys().collect();
+    assert_eq!(written.len(), 1, "{written:?}");
+    let verified = run_tenko(
+        &[
+            "backup",
+            "verify",
+            text(&written[0]),
+            "--passphrase-file",
+            text(&passphrase),
+            "--json",
+        ],
+        &[],
+    );
+    verified.assert_code(0);
+    let report = verified.json();
+    assert_eq!(report["manifest"]["kek"]["active"], active.as_str());
+    assert!(report["envelopes"].as_u64() > Some(0), "{report}");
 }

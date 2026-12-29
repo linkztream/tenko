@@ -6,7 +6,7 @@
 //! | Endpoint | Success | Errors |
 //! |---|---|---|
 //! | `GET /system/backups` | 200 [`BackupStatusView`]: the settings, the last good and failed backups, the recent backups, the restore notice and the warnings | 401, 403, 501, 503 |
-//! | `POST /system/backups` | 201 [`BackupRunView`] of the backup written | 401, 403 (`auth.forbidden`, `auth.step_up_required`), 409 `backup.running`, 422 `backup.key.missing`, `backup.passphrase.weak`, `backup.key.invalid`, 500 `backup.io`, 501, 503 |
+//! | `POST /system/backups` | 201 [`BackupRunView`] of the backup written | 401, 403 (`auth.forbidden`, `auth.step_up_required`), 409 `backup.running`, 422 `backup.key.missing`, `backup.passphrase.weak`, `backup.key.invalid`, `backup.check_failed`, 500 `backup.io`, 501, 503 |
 //! | `PUT /system/backups/settings` | 200 [`BackupSettingsView`] | 400, 401, 403 (`auth.forbidden`, `auth.step_up_required`), 409 `sys.store.precondition_failed`, 422 `backup.settings.invalid`, `backup.key.invalid`, 501, 503 |
 //!
 //! # The service
@@ -189,7 +189,7 @@ async fn get_backups(
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`), or the session was not signed in within the last five minutes (`auth.step_up_required`, parameter `required`: `fresh`); personal tokens are refused with `auth.forbidden`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A backup is running on this controller (`backup.running`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 422, description = "No recipient is configured and no passphrase given (`backup.key.missing`), the passphrase is shorter than 12 characters (`backup.passphrase.weak`, parameter `min`), or the configured recipient is invalid (`backup.key.invalid`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 422, description = "No recipient is configured and no passphrase given (`backup.key.missing`), the passphrase is shorter than 12 characters (`backup.passphrase.weak`, parameter `min`), the configured recipient is invalid (`backup.key.invalid`), or the keys of this controller lack the installation's active key or do not open every secret, and no file was written (`backup.check_failed`, parameter `check`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "The backup could not be written (`backup.io`, `backup.internal`); the failure is recorded", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "This server has no backup service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")

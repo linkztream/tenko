@@ -56053,7 +56053,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No recipient is configured and no passphrase given (`backup.key.missing`), the passphrase is shorter than 12 characters (`backup.passphrase.weak`, parameter `min`), or the configured recipient is invalid (`backup.key.invalid`) */
+            /** @description No recipient is configured and no passphrase given (`backup.key.missing`), the passphrase is shorter than 12 characters (`backup.passphrase.weak`, parameter `min`), the configured recipient is invalid (`backup.key.invalid`), or the keys of this controller lack the installation's active key or do not open every secret, and no file was written (`backup.check_failed`, parameter `check`) */
             422: {
                 headers: {
                     [name: string]: unknown;

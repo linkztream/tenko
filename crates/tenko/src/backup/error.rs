@@ -58,7 +58,7 @@ pub enum BackupError {
     /// The restored state differs from the state the backup recorded (`backup.digest_mismatch`).
     #[error("the restored store does not match the backup: {0}")]
     DigestMismatch(String),
-    /// A check of the restored state failed: audit chain, envelopes, CA (`backup.check_failed`).
+    /// A check of the state failed: audit chain, keys, secrets, CA (`backup.check_failed`).
     #[error("{what}: {detail}")]
     CheckFailed {
         /// What was checked.
