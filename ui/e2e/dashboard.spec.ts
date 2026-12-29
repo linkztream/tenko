@@ -42,7 +42,7 @@ test("the header says the node's facts and the blocks follow in reading order", 
   await expect(facts).toContainText(status.version);
   if (status.node.name) await expect(facts).toContainText(status.node.name);
   // The disk of the data directory is read on every platform.
-  await expect(facts).toContainText(/\d+(\.\d)? of \d+(\.\d)? GiB free/);
+  await expect(facts).toContainText(/\b\d{1,3}(,\d{3})*(\.\d)? of \d{1,3}(,\d{3})*(\.\d)? GiB free/);
   await expect(page.getByTestId("dashboard-attention")).toHaveAttribute("data-state", /attention|clear/);
   await expect(page.getByTestId("hidden-line")).toBeVisible();
   // Lab draws the controller's metrics in the system panel once the first sample is in.
