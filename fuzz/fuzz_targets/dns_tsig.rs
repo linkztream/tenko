@@ -69,7 +69,8 @@ fn check_answer(out: &[u8], id: u16) {
 // fudge, bit 2 corrupts the last octet of the MAC. The rest is the message. It goes
 // through the TSIG reader and verifier, the UPDATE parser with the format rules of RFC
 // 2136, the prerequisites against a few RRsets, and the answer writer, signed in the MAC
-// chain when the request verified and checked by the verifier of the other side.
+// chain when the request verified and checked by the verifier of the other side; a request
+// that does not verify also gets the refusal of an update on a lost GSS-TSIG context.
 fuzz_target!(|data: &[u8]| {
     let [control, body @ ..] = data else {
         return;
@@ -100,6 +101,13 @@ fuzz_target!(|data: &[u8]| {
                     let _ = tsig::refusal_tsig(&mut out, &refused, &view, NOW, MAX_MESSAGE_LEN);
                     let id = wire::parse_header(message).expect("header").id;
                     check_answer(&out, id);
+                }
+                // The answer to an update on a lost GSS-TSIG context, whatever the algorithm.
+                if let Some(out) = tsig::lost_context_refusal(message, &view, MAX_MESSAGE_LEN) {
+                    check_answer(&out, wire::parse_header(message).expect("header").id);
+                    assert!(out.len() <= message.len());
+                    let back = tsig::find(&out).expect("parses").expect("signed");
+                    assert_eq!((back.error, back.mac), (tsig::error::BADKEY, view.mac));
                 }
                 None
             }

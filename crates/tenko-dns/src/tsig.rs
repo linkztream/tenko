@@ -16,7 +16,8 @@
 //! a MAC shorter than half the hash or 10 octets is FORMERR), then the time window of
 //! [`FUDGE`] seconds (BADTIME). A refused request is answered NOTAUTH with the TSIG error;
 //! BADKEY and BADSIG answers carry an empty MAC, a BADTIME answer is signed and carries
-//! the server's time ([`refusal_tsig`]).
+//! the server's time ([`refusal_tsig`]). One answer departs from this, to an UPDATE on a
+//! security context that the node does not hold ([`lost_context_refusal`]).
 //!
 //! Keys come from the zone service's key access ([`crate::zone::ZoneService::tsig_key`])
 //! into a [`Keyring`] that the transfer and NOTIFY paths read without a lock. Once the key
@@ -904,6 +905,29 @@ pub fn refusal_tsig(
             wire::append_tsig(out, &record, max_len)
         }
     }
+}
+
+/// The answer to an UPDATE signed on a security context that the node does not hold: the
+/// octets of `request` to the end of its record `tsig`, with the flags of a REFUSED answer
+/// and the TSIG error BADKEY. `None` when that is longer than `max_len`. A Windows 11 client
+/// negotiates a new context only after REFUSED with its own MAC, which never verifies as an
+/// answer; after NOTAUTH it gives up (the deviation in `docs/CONFORMANCE.md`, RFC 3645).
+pub fn lost_context_refusal(
+    request: &[u8],
+    tsig: &TsigView<'_>,
+    max_len: usize,
+) -> Option<Vec<u8>> {
+    let end = wire::read_record(request, tsig.record_start)?.end();
+    if end > max_len {
+        return None;
+    }
+    let mut out = request[..end].to_vec();
+    // QR, opcode UPDATE, RCODE REFUSED; no flag of the request comes back.
+    out[2..4].copy_from_slice(&[0xA8, 0x05]);
+    // The error stands before the length and the octets of the other data.
+    let at = end - tsig.other.len() - 4;
+    out[at..at + 2].copy_from_slice(&error::BADKEY.to_be_bytes());
+    Some(out)
 }
 
 /// Verifies the answers to a request this side signed, in order, with the MAC chain: the

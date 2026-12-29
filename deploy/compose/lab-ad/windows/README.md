@@ -650,8 +650,8 @@ pktmon stop
 pktmon etl2pcap C:\lab\w13.etl -o C:\lab\w13-<machine>.pcapng
 ```
 
-**Expect:** each machine's first update after the restart is answered NOTAUTH with BADKEY
-(the context is gone); it negotiates again with TKEY, and the update succeeds; nothing is
+**Expect:** an update on a context from before the restart is answered REFUSED with BADKEY and
+the request's own MAC; the machine negotiates again with TKEY, and the update succeeds; nothing is
 refused for ownership (the owners are in the store, not in the contexts). **Keep:**
 `captures/w13-dc1.pcapng`, `captures/w13-pc1.pcapng`, `results/w13.txt`.
 

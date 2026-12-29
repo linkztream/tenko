@@ -36,7 +36,8 @@
 //! [`GssSettings::context_max_secs`] after its establishment; when
 //! [`GssSettings::contexts_max`] are held, the expired ones go and then the one idle
 //! longest. Contexts are neither stored nor replicated: a restart drops them and the
-//! clients negotiate again (BADKEY on the old context).
+//! clients are expected to negotiate again (REFUSED with BADKEY on the old context,
+//! [`crate::tsig::lost_context_refusal`]; measured for Windows 11 alone).
 //!
 //! **The seam with the account's lifecycle.** The keys of the account arrive through a
 //! [`KeyHandle`]: the controller's watcher of the vault secret `dns.krb` calls
@@ -483,7 +484,7 @@ impl Tkey {
             .map(|installed| (installed.realm.clone(), installed.spns.clone()))
     }
 
-    fn service(&self) -> Option<Arc<Service>> {
+    pub(crate) fn service(&self) -> Option<Arc<Service>> {
         self.acceptor
             .read()
             .unwrap_or_else(PoisonError::into_inner)

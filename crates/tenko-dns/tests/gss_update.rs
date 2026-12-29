@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+use tenko_core::dns::EncryptionType::Aes256CtsHmacSha1;
+use tenko_core::dns::QueryTransport::{Doh, Dot, Tcp, Udp};
 use tenko_core::{
     RequestCtx, SystemComponent,
     audit::AuditDraft,
@@ -28,21 +30,21 @@ use tenko_core::{
 use tenko_dns::{
     catalog::{self, CatalogHandle},
     index::{DefaultScopes, Index as _, Lookup},
-    respond::Conn,
+    respond::{Conn, ReplyPath},
     store_feed,
     tkey::{
         GssContext, GssSettings, Tkey,
         testing::{Initiator, SPN, key, key_set, pair, realm},
         wire::{self as tkey_wire, answer_record, mode},
     },
-    tsig::{self, GSS_TSIG, MacKey, Signer, TsigKey, Verifier},
+    tsig::{self, GSS_TSIG, Mac, MacKey, Signer, TsigError, TsigKey, Verifier},
     update::{
-        UpdatePath, UpdateSettings,
+        UpdatePath, UpdateSettings, UpdateSink as _,
         message::{CLASS_ANY, CLASS_IN, CLASS_NONE, TYPE_ANY, push_record, rcode, write_request},
         policy::{ProfileCell, UpdateProfile},
     },
-    wire::{self, MAX_MESSAGE_LEN},
-    xfr::{Directory, TransferAudit},
+    wire::{self, MAX_MESSAGE_LEN, TsigRecord},
+    xfr::{self, Directory, StoreJournal, TransferAudit, TransferSink as _, out::XfrOut},
     zone::{
         NewZone, ZoneChange, ZoneConfig, ZoneService,
         acl::NewAcl,
@@ -921,8 +923,9 @@ async fn dns_28_the_policy_checks_the_principal() {
     assert_eq!(wire::parse_header(&answer).expect("header").rcode, 5);
 }
 
-/// DNS-28, E43: an update on an unknown or expired context is NOTAUTH with BADKEY, a skewed
-/// signature NOTAUTH with BADTIME, and a replayed signed update NOTAUTH with BADSIG.
+/// DNS-28, E43: on a node that holds the account's keys an update on an unknown or expired
+/// context is REFUSED with BADKEY, a skewed signature NOTAUTH with BADTIME, and a replayed
+/// signed update NOTAUTH with BADSIG.
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
@@ -930,6 +933,7 @@ async fn dns_28_the_policy_checks_the_principal() {
 )]
 async fn dns_28_e43_unknown_expired_skewed_and_replayed() {
     let lab = lab().await;
+    install(&lab.tkey);
     let msg = Msg::default().add_a("pc05.corp.example.test", 50);
     // Unknown: the client's side of a context the node never held.
     let (_, stranger) = pair(
@@ -956,7 +960,7 @@ async fn dns_28_e43_unknown_expired_skewed_and_replayed() {
     assert_eq!(
         read(&answer),
         Got {
-            rcode: 9,
+            rcode: 5,
             tsig_error: Some(17)
         }
     );
@@ -986,7 +990,7 @@ async fn dns_28_e43_unknown_expired_skewed_and_replayed() {
     assert_eq!(
         read(&answer),
         Got {
-            rcode: 9,
+            rcode: 5,
             tsig_error: Some(17)
         }
     );
@@ -3908,4 +3912,373 @@ async fn without_owners_a_refused_account_reads_that_a_key_would_do() {
         assert!(got.refused(), "{at}: {got:?}");
         assert_eq!(got.text, read);
     }
+}
+
+// The answer to an update signed on a context that the node does not hold.
+
+/// The context that the node has lost, one that it holds, and [`KEY`], in wire form.
+const LOST: &[u8] = b"\x04lost\x04corp\x07example\x04test\x00";
+const HELD: &[u8] = b"\x04held\x04corp\x07example\x04test\x00";
+const HMAC: &[u8] = b"\x06update\x04corp\x07example\x04test\x00";
+/// Where the zone section of an update of [`ZONE`] ends.
+const ZONE_END: usize = 12 + 19 + 4;
+
+/// Installs the account's keys.
+fn install(tkey: &Arc<Tkey>) {
+    let keys = key_set(&key(Aes256CtsHmacSha1, 0x77), 5);
+    let installed = tkey.handle().install(realm(), &[SPN.to_owned()], keys);
+    installed.expect("install");
+}
+
+/// The TKEY handler of a new process that has the account's keys.
+fn restarted() -> Arc<Tkey> {
+    let tkey = Tkey::new(GssSettings::default());
+    install(&tkey);
+    tkey
+}
+
+/// The node's and the client's side of a context named `key_name`, made at `at`.
+fn context(key_name: &[u8], at: u64) -> (Arc<GssContext>, Arc<GssContext>) {
+    let from = "192.0.2.50".parse().expect("address");
+    pair(key_name, "pc05$@CORP.EXAMPLE.TEST", None, vec![], from, at)
+}
+
+/// [`open`] on a node that holds the account's keys.
+async fn node() -> Open {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    install(&open.lab.tkey);
+    open
+}
+
+impl Open {
+    /// Another process on the same zone, directory and audit sink, without GSS.
+    fn process(&self) -> UpdatePath {
+        UpdatePath::new(
+            self.lab.catalog.clone(),
+            Arc::clone(&self.directory),
+            Arc::clone(&self.lab.zones),
+            Arc::new(ProfileCell::new(UpdateProfile::Standard)),
+            Arc::clone(&self.audit) as Arc<dyn TransferAudit>,
+            self.lab.stop.child_token(),
+        )
+    }
+}
+
+async fn ask(path: &UpdatePath, request: &[u8], transport: QueryTransport) -> Vec<u8> {
+    let mut client = conn("192.0.2.50");
+    client.transport = transport;
+    path.answer(request, &client).await.expect("an answer")
+}
+
+fn an_update() -> Vec<u8> {
+    Msg::default().add_a("lost.corp.example.test", 50).bytes()
+}
+
+/// `message` with the TSIG record of a client of [`LOST`], as `change` leaves it.
+fn signed<'a>(message: &[u8], change: impl FnOnce(&mut TsigRecord<'a>)) -> Vec<u8> {
+    let mut record = TsigRecord {
+        key: LOST,
+        algorithm: GSS_TSIG,
+        time_signed: now(),
+        fudge: 300,
+        mac: &[0x5A; 28],
+        original_id: 0x2136,
+        error: 0,
+        other: &[],
+    };
+    change(&mut record);
+    let mut out = message.to_vec();
+    assert!(wire::append_tsig(&mut out, &record, MAX_MESSAGE_LEN));
+    out
+}
+
+/// The same with a MAC that makes it `len` octets long.
+fn of_length(len: usize) -> Vec<u8> {
+    let rest = signed(&an_update(), |r| r.mac = &[]).len();
+    signed(&an_update(), |r| r.mac = &[7; 2_000][..len - rest])
+}
+
+/// An update that `client` signed, and its MAC.
+fn signed_by(client: &Arc<GssContext>) -> (Vec<u8>, Mac) {
+    let mut request = an_update();
+    let mut signer = Signer::request(MacKey::Gss(Arc::clone(client)));
+    assert!(signer.sign(&mut request, now(), 0, &[], MAX_MESSAGE_LEN));
+    (request, signer.last_mac().expect("mac"))
+}
+
+/// The new answer: `request`, which ends with its TSIG record, with the flags word `A8 05`
+/// and the TSIG error 17, which stands before the length and the octets of the other data.
+fn refused(request: &[u8]) -> Vec<u8> {
+    let view = tsig::find(request).expect("parses").expect("signed");
+    let error = request.len() - view.other.len() - 4;
+    let mut answer = request.to_vec();
+    answer[2..4].copy_from_slice(&[0xA8, 0x05]);
+    answer[error..error + 2].copy_from_slice(&[0, 17]);
+    answer
+}
+
+/// The answer of RFC 8945: the header and the zone of `request`, and its TSIG record with
+/// `error`, the id of the header, no MAC and no other data.
+fn plain_refusal(request: &[u8], rcode: u8, error: u16) -> Vec<u8> {
+    let view = tsig::find(request).expect("parses").expect("signed");
+    let mut answer = request[..ZONE_END].to_vec();
+    answer[2..12].copy_from_slice(&[0xA8, rcode, 0, 1, 0, 0, 0, 0, 0, 0]);
+    signed(&answer, |r| {
+        (r.key, r.algorithm, r.mac) = (view.key, view.algorithm, &[]);
+        (r.time_signed, r.fudge, r.error) = (view.time_signed, view.fudge, error);
+        r.original_id = u16::from_be_bytes([request[0], request[1]]);
+    })
+}
+
+/// T1 (C1, C2, C3): whatever the update looks like and however the context went missing, the
+/// answer is the request to the end of its TSIG record with four octets changed.
+#[tokio::test]
+async fn an_update_on_a_lost_context_comes_back_refused_octet_for_octet() {
+    let open = node().await;
+    let small = Tkey::new(GssSettings {
+        contexts_max: 1,
+        ..GssSettings::default()
+    });
+    install(&small);
+    let full = open.process().with_gss(Arc::clone(&small));
+    let new = open.process().with_gss(restarted());
+    let expired = || open.lab.tkey.adopt(context(LOST, now() - 7_200).0);
+    let evicted = || {
+        small.adopt(context(LOST, now()).0);
+        small.adopt(context(HELD, now()).0);
+    };
+    let elsewhere = || open.lab.tkey.adopt(context(LOST, now()).0);
+    let ways: [(&str, &UpdatePath, &dyn Fn()); 4] = [
+        ("never made", &open.path, &|| {}),
+        ("expired", &open.path, &expired),
+        ("evicted", &full, &evicted),
+        ("held by the process before", &new, &elsewhere),
+    ];
+
+    let update = an_update();
+    let mut flags = update.clone();
+    flags[2..4].copy_from_slice(&[0x2F, 0xFF]);
+    // The owner's name ends in a pointer to the zone's.
+    let mut pointer = update.clone();
+    pointer.splice(ZONE_END + 5..ZONE_END + 24, [0xC0, 12]);
+    let mut no_zone = update.clone();
+    no_zone[5] = 0;
+    no_zone.drain(12..ZONE_END);
+    let mut two_zones = update.clone();
+    two_zones[5] = 2;
+    two_zones.splice(12..12, update[12..ZONE_END].to_vec());
+    let shapes = [
+        ("plain", signed(&update, |_| {})),
+        ("odd flags", signed(&flags, |_| {})),
+        ("another id", signed(&update, |r| r.original_id = 0x0BAD)),
+        ("an error", signed(&update, |r| r.error = 0x1234)),
+        ("other data", signed(&update, |r| r.other = b"other")),
+        ("a compressed name", signed(&pointer, |_| {})),
+        ("no MAC", signed(&update, |r| r.mac = &[])),
+        ("a long MAC", signed(&update, |r| r.mac = &[7; 200])),
+        ("an HMAC key", signed(&update, |r| r.key = HMAC)),
+        ("case", signed(&update, |r| r.algorithm = b"\x08GSS-Tsig\0")),
+        ("no zone", signed(&no_zone, |_| {})),
+        ("two zones", signed(&two_zones, |_| {})),
+    ];
+    for (way, path, lose) in ways {
+        for (shape, request) in &shapes {
+            let longer = [request, &b"after the record"[..]].concat();
+            for transport in [Udp, Tcp] {
+                for sent in [request, &longer] {
+                    lose();
+                    let got = ask(path, sent, transport).await;
+                    assert_eq!(got, refused(request), "{way}, {shape}, {transport:?}");
+                }
+            }
+        }
+    }
+}
+
+/// T2 (C4): the new answer goes out up to 512 octets over UDP and 1,232 on a stream; what
+/// stands after the TSIG record does not count.
+#[tokio::test]
+async fn a_refusal_on_a_lost_context_reaches_the_limit_of_its_transport() {
+    let open = node().await;
+    for (transport, limit) in [(Udp, 512), (Tcp, 1_232), (Dot, 1_232), (Doh, 1_232)] {
+        for (len, after) in [(limit - 1, 0), (limit, 0), (limit, 9)] {
+            let request = of_length(len);
+            let sent = [&request[..], &vec![1; after]].concat();
+            let got = ask(&open.path, &sent, transport).await;
+            assert_eq!(got, refused(&request), "{transport:?}, {len} and {after}");
+        }
+    }
+}
+
+/// T2 (C4, C2b): an answer over the limit, a request with an OPT record and a node without
+/// the account's keys keep the answer of RFC 8945.
+#[tokio::test]
+async fn a_long_update_an_opt_record_and_a_node_without_keys_keep_the_plain_refusal() {
+    let open = node().await;
+    let tkey = restarted();
+    tkey.adopt(context(LOST, now()).0);
+    tkey.handle().clear();
+    let cleared = open.process().with_gss(tkey);
+    let not_installed = open.process().with_gss(Tkey::new(GssSettings::default()));
+    let update = signed(&an_update(), |_| {});
+    let mut opt = an_update();
+    opt.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+    opt[11] = 1;
+    let opt = signed(&opt, |_| {});
+    for (transport, limit) in [(Udp, 512), (Tcp, 1_232), (Dot, 1_232), (Doh, 1_232)] {
+        for (what, path, request) in [
+            ("over the limit", &open.path, &of_length(limit + 1)),
+            ("an OPT record", &open.path, &opt),
+            ("without GSS", &open.process(), &update),
+            ("before its keys", &not_installed, &update),
+            ("after clear", &cleared, &update),
+        ] {
+            let got = ask(path, request, transport).await;
+            assert_eq!(got, plain_refusal(request, 9, 17), "{what}, {transport:?}");
+        }
+    }
+}
+
+/// T3 (C5): an update on a lost context leaves no audit record and writes nothing, now or
+/// before the zone's next update. What it counts and logs is in `gss_lost_context.rs`.
+#[tokio::test]
+async fn an_update_on_a_lost_context_writes_nothing() {
+    let open = node().await;
+    let revision = async || open.lab.zones.view(None).await.expect("view").revision();
+    let before = revision().await;
+    let request = signed(&an_update(), |_| {});
+    for transport in [Udp, Tcp] {
+        ask(&open.path, &request, transport).await;
+    }
+    assert_eq!(revision().await, before);
+    let next = Ops::default().add("next.corp.example.test", &a(51));
+    assert_eq!(open.bench().send(&open.account(), &next).await.rcode, 0);
+    let written = open.lab.rrset("lost.corp.example.test", Rtype::A).await;
+    assert_eq!(written, None);
+    assert!(open.audit.0.lock().expect("audit").is_empty());
+}
+
+/// T5 (C8): the refusals beside a lost context stay as they are, octet for octet. The time
+/// outside the window is a row of `dns_28_e43_unknown_expired_skewed_and_replayed`.
+#[tokio::test]
+async fn every_other_refusal_of_a_signature_stays_as_it_is() {
+    let open = node().await;
+    let (held, client) = context(HELD, now());
+    open.lab.tkey.adopt(held);
+    let (replay, _) = signed_by(&client);
+    assert_eq!(read(&ask(&open.path, &replay, Tcp).await), NOERROR);
+    let sent = |key: &'static [u8], algorithm: &'static [u8], mac: &'static [u8]| {
+        signed(&an_update(), |r| {
+            (r.key, r.algorithm, r.mac) = (key, algorithm, mac);
+        })
+    };
+    let (sha256, sha512) = (b"\x0bhmac-sha256\0", b"\x0bhmac-sha512\0");
+    let microsoft = b"\x03gss\x09microsoft\x03com\0";
+    for (what, request, rcode, error) in [
+        ("no such key", sent(LOST, sha256, &[1; 32]), 9, 17),
+        ("another algorithm", sent(HMAC, sha512, &[1; 64]), 9, 17),
+        ("the old GSS name", sent(LOST, microsoft, &[1; 28]), 9, 17),
+        ("a wrong HMAC", sent(HMAC, sha256, &[1; 32]), 9, 16),
+        ("a short HMAC", sent(HMAC, sha256, &[1; 8]), 1, 0),
+        ("held, a wrong MAC", sent(HELD, GSS_TSIG, &[1; 28]), 9, 16),
+        ("held, no MAC", sent(HELD, GSS_TSIG, &[]), 9, 16),
+        ("held, a long MAC", sent(HELD, GSS_TSIG, &[1; 200]), 9, 16),
+        ("held, a replay", replay, 9, 16),
+    ] {
+        for transport in [Udp, Tcp] {
+            let got = ask(&open.path, &request, transport).await;
+            let expected = plain_refusal(&request, rcode, error);
+            assert_eq!(got, expected, "{what}, {transport:?}");
+        }
+    }
+}
+
+/// T5 (C8): TKEY, transfers, NOTIFY and an update over the admission bounds, each signed on a
+/// lost context, are answered as before.
+#[tokio::test]
+async fn a_lost_context_changes_the_answer_to_an_update_alone() {
+    let open = node().await;
+    let mut delete = Vec::new();
+    tkey_wire::write_query(&mut delete, 1, LOST, GSS_TSIG, mode::DELETE, &[], 0);
+    let got = ask(&open.path, &signed(&delete, |_| {}), Tcp).await;
+    assert_eq!((read(&got).rcode, read(&got).tsig_error), (9, None));
+
+    let transfers = Arc::new(XfrOut::new(
+        open.lab.catalog.clone(),
+        Arc::clone(&open.directory),
+        Arc::new(StoreJournal::new(open.lab.memory.clone())),
+        Arc::clone(&open.audit) as Arc<dyn TransferAudit>,
+        None,
+    ));
+    // A query for AXFR, and a NOTIFY.
+    for (opcode, rtype) in [(0, 252), (4, 6)] {
+        let (mut request, zone) = (Vec::new(), name(ZONE).to_wire());
+        xfr::message::write_request(&mut request, 1, opcode, &zone, rtype, None);
+        let request = signed(&request, |_| {});
+        let mut answers = Arc::clone(&transfers).stream(request, conn("192.0.2.50"), false);
+        let answer = answers.recv().await.expect("an answer");
+        let view = tsig::find(&answer).expect("parses").expect("signed");
+        let got = (read(&answer).rcode, view.error, view.mac.len());
+        assert_eq!(got, (9, 17, 0), "opcode {opcode}");
+    }
+
+    // One client has 16 places, and the runtime of this test answers none of them before the
+    // first wait.
+    let (sender, mut answers) = tokio::sync::mpsc::channel(17);
+    let request = signed(&an_update(), |_| {});
+    for _ in 0..17 {
+        let reply = ReplyPath::Tcp(sender.clone());
+        open.path.submit(&request, &conn("192.0.2.50"), reply);
+    }
+    drop(sender);
+    assert_eq!(open.path.refused(), 1);
+    for place in 0..17 {
+        assert_eq!(answers.recv().await.is_some(), place < 16);
+    }
+}
+
+/// What `client` says of `answer` to the request that it signed with `mac`. The TSIG error is
+/// set to 0 first: a verifier stops at an error and never reads the MAC.
+fn judged(client: &Arc<GssContext>, mac: Mac, mut answer: Vec<u8>) -> Result<(), TsigError> {
+    let error = answer.len() - 4;
+    answer[error..error + 2].fill(0);
+    Verifier::new(MacKey::Gss(Arc::clone(client)), mac).verify(&answer, now())
+}
+
+/// A client's TKEY negotiation with `path`; its clock is in the second after the keys came.
+async fn negotiate(path: &UpdatePath, key_name: &[u8]) -> Arc<GssContext> {
+    let at = i64::try_from(now() + 1).expect("now");
+    let init = Initiator::new(key(Aes256CtsHmacSha1, 0x77), 5, "pc05$", at);
+    let (mut query, token) = (Vec::new(), init.spnego_token());
+    tkey_wire::write_query(&mut query, 1, key_name, GSS_TSIG, mode::GSSAPI, &token, 0);
+    let answer = ask(path, &query, Tcp).await;
+    let (_, error, token) = answer_record(&answer).expect("parses").expect("record");
+    assert_eq!(error, 0);
+    init.finish(key_name, token, "192.0.2.53".parse().expect("server"))
+}
+
+/// T6, T7 (C9, C10): the node starts again between two updates of a client. The second is
+/// refused in the new way, and the copied MAC does not verify at the client, which still
+/// holds the context; its next negotiation and update succeed.
+#[tokio::test]
+async fn a_client_does_not_take_the_copied_mac_and_registers_on_a_new_context() {
+    let open = node().await;
+    let client = negotiate(&open.path, LOST).await;
+    let by = Sender::signed("the client", Arc::clone(&client), "192.0.2.50");
+    let first = Ops::default().add("first.corp.example.test", &a(50));
+    assert_eq!(open.bench().send(&by, &first).await.rcode, 0);
+
+    let new = open.process().with_gss(restarted());
+    let (request, mac) = signed_by(&client);
+    let answer = ask(&new, &request, Udp).await;
+    assert_eq!(answer, refused(&request));
+    assert_eq!(judged(&client, mac, answer), Err(TsigError::BadSig));
+
+    let client = negotiate(&new, HELD).await;
+    let (request, mac) = signed_by(&client);
+    let answer = ask(&new, &request, Udp).await;
+    assert_eq!(read(&answer), NOERROR);
+    assert_eq!(judged(&client, mac, answer), Ok(()));
+    let written = open.lab.rrset("lost.corp.example.test", Rtype::A).await;
+    assert!(written.is_some());
 }

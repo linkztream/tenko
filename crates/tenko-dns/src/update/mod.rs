@@ -19,7 +19,8 @@
 //! without waiting ([`ReplyPath::deliver`]). The path then, on the runtime:
 //!
 //! 1. reads the TSIG record and verifies it (BADKEY, BADSIG, BADTIME are answered NOTAUTH
-//!    with the TSIG error, a truncated MAC FORMERR), then parses the message (FORMERR,
+//!    with the TSIG error, a truncated MAC FORMERR, and a GSS-TSIG context that the node
+//!    does not hold REFUSED with BADKEY), then parses the message (FORMERR,
 //!    NOTZONE, NOTAUTH for a class other than IN); every later answer to a signed request
 //!    is signed;
 //! 2. finds the zone among the zones the node serves (NOTAUTH when it does not) and checks
@@ -356,6 +357,10 @@ pub const SLOW_UPDATE_LOG: &str = "a dynamic update was slow from admission to a
 /// The log message of an update's answer that was not sent; tests wait for it.
 pub const UNSENT_ANSWER_LOG: &str = "the answer to a dynamic update was not sent";
 
+/// The log message, at most once a minute, of an update on a GSS-TSIG context that the node
+/// does not hold; it names no client.
+pub const LOST_CONTEXT_LOG: &str = "an update was signed on a security context that this node does not hold, which is normal after a restart or when a context has expired; the client is expected to negotiate again";
+
 /// An update waiting for its zone.
 struct Pending {
     message: UpdateMessage,
@@ -397,6 +402,8 @@ struct Inner {
     refused: AtomicU64,
     /// The Unix minute of the last unsent answer logged.
     unsent_logged: AtomicU64,
+    /// The Unix minute of the last update on a lost context logged.
+    lost_logged: AtomicU64,
     // WP13.2: the node's TKEY handler and GSS-TSIG contexts.
     gss: OnceLock<Arc<Tkey>>,
 }
@@ -485,6 +492,7 @@ impl UpdatePath {
                 sources: Mutex::new(HashMap::new()),
                 refused: AtomicU64::new(0),
                 unsent_logged: AtomicU64::new(0),
+                lost_logged: AtomicU64::new(0),
                 gss: OnceLock::new(),
             }),
         }
@@ -720,6 +728,31 @@ impl Inner {
                 match tsig::verify_request(&keys, request, &view, now) {
                     Ok(verified) => Some(verified),
                     Err(refused) => {
+                        let auth = if view.algorithm.eq_ignore_ascii_case(tsig::GSS_TSIG) {
+                            Auth::Gss
+                        } else {
+                            Auth::Tsig
+                        };
+                        tracing::debug!(client = %conn.client, error = %refused.error, "dynamic update with a TSIG that does not verify");
+                        let limit = max_len(conn, None).min(usize::from(SERVER_UDP_PAYLOAD));
+                        // A lost context. A node without the account's keys refuses the new
+                        // negotiation too, so the answer of RFC 8945 stands there.
+                        if refused.error == tsig::TsigError::BadKey
+                            && auth == Auth::Gss
+                            && self.gss.get().is_some_and(|gss| gss.service().is_some())
+                            // Bounded, so that a long request is not walked once more.
+                            && let Some(out) = tsig::lost_context_refusal(request, &view, limit)
+                            && edns_of(request).is_none()
+                        {
+                            // Not from the response code: `refused` means refused by policy.
+                            count(MetricOutcome::NotAuth, auth);
+                            let minute = now / 60;
+                            // Not `swap`: a thread still in the last minute puts it back.
+                            if self.lost_logged.fetch_max(minute, Ordering::Relaxed) < minute {
+                                tracing::info!("{LOST_CONTEXT_LOG}");
+                            }
+                            return Some(out);
+                        }
                         let code = if refused.error == tsig::TsigError::Truncated {
                             rcode::FORMERR
                         } else {
@@ -730,13 +763,7 @@ impl Inner {
                             return None;
                         }
                         tsig::refusal_tsig(&mut out, &refused, &view, now, MAX_MESSAGE_LEN);
-                        let auth = if view.algorithm.eq_ignore_ascii_case(tsig::GSS_TSIG) {
-                            Auth::Gss
-                        } else {
-                            Auth::Tsig
-                        };
                         count(outcome_of(code), auth);
-                        tracing::debug!(client = %conn.client, error = %refused.error, "dynamic update with a TSIG that does not verify");
                         return Some(out);
                     }
                 }
@@ -1091,10 +1118,20 @@ pub fn conn(client: SocketAddr, local: SocketAddr, transport: QueryTransport) ->
 mod tests {
     use std::sync::Arc;
 
-    use tenko_core::dns::TsigAlgorithm;
+    use tenko_core::dns::{EncryptionType, TsigAlgorithm};
+    use tenko_store::{MemStore, Store};
 
     use super::*;
-    use crate::tsig::{Mac, TsigKey};
+    use crate::{
+        catalog, store_feed,
+        tkey::{
+            GssSettings,
+            testing::{SPN, key, key_set, pair, realm},
+        },
+        tsig::{Mac, TsigKey},
+        xfr::StoreAudit,
+        zone::ZoneConfig,
+    };
 
     /// DNS-11, DNS-28 (review): an update verified with a TSIG key whose name is not a model
     /// name is refused, never taken as unsigned; a key with a model name is its signer.
@@ -1115,5 +1152,40 @@ mod tests {
         let fine = TsigKey::new(&name, TsigAlgorithm::HmacSha256, b"k");
         assert_eq!(signer_of(Some(&verified(fine))), Ok(Signer::Tsig(name)));
         assert_eq!(signer_of(None), Ok(Signer::None));
+    }
+
+    /// An update on a lost context that read the clock before the last line was logged, in an
+    /// older minute, neither logs nor puts its minute back, or the next one would log again.
+    #[tokio::test]
+    async fn an_older_minute_does_not_open_the_lost_context_log_again() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let mut feed = store_feed::register(Arc::clone(&store)).expect("feed");
+        let tkey = Tkey::new(GssSettings::default());
+        let keys = key_set(&key(EncryptionType::Aes256CtsHmacSha1, 0x77), 5);
+        let installed = tkey.handle().install(realm(), &[SPN.to_owned()], keys);
+        installed.expect("install");
+        let path = UpdatePath::new(
+            catalog::initial(&mut feed).await.expect("catalog"),
+            Arc::default(),
+            ZoneService::with_direct_jobs(Arc::clone(&store), None, ZoneConfig::default()),
+            Arc::new(ProfileCell::new(policy::UpdateProfile::Standard)),
+            Arc::new(StoreAudit::new(store)),
+            CancellationToken::new(),
+        )
+        .with_gss(tkey);
+        let client: SocketAddr = "192.0.2.50:40000".parse().expect("address");
+        let who = "pc05$@CORP.EXAMPLE.TEST";
+        let (_, lost) = pair(b"\x04lost\0", who, None, vec![], client.ip(), unix_now());
+        let mut request = Vec::new();
+        message::write_request(&mut request, 1, b"\x04test\0", (0, &[]), (0, &[]));
+        let mut signer = tsig::Signer::request(MacKey::Gss(lost));
+        assert!(signer.sign(&mut request, unix_now(), 0, &[], MAX_MESSAGE_LEN));
+
+        let later = unix_now() / 60 + 10;
+        path.inner.lost_logged.store(later, Ordering::Relaxed);
+        let conn = conn(client, client, QueryTransport::Udp);
+        let answer = path.answer(&request, &conn).await.expect("an answer");
+        assert_eq!(answer[3], 5, "REFUSED");
+        assert_eq!(path.inner.lost_logged.load(Ordering::Relaxed), later);
     }
 }

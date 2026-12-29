@@ -19,7 +19,8 @@
 //! A zone overrides the default by naming access lists in `update.allowed`, and in Home
 //! and Standard by switching `require_tsig` off; Hardened and Lab hold their rule for the
 //! signature whatever the zone says. TSIG failures (BADKEY, BADSIG, BADTIME) are answered
-//! before this check, as NOTAUTH with the TSIG error.
+//! before this check, as NOTAUTH with the TSIG error (REFUSED with BADKEY on a GSS-TSIG
+//! context that the node does not hold).
 //!
 //! An update signed with GSS-TSIG (identity plan section 3.5) is checked by its principal:
 //! the zone must have Kerberos settings (`update.kerberos`) naming the principal's realm,

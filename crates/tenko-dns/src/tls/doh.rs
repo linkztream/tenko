@@ -4,9 +4,9 @@
 //! base64url without padding (padding is accepted), `POST` as an `application/dns-message`
 //! body of at most 65,535 octets. The answer is `200` with `application/dns-message` and
 //! `Cache-Control: private, max-age=<the smallest TTL of the answer and authority
-//! sections>` (0 for an answer without records), whatever its RCODE (RFC 8484 section
-//! 4.2.1). Every other status Tenko sends is an empty answer with `Cache-Control:
-//! no-store`: `404` for
+//! sections>` (0 for an answer without records or to anything but a QUERY), whatever its
+//! RCODE (RFC 8484 section 4.2.1). Every other status Tenko sends is an empty answer with
+//! `Cache-Control: no-store`: `404` for
 //! another path, `405` for another method, `415` for another media type, `413` for a body
 //! over the size, `400` for a missing or undecodable parameter or a message that is no
 //! query (or that the resolver drops), `504` when the forwarder did not answer in time.
@@ -358,9 +358,9 @@ pub fn decode_base64url(text: &str, out: &mut Vec<u8>) -> bool {
 /// The freshness of an answer for `Cache-Control` (RFC 8484 section 5.1): the smallest
 /// TTL of the answer and authority sections, and for an answer without an Answer record
 /// (NXDOMAIN, NODATA) at most the MINIMUM of an SOA in the authority section as well; 0
-/// for an answer without records or one that does not parse.
+/// for an answer without records, to anything but a QUERY, or one that does not parse.
 pub fn max_age(answer: &[u8]) -> u32 {
-    let Some(header) = wire::parse_header(answer) else {
+    let Some(header) = wire::parse_header(answer).filter(|header| header.opcode == 0) else {
         return 0;
     };
     let Some(mut pos) = wire::questions_end(answer, header.qdcount) else {
@@ -471,6 +471,10 @@ mod tests {
         }
         assert_eq!(max_age(&answer), 60);
         assert_eq!(max_age(&query), 0);
+        // The records of an UPDATE are changes, not answers with a time to live.
+        let mut update = answer.clone();
+        update[2] |= 5 << 3;
+        assert_eq!(max_age(&update), 0);
         answer.truncate(answer.len() - 3);
         assert_eq!(max_age(&answer), 0);
     }
