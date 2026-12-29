@@ -41,6 +41,9 @@ pub struct KekDir {
     primary: Arc<dyn KekSealer>,
     readers: Vec<Arc<dyn KekSealer>>,
     allow_plain: bool,
+    /// Why a new generation would be plain, in an offline command that may write none
+    /// ([`KekOptions::refuse_plain`](super::KekOptions::refuse_plain)).
+    pub(super) refuse_plain: Option<String>,
 }
 
 impl KekDir {
@@ -55,6 +58,7 @@ impl KekDir {
             readers,
             primary: sealer,
             allow_plain: false,
+            refuse_plain: None,
         }
     }
 
@@ -138,8 +142,9 @@ impl KekDir {
                         path = %path.display(),
                         "refused a plain key generation newer than the sealed generation \
                          {sealed_generation} ({}): it would downgrade the protection of every \
-                         new secret; remove the file, or set kek.allow_plain = true if it is \
-                         intended",
+                         new secret; keep the file until the server has started without it, \
+                         since it may hold a key that the secrets need (docs/secrets.md, \
+                         section 8)",
                         sealed.describe()
                     );
                     refused.push(RefusedKek {
@@ -234,6 +239,15 @@ impl KekDir {
         Ok(written)
     }
 
+    /// Whether the plain file `path` holds the root key of a host (a key file or a credential)
+    /// and not a generation that a rotation made.
+    pub fn holds_root(path: &Path) -> bool {
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        stem.and_then(parse_stem)
+            .and_then(|generation| Self::open_generation(generation, path, &PlainSealer).ok())
+            .is_some_and(|kek| kek.id().starts_with(super::file::ROOT_ID))
+    }
+
     /// Deletes the file of a retired generation.
     ///
     /// # Errors
@@ -259,17 +273,27 @@ impl KekDir {
         })
     }
 
-    /// Refuses to add a plain generation beside a sealed one unless allowed.
-    fn check_plain(&self, existing: &[Generation]) -> Result<(), VaultError> {
+    /// Refuses to add a plain generation unless allowed: beside a sealed one, and in an offline
+    /// command anywhere.
+    pub(super) fn check_plain(&self, existing: &[Generation]) -> Result<(), VaultError> {
         if !self.primary.protection().is_weak() || self.allow_plain {
             return Ok(());
+        }
+        if let Some(reason) = &self.refuse_plain {
+            return Err(VaultError::PlainRefused {
+                reason: format!(
+                    "this command would write the key-encryption key as a plain file, since \
+                     {reason}; docs/backup.md, section 6, says what helps on each kind of host"
+                ),
+            });
         }
         match newest_sealed(existing) {
             Some((generation, sealed)) => Err(VaultError::PlainRefused {
                 reason: format!(
                     "{} holds generation {generation} sealed with {}, and a new generation \
-                     here would be a plain file; make the sealing work again (for example \
-                     systemd-creds for this account), or set kek.allow_plain = true",
+                     here would be a plain file; make the sealing work again for this account, \
+                     or give the command the key settings of the service (docs/backup.md, \
+                     section 6)",
                     self.dir.display(),
                     sealed.describe(),
                 ),
@@ -293,39 +317,18 @@ impl KekDir {
 
     /// The generation numbers of every `kek-NNNNNN.<sealer>` file.
     fn numbers(&self) -> Result<Vec<u32>, VaultError> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io_error("list", &self.dir, &e)),
-        };
-        let mut numbers = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| io_error("list", &self.dir, &e))?;
-            let name = entry.file_name();
-            if let Some(generation) = name
-                .to_str()
-                .and_then(|name| name.split_once('.'))
-                // A temporary file of a write (`kek-NNNNNN.<sealer>.tmp`) is no generation.
-                .filter(|(_, extension)| extension.rsplit('.').next() != Some("tmp"))
-                .and_then(|(stem, _)| parse_stem(stem))
-            {
-                numbers.push(generation);
-            }
-        }
-        Ok(numbers)
+        Ok(names(&self.dir)?
+            .iter()
+            .filter_map(|name| name.split_once('.'))
+            // A temporary file of a write (`kek-NNNNNN.<sealer>.tmp`) is no generation.
+            .filter(|(_, extension)| extension.rsplit('.').next() != Some("tmp"))
+            .filter_map(|(stem, _)| parse_stem(stem))
+            .collect())
     }
 
     fn generations(&self) -> Result<Vec<Generation>, VaultError> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io_error("list", &self.dir, &e)),
-        };
         let mut found = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| io_error("list", &self.dir, &e))?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+        for name in names(&self.dir)? {
             let Some((stem, extension)) = name.split_once('.') else {
                 continue;
             };
@@ -333,7 +336,7 @@ impl KekDir {
                 continue;
             };
             if let Some(sealer) = self.readers.iter().find(|s| s.name() == extension) {
-                found.push((generation, entry.path(), Arc::clone(sealer)));
+                found.push((generation, self.dir.join(&name), Arc::clone(sealer)));
             }
         }
         Ok(found)
@@ -405,6 +408,18 @@ impl KekDir {
             .map_err(|e| io_error("write", &e.path, &e.error))?;
         Ok(Arc::new(LocalKek::new(id, self.primary.protection(), key)?))
     }
+}
+
+/// The names in `dir`; none only when it does not exist, an error when it cannot be read.
+pub(super) fn names(dir: &Path) -> Result<Vec<String>, VaultError> {
+    let failed = |e: std::io::Error| io_error("list", dir, &e);
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(failed)?,
+    };
+    entries
+        .map(|entry| Ok(entry.map_err(failed)?.file_name().to_string_lossy().into()))
+        .collect()
 }
 
 /// The newest sealed (not weak) generation and its protection.
@@ -649,6 +664,7 @@ mod tests {
             matches!(error, VaultError::PlainRefused { .. }),
             "{error:?}"
         );
+        assert!(!error.to_string().contains("allow_plain"), "{error}");
         assert!(
             !dir.join("kek-000003.plain").exists(),
             "nothing was written"

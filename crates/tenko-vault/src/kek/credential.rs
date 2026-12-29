@@ -67,8 +67,9 @@ fn credentials_directory(directory: Option<&Path>) -> Result<PathBuf, VaultError
         Some(directory) if !directory.is_empty() => Ok(PathBuf::from(directory)),
         _ => Err(VaultError::kek_unavailable(
             "kek.provider = \"systemd_credential\" needs the service manager's credentials \
-             directory, but CREDENTIALS_DIRECTORY is not set: run tenko serve from a unit with \
-             LoadCredentialEncrypted=, or use another provider",
+             directory, but CREDENTIALS_DIRECTORY is not set: the server runs from a unit with \
+             LoadCredentialEncrypted=, and docs/backup.md, section 6, says how to start an \
+             offline command",
         )),
     }
 }

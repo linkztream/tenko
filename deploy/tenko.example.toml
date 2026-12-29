@@ -140,7 +140,8 @@ with_key = "auto"
 # path = "/run/secrets/tenko_kek"
 retired = []
 # Load plain key generations found beside sealed ones. Off: such a generation is refused and
-# an alarm is raised, so the key store cannot silently fall back to an unprotected file.
+# an alarm is raised, so the key store cannot silently fall back to an unprotected file, and
+# an offline command that would write a plain generation is refused (docs/backup.md section 6).
 allow_plain = false
 
 [auth]

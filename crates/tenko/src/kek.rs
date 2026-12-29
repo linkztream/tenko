@@ -19,14 +19,14 @@
 //! The command runs as the account that owns the data directory; `main` refuses it as root
 //! over another account's files before it starts ([`crate::exec`], ADR 0023 I2).
 
-use std::{fmt::Write as _, io::Write, sync::Arc, time::Duration};
+use std::{fmt::Write as _, io::Write, path::Path, sync::Arc, time::Duration};
 
 use clap::{Args, Subcommand};
-use tenko_core::{RequestCtx, principal::SystemComponent};
+use tenko_core::{Coded as _, RequestCtx, principal::SystemComponent};
 use tenko_store::raft::RaftStore;
-use tenko_vault::{KekInit, KekOptions, StoreVault};
+use tenko_vault::{KekConfig, KekInit, KekOptions, StoreVault, VaultError, kek::KekDir};
 
-use crate::{config, exit, logging, serve};
+use crate::{client::Failure, config, exit, logging, serve};
 
 /// Subcommands of `tenko kek`.
 #[derive(Debug, Clone, Subcommand)]
@@ -52,6 +52,45 @@ pub struct RotateArgs {
     pub keep_retired: bool,
 }
 
+/// Refuses, before it asks for a passphrase or a token, an offline command that did not get the
+/// key settings of the service: where the installer's sealed key lies beside the configuration
+/// `file`, the unit alone names it, and the default provider would take another key; and where
+/// the credential that the settings name is missing. A command that `writes` a key generation is
+/// refused also where that would be a plain file, here and, through the option set in
+/// `resolved`, when it writes. `[kek] allow_plain` is how a person asks for one.
+pub(crate) fn check_settings(
+    resolved: &mut config::Resolved,
+    file: Option<&Path>,
+    writes: bool,
+) -> Result<(), Failure> {
+    resolved.kek_options.refuse_plain = writes && !resolved.kek_options.allow_plain;
+    let sealed = file.map(|file| file.with_file_name("kek.cred"));
+    let guessed = resolved.config.kek.provider == config::KekProviderName::Platform
+        && matches!(resolved.kek, KekConfig::SystemdCreds { .. })
+        && !resolved.kek_options.allow_plain;
+    let checked = match sealed.filter(|key| guessed && key.exists()) {
+        Some(key) => Err(VaultError::KekUnavailable {
+            reason: format!(
+                "the service has its key from {}, which only the service manager opens, and this \
+                 command was started without it. docs/backup.md, section 6, says how to start it; \
+                 if the service does not use that file, name its provider in [kek] of tenko.toml",
+                key.display()
+            ),
+        }),
+        None => resolved.kek.check(&resolved.kek_options),
+    };
+    checked.map_err(|error| Failure::new(exit::START, format!("[{}] {error}", error.code())))
+}
+
+/// The exit status of a failure with `code`: for a refusal of [`check_settings`] that comes
+/// later the same one, else `other`.
+pub(crate) fn status(code: &str, other: u8) -> u8 {
+    match code {
+        "vault.kek.unavailable" | "vault.kek.plain_refused" => exit::START,
+        _ => other,
+    }
+}
+
 /// Runs `tenko kek rotate`.
 pub fn rotate(args: &RotateArgs, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let sources = config::Sources {
@@ -59,7 +98,7 @@ pub fn rotate(args: &RotateArgs, out: &mut impl Write, err: &mut impl Write) -> 
         data_dir: args.data_dir.clone(),
         roles: None,
     };
-    let resolved =
+    let mut resolved =
         match config::load(&sources, std::env::vars()).and_then(|loaded| loaded.config.resolve()) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -74,6 +113,10 @@ pub fn rotate(args: &RotateArgs, out: &mut impl Write, err: &mut impl Write) -> 
             resolved.data_dir.display()
         );
         return exit::USAGE;
+    }
+    if let Err(failure) = check_settings(&mut resolved, args.config.as_deref(), true) {
+        let _ = writeln!(err, "tenko kek rotate: {}", failure.message);
+        return failure.status;
     }
     if let Err(error) = logging::init_server(&resolved.config.log, None, logging::Sink::Console) {
         let _ = writeln!(err, "tenko kek rotate: {error}");
@@ -168,7 +211,14 @@ async fn rotate_open(
     let next = tokio::task::spawn_blocking(move || kek.create_next_with(&policy))
         .await
         .map_err(|error| (exit::FAILURE, error.to_string()))?
-        .map_err(|error| (exit::USAGE, format!("creating the next key: {error}")))?;
+        .map_err(|error| {
+            let code = error.code();
+            (
+                status(code, exit::USAGE),
+                format!("creating the next key: [{code}] {error}"),
+            )
+        })?;
+    let protection = next.protection();
     let ctx = RequestCtx::system(SystemComponent::Vault);
     let rotation = vault.rotate_kek(&ctx, next).await.map_err(|error| {
         (
@@ -191,12 +241,33 @@ async fn rotate_open(
             }
             // The root key of the `file` or systemd credential provider stays in the
             // configuration.
-            Err(tenko_vault::VaultError::Unsupported { what }) => {
+            Err(VaultError::Unsupported { what }) => {
                 let _ = writeln!(report, "kept retired key {id} ({what})");
             }
             Err(error) => {
                 let _ = writeln!(report, "could not remove retired key {id}: {error}");
             }
+        }
+    }
+    match resolved.kek.plain_files(&options(resolved), protection) {
+        Ok(files) => {
+            let dir = options(resolved).file_dir.unwrap_or_default();
+            for file in files {
+                let root = if KekDir::holds_root(&dir.join(&file)) {
+                    ", and it is a root key"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    report,
+                    "{file} in the key directory still holds a key in clear{root}. No secret \
+                     needs the file now: delete it. When somebody may have a copy, \
+                     docs/secrets.md, section 8, says what to replace"
+                );
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(report, "could not look for keys in clear: {error}");
         }
     }
     Ok(report)
@@ -246,6 +317,44 @@ path = '{}'
         config::load(&sources, std::iter::empty())
             .and_then(|loaded| loaded.config.resolve())
             .expect("configuration")
+    }
+
+    /// The heart: where the installer's sealed key lies beside the configuration, a command that
+    /// guesses the provider is refused, whether it writes keys or only reads them, and the text
+    /// names a section, not a command to paste and not the setting that asks for a plain key.
+    #[test]
+    fn a_command_without_the_sealed_key_of_the_service_is_refused() {
+        let scratch = TempDir::new("kek-settings");
+        let file = scratch.join("tenko.toml");
+        let mut resolved = resolved(scratch.path());
+        resolved.config.kek = config::KekSection::default();
+        resolved.kek = KekConfig::SystemdCreds {
+            dir: scratch.join("data").join("kek"),
+            with_key: tenko_vault::kek::CredsKey::Auto,
+            tool: Some(scratch.join("no-such-tool")),
+        };
+        check_settings(&mut resolved, Some(&file), false)
+            .expect("no sealed key, and it only reads");
+
+        std::fs::write(scratch.join("kek.cred"), "sealed").expect("the sealed key");
+        for writes in [false, true] {
+            let refused = check_settings(&mut resolved, Some(&file), writes).expect_err("refused");
+            assert_eq!(refused.status, exit::START);
+            let text = refused.message;
+            assert!(text.starts_with("[vault.kek.unavailable] "), "{text}");
+            assert!(text.contains("kek.cred"), "{text}");
+            assert!(text.contains("docs/backup.md, section 6"), "{text}");
+            for never in ["allow_plain", "systemd-run", "runuser"] {
+                assert!(!text.to_lowercase().contains(never), "{never}: {text}");
+            }
+        }
+
+        // The ways through: a provider that a person named, and a plain key asked for.
+        let mut named = resolved.clone();
+        named.config.kek.provider = config::KekProviderName::SystemdCreds;
+        check_settings(&mut named, Some(&file), false).expect("a named provider");
+        resolved.kek_options.allow_plain = true;
+        check_settings(&mut resolved, Some(&file), true).expect("asked for");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

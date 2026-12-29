@@ -236,7 +236,7 @@ Where either step fails it writes the key as a plain file and says why:
 | An unprivileged LXC container (Proxmox) | A plain file where `systemd-creds` cannot seal there or the credential does not reach the service |
 | A Docker container with systemd (seen under WSL) | A plain file: `systemd-creds` seals, but the credential never reaches the service |
 | No systemd (`--no-start` in a container), systemd older than 250 | A plain file |
-| An installation made by hand without `/etc/tenko/kek.cred` | Kept as it is: `tenko.toml`'s `[kek]` decides, by default key generations in `<data_dir>/kek` |
+| An installation made by hand without `/etc/tenko/kek.cred` | Kept as it is: `tenko.toml`'s `[kek]` decides, by default key generations in `<data_dir>/kek`. An offline command that would write a new plain key there is refused ([../docs/backup.md](../docs/backup.md) section 6) |
 
 The plain file is `/etc/tenko/kek.key` (0640 root:tenko, 64 hexadecimal digits), outside
 the data directory, so a backup of the data does not carry it; `tenko.toml` names it in
@@ -420,7 +420,7 @@ The order of precedence is the built-in defaults, the file, the `TENKO_*` enviro
 variables, then the flags `--data-dir` and `--roles`. A variable is `TENKO_` plus the key
 in upper case, with a double underscore between a section and its key: `TENKO_DATA_DIR`,
 `TENKO_TLS__MODE`, `TENKO_KEK__PATH`. Lists take a TOML array or, for most keys, a
-comma-separated string (`kek.retired` and `auth.attestation_roots` need the TOML array).
+comma-separated string.
 `TENKO_CONFIG` names the file like `--config`. `TENKO_URL`, `TENKO_CA_FILE`,
 `TENKO_TOKEN`, `TENKO_CREDENTIALS` and `TENKO_SETUP_TOKEN` belong to the client commands.
 On a node, a client command without `--url`, `TENKO_URL` or a sign-in reads the file of
@@ -654,9 +654,16 @@ with the host key or the TPM2 at each start and gives the service a read-only co
 hexadecimal digits (what `openssl rand -hex 32` prints), 32 raw bytes or base64. The server
 logs "loaded the key-encryption key from a systemd credential" at each start and does not
 warn about a plain file. The credential is bound to the host: keep the offline copy of the
-key, because a restored backup on a new host needs `systemd-creds encrypt` run again with
-the same key, and a store restored without its key cannot open its secrets. A backup needs
-both the data directory and the key; keep them in different places.
+key, because a copy of the data directory opens on a new host only after `systemd-creds
+encrypt` was run there with the same key. Such a copy needs both the data directory and the
+key; keep them in different places. A backup file (`tenko backup create`) needs neither the
+old key nor the old host: the new host seals the backup's keys with its own key
+([../docs/backup.md](../docs/backup.md) section 6).
+
+The unit alone names the sealed key. An offline command (`backup restore`, an offline `backup
+create`, `kek rotate`, `cluster join`) therefore runs through the service manager with the
+unit's own settings; started with `runuser` it is refused (`vault.kek.unavailable`) before it
+writes anything. [../docs/backup.md](../docs/backup.md) section 6 has the commands.
 
 If the unit fails at once with status 243/CREDENTIALS, `/etc/tenko/kek.cred` is missing or
 was encrypted with another `--name`. The unit comments describe the alternative for hosts
@@ -764,7 +771,9 @@ docker exec tenko tenko setup token
 ```
 
 There is no systemd-creds or TPM in a container, so without a key file the KEK is a plain
-file on the data volume. Provide it as a Docker secret and keep it off the data volume:
+file on the data volume, and an offline command that would write a new one (`backup restore`,
+`kek rotate`, `cluster join`) is refused unless you ask for it
+([../docs/backup.md](../docs/backup.md) section 6). Provide the key as a Docker secret and keep it off the data volume:
 `TENKO_KEK__PROVIDER=file` and `TENKO_KEK__PATH=/run/secrets/tenko_kek`, a file readable by
 uid 65532 holding 32 raw bytes, 64 hexadecimal digits or base64 (`openssl rand -hex 32`).
 The server warns about the file provider at every start, by design. A key stored on the

@@ -37,10 +37,11 @@ export function providerText(provider: string): string {
   return tDynamic(`vault.provider.${provider}`) ?? provider;
 }
 
-/** The words of a warning of the status: its translation with the parameters, else the detail. */
+/** The words of a warning of the status: its translation, of its cause first, else the detail. */
 export function warningText(warning: S["StatusWarning"]): string {
   const key = `vault.warning.${warning.code.replace(/^vault\.kek\./, "").replace(/\./g, "_")}`;
-  return tDynamic(key, warning.params ?? {}) ?? warning.detail;
+  const params = warning.params ?? {};
+  return tDynamic(`${key}_${params.cause}`, params) ?? tDynamic(key, params) ?? warning.detail;
 }
 
 /** Whether a rotation is still on its way. */

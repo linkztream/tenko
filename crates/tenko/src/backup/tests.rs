@@ -1019,6 +1019,19 @@ async fn verify_refuses_a_file_without_the_active_key() {
     assert!(!target.store_dir.exists(), "nothing restored stays");
 }
 
+/// The dry run then works in the temporary directory; the real restore never writes there.
+#[test]
+fn a_dry_run_goes_elsewhere_where_nobody_may_write() {
+    let read_only = if cfg!(windows) { 19 } else { 30 };
+    for (error, elsewhere) in [
+        (std::io::Error::from_raw_os_error(read_only), true),
+        (std::io::ErrorKind::PermissionDenied.into(), true),
+        (std::io::ErrorKind::StorageFull.into(), false),
+    ] {
+        assert_eq!(restore::not_writable(&error), elsewhere, "{error}");
+    }
+}
+
 /// A file without the installation's active key may be the last copy: a restore takes it and
 /// says in a note what it lacks. The node restored from it does not start as it is, and it
 /// starts with either of the key settings that the note names.

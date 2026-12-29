@@ -1427,7 +1427,7 @@ together they open the vault.
 
 | Installation | The key | What to keep |
 |---|---|---|
-| Linux, the shipped unit | `/etc/tenko/kek.cred`, an encrypted credential bound to the host, read through the `systemd_credential` provider | The offline copy of the key (64 hexadecimal digits) made at install, and `/etc/tenko`. A restore on another host needs `systemd-creds encrypt` run again with the same key. |
+| Linux, the shipped unit | `/etc/tenko/kek.cred`, an encrypted credential bound to the host, read through the `systemd_credential` provider | The offline copy of the key (64 hexadecimal digits) made at install, and `/etc/tenko`. A copy of the files opens on another host only after `systemd-creds encrypt` was run there with the same key. A backup file does not need the old key: the new host seals the backup's keys with its own ([backup.md](backup.md) section 6). |
 | Windows, the default provider | Key files in `<data_dir>\kek`, sealed with DPAPI to the service account | They travel with the data directory but unseal only under the same account on the same machine (`deploy/windows/README.md`). |
 | Containers | A Docker secret, `TENKO_KEK__PATH` | The source of the secret. It is not on the data volume. |
 

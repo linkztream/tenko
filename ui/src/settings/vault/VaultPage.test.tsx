@@ -5,6 +5,7 @@ import { kekState, ROTATION_STEP_MS } from "../../api/mock/routes-kek";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { session, setSessionForTest } from "../../auth/session";
+import { setLocale } from "../../i18n";
 import { signInAs } from "../testkit";
 import VaultPage, { protectionText, rotating, warningText } from "./VaultPage";
 
@@ -110,6 +111,33 @@ describe("the words of the vault", () => {
       "This controller lacks the key generations kek-000003; it fetches them from another controller.",
     );
     expect(warningText({ code: "vault.kek.other", detail: "Plain detail" })).toBe("Plain detail");
+  });
+
+  it("says what a downgrade is by its cause, and never that a key file left in clear was refused", async () => {
+    const downgrade = (cause: string, file?: string) =>
+      warningText({ code: "vault.kek.downgrade", detail: "x", params: { cause, ...(file && { file }) } });
+    const left = downgrade("plain_left", "kek-000001.plain");
+    expect(left).toBe(
+      "The key file kek-000001.plain lies in clear beside the data. First rotate the key. Delete the file only when the rotation is done: until then secrets may need it.",
+    );
+    expect(downgrade("unread")).toBe(
+      "The key directory cannot be read, so it is not known whether a key lies in clear beside the data.",
+    );
+    const refusedOrWeaker =
+      "The key of this controller is protected less well than before, or a plain key file beside sealed ones was refused.";
+    expect(downgrade("provider")).toBe(refusedOrWeaker);
+    expect(downgrade("plain_generation", "kek-000002.plain")).toBe(refusedOrWeaker);
+    await setLocale("sv");
+    try {
+      expect(downgrade("plain_left", "kek-000001.plain")).toBe(
+        "Nyckelfilen kek-000001.plain ligger okrypterad bredvid datan. Rotera nyckeln först. Ta bort filen först när rotationen är klar: innan dess kan hemligheter behöva den.",
+      );
+      expect(downgrade("unread")).toBe(
+        "Nyckelkatalogen går inte att läsa, så det är inte känt om en nyckel ligger okrypterad bredvid datan.",
+      );
+    } finally {
+      await setLocale("en");
+    }
   });
 
   it("knows which phases run", () => {

@@ -72,6 +72,38 @@ fn warning_codes(body: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// A key in clear is to act on, whatever its cause; a provider that protects less, which a
+/// container with a key file has for good, is to review. The diagnostics call both warnings.
+#[test]
+fn a_key_in_clear_is_to_act_on() {
+    use tenko_ipam::findings::FindingLevel;
+
+    use crate::{
+        dto::system::{FindingSeverity, StatusWarning},
+        routes::system::diagnostics::warning_severity,
+    };
+
+    for (code, cause, level) in [
+        ("vault.kek.downgrade", "plain_left", FindingLevel::Act),
+        ("vault.kek.downgrade", "plain_generation", FindingLevel::Act),
+        ("vault.kek.downgrade", "unread", FindingLevel::Act),
+        ("vault.kek.downgrade", "provider", FindingLevel::Review),
+        ("vault.kek.weak", "plain_left", FindingLevel::Review),
+    ] {
+        let warning = StatusWarning {
+            code: code.to_owned(),
+            detail: String::new(),
+            params: std::collections::BTreeMap::from([("cause".to_owned(), cause.to_owned())]),
+        };
+        assert_eq!(
+            crate::findings::health_level(&warning.code, &warning.params),
+            level,
+            "{code} {cause}"
+        );
+        assert_eq!(warning_severity(&warning), FindingSeverity::Warning);
+    }
+}
+
 #[tokio::test]
 async fn an_administrator_reads_the_status() {
     let h = harness().await;

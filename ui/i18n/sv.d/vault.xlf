@@ -73,6 +73,12 @@
       <unit id="vault.warning.downgrade">
         <segment><source>The key of this controller is protected less well than before, or a plain key file beside sealed ones was refused.</source><target>Nyckeln för den här controllern är sämre skyddad än tidigare, eller så avvisades en okrypterad nyckelfil bredvid förseglade.</target></segment>
       </unit>
+      <unit id="vault.warning.downgrade_plain_left">
+        <segment><source>The key file {file} lies in clear beside the data. First rotate the key. Delete the file only when the rotation is done: until then secrets may need it.</source><target>Nyckelfilen {file} ligger okrypterad bredvid datan. Rotera nyckeln först. Ta bort filen först när rotationen är klar: innan dess kan hemligheter behöva den.</target></segment>
+      </unit>
+      <unit id="vault.warning.downgrade_unread">
+        <segment><source>The key directory cannot be read, so it is not known whether a key lies in clear beside the data.</source><target>Nyckelkatalogen går inte att läsa, så det är inte känt om en nyckel ligger okrypterad bredvid datan.</target></segment>
+      </unit>
       <unit id="vault.warning.missing">
         <segment><source>This controller lacks the key generations {generations}; it fetches them from another controller.</source><target>Den här controllern saknar nyckelgenerationerna {generations} och hämtar dem från en annan controller.</target></segment>
       </unit>

@@ -29,7 +29,8 @@ use tenko_vault::{
     KekConfig, KekInit, KekOptions, KekProtection, KekRing, MemPeers, StoreVault, Vault,
     VaultError, VaultStart,
     distribution::{
-        DISTRIBUTE_TIMEOUT, KekAdmin, KekPeers, NoPeers, RotationStep, deposed, fetch_missing,
+        DISTRIBUTE_TIMEOUT, KekAdmin, KekPeers, KekWarning, NoPeers, RotationStep, deposed,
+        fetch_missing,
     },
     kek::{KekDir, KekSealer, LocalKek, PlainSealer},
     kek_state::{self, KekState, RotationPhase, VaultAlarmKind},
@@ -141,8 +142,8 @@ fn file_provider(root: &Path) -> (KekConfig, KekOptions) {
             retired: Vec::new(),
         },
         KekOptions {
-            allow_plain: false,
             file_dir: Some(root.join("kek")),
+            ..KekOptions::default()
         },
     )
 }
@@ -853,6 +854,100 @@ async fn a_plain_generation_dropped_beside_a_sealed_one_is_refused_and_alarmed()
         .expect("read")
         .expect("alarm");
     assert_eq!(alarm.count, 2);
+}
+
+/// The causes and files that the status and the cached summary name; both must agree.
+async fn in_clear(admin: &KekAdmin) -> Vec<(String, String)> {
+    let named = |warnings: &[KekWarning]| {
+        let param = |w: &KekWarning, name| w.params.get(name).cloned().unwrap_or_default();
+        warnings
+            .iter()
+            .filter(|w| w.code == "vault.kek.downgrade")
+            .map(|w| (param(w, "cause"), param(w, "file")))
+            .collect::<Vec<_>>()
+    };
+    let status = named(&admin.status().await.expect("status").warnings);
+    assert_eq!(status, named(&admin.summary().expect("cached").warnings));
+    status
+}
+
+fn plain_left(file: &str) -> (String, String) {
+    ("plain_left".to_owned(), file.to_owned())
+}
+
+/// A key file in clear is named from the moment it lies in the key directory until it is gone,
+/// without a restart, and a rotation does not end it: the file is still there.
+#[tokio::test]
+async fn a_key_file_in_clear_is_named_until_it_is_gone() {
+    let root_guard = TempDir::new("dist-left");
+    let root = root_guard.join("c1");
+    let dir = root.join("kek");
+    let store = ClusterStore::new();
+    let one = first(&store, &root).await;
+    let secrets = put_secrets(one.vault(), 3).await;
+    assert_eq!(in_clear(&one.admin).await, []);
+
+    KekDir::new(&dir, Arc::new(PlainSealer))
+        .create_next()
+        .expect("left behind");
+    let left = plain_left("kek-000001.plain");
+    one.admin.sync_once().await.expect("the periodic round");
+    assert_eq!(in_clear(&one.admin).await, std::slice::from_ref(&left));
+
+    one.admin.request_rotation(&ctx()).await.expect("request");
+    let state = drive(&store, &one, &[]).await;
+    assert_eq!(state.rotation.expect("rotation").phase, RotationPhase::Done);
+    assert_eq!(in_clear(&one.admin).await, [left]);
+
+    std::fs::remove_file(dir.join("kek-000001.plain")).expect("deleted by hand");
+    assert_eq!(in_clear(&one.admin).await, []);
+    assert_reads(one.vault(), &secrets).await;
+
+    // A directory that cannot be listed is said, not taken for an empty one.
+    std::fs::rename(&dir, root.join("elsewhere")).expect("moved");
+    std::fs::write(&dir, "a file").expect("in its place");
+    assert_eq!(
+        in_clear(&one.admin).await,
+        [("unread".to_owned(), String::new())]
+    );
+}
+
+/// A refused file says that it was refused, once, and no longer than it is there.
+#[tokio::test]
+async fn a_refused_key_file_is_named_once_until_it_is_gone() {
+    let root_guard = TempDir::new("dist-refused");
+    let dir = root_guard.join("kek");
+    let sealed = KekDir::new(&dir, Arc::new(Sealed));
+    sealed.load(KekInit::CreateIfMissing).expect("sealed");
+    KekDir::new(&dir, Arc::new(PlainSealer))
+        .allowing_plain(true)
+        .create_next()
+        .expect("dropped");
+    let store = ClusterStore::new();
+    let started = start_with(
+        &store,
+        sealed.load(KekInit::Require).expect("load"),
+        "systemd_creds",
+    )
+    .await;
+    let config = serde_json::from_value(serde_json::json!({
+        "provider": "systemd_creds",
+        "dir": dir,
+    }))
+    .expect("config");
+    let admin = KekAdmin::new(
+        Arc::clone(started.vault()),
+        config,
+        KekOptions::default(),
+        NodeId(1),
+        Arc::new(NoPeers),
+    );
+    assert_eq!(
+        in_clear(&admin).await,
+        [("plain_generation".to_owned(), "kek-000002.plain".to_owned())]
+    );
+    std::fs::remove_file(dir.join("kek-000002.plain")).expect("deleted by hand");
+    assert_eq!(in_clear(&admin).await, []);
 }
 
 fn ring_with(protection: KekProtection) -> KekRing {

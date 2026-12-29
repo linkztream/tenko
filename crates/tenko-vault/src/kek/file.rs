@@ -50,11 +50,14 @@ pub(crate) fn read_key(path: &Path) -> Result<Zeroizing<[u8; DataKey::LEN]>, Vau
     })
 }
 
-/// The identifier of a key held in a file: `file-` and the first eight hexadecimal digits
+/// What the identifier of a root key starts with; a generation has the name of its sealer there.
+pub(super) const ROOT_ID: &str = "file-";
+
+/// The identifier of a key held in a file: [`ROOT_ID`] and the first eight hexadecimal digits
 /// of the key's SHA-256.
 pub(crate) fn file_id(key: &Zeroizing<[u8; DataKey::LEN]>) -> String {
     let hash = digest::digest(&digest::SHA256, key.as_ref());
-    format!("file-{}", super::hex(&hash.as_ref()[..4]))
+    format!("{ROOT_ID}{}", super::hex(&hash.as_ref()[..4]))
 }
 
 /// A KEK read from an explicit file: 32 raw bytes, 64 hexadecimal digits, or 44 characters

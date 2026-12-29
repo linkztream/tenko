@@ -3790,6 +3790,7 @@ impl KekSection {
         let dir = self.dir.clone().unwrap_or_else(|| data_dir.join("kek"));
         let options = KekOptions {
             allow_plain: self.allow_plain,
+            refuse_plain: false,
             file_dir: Some(dir.clone()),
         };
         let config = match self.provider {

@@ -328,7 +328,7 @@ The provider is chosen per host in `[kek]` of `tenko.toml`; it is a property of 
 |---|---|---|---|
 | `platform` (default) | Windows, Linux | `dpapi` on Windows, `systemd_creds` on Linux | as below |
 | `dpapi` | Windows | Generation files in `kek.dir` (default `<data_dir>/kek`) sealed with DPAPI for the service account (`scope = "user"`, default) or the machine (`"machine"`); the file name is bound into the seal | `dpapi_user`, `dpapi_machine` |
-| `systemd_creds` | Linux | Generation files in `kek.dir`, sealed by running `systemd-creds encrypt` as the service account (TPM2 and host key with `with_key = "auto"` when a TPM2 is usable). Where the tool cannot seal for the account, new generations are plain files with mode 0600 and a loud warning | `systemd_creds_tpm2`, `systemd_creds_host`, `plain_file` |
+| `systemd_creds` | Linux | Generation files in `kek.dir`, sealed by running `systemd-creds encrypt` as the service account (TPM2 and host key with `with_key = "auto"` when a TPM2 is usable). Where the tool cannot seal for the account, the first start writes a plain file with mode 0600 and a loud warning, and so does a rotation of the running server; an offline command is refused (below) | `systemd_creds_tpm2`, `systemd_creds_host`, `plain_file` |
 | `systemd_credential` | Linux | The credential `credential` (default `tenko_kek`) that the unit passes with `LoadCredentialEncrypted=tenko_kek:/etc/tenko/kek.cred`: the service manager decrypts it with the host key (and the TPM2, when it was encrypted for one) into `$CREDENTIALS_DIRECTORY`, readable by the service account only. Later generations live in `kek.dir`, wrapped under the credential | `systemd_creds_host`; `systemd_creds_tpm2` when `with_key = "tpm2"` declares how the credential was encrypted (Tenko cannot see it) |
 | `file` | any | An explicit key file `path` (32 raw bytes, 64 hexadecimal digits or canonical padded base64, as `openssl rand -base64 32` writes it), for containers with a mounted secret and for CI; earlier key files in `retired`. Later generations live in `kek.dir`, wrapped under the key file. Every start logs "THE KEY-ENCRYPTION KEY IS A PLAIN FILE" | `plain_file` |
 
@@ -355,11 +355,43 @@ On a single controller a key that the configuration introduces (a new key file w
 
 ### Plain generations and downgrades (R15)
 
-Anyone who can write the key directory could drop a plain generation numbered above the sealed ones; it would become active and every new secret would be protected by a file. Three rules close that hole.
+Anyone who can write the key directory could drop a plain generation numbered above the sealed ones; it would become active and every new secret would be protected by a file. These rules guard against that.
 
 - **Refusal.** A plain generation newer than the newest sealed generation of its directory is not loaded. The start goes on with the sealed generations, logs an error naming the file, and the vault raises the alarm `vault.kek.downgrade` (cause `plain_generation`, the generation number and the file name) with an audit record of the same name. A plain generation older than a sealed one still loads, because envelopes may need it until a rotation has finished; the log says to remove it. A provider never creates or imports a plain generation beside a sealed one either (409 `vault.kek.plain_refused`).
-- **`[kek] allow_plain = true`** lifts the refusal for a host where it is intended (a container that lost its TPM, for example). Every start that uses it logs a loud warning. Off by default in every profile.
+- **No offline command writes a plain generation unasked.** `backup restore`, `kek rotate` and `cluster join` are refused with `vault.kek.plain_refused` where the new key would be a plain file, and with `vault.kek.unavailable` where the installer's sealed key lies beside the configuration file and the command was started without it ([backup.md](backup.md) section 6 has the way to start it). The first start of the server on a host that cannot seal still writes one and says so.
+- **`[kek] allow_plain = true`** (`TENKO_KEK__ALLOW_PLAIN=true` for one command) lifts these refusals for a host where it is intended (a container that lost its TPM, for example). Every start that uses it logs a loud warning. Off by default in every profile.
 - **The downgrade alarm.** Every start records the protection of the active KEK in `vault.kek_protection`. A start whose protection is weaker than the strongest this controller ever had raises `vault.kek.downgrade` (cause `provider`, parameters `from` and `to`) once, when it becomes weaker, with an audit record. The status shows the warning for as long as the protection stays weaker. The ranking is: memory, a plain file, then DPAPI in machine scope and `systemd-creds` with the host key, then DPAPI in user scope and `systemd-creds` with a TPM2.
+
+**A key file in clear that is left.** Up to 0.0.16 an offline restore, rotation or join on an installed Linux node could write `kek-NNNNNN.plain` into `kek.dir` although the service had a sealed key. Every such file is a finding to act on (`vault.kek.downgrade`, cause `plain_left`, with the file's name) for as long as it is there, also when the status says that the key is sealed. The one exception is a host whose only key is such a file: `vault.kek.weak` says it there. Each controller names the files on its own disk.
+
+No finding does not mean that there never was such a file: a rotation may have removed it. Whoever restored, rotated offline or joined as the documents said up to 0.0.16 on a host with a sealed key counts every copy of the data directory taken since (a snapshot, a disk image, a file backup) as a copy of the key, and does step 3 also without a finding.
+
+What to do, in this order:
+
+1. **Rotate the key**: *Rotate key* in the web UI, or `tenko kek rotate` on a stopped single controller (below). A rotation before the file was written does not count.
+2. **Then delete the file**, on every controller that has the finding, once `GET /system/kek` shows the rotation as `done` and names no member as `unreachable`. Never before: until then secrets may need it. Whoever deleted it too early rotates the key before the service stops: the running server still has the key in memory, and the next start would not. The offline rotation deletes the file itself, except a copy of a root key; it names the files that it leaves and says which hold a root key.
+
+   ```sh
+   runuser -u tenko -- rm /var/lib/tenko/kek/kek-000001.plain
+   ```
+
+   The image of a container has no shell; there another image deletes the file from the volume:
+
+   ```sh
+   docker run --rm -v tenko-data:/data busybox rm /data/kek/kek-000001.plain
+   ```
+
+   The finding ends within a minute, without a restart.
+3. **When somebody may have a copy of the file together with the data**, a rotation does not help for that copy. The file holds the keys of the installation that the backup or the keys came from, its root key too.
+   - **First replace that root key** (below) on every host that uses it, also when that is another host: the node that wrote the backup, or the controller that handed over its keys at the join. Every later key there is wrapped under it, so a secret changed before that is no safer than the old one.
+   - **Then rotate the key of that installation too** (*Rotate key*), for the file also holds the key that it was using. On Windows, and wherever the account seals by itself, there is no root key to replace: there the rotation alone is what is needed.
+   - **Then change the secrets.** What came from outside is changed there and then in Tenko: the secrets on the Secrets page, which connectors use too, and the credentials given for an import. What Tenko made gets a successor in Tenko: second factors (each person removes theirs and sets it up again), TSIG keys, the keys of a Kerberos account (a rotation, or a new keytab) and DNSSEC keys (a rollover). The keys of Tenko's own certificates change at each renewal.
+   - **What cannot be replaced** are the key of the internal CA, the key of the integration CA and the cluster key. Whoever has the key of the internal CA can pass as a controller or a node of this installation; only a new installation ends that.
+
+**A file that was refused** (cause `plain_generation`) is needed by no secret while the server runs, since the start opened a secret under every key without it: find out who wrote it, then delete it. When the start fails and names a key that is not loaded or not on this host (`vault.kek.unavailable`), the refused file may hold that key: keep it. That happens where an earlier version restored a backup beside a `kek/` that was left. Two ways lead on:
+
+- Restore the backup again with the old state moved aside ([backup.md](backup.md) section 6). What was written since the backup is lost.
+- When you know that the file is your own, set `allow_plain = true` under `[kek]` in `tenko.toml` and start the server, which then uses the file. Rotate the key, delete the file when the rotation is done, take the line away and restart.
 
 The rules apply per controller. A cluster whose members use different providers is legitimate; the status lists the protection of every controller.
 
@@ -385,7 +417,53 @@ Every write of the leader carries the leader epoch, so a deposed leader cannot c
 
 **Offline, on a stopped single controller.** `tenko kek rotate` creates the next generation, makes it active, re-wraps every envelope and removes the generations no envelope uses any more (`--keep-retired` keeps them). The `file` and `systemd_credential` providers write the new generation into `kek.dir`, wrapped under the root key; the root key itself is kept and named in the report. A member of a cluster is refused: it rotates online, so that every controller holds the new generation before anything is wrapped with it.
 
-The command runs as the account that owns the data directory, which holds the store and the generation directory it writes ([ADR 0023](adr/0023-no-root-after-installation.md), I2): on a node installed by `deploy/install.sh`, stop the unit and run `runuser -u tenko -- /var/lib/tenko/updates/current/tenko kek rotate --config /etc/tenko/tenko.toml`. Run as root (on Windows: as `SYSTEM` or from an elevated prompt) while this binary's file or the data directory belongs to another account, it does not start: it exits with status 2 and prints one line with the code `exec.unsafe_owner`, the owner and the `runuser` form of the command. There is no override. The same rule covers the offline backup commands and the upgrade checks ([backup.md](backup.md) section 3). On an installed Windows node the data directory's access list lets the service account write it, so an elevated `kek rotate` is refused there too, and there is no way yet to run it by hand.
+The command runs as the account that owns the data directory, which holds the store and the generation directory it writes ([ADR 0023](adr/0023-no-root-after-installation.md), I2), and with the key settings of the service. On an installed Linux node with the sealed key `/etc/tenko/kek.cred`, as root, one block at a time ([backup.md](backup.md) section 6 has the form for other hosts):
+
+```sh
+systemctl stop tenko
+```
+
+```sh
+systemd-run --pty --quiet --collect -p User=tenko -p Group=tenko \
+  -p "LoadCredentialEncrypted=$(systemctl cat tenko | sed -n 's/^LoadCredentialEncrypted=//p')" \
+  -E TENKO_KEK__PROVIDER=systemd_credential -E TENKO_KEK__CREDENTIAL=tenko_kek \
+  /var/lib/tenko/updates/current/tenko kek rotate --config /etc/tenko/tenko.toml
+```
+
+```sh
+systemctl start tenko
+```
+
+**Replacing the root key** of a stopped single controller with a sealed key. The old root key is given once more, under the name `tenko_kek_old`, so that the rotation can open what it wrapped. Take a backup first. As root:
+
+```sh
+systemctl stop tenko
+umask 077
+systemd-creds decrypt --name=tenko_kek /etc/tenko/kek.cred - | systemd-creds encrypt --name=tenko_kek_old - /etc/tenko/kek-old.cred
+openssl rand -hex 32 | tee /dev/shm/tenko-kek.hex | systemd-creds encrypt --name=tenko_kek - /etc/tenko/kek-new.cred
+# keep /dev/shm/tenko-kek.hex in a password manager, then:  shred -u /dev/shm/tenko-kek.hex
+```
+
+```sh
+systemd-run --pty --quiet --collect -p User=tenko -p Group=tenko \
+  -p LoadCredentialEncrypted=tenko_kek:/etc/tenko/kek-new.cred \
+  -p LoadCredentialEncrypted=tenko_kek_old:/etc/tenko/kek-old.cred \
+  -E TENKO_KEK__PROVIDER=systemd_credential -E TENKO_KEK__CREDENTIAL=tenko_kek \
+  -E TENKO_KEK__RETIRED=tenko_kek_old \
+  /var/lib/tenko/updates/current/tenko kek rotate --config /etc/tenko/tenko.toml
+```
+
+Only when it says "rotated to":
+
+```sh
+mv /etc/tenko/kek-new.cred /etc/tenko/kek.cred
+rm /etc/tenko/kek-old.cred
+systemctl start tenko
+```
+
+If you listed `tenko_kek_old` under `retired` in `tenko.toml` instead, that line goes together with the old credential: with one of them alone the server does not start (exit status 4). A host with a key file does the same with files: a new key file in `[kek] path`, the old one under `retired`, `kek rotate`, then without the old one. On a member of a cluster `kek rotate` is refused; remove the member and join it again with a new `kek.cred` ([cluster.md](cluster.md) section 12.3).
+
+Run as root (on Windows: as `SYSTEM` or from an elevated prompt) while this binary's file or the data directory belongs to another account, it does not start: it exits with status 2 and prints one line with the code `exec.unsafe_owner`, the owner and the `runuser` form of the command. There is no override. The same rule covers the offline backup commands and the upgrade checks ([backup.md](backup.md) section 3). On an installed Windows node the data directory's access list lets the service account write it, so an elevated `kek rotate` is refused there too, and there is no way yet to run it by hand.
 
 ### Status
 
@@ -394,7 +472,7 @@ The command runs as the account that owns the data directory, which holds the st
 | Code | Meaning |
 |---|---|
 | `vault.kek.weak` | The active KEK of this controller has no OS protection (a plain file). |
-| `vault.kek.downgrade` | The protection is weaker than this controller had (`cause` `provider`), or a plain generation was refused (`cause` `plain_generation`). |
+| `vault.kek.downgrade` | The protection is weaker than this controller had (`cause` `provider`), a plain generation was refused (`cause` `plain_generation`), a key file in clear is left (`cause` `plain_left`), or the key directory cannot be listed, so nobody knows (`cause` `unread`). A finding to act on, except for `provider`, which is to review. |
 | `vault.kek.missing` | This controller lacks generations of the installation. |
 | `vault.kek.rotation_failed` | The last online rotation failed; `error` says why. |
 

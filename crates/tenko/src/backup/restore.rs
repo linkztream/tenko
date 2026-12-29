@@ -277,24 +277,21 @@ pub async fn restore(
     check_provider(&target.kek)?;
     if dry_run {
         // The scratch directory goes beside the data directory, or into the system
-        // temporary directory when the account that runs the dry run may not write there.
+        // temporary directory where the dry run cannot write there.
         let parent = target
             .data_dir
             .parent()
             .filter(|parent| parent.is_dir())
             .map_or_else(std::env::temp_dir, Path::to_path_buf);
         let (mut report, lacks) = match examine(file, unlock, &parent, target.node).await {
-            Err(BackupError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
+            Err(BackupError::Io { source, .. }) if not_writable(&source) => {
                 examine(file, unlock, &std::env::temp_dir(), target.node).await?
             }
             checked => checked?,
         };
         report.notes.extend(lacks);
         report.notes.push(format!(
-            "dry run: nothing was written to {}; the key generations would be sealed with the \
-             {} provider",
+            "dry run: nothing was written to {}; the key generations would go to the {} provider",
             target.data_dir.display(),
             target.kek.provider_name()
         ));
@@ -344,6 +341,12 @@ pub async fn restore(
     Ok(report)
 }
 
+/// Whether the account may not write there, or nobody may (a container's read-only root).
+pub(super) fn not_writable(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    matches!(error.kind(), PermissionDenied | ReadOnlyFilesystem)
+}
+
 /// Prepares the data directory for a restore and returns the guard that removes the store
 /// on failure and the work directory: the data directory itself may be what the
 /// configuration names, an administrator's link included; `store` and the work directory
@@ -367,7 +370,8 @@ fn prepare(target: &Target) -> Result<(Cleanup, PathBuf), BackupError> {
 fn add_restore_notes(report: &mut Report, node: NodeId, protection: KekProtection) {
     if protection.is_weak() {
         report.notes.push(format!(
-            "the key generations are sealed {}: choose a stronger [kek] provider for this host",
+            "the key generations have only this protection: {}; choose a stronger [kek] provider \
+             for this host",
             protection.describe()
         ));
     }

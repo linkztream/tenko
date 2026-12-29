@@ -271,7 +271,8 @@ fn write_config(
     reason = "the ceremony reads best as one sequence"
 )]
 pub async fn run(args: &JoinArgs) -> Result<Output, Failure> {
-    let (resolved, target) = resolve(args)?;
+    let (mut resolved, target) = resolve(args)?;
+    crate::kek::check_settings(&mut resolved, args.node.config.as_deref(), true)?;
     let store_dir = resolved.layout().store();
     if store_dir.join("log.redb").exists() && !tenko_store::raft::is_joining(&store_dir) {
         return Err(Failure::new(
@@ -383,7 +384,9 @@ pub async fn run(args: &JoinArgs) -> Result<Output, Failure> {
                     &resolved.kek,
                     &resolved.kek_options,
                 )
-                .map_err(|error| cluster_failure(exit::FAILURE, &error))?;
+                .map_err(|error| {
+                    cluster_failure(crate::kek::status(error.code(), exit::FAILURE), &error)
+                })?;
             notes.push(format!(
                 "received {} key generation(s): {}",
                 ids.len(),

@@ -32,7 +32,8 @@
 //! secret. [`KekConfig::load_with`] refuses such a generation unless
 //! [`KekOptions::allow_plain`] is set: the ring carries it in [`KekRing::refused`] and the
 //! vault raises the alarm `vault.kek.downgrade` when it opens. A provider never creates or
-//! imports a plain generation beside a sealed one either.
+//! imports a plain generation beside a sealed one either, and an offline command none at all
+//! unasked ([`KekOptions::refuse_plain`]).
 //!
 //! # Start
 //!
@@ -487,6 +488,9 @@ pub struct KekOptions {
     /// `[kek] allow_plain`: load, create and import plain generations even beside a sealed
     /// one (R15). Off by default; every load that uses it logs a loud warning.
     pub allow_plain: bool,
+    /// Set by an offline command that nobody told to write a plain generation: it creates and
+    /// imports none, also where no sealed one is beside it.
+    pub refuse_plain: bool,
     /// The generation directory of the `file` provider (`[kek] dir`, by default
     /// `<data_dir>/kek`): generations made by `tenko kek rotate`, an online rotation or a
     /// transfer, wrapped under the key file. Without it the `file` provider can neither
@@ -818,6 +822,50 @@ impl KekConfig {
         }
     }
 
+    /// What an offline command asks before it starts, and its work again: whether the service
+    /// manager gave it the named credential, and with [`KekOptions::refuse_plain`] whether
+    /// `systemd-creds` seals, the one provider that falls back to a plain file.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultError::KekUnavailable`] or [`VaultError::PlainRefused`].
+    pub fn check(&self, options: &KekOptions) -> Result<(), VaultError> {
+        match self {
+            KekConfig::SystemdCreds { .. } if options.refuse_plain => {
+                self.dir(options)?.check_plain(&[])
+            }
+            KekConfig::SystemdCredential { .. } => {
+                self.load_with(KekInit::Require, options).map(drop)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The files in the generation directory that hold a key in clear, the temporary file of a
+    /// write that stopped included. None where a plain file is the best this host can do: the
+    /// `systemd_creds` provider with a plain active key.
+    ///
+    /// # Errors
+    ///
+    /// The directory cannot be listed.
+    pub fn plain_files(
+        &self,
+        options: &KekOptions,
+        active: KekProtection,
+    ) -> Result<Vec<String>, VaultError> {
+        let dir = match self {
+            KekConfig::SystemdCreds { .. } if active.is_weak() => None,
+            KekConfig::File { .. } => options.file_dir.as_ref(),
+            KekConfig::Dpapi { dir, .. }
+            | KekConfig::SystemdCreds { dir, .. }
+            | KekConfig::SystemdCredential { dir, .. } => Some(dir),
+        };
+        let mut files = dir.map_or(Ok(Vec::new()), |dir| dir::names(dir))?;
+        files.retain(|name| name.starts_with("kek-") && name.contains(".plain"));
+        files.sort();
+        Ok(files)
+    }
+
     /// The generation directory of a directory-based provider.
     fn dir(&self, options: &KekOptions) -> Result<KekDir, VaultError> {
         let dir = match self {
@@ -834,7 +882,7 @@ impl KekConfig {
                 dir,
                 with_key,
                 tool,
-            } => systemd::kek_dir(dir, *with_key, tool.as_deref()),
+            } => systemd::kek_dir(dir, *with_key, tool.as_deref(), options.refuse_plain),
             #[cfg(not(unix))]
             KekConfig::SystemdCreds { .. } => {
                 return Err(VaultError::Unsupported {
@@ -937,7 +985,9 @@ impl Rooted {
     pub(crate) fn remove(&self, id: &str) -> Result<(), VaultError> {
         if self.roots.iter().any(|root| root.id() == id) {
             return Err(VaultError::Unsupported {
-                what: "removing a root key; delete it from the configuration".to_owned(),
+                what: "removing a root key: the configured one protects the new key, and one \
+                       listed in kek.retired can leave the settings now"
+                    .to_owned(),
             });
         }
         self.require_dir("removing a key generation")?.remove(id)
@@ -1036,6 +1086,64 @@ mod tests {
         .expect("json");
         assert_eq!(credential.provider_name(), "systemd_credential");
         assert!(credential.describe().contains("tenko_kek"));
+    }
+
+    #[test]
+    fn every_provider_names_the_keys_in_clear_beside_its_own() {
+        let temp = tenko_core::testing::TempDir::new("plain-files");
+        let dir = temp.join("kek");
+        let options = KekOptions {
+            file_dir: Some(dir.clone()),
+            ..KekOptions::default()
+        };
+        let configs = [
+            serde_json::json!({"provider": "dpapi", "dir": dir}),
+            serde_json::json!({"provider": "systemd_creds", "dir": dir}),
+            serde_json::json!({"provider": "systemd_credential", "dir": dir}),
+            serde_json::json!({"provider": "file", "path": temp.join("kek.key")}),
+        ]
+        .map(|config| serde_json::from_value::<KekConfig>(config).expect("config"));
+        let sealed = KekProtection::SystemdCreds { tpm2: false };
+        let files =
+            |config: &KekConfig, active| config.plain_files(&options, active).expect("list");
+        for config in &configs {
+            assert!(files(config, sealed).is_empty(), "no directory yet");
+        }
+        std::fs::create_dir(&dir).expect("dir");
+        for name in [
+            "kek-000003.wrap",
+            "kek-000002.plain.tmp",
+            "kek-000001.plain",
+        ] {
+            std::fs::write(dir.join(name), "key").expect("file");
+        }
+        for config in &configs {
+            assert_eq!(
+                files(config, sealed),
+                ["kek-000001.plain", "kek-000002.plain.tmp"],
+                "{}",
+                config.provider_name()
+            );
+            // Only the provider that falls back to a plain file may have a plain active key.
+            assert_eq!(
+                files(config, KekProtection::PlainFile).is_empty(),
+                matches!(config, KekConfig::SystemdCreds { .. }),
+                "{}",
+                config.provider_name()
+            );
+        }
+        // Only a directory that is not there holds no file; one that cannot be looked up may.
+        #[cfg(unix)]
+        {
+            let behind_a_file = dir.join("kek-000001.plain").join("kek");
+            let config =
+                serde_json::json!({"provider": "systemd_credential", "dir": behind_a_file});
+            let config = serde_json::from_value::<KekConfig>(config).expect("config");
+            assert!(matches!(
+                config.plain_files(&options, sealed),
+                Err(VaultError::Provider { .. })
+            ));
+        }
     }
 
     #[test]

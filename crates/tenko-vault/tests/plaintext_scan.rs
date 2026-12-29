@@ -542,8 +542,8 @@ fn import_and_scan(
         retired: Vec::new(),
     };
     let options = KekOptions {
-        allow_plain: false,
         file_dir: Some(root.join("kek")),
+        ..KekOptions::default()
     };
     config
         .load_with(KekInit::CreateIfMissing, &options)

@@ -465,6 +465,7 @@ impl KekAdmin {
         let refused: Vec<RefusedStatus> = ring
             .refused()
             .iter()
+            .filter(|refused| refused.path.try_exists().unwrap_or(true))
             .map(|refused| RefusedStatus {
                 generation: refused.generation,
                 file: refused
@@ -492,6 +493,7 @@ impl KekAdmin {
             protection,
             own.as_ref(),
             &refused,
+            self.config.plain_files(&self.options, protection),
             &missing,
             rotation.as_ref(),
         );
@@ -997,6 +999,7 @@ fn warnings(
     protection: KekProtection,
     own: Option<&kek_state::ProtectionRecord>,
     refused: &[RefusedStatus],
+    plain: Result<Vec<String>, VaultError>,
     missing: &[String],
     rotation: Option<&RotationRecord>,
 ) -> Vec<KekWarning> {
@@ -1034,7 +1037,9 @@ fn warnings(
         warnings.push(KekWarning::new(
             DOWNGRADE_CODE,
             format!(
-                "a plain key generation ({}) beside sealed ones was refused",
+                "a plain key generation ({}) beside sealed ones was refused; no secret needs it, \
+                 since the server runs without it: find out who wrote it, then delete it \
+                 (docs/secrets.md, section 8)",
                 refused.file
             ),
             &[
@@ -1043,6 +1048,29 @@ fn warnings(
                 ("file", refused.file.clone()),
             ],
         ));
+    }
+    match plain {
+        Ok(files) => {
+            for file in files {
+                if !refused.iter().any(|refused| refused.file == file) {
+                    warnings.push(KekWarning::new(
+                        DOWNGRADE_CODE,
+                        format!(
+                            "the key directory holds a key in clear, {file}: whoever has a copy of \
+                             it and of the data opens the secrets. Rotate the key, then delete the \
+                             file, in this order (docs/secrets.md, section 8, says how, and what \
+                             to replace when somebody may have a copy)"
+                        ),
+                        &[("cause", "plain_left".to_owned()), ("file", file)],
+                    ));
+                }
+            }
+        }
+        Err(error) => warnings.push(KekWarning::new(
+            DOWNGRADE_CODE,
+            format!("whether a key lies in clear in the key directory is not known: {error}"),
+            &[("cause", "unread".to_owned())],
+        )),
     }
     if !missing.is_empty() {
         warnings.push(KekWarning::new(

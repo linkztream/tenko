@@ -180,7 +180,7 @@ fn failed(error: &BackupError) -> Failure {
         | BackupError::TargetNotEmpty(_)
         | BackupError::InUse(_) => exit::USAGE,
         BackupError::FormatNewer { .. } => exit::UPGRADE_REFUSED,
-        _ => exit::FAILURE,
+        _ => crate::kek::status(error.code(), exit::FAILURE),
     };
     Failure::new(status, format!("[{}] {error}", error.code()))
 }
@@ -307,13 +307,14 @@ pub fn create(args: &CreateArgs) -> Result<Output, Failure> {
         runtime.shutdown_timeout(Duration::from_secs(5));
         return result;
     }
-    let resolved = resolve(args.config.as_ref(), args.data_dir.as_ref())?;
+    let mut resolved = resolve(args.config.as_ref(), args.data_dir.as_ref())?;
     if resolved.layout().is_fresh() {
         return Err(Failure::new(
             exit::USAGE,
             format!("{} holds no store", resolved.data_dir.display()),
         ));
     }
+    crate::kek::check_settings(&mut resolved, args.config.as_deref(), false)?;
     let mut locks = Vec::new();
     for text in &args.recipient {
         locks.push(KeyLock::Recipient(
@@ -587,7 +588,8 @@ pub fn verify(args: &VerifyArgs) -> Result<Output, Failure> {
 ///
 /// A [`Failure`] naming the first check that failed; nothing restored stays behind.
 pub fn restore(args: &RestoreArgs) -> Result<Output, Failure> {
-    let resolved = resolve(args.config.as_ref(), args.data_dir.as_ref())?;
+    let mut resolved = resolve(args.config.as_ref(), args.data_dir.as_ref())?;
+    crate::kek::check_settings(&mut resolved, args.config.as_deref(), true)?;
     let opener = Opener::read(&args.unlock)?;
     let target = restore::Target {
         data_dir: resolved.data_dir.clone(),
@@ -613,8 +615,9 @@ pub fn restore(args: &RestoreArgs) -> Result<Output, Failure> {
         "dry run: the backup restores here; nothing was written".to_owned()
     } else {
         format!(
-            "restored into {}; start the server with the configuration of this host. Copy \
-             files from {} into place as needed.",
+            "restored into {}. Read the notes above: one may name what the node needs before it \
+             starts. Then start the server with the configuration of this host. Copy files from \
+             {} into place as needed.",
             resolved.data_dir.display(),
             resolved.data_dir.join(restore::EXTRAS_DIR).display()
         )

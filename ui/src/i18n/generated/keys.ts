@@ -8876,6 +8876,8 @@ export type MessageKey =
   | "vault.step_up.title"
   | "vault.title"
   | "vault.warning.downgrade"
+  | "vault.warning.downgrade_plain_left"
+  | "vault.warning.downgrade_unread"
   | "vault.warning.missing"
   | "vault.warning.rotation_failed"
   | "vault.warning.weak"
@@ -10643,6 +10645,7 @@ export interface MessageArgs {
   "updates.whatsnew.title": { version: string | number };
   "vault.key.heading": { node: string | number };
   "vault.rotation.unreachable_text": { nodes: string | number };
+  "vault.warning.downgrade_plain_left": { file: string | number };
   "vault.warning.missing": { generations: string | number };
   "vault.warning.rotation_failed": { error: string | number };
 }
@@ -19523,6 +19526,8 @@ export const messageKeys: readonly MessageKey[] = [
   "vault.step_up.title",
   "vault.title",
   "vault.warning.downgrade",
+  "vault.warning.downgrade_plain_left",
+  "vault.warning.downgrade_unread",
   "vault.warning.missing",
   "vault.warning.rotation_failed",
   "vault.warning.weak",

@@ -47,6 +47,7 @@ use tenko_ipam::{
     topology::TopologyService,
 };
 use tenko_store::{ReadConsistency, Store, StoreError, WatchError, WatchFilter};
+use tenko_vault::kek_state::DOWNGRADE_CODE;
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 use crate::{
@@ -69,7 +70,7 @@ pub const HEALTH_TTL: Duration = Duration::from_secs(15);
 /// The severity of the finding of a health condition: an error of the diagnostics is to act
 /// on, a warning to review, an informational state is information. Low disk space names its
 /// own: `review` is to review, `act` and `error` are to act on; `both_silent` too: `review`
-/// is to review, any other value is to act on.
+/// is to review, any other value is to act on. So is a key-encryption key in clear.
 pub fn health_level(code: &str, params: &BTreeMap<String, String>) -> FindingLevel {
     if code == DISK_LOW {
         return match Severity::from_param(params) {
@@ -83,6 +84,10 @@ pub fn health_level(code: &str, params: &BTreeMap<String, String>) -> FindingLev
         } else {
             FindingLevel::Act
         };
+    }
+    // A key that lies in clear beside the data is never by design, and a person can end it.
+    if code == DOWNGRADE_CODE && params.get("cause").is_some_and(|cause| cause != "provider") {
+        return FindingLevel::Act;
     }
     match severity_of(code) {
         FindingSeverity::Error => FindingLevel::Act,

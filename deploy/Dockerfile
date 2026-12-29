@@ -65,6 +65,9 @@
 # would travel with every backup of the volume. The file provider logs a warning at
 # every start by design. See deploy/compose/controller.example.yml.
 #
+# Without a key file, a command that would write a new plain key (backup restore, kek
+# rotate, cluster join) is refused; docs/backup.md section 6 has the way through.
+#
 # ---------------------------------------------------------------------------
 # NETWORKING AND PRIVILEGES
 #

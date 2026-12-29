@@ -81,8 +81,8 @@ pub enum VaultError {
         /// What is not supported.
         what: String,
     },
-    /// A plain KEK generation would be created or imported beside a sealed one (R15), and
-    /// `[kek] allow_plain` is off.
+    /// A plain KEK generation would be created or imported beside a sealed one (R15), or by an
+    /// offline command that nobody told to, and `[kek] allow_plain` is off.
     #[error("a plain key generation was refused: {reason}")]
     PlainRefused {
         /// Why, without key material.

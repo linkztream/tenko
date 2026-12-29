@@ -16,6 +16,9 @@
 //!   store (2).
 //! - An offline backup is written only with the keys that open it: with other key settings
 //!   than the server's it is refused, names the missing key and leaves no file.
+//! - An offline command that did not get the key settings of the service is refused before it
+//!   asks for anything, and writes no key in clear unless a person asked for one. A key file in
+//!   clear that is left is a finding until it is deleted, which loses no secret.
 
 mod serve_support;
 
@@ -28,6 +31,11 @@ use std::{
 
 use serde_json::{Value, json};
 use serve_support::{Node, Outcome, Proc, api::Api, run_tenko, wait_for_setup_token};
+use tenko_vault::{
+    KekConfig, KekInit,
+    kek::{KekDir, PlainSealer},
+    transfer::TransferredKek,
+};
 
 /// A passphrase of the tests (documentation value, 12 characters or more).
 const PASSPHRASE: &str = "harbor-lantern-quartz-ember";
@@ -597,4 +605,235 @@ fn ops_07_an_offline_backup_without_the_active_key_is_refused_and_leaves_no_file
     let report = verified.json();
     assert_eq!(report["manifest"]["kek"]["active"], active.as_str());
     assert!(report["envelopes"].as_u64() > Some(0), "{report}");
+}
+
+/// The warnings `vault.kek.downgrade` of the key status, as cause and file.
+fn keys_in_clear(api: &Api) -> Vec<(String, String)> {
+    let status = api.get("/system/kek").expect(200);
+    status["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .filter(|w| w["code"] == "vault.kek.downgrade")
+        .map(|w| {
+            let param = |name| w["params"][name].as_str().unwrap_or_default().to_owned();
+            (param("cause"), param("file"))
+        })
+        .collect()
+}
+
+/// What an earlier version left on a node whose backup came from the node itself: its root key
+/// in clear in the key directory, while the status says nothing is wrong. The file is a finding
+/// to act on. A rotation deletes no root key and names the file. Once it is deleted by hand the
+/// finding ends without a restart, and the node starts and opens every secret.
+#[test]
+fn a_root_key_left_in_clear_is_named_and_can_be_deleted_after_a_rotation() {
+    let mut source = source();
+    let passphrase = passphrase_file(&source.node);
+    let (_, file) = back_up(&source);
+    source.server.stop().assert_graceful_shutdown();
+    let config = source.node.config_path();
+    let key = KekConfig::File {
+        path: source.node.kek_path(),
+        retired: Vec::new(),
+    }
+    .load(KekInit::Require)
+    .expect("the key file");
+    let root = TransferredKek {
+        id: key.active().id().to_owned(),
+        material: key.active().export_material().expect("the key"),
+    };
+    KekDir::new(source.node.kek_dir(), std::sync::Arc::new(PlainSealer))
+        .import(&[root])
+        .expect("the file an earlier version left");
+    let left = source.node.kek_dir().join("kek-000001.plain");
+    assert!(left.is_file());
+
+    let rotated = run_tenko(&["kek", "rotate", "--config", text(&config)], &[]);
+    rotated.assert_code(0);
+    rotated.assert_stdout_contains("kek-000001.plain in the key directory still holds a key");
+    rotated.assert_stdout_contains("in clear, and it is a root key");
+    rotated.assert_stdout_contains("docs/secrets.md, section 8");
+    assert!(left.is_file(), "a rotation deletes no root key");
+
+    let mut server = source.node.start();
+    source.api.login(None);
+    assert_eq!(
+        keys_in_clear(&source.api),
+        [("plain_left".to_owned(), "kek-000001.plain".to_owned())]
+    );
+    let findings = source.api.get("/findings?source=health").expect(200);
+    let finding = findings["items"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|finding| finding["code"] == "vault.kek.downgrade")
+        .unwrap_or_else(|| panic!("the file is a finding: {findings}"));
+    assert_eq!(finding["severity"], "act", "{finding}");
+
+    fs::remove_file(&left).expect("deleted by hand");
+    assert_eq!(keys_in_clear(&source.api), []);
+    server.stop().assert_graceful_shutdown();
+    let mut server = source.node.start();
+    source.api.login(None);
+    // A backup opens every secret.
+    back_up(&source);
+    server.stop().assert_graceful_shutdown();
+
+    // The last line of a restore sends the reader to the notes above it.
+    let restored = restore(&file, &new_host(), &passphrase, &[]);
+    restored.assert_code(0);
+    restored.assert_stdout_contains("note ");
+    restored.assert_stderr_contains("Read the notes above");
+}
+
+/// On Linux, as `docs/backup.md` section 6 says: the commands that guess the key provider are
+/// refused where the installer's sealed key lies beside the configuration, whatever
+/// `systemd-creds` can do for the account, where the named credential is missing, and where a new
+/// key would be a plain file, also when the tool stops after the check. A person who asks gets
+/// the plain file. With the settings of the unit the commands work, name the file that was left,
+/// and the root key can be replaced.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines, reason = "one scenario, read top to bottom")]
+fn an_offline_command_writes_no_key_in_clear_unasked() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut source = source();
+    let passphrase = passphrase_file(&source.node);
+    let (_, file) = back_up(&source);
+    source.server.stop().assert_graceful_shutdown();
+
+    let host = Node::new().with_kek(serve_support::Kek::Platform);
+    host.write_config();
+    let config = host.config_path();
+    let config = text(&config);
+    // A tool that notes each call. It does as if it sealed for the first `SEALS` calls, none
+    // unless told, and has no TPM2; a command asks it three times each time that it decides.
+    let tool = host.root().join("creds-tool");
+    let asked = host.root().join("creds-tool.asked");
+    let script = r#"#!/bin/sh
+echo >> "$0.asked"
+[ "$1" != has-tpm2 ] && [ "$(wc -l < "$0.asked")" -le "${SEALS:-0}" ] || exit 1
+cat
+"#;
+    fs::write(&tool, script).expect("the tool");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let tool = ("TENKO_KEK__TOOL", text(&tool));
+    let sealed_key = host.root().join("kek.cred");
+    let refused_with = |env: (&str, &str), args: &[&str], code: &str| {
+        let _ = fs::remove_file(&asked);
+        let outcome = run_tenko(args, &[tool, env]);
+        outcome.assert_code(4);
+        outcome.assert_stderr_contains(&format!("[{code}] "));
+        outcome.assert_stderr_contains("docs/backup.md, section 6");
+        let said = outcome.stderr.to_lowercase();
+        assert!(!said.contains("allow_plain"), "{}", outcome.diagnostics());
+    };
+    let refused = |args: &[&str], code: &str| refused_with(("SEALS", "0"), args, code);
+    // No passphrase and no token: a refusal that came after them would name them instead.
+    let dry = [
+        "backup",
+        "restore",
+        text(&file),
+        "--config",
+        config,
+        "--dry-run",
+    ];
+    let join = [
+        "cluster",
+        "join",
+        "--controller",
+        "https://ddi.example.test:8443",
+        "--address",
+        "controller-2.example.test:8444",
+        "--config",
+        config,
+    ];
+    let writing: [&[&str]; 3] = [&dry, &dry[..5], &join];
+
+    fs::write(&sealed_key, "sealed for the service manager").expect("the sealed key");
+    for args in writing {
+        refused(args, "vault.kek.unavailable");
+    }
+    assert!(!asked.exists(), "the tool is not asked");
+    fs::remove_file(&sealed_key).expect("no sealed key");
+    for args in writing {
+        refused(args, "vault.kek.plain_refused");
+    }
+    assert!(asked.exists(), "the tool is asked");
+    // The provider that the unit names, without the service manager: the dry run says it too.
+    let named = ("TENKO_KEK__PROVIDER", "systemd_credential");
+    for args in writing {
+        refused_with(named, args, "vault.kek.unavailable");
+    }
+    assert!(!host.data_dir().exists(), "nothing was written");
+    // The tool stops after the check: the write asks the same question.
+    let real = [&dry[..5], &["--passphrase-file", text(&passphrase)]].concat();
+    refused_with(("SEALS", "3"), &real, "vault.kek.plain_refused");
+    assert!(!host.kek_dir().exists(), "no key was written");
+
+    // Asked for: the plain file, and the report says so.
+    let plain = ("TENKO_KEK__ALLOW_PLAIN", "true");
+    let restored = run_tenko(&real, &[tool, plain]);
+    restored.assert_code(0);
+    restored.assert_stdout_contains("no OS protection");
+    let kek_files = || -> Vec<String> {
+        files(&host.kek_dir())
+            .into_keys()
+            .map(|path| {
+                path.file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    };
+    assert_eq!(kek_files(), ["kek-000001.plain"]);
+
+    // A plain node still gets its backup unasked; a new key does not.
+    let out = host.root().join("out");
+    fs::create_dir(&out).expect("the target directory");
+    let rotate = ["kek", "rotate", "--config", config];
+    let create = ["backup", "create", "--config", config, "--out", text(&out)];
+    let create = [&create[..], &["--passphrase-file", text(&passphrase)]].concat();
+    refused(&rotate, "vault.kek.plain_refused");
+    refused_with(("SEALS", "6"), &rotate, "vault.kek.plain_refused");
+    assert_eq!(kek_files(), ["kek-000001.plain"]);
+    refused_with(named, &create[..6], "vault.kek.unavailable");
+    run_tenko(&create, &[tool]).assert_code(0);
+    fs::write(&sealed_key, "sealed for the service manager").expect("the sealed key");
+    refused(&rotate, "vault.kek.unavailable");
+    refused(&create[..6], "vault.kek.unavailable");
+    assert_eq!(kek_files(), ["kek-000001.plain"]);
+
+    // The settings of the unit, on a host with the root key that the backup came from: the
+    // file holds that root key, so the rotation leaves it and names it.
+    let credentials = host.root().join("credentials");
+    fs::create_dir(&credentials).expect("the credentials directory");
+    fs::copy(source.node.kek_path(), credentials.join("tenko_kek")).expect("the root key");
+    let unit = [
+        tool,
+        ("TENKO_KEK__PROVIDER", "systemd_credential"),
+        ("TENKO_KEK__CREDENTIAL", "tenko_kek"),
+        ("CREDENTIALS_DIRECTORY", text(&credentials)),
+    ];
+    let rotated = run_tenko(&rotate, &unit);
+    rotated.assert_code(0);
+    rotated.assert_stdout_contains("kek-000001.plain in the key directory still holds a key");
+    rotated.assert_stdout_contains("in clear, and it is a root key");
+    assert_eq!(kek_files(), ["kek-000001.plain", "kek-000002.wrap"]);
+    fs::remove_file(host.kek_dir().join("kek-000001.plain")).expect("deleted by hand");
+    // A backup opens every secret.
+    run_tenko(&create, &unit).assert_code(0);
+
+    // A new root key: the old one is given once more, under another name, for one rotation.
+    let old = credentials.join("tenko_kek_old");
+    fs::rename(credentials.join("tenko_kek"), &old).expect("the old root key");
+    fs::write(credentials.join("tenko_kek"), OTHER_KEK).expect("a new root key");
+    let both = [&unit[..], &[("TENKO_KEK__RETIRED", "tenko_kek_old")]].concat();
+    run_tenko(&rotate, &both).assert_code(0);
+    assert_eq!(kek_files(), ["kek-000003.wrap"]);
+    fs::remove_file(&old).expect("the old root key is gone");
+    run_tenko(&create, &unit).assert_code(0);
 }

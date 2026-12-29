@@ -283,14 +283,27 @@ impl KekSealer for UnusableCreds {
 }
 
 /// The generation directory for the `systemd-creds` provider: sealed with the tool when it
-/// works, plain files with a warning otherwise; plain generations stay readable, and
-/// generations sealed earlier with the tool are never ignored.
-pub(crate) fn kek_dir(dir: &Path, with_key: CredsKey, tool: Option<&Path>) -> KekDir {
+/// works, plain files with a warning otherwise, or with `refuse_plain` no new ones; plain
+/// generations stay readable, and generations sealed earlier with the tool are never ignored.
+pub(crate) fn kek_dir(
+    dir: &Path,
+    with_key: CredsKey,
+    tool: Option<&Path>,
+    refuse_plain: bool,
+) -> KekDir {
     match SystemdCredsSealer::try_probe(tool, with_key) {
         Ok(sealer) => KekDir::new(dir, Arc::new(sealer)).also_reading(Arc::new(PlainSealer)),
         Err(reason) => {
-            warn_unusable(&reason);
-            KekDir::new(dir, Arc::new(PlainSealer)).also_reading(Arc::new(UnusableCreds { reason }))
+            let unusable = Arc::new(UnusableCreds {
+                reason: reason.clone(),
+            });
+            let mut dir = KekDir::new(dir, Arc::new(PlainSealer)).also_reading(unusable);
+            if refuse_plain {
+                dir.refuse_plain = Some(reason);
+            } else {
+                warn_unusable(&reason);
+            }
+            dir
         }
     }
 }
@@ -629,6 +642,11 @@ esac
         fs::read_to_string(log).unwrap_or_default()
     }
 
+    /// The directory as the service opens it.
+    fn kek_dir(dir: &Path, with_key: CredsKey, tool: Option<&Path>) -> KekDir {
+        super::kek_dir(dir, with_key, tool, false)
+    }
+
     fn creds(tool: &Path) -> SystemdCredsSealer {
         SystemdCredsSealer::probe(Some(tool), CredsKey::Auto).expect("the fake tool works")
     }
@@ -719,6 +737,69 @@ esac
         assert!(reason.contains("Permission denied"), "{reason}");
         assert!(reason.contains("--with-key=auto"), "{reason}");
         assert!(reason.contains("--user"), "{reason}");
+    }
+
+    /// The check and each write give the same answer; what is there is still read and removed.
+    #[test]
+    fn a_command_is_refused_where_its_keys_would_be_plain() {
+        use tenko_core::Coded as _;
+
+        use crate::{
+            kek::{KekConfig, KekOptions},
+            transfer::TransferredKek,
+        };
+
+        let dir = TempDir::new("check-sealing");
+        let config = |tool: PathBuf| KekConfig::SystemdCreds {
+            dir: dir.join("kek"),
+            with_key: CredsKey::Auto,
+            tool: Some(tool),
+        };
+        let missing = config(dir.join("nothing-here"));
+        let command = KekOptions {
+            refuse_plain: true,
+            ..KekOptions::default()
+        };
+        let received = [TransferredKek {
+            id: "file-0badc0de".to_owned(),
+            material: Zeroizing::new([7; 32]),
+        }];
+        let first = missing
+            .load(KekInit::CreateIfMissing)
+            .expect("the first start");
+        for refused in [
+            missing.check(&command),
+            missing.create_next_with(&command).map(drop),
+            missing.import_with(&received, &command).map(drop),
+        ] {
+            let refused = refused.expect_err("nothing seals here");
+            assert_eq!(refused.code(), "vault.kek.plain_refused");
+            let text = refused.to_string();
+            assert!(text.contains("nothing-here"), "the reason: {text}");
+            assert!(text.contains("docs/backup.md, section 6"), "{text}");
+            assert!(!text.to_lowercase().contains("allow_plain"), "{text}");
+        }
+        assert!(!dir.join("kek/kek-000002.plain").exists());
+        let ring = missing.load_with(KekInit::Require, &command).expect("read");
+        assert_eq!(ring.active().id(), first.active().id());
+
+        // The service, and a command that a person told to.
+        for options in [
+            KekOptions::default(),
+            KekOptions {
+                allow_plain: true,
+                ..command.clone()
+            },
+        ] {
+            missing.check(&options).expect("may write a plain file");
+            missing.create_next_with(&options).expect("a plain file");
+        }
+        missing
+            .remove_retired_with(first.active().id(), &command)
+            .expect("removed");
+        config(fake_tool(&dir, "creds", false, NO_GATE))
+            .check(&command)
+            .expect("sealed");
     }
 
     #[test]

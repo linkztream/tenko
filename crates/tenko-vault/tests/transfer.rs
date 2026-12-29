@@ -23,8 +23,8 @@ fn file_provider(root: &Path) -> (KekConfig, KekOptions) {
             retired: Vec::new(),
         },
         KekOptions {
-            allow_plain: false,
             file_dir: Some(root.join("kek")),
+            ..KekOptions::default()
         },
     )
 }
