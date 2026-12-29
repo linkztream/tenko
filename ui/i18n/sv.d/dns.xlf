@@ -2862,7 +2862,7 @@
         <segment><source>Show more</source><target>Visa fler</target></segment>
       </unit>
       <unit id="dns.import.claim.stale">
-        <segment><source>The file or the zone changed while you read the list. Run the preview again.</source><target>Filen eller zonen ändrades medan du läste listan. Förhandsgranska igen.</target></segment>
+        <segment><source>The file, the zone or a DHCID at the target of a PTR record changed while you read the list. Run the preview again.</source><target>Filen, zonen eller en DHCID vid målet för en PTR-post ändrades medan du läste listan. Förhandsgranska igen.</target></segment>
       </unit>
       <unit id="dns.import.claim.overflow">
         <segment><source>The file has more than 250,000 records with an aging mark. None of them can be imported so that its computer may claim it. Import the file in parts.</source><target>Filen har fler än 250 000 poster med åldringsmarkering. Ingen av dem kan importeras så att datorn kan ta över den. Importera filen i delar.</target></segment>
@@ -2918,7 +2918,7 @@
         <segment><source>Not the name of one host: it is not directly below the zone, or a PTR record names different hosts</source><target>Inte namnet på en enskild värd: det ligger inte direkt under zonen, eller en PTR-post pekar på olika värdar</target></segment>
       </unit>
       <unit id="dns.import.held.other_data">
-        <segment><source>The name holds other records</source><target>Namnet har andra poster</target></segment>
+        <segment><source>The name holds other records, or its PTR record points at a name with a DHCID record, which a DHCP server writes</source><target>Namnet har andra poster, eller så pekar dess PTR-post på ett namn med en DHCID-post, som en DHCP-server skriver</target></segment>
       </unit>
       <unit id="dns.import.held.rule">
         <segment><source>Outside the rule you set</source><target>Utanför regeln du angav</target></segment>
@@ -2942,7 +2942,7 @@
         <segment><source>Show the whole list before you approve it: the approval covers every name in it.</source><target>Visa hela listan innan du godkänner den: godkännandet gäller alla namn i den.</target></segment>
       </unit>
       <unit id="errors.dns.import.claimable_changed">
-        <segment><source>The file, the zone or its records changed since the preview, so your approval no longer fits. Run the preview again.</source><target>Filen, zonen eller dess poster har ändrats sedan förhandsgranskningen, så ditt godkännande gäller inte längre. Förhandsgranska igen.</target></segment>
+        <segment><source>The file, the zone, its records or a DHCID at the target of a PTR record changed since the preview, so your approval no longer fits. Run the preview again.</source><target>Filen, zonen, dess poster eller en DHCID vid målet för en PTR-post har ändrats sedan förhandsgranskningen, så ditt godkännande gäller inte längre. Förhandsgranska igen.</target></segment>
       </unit>
       <unit id="errors.dns.import.claimable_too_many">
         <segment><source>The file has more than 250,000 records with an aging mark, and none of them can be approved. Import the file in parts.</source><target>Filen har fler än 250 000 poster med åldringsmarkering, och ingen av dem kan godkännas. Importera filen i delar.</target></segment>

@@ -22,17 +22,18 @@ use tenko_core::{
     RequestCtx, SystemComponent,
     audit::AuditRecord,
     dns::{
-        DnsName, Origin, RecordData, RrSetKey, Rtype, ScopeName, SerialPolicy, SoaDefaults,
-        TextBytes, UpdatePolicy, Zone, ZoneKind, tables::RRSETS,
+        DnsName, Origin, PrimaryServer, RecordData, RrSet, RrSetKey, Rtype, ScopeName,
+        SecondarySource, SerialPolicy, SoaDefaults, TextBytes, UpdatePolicy, Zone, ZoneFlip,
+        ZoneKind, ZoneScope, tables::RRSETS,
     },
 };
 use tenko_dns::zone::{
-    NewZone, ZoneConfig, ZoneError, ZoneService,
+    NewZone, ZoneChange, ZoneConfig, ZoneError, ZoneService,
     import::{ClaimRequest, ClaimRule, HeldReason, ImportReport, ImportRequest, claim, report_of},
     records::{Change, Op},
     zonefile::Dialect,
 };
-use tenko_store::{KeyRange, MemStore, ReadViewExt as _, Store};
+use tenko_store::{KeyRange, MemStore, ReadViewExt as _, Store, WriteBatch};
 use tenko_vault::MemVault;
 
 #[global_allocator]
@@ -40,6 +41,8 @@ static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 const APEX: &str = "corp.example.test";
 const REVERSE: &str = "2.0.192.in-addr.arpa";
+/// The DHCID record type (RFC 4701), by which a DHCP server holds a name.
+const DHCID: Rtype = Rtype(49);
 
 fn name(text: &str) -> DnsName {
     DnsName::new(text).expect("name")
@@ -49,7 +52,30 @@ fn cx() -> RequestCtx {
     RequestCtx::system(SystemComponent::Dns)
 }
 
+fn new_zone(apex: &str, update: UpdatePolicy) -> NewZone {
+    NewZone {
+        name: name(apex),
+        kind: ZoneKind::Primary,
+        tenant: None,
+        scopes: Vec::new(),
+        serial: SerialPolicy::Counter,
+        soa: SoaDefaults::new(
+            name(&format!("ns1.{APEX}")),
+            name(&format!("hostmaster.{APEX}")),
+        ),
+        name_servers: vec![name(&format!("ns1.{APEX}"))],
+        transfer: tenko_core::dns::TransferPolicy::default(),
+        update,
+        dnssec: tenko_core::dns::DnssecPolicy::default(),
+        source: None,
+        description: None,
+        reverse_of: None,
+        catalog: false,
+    }
+}
+
 struct Lab {
+    store: Arc<MemStore>,
     zones: Arc<ZoneService>,
 }
 
@@ -57,11 +83,11 @@ fn lab() -> Lab {
     let store = Arc::new(MemStore::default());
     let vault = Arc::new(MemVault::with_store(Arc::clone(&store)));
     let zones = ZoneService::with_direct_jobs(
-        store as Arc<dyn Store>,
+        Arc::clone(&store) as Arc<dyn Store>,
         Some(vault as Arc<dyn tenko_vault::Vault>),
         ZoneConfig::default(),
     );
-    Lab { zones }
+    Lab { store, zones }
 }
 
 impl Lab {
@@ -70,32 +96,8 @@ impl Lab {
     }
 
     async fn zone_with(&self, apex: &str, update: UpdatePolicy) -> Zone {
-        self.zones
-            .create(
-                &cx(),
-                NewZone {
-                    name: name(apex),
-                    kind: ZoneKind::Primary,
-                    tenant: None,
-                    scopes: Vec::new(),
-                    serial: SerialPolicy::Counter,
-                    soa: SoaDefaults::new(
-                        name(&format!("ns1.{APEX}")),
-                        name(&format!("hostmaster.{APEX}")),
-                    ),
-                    name_servers: vec![name(&format!("ns1.{APEX}"))],
-                    transfer: tenko_core::dns::TransferPolicy::default(),
-                    update,
-                    dnssec: tenko_core::dns::DnssecPolicy::default(),
-                    source: None,
-                    description: None,
-                    reverse_of: None,
-                    catalog: false,
-                },
-            )
-            .await
-            .expect("create")
-            .zone
+        let created = self.zones.create(&cx(), new_zone(apex, update)).await;
+        created.expect("create").zone
     }
 
     async fn preview(&self, zone: &Zone, text: &str, claim: ClaimRequest) -> ImportReport {
@@ -119,7 +121,7 @@ impl Lab {
         Ok(report_of(&direct.job(job).expect("job")).expect("report"))
     }
 
-    async fn origin(&self, zone: &Zone, owner: &str, rtype: Rtype) -> Option<Origin> {
+    async fn stored(&self, zone: &Zone, owner: &str, rtype: Rtype) -> Option<RrSet> {
         let view = self.zones.view(None).await.expect("view");
         view.get_typed(
             &RRSETS,
@@ -131,7 +133,12 @@ impl Lab {
             },
         )
         .expect("read")
-        .map(|(rrset, _)| rrset.origin)
+        .map(|(rrset, _)| rrset)
+    }
+
+    async fn origin(&self, zone: &Zone, owner: &str, rtype: Rtype) -> Option<Origin> {
+        let rrset = self.stored(zone, owner, rtype).await;
+        rrset.map(|rrset| rrset.origin)
     }
 
     async fn write(&self, zone: &Zone, owner: &str, data: RecordData, origin: Origin) {
@@ -589,6 +596,303 @@ ws01                    [AGE:3660412]\t1200\tA\t192.0.2.23
     }
 }
 
+/// The lines of a measured Windows export: the name in a column of 24 characters, or 24 spaces
+/// for one more record of the same name, then tabs, CR LF at the end, and a record without a
+/// TTL. Every record comes in with the TTL of its line, a DHCID with the octets of its base64,
+/// and neither a name that a DHCP server wrote nor a pointer to it is offered.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "the two files of one export")]
+async fn the_lines_of_a_measured_windows_export_come_in_whole() {
+    let forward = "\
+@                       IN  SOA ns1.corp.example.test. hostmaster.corp.example.test. (
+                        \t\t42 900 600 86400 3600 ) ; default TTL
+@                       NS\tns1.corp.example.test.
+_kpasswd._udp           [AGE:3734150]\t600\tSRV\t0 100 464\tdc1.corp.example.test.
+                        [AGE:3734150]\t600\tSRV\t0 100 464\tdc2.corp.example.test.
+d1                      [AGE:3734150]\t900\tA\t192.0.2.178
+                        [AGE:3734150]\t900\tDHCID\tAAAB+03X+2Y7qeagOFnj8sPQMGm93fZjKcNqyL42BfqGH+8=
+d2                      [AGE:3734150]\t900\tA\t192.0.2.179
+                        [AGE:3734150]\t900\tDHCID\tAAABpuKPJQqElYsVTbsVPzUBVyMoHmGd29z2t54aFflzwH0=
+dc1                     1200\tA\t192.0.2.5
+"
+    .replace('\n', "\r\n");
+    let reverse = "\
+@                       IN  SOA ns1.corp.example.test. hostmaster.corp.example.test. (
+                        \t\t42 900 600 86400 3600 ) ; default TTL
+@                       NS\tns1.corp.example.test.
+175                     [AGE:3734150]\t1200\tPTR\tpc1.corp.example.test.
+178                     [AGE:3734150]\t900\tPTR\td1.corp.example.test.
+179                     [AGE:3734150]\t900\tPTR\td2.corp.example.test.
+20                      [AGE:3734150]\t1200\tPTR\tsrv1.corp.example.test.
+203                     PTR\tfiles.corp.example.test.
+"
+    .replace('\n', "\r\n");
+    let lab = lab();
+    let zone = lab.zone(APEX).await;
+    let preview = lab.preview(&zone, &forward, ClaimRequest::default()).await;
+    assert_eq!(preview.losses, []);
+    let types = [
+        (Rtype::A, 3),
+        (Rtype::NS, 1),
+        (Rtype::SOA, 1),
+        (Rtype::SRV, 2),
+        (DHCID, 2),
+    ];
+    assert_eq!(preview.types, BTreeMap::from(types));
+    assert_eq!(listed(&preview), [""; 0]);
+    let other = |key: &str| (key.to_owned(), HeldReason::OtherData);
+    assert_eq!(
+        held(&preview),
+        BTreeMap::from([
+            other("d1.corp.example.test/A"),
+            other("d2.corp.example.test/A")
+        ])
+    );
+    let approval = approve(&preview, ClaimRule::default());
+    let report = lab.import(&zone, &forward, approval).await.expect("import");
+    assert_eq!(report.losses, []);
+    for (owner, octets) in [
+        (
+            "d1.corp.example.test",
+            [
+                0x00, 0x00, 0x01, 0xfb, 0x4d, 0xd7, 0xfb, 0x66, 0x3b, 0xa9, 0xe6, 0xa0, 0x38, 0x59,
+                0xe3, 0xf2, 0xc3, 0xd0, 0x30, 0x69, 0xbd, 0xdd, 0xf6, 0x63, 0x29, 0xc3, 0x6a, 0xc8,
+                0xbe, 0x36, 0x05, 0xfa, 0x86, 0x1f, 0xef,
+            ],
+        ),
+        (
+            "d2.corp.example.test",
+            [
+                0x00, 0x00, 0x01, 0xa6, 0xe2, 0x8f, 0x25, 0x0a, 0x84, 0x95, 0x8b, 0x15, 0x4d, 0xbb,
+                0x15, 0x3f, 0x35, 0x01, 0x57, 0x23, 0x28, 0x1e, 0x61, 0x9d, 0xdb, 0xdc, 0xf6, 0xb7,
+                0x9e, 0x1a, 0x15, 0xf9, 0x73, 0xc0, 0x7d,
+            ],
+        ),
+    ] {
+        let rrset = lab.stored(&zone, owner, DHCID).await.expect("a DHCID");
+        assert_eq!(rrset.rdata.len(), 1, "{owner}");
+        assert_eq!(rrset.rdata[0].as_bytes(), octets, "{owner}");
+    }
+    for (owner, rtype, ttl) in [
+        ("_kpasswd._udp.corp.example.test", Rtype::SRV, 600),
+        ("d1.corp.example.test", Rtype::A, 900),
+        ("d1.corp.example.test", DHCID, 900),
+        ("d2.corp.example.test", Rtype::A, 900),
+        ("d2.corp.example.test", DHCID, 900),
+        ("dc1.corp.example.test", Rtype::A, 1200),
+    ] {
+        let rrset = lab.stored(&zone, owner, rtype).await.expect(owner);
+        assert_eq!((rrset.ttl, rrset.origin), (ttl, Origin::Manual), "{owner}");
+    }
+
+    let zone = lab.zone(REVERSE).await;
+    let preview = lab.preview(&zone, &reverse, ClaimRequest::default()).await;
+    assert_eq!(preview.losses, []);
+    let types = [(Rtype::NS, 1), (Rtype::SOA, 1), (Rtype::PTR, 5)];
+    assert_eq!(preview.types, BTreeMap::from(types));
+    assert_eq!(
+        listed(&preview),
+        [
+            "175.2.0.192.in-addr.arpa/PTR",
+            "20.2.0.192.in-addr.arpa/PTR"
+        ]
+    );
+    assert_eq!(
+        held(&preview),
+        BTreeMap::from([
+            other("178.2.0.192.in-addr.arpa/PTR"),
+            other("179.2.0.192.in-addr.arpa/PTR")
+        ])
+    );
+    let approval = approve(&preview, ClaimRule::default());
+    let report = lab.import(&zone, &reverse, approval).await.expect("import");
+    assert_eq!(report.losses, []);
+    for (owner, ttl, origin) in [
+        ("175.2.0.192.in-addr.arpa", 1200, Origin::Ad),
+        ("178.2.0.192.in-addr.arpa", 900, Origin::Manual),
+        ("179.2.0.192.in-addr.arpa", 900, Origin::Manual),
+        ("20.2.0.192.in-addr.arpa", 1200, Origin::Ad),
+    ] {
+        let rrset = lab.stored(&zone, owner, Rtype::PTR).await.expect(owner);
+        assert_eq!((rrset.ttl, rrset.origin), (ttl, origin), "{owner}");
+    }
+    let files = lab.origin(&zone, "203.2.0.192.in-addr.arpa", Rtype::PTR);
+    assert_eq!(files.await, Some(Origin::Manual));
+}
+
+/// A PTR record is held back when a name it points at holds a DHCID, by which a DHCP server
+/// holds the name: in a primary zone, in any scope of it, in a secondary's copy, served or
+/// not, or in a zone above the nearest one, whatever kind the nearest is. A target without
+/// one leaves the record as it was: a name with an address alone, a name its zone does not
+/// hold, a name in a zone that Tenko does not hold.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one table: the zones, then the pointers"
+)]
+async fn a_pointer_to_a_name_with_a_dhcid_stays_static() {
+    let lab = lab();
+    let dhcp_name = "\
+d1   [AGE:1] 900 A     192.0.2.41
+d1   [AGE:1] 900 DHCID AAAB+03X+2Y7qeagOFnj8sPQMGm93fZjKcNqyL42BfqGH+8=
+ws01 [AGE:1] 900 A     192.0.2.42
+";
+    let forward = lab.zone(APEX).await;
+    let inner = ["primary", "forward", "stub", "secondary", "unserved"];
+    let dhcid = "900 DHCID AAAB+03X+2Y7qeagOFnj8sPQMGm93fZjKcNqyL42BfqGH+8=";
+    let below = inner.map(|zone| format!("d1.{zone} {dhcid}\n")).concat();
+    let above = format!("{dhcp_name}{below}");
+    lab.import(&forward, &above, ClaimRequest::default())
+        .await
+        .expect("import");
+    let primaries = vec![PrimaryServer {
+        address: "192.0.2.5".parse().expect("address"),
+        port: 53,
+        key: None,
+        xot: false,
+        tls_name: None,
+    }];
+    lab.zone(&format!("primary.{APEX}")).await;
+    for (label, kind) in [
+        ("forward", ZoneKind::Forward),
+        ("stub", ZoneKind::Stub),
+        ("secondary", ZoneKind::Secondary),
+        ("unserved", ZoneKind::Secondary),
+    ] {
+        let new = NewZone {
+            kind,
+            name_servers: Vec::new(),
+            source: Some(SecondarySource {
+                primaries: primaries.clone(),
+            }),
+            ..new_zone(&format!("{label}.{APEX}"), UpdatePolicy::default())
+        };
+        let created = if label == "unserved" {
+            lab.zones.create_unserved(&cx(), new).await
+        } else {
+            lab.zones.create(&cx(), new).await
+        };
+        let zone = created.expect(label).zone;
+        if !zone.served {
+            // As a transfer writes it: a DHCID that no zone above holds.
+            let mark = lab.stored(&forward, "d1.corp.example.test", DHCID).await;
+            let own = RrSet {
+                zone: zone.id,
+                name: name("d2.unserved.corp.example.test"),
+                ..mark.expect("a DHCID")
+            };
+            let mut batch = WriteBatch::new(cx().principal, cx().now);
+            batch.put_typed(&RRSETS, &own.key(), &own).expect("encode");
+            lab.store.propose(batch).await.expect("commit");
+        }
+    }
+    let split = lab.zone("split.example.test").await;
+    let (middle, last) = ("branch", "guest");
+    let mut scopes = split.scopes.clone();
+    scopes.extend([middle, last].map(|scope| ZoneScope {
+        name: ScopeName::new(scope).expect("scope"),
+        ..ZoneScope::default_scope()
+    }));
+    let change = ZoneChange {
+        scopes: Some(scopes),
+        ..ZoneChange::default()
+    };
+    let changed = lab.zones.update(&cx(), split.id, change, None).await;
+    changed.expect("the scopes");
+    let in_last = format!("d2 {dhcid}\n");
+    for (scope, text) in [(middle, dhcp_name), (last, &in_last)] {
+        let into_scope = ImportRequest {
+            scope: ScopeName::new(scope).expect("scope"),
+            ..request(&split, text, ClaimRequest::default())
+        };
+        let started = lab.zones.start_import(&cx(), into_scope).await;
+        started.expect("import");
+    }
+    let copy = lab.zone("copy.corp.example.test").await;
+    lab.import(&copy, dhcp_name, ClaimRequest::default())
+        .await
+        .expect("import");
+    let to_secondary = ZoneFlip::Secondary { primaries };
+    let flipped = lab.zones.flip(&cx(), copy.id, &to_secondary, None).await;
+    flipped.expect("flip");
+
+    let reverse = lab.zone(REVERSE).await;
+    let file = "\
+41 [AGE:1] 900 PTR d1.corp.example.test.
+42 [AGE:1] 900 PTR ws01.corp.example.test.
+43 [AGE:1] 900 PTR ws02.corp.example.test.
+44 [AGE:1] 900 PTR d1.other.example.test.
+45 [AGE:1] 900 PTR d1.other.example.test.
+45 [AGE:1] 900 PTR d1.corp.example.test.
+46 [AGE:1] 900 PTR d1.split.example.test.
+47 [AGE:1] 900 PTR d1.copy.corp.example.test.
+48 [AGE:1] 900 PTR ws01.primary.corp.example.test.
+51 [AGE:1] 900 PTR d1.primary.corp.example.test.
+52 [AGE:1] 900 PTR d1.forward.corp.example.test.
+53 [AGE:1] 900 PTR d1.stub.corp.example.test.
+54 [AGE:1] 900 PTR d1.secondary.corp.example.test.
+55 [AGE:1] 900 PTR d1.unserved.corp.example.test.
+56 [AGE:1] 900 PTR d2.unserved.corp.example.test.
+57 [AGE:1] 900 PTR d2.split.example.test.
+";
+    let preview = lab.preview(&reverse, file, ClaimRequest::default()).await;
+    let keys = |hosts: &[u8]| -> Vec<String> {
+        let key = |host| format!("{host}.{REVERSE}/PTR");
+        hosts.iter().map(key).collect()
+    };
+    assert_eq!(listed(&preview), keys(&[42, 43, 44, 48]));
+    let expect = keys(&[41, 45, 46, 47, 51, 52, 53, 54, 55, 56, 57]).into_iter();
+    assert_eq!(
+        held(&preview),
+        expect.map(|key| (key, HeldReason::OtherData)).collect()
+    );
+    lab.import(&reverse, file, approve(&preview, ClaimRule::default()))
+        .await
+        .expect("import");
+    for (host, origin) in [(41, Origin::Manual), (42, Origin::Ad), (55, Origin::Manual)] {
+        let owner = format!("{host}.{REVERSE}");
+        assert_eq!(
+            lab.origin(&reverse, &owner, Rtype::PTR).await,
+            Some(origin),
+            "{owner}"
+        );
+    }
+}
+
+/// An approval binds what the forward zone holds too: a DHCID that came to a target after the
+/// preview gives another set, and the import is refused and writes nothing.
+#[tokio::test]
+async fn an_approval_is_refused_when_a_target_got_a_dhcid_since() {
+    let lab = lab();
+    let forward = lab.zone(APEX).await;
+    let reverse = lab.zone(REVERSE).await;
+    let file = "\
+21 [AGE:1] 900 PTR ws01.corp.example.test.
+22 [AGE:1] 900 PTR ws02.corp.example.test.
+";
+    let preview = lab.preview(&reverse, file, ClaimRequest::default()).await;
+    assert_eq!(
+        listed(&preview),
+        ["21.2.0.192.in-addr.arpa/PTR", "22.2.0.192.in-addr.arpa/PTR"]
+    );
+    let dhcid = "ws01 900 DHCID AAAB+03X+2Y7qeagOFnj8sPQMGm93fZjKcNqyL42BfqGH+8=\n";
+    lab.import(&forward, dhcid, ClaimRequest::default())
+        .await
+        .expect("import");
+    let error = lab
+        .import(&reverse, file, approve(&preview, ClaimRule::default()))
+        .await
+        .expect_err("refused");
+    assert_eq!(error.coded().code, claim::CLAIMABLE_CHANGED, "{error}");
+    assert_eq!(error.coded().status, 409);
+    assert!(error.to_string().contains("DHCID"), "{error}");
+    for owner in ["21.2.0.192.in-addr.arpa", "22.2.0.192.in-addr.arpa"] {
+        assert_eq!(lab.origin(&reverse, owner, Rtype::PTR).await, None);
+    }
+    let preview = lab.preview(&reverse, file, ClaimRequest::default()).await;
+    assert_eq!(listed(&preview), ["22.2.0.192.in-addr.arpa/PTR"]);
+}
+
 /// A name with a line that could not be read is not offered, whatever the line was and
 /// wherever it stands: the name holds more in the file than the import brings.
 #[tokio::test]
@@ -664,15 +968,15 @@ other.example.test. 600 A    192.0.2.9
 
 /// A protected name stays static: a built-in service name, a first label of the zone's own
 /// list, and a PTR record that points at either (by the list of the zone that holds the
-/// target). A zone without the list offers the zone's label as any other.
+/// target, not of a zone above it). A zone without the label offers it as any other.
 #[tokio::test]
 async fn a_protected_name_stays_static() {
     let lab = lab();
-    let protecting = UpdatePolicy {
-        protected_labels: vec!["proxy".to_owned()],
+    let protecting = |label: &str| UpdatePolicy {
+        protected_labels: vec![label.to_owned()],
         ..UpdatePolicy::default()
     };
-    let zone = lab.zone_with(APEX, protecting).await;
+    let zone = lab.zone_with(APEX, protecting("proxy")).await;
     let file = "$ORIGIN corp.example.test.
 proxy        [AGE:1] 600 A 192.0.2.30
 autodiscover [AGE:1] 600 A 192.0.2.31
@@ -692,23 +996,29 @@ ws01         [AGE:1] 600 A 192.0.2.32
     }
     assert_eq!(listed(&preview), ["ws01.corp.example.test/A"]);
 
-    let other = lab.zone("lab.example.test").await;
-    let file = "$ORIGIN lab.example.test.
+    let inner = "lab.corp.example.test";
+    let other = lab.zone_with(inner, protecting("printer")).await;
+    let file = "$ORIGIN lab.corp.example.test.
 proxy [AGE:1] 600 A 192.0.2.40
 ";
     let preview = lab.preview(&other, file, ClaimRequest::default()).await;
-    assert_eq!(listed(&preview), ["proxy.lab.example.test/A"]);
+    assert_eq!(listed(&preview), ["proxy.lab.corp.example.test/A"]);
 
     let reverse = lab.zone(REVERSE).await;
     let file = "$ORIGIN 2.0.192.in-addr.arpa.
 30 [AGE:1] 600 PTR proxy.corp.example.test.
 31 [AGE:1] 600 PTR autodiscover.corp.example.test.
 32 [AGE:1] 600 PTR ws01.corp.example.test.
-40 [AGE:1] 600 PTR proxy.lab.example.test.
+40 [AGE:1] 600 PTR proxy.lab.corp.example.test.
+41 [AGE:1] 600 PTR printer.lab.corp.example.test.
 ";
     let preview = lab.preview(&reverse, file, ClaimRequest::default()).await;
     let got = held(&preview);
-    for key in ["30.2.0.192.in-addr.arpa/PTR", "31.2.0.192.in-addr.arpa/PTR"] {
+    for key in [
+        "30.2.0.192.in-addr.arpa/PTR",
+        "31.2.0.192.in-addr.arpa/PTR",
+        "41.2.0.192.in-addr.arpa/PTR",
+    ] {
         assert_eq!(
             got.get(key),
             Some(&HeldReason::ServiceName),

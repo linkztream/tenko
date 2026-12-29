@@ -27279,8 +27279,8 @@ export interface components {
             /**
              * @description The approval: the `claimable_digest` of the preview, made with the same file and
              *     rule. An import that writes makes claimable exactly the set the preview listed, and
-             *     is refused with `dns.import.claimable_changed` when the file, the zone or its
-             *     records give another set now. A dry run ignores it.
+             *     is refused with `dns.import.claimable_changed` when the file, the zone, its records
+             *     or a DHCID at a pointer's target give another set now. A dry run ignores it.
              */
             approve?: string | null;
             /**
@@ -41698,7 +41698,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The approved claimable set is not the one the file, the zone and its records give now (`dns.import.claimable_changed`, parameter `digest`): preview again */
+            /** @description The approved claimable set is not the one the file, the zone, its records and the DHCIDs at the pointers' targets give now (`dns.import.claimable_changed`, parameter `digest`): preview again */
             409: {
                 headers: {
                     [name: string]: unknown;

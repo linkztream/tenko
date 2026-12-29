@@ -4,6 +4,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Changed
+
+- The import of a Windows zone file keeps a PTR record static (`other_data`) when a name it points at holds a DHCID record, the mark of a DHCP server, in a zone that Tenko holds. Import the forward zone before its reverse zones (`docs/dns.md` section 4).
+
 ## [0.0.16] - 2026-12-29
 
 ### Changed

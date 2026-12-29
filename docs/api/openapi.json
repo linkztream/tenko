@@ -18548,7 +18548,7 @@
             }
           },
           "409": {
-            "description": "The approved claimable set is not the one the file, the zone and its records give now (`dns.import.claimable_changed`, parameter `digest`): preview again",
+            "description": "The approved claimable set is not the one the file, the zone, its records and the DHCIDs at the pointers' targets give now (`dns.import.claimable_changed`, parameter `digest`): preview again",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -95144,7 +95144,7 @@
               "string",
               "null"
             ],
-            "description": "The approval: the `claimable_digest` of the preview, made with the same file and\nrule. An import that writes makes claimable exactly the set the preview listed, and\nis refused with `dns.import.claimable_changed` when the file, the zone or its\nrecords give another set now. A dry run ignores it."
+            "description": "The approval: the `claimable_digest` of the preview, made with the same file and\nrule. An import that writes makes claimable exactly the set the preview listed, and\nis refused with `dns.import.claimable_changed` when the file, the zone, its records\nor a DHCID at a pointer's target give another set now. A dry run ignores it."
           },
           "except": {
             "type": "array",

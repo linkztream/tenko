@@ -1079,8 +1079,8 @@ pub struct ImportArgs {
     #[arg(long)]
     pub windows: bool,
     /// Make claimable the names the dry run listed: the digest it printed, for the same
-    /// file and the same --claimable-* options. The import is refused when the file or the
-    /// zone gives another set now.
+    /// file and the same --claimable-* options. The import is refused when the file, the
+    /// zone or a DHCID at a pointer's target gives another set now.
     #[arg(long, value_name = "DIGEST", requires = "windows")]
     pub approve_claimable: Option<String>,
     /// Only names at or below this name become claimable (the owner of an address record,

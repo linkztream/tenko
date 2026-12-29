@@ -146,7 +146,8 @@ export default function ImportWizard() {
     } catch (err) {
       setError(err);
       if (err instanceof ApiError && err.code === "dns.import.claimable_changed") {
-        // The file, the zone or its records give another set now: the preview is out of date.
+        // The file, the zone, its records or a DHCID at a pointer's target give another set now:
+        // the preview is out of date.
         setApproved(false);
         setClaimNames([]);
         setClaimNext(null);

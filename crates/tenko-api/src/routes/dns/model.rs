@@ -396,8 +396,8 @@ pub struct ZoneFileClaimable {
     pub except: Vec<DnsName>,
     /// The approval: the `claimable_digest` of the preview, made with the same file and
     /// rule. An import that writes makes claimable exactly the set the preview listed, and
-    /// is refused with `dns.import.claimable_changed` when the file, the zone or its
-    /// records give another set now. A dry run ignores it.
+    /// is refused with `dns.import.claimable_changed` when the file, the zone, its records
+    /// or a DHCID at a pointer's target give another set now. A dry run ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approve: Option<String>,
     /// The page of a dry run's listing: the `claimable_next` of the page before.
@@ -443,7 +443,8 @@ pub enum ClaimHeldReason {
     /// No computer can claim it (not directly below the apex; PTR targets naming
     /// different hosts).
     NotAHost,
-    /// The name holds other records, in the file or in the store.
+    /// The name holds other records, in the file or in the store; or a PTR to a name with a
+    /// DHCID, a DHCP server's name.
     OtherData,
     /// Outside the operator's rule.
     Rule,

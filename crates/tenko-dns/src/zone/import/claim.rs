@@ -14,7 +14,9 @@
 //!    of a Tenko node, a name no computer can claim (an address name not directly below
 //!    the apex, a PTR RRset outside `in-addr.arpa` and `ip6.arpa`),
 //!    a name that holds other records in the file (a line the import loses is one) or in the
-//!    store; for a PTR RRset the same of every name it points at.
+//!    store; a PTR RRset also by a name it points at that is reserved, protected, a name
+//!    server or a Tenko node, or that a DHCP server holds: a DHCID stands there, in a zone of
+//!    the store.
 //! 2. It matches the operator's rule ([`ClaimRule`]): only names at or below given names,
 //!    only addresses inside given prefixes, never given names.
 //! 3. The import that writes carries the operator's approval: the digest ([`ClaimDigest`])
@@ -35,6 +37,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
+    iter::successors,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str::FromStr,
 };
@@ -42,11 +45,15 @@ use std::{
 use aws_lc_rs::digest::{Context, SHA256, digest};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use tenko_core::dns::{DnsName, RecordData, Rtype, ScopeName, UpdatePolicy, ZoneId};
+use tenko_core::dns::{
+    DnsName, RecordData, RrSetKey, Rtype, ScopeName, UpdatePolicy, Zone, ZoneId, tables::RRSETS,
+};
+use tenko_store::ReadView;
 
 use super::super::{
     ZoneError, ZoneResult,
     ownership::is_reserved,
+    records::DHCID,
     zonefile::{FileRecord, Item, Reader},
 };
 
@@ -103,7 +110,8 @@ pub enum HeldReason {
     /// PTR whose targets do not all name the same host.
     NotAHost,
     /// The name holds other records: of another type, a static record beside the aged ones,
-    /// a line of the file that the import loses, or a record of another origin in the store.
+    /// a line of the file that the import loses, or a record of another origin in the store;
+    /// or a PTR to a name that holds a DHCID, a DHCP server's name (RFC 4701).
     OtherData,
     /// Outside the operator's rule.
     Rule,
@@ -142,7 +150,9 @@ impl HeldReason {
             HeldReason::TenkoNode => "the host name of a Tenko node",
             HeldReason::ServiceTarget => "the target of an MX, SRV, CNAME or DNAME record",
             HeldReason::NotAHost => "no computer can claim it",
-            HeldReason::OtherData => "the name holds other records",
+            HeldReason::OtherData => {
+                "the name holds other records, or its PTR record points at a name with a DHCID record, which a DHCP server writes"
+            }
             HeldReason::Rule => "outside the --claimable-* options",
             HeldReason::TooMany => "too many records with an aging mark",
             HeldReason::NotApproved => "not approved",
@@ -471,8 +481,10 @@ pub(super) struct Checks<'a> {
     pub hosts: HashSet<String>,
     /// The name servers the store names (the scope's apex NS hosts and SOA MNAME).
     pub store_name_servers: HashSet<DnsName>,
-    /// Every zone's apex with its update policy, for the names each protects.
-    pub zones: Vec<(DnsName, UpdatePolicy)>,
+    /// Every zone by its apex, for the names it protects and the DHCID records it holds in
+    /// `view`.
+    pub zones: HashMap<DnsName, Zone>,
+    pub view: &'a dyn ReadView,
 }
 
 impl<'a> Checks<'a> {
@@ -480,7 +492,8 @@ impl<'a> Checks<'a> {
         apex: &'a DnsName,
         request: &'a ClaimRequest,
         store_name_servers: HashSet<DnsName>,
-        zones: Vec<(DnsName, UpdatePolicy)>,
+        zones: HashMap<DnsName, Zone>,
+        view: &'a dyn ReadView,
     ) -> Self {
         Self {
             apex,
@@ -495,20 +508,41 @@ impl<'a> Checks<'a> {
                 .collect(),
             store_name_servers,
             zones,
+            view,
         }
+    }
+
+    /// The zones at or above `name`, the one that holds it (the longest apex) first.
+    fn zones_over(&self, name: &DnsName) -> impl Iterator<Item = &Zone> {
+        successors(Some(name.clone()), DnsName::parent).filter_map(|apex| self.zones.get(&apex))
     }
 
     /// Whether `name` is protected ([`UpdatePolicy::protects`]) by the zone that holds it,
     /// a PTR target in another zone included; the built-in names wherever it lies.
     fn protects(&self, name: &DnsName) -> bool {
-        self.zones
-            .iter()
-            .filter(|(apex, _)| name.is_subdomain_of(apex))
-            .max_by_key(|(apex, _)| apex.label_count())
-            .map_or_else(
-                || UpdatePolicy::default().protects(name),
-                |(_, update)| update.protects(name),
-            )
+        self.zones_over(name).next().map_or_else(
+            || UpdatePolicy::default().protects(name),
+            |zone| zone.update.protects(name),
+        )
+    }
+
+    /// Whether the store holds a DHCID at `name`, in any scope of any zone at or above it: the
+    /// nearest may be unserved or have come after the record. One read per scope.
+    fn holds_dhcid(&self, name: &DnsName) -> ZoneResult<bool> {
+        for zone in self.zones_over(name) {
+            for scope in &zone.scopes {
+                let key = RRSETS.key(&RrSetKey {
+                    zone: zone.id,
+                    scope: scope.name.clone(),
+                    name: name.clone(),
+                    rtype: DHCID,
+                });
+                if self.view.get(RRSETS.name(), &key)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn is_node(&self, name: &DnsName) -> bool {
@@ -546,15 +580,15 @@ const YIELD_RECORDS: u32 = 4_096;
 /// line that is lost (the merge read counts the losses).
 async fn read_all(
     mut reader: Reader,
-    mut each: impl FnMut(Result<&FileRecord, DnsName>) + Send,
+    mut each: impl FnMut(Result<&FileRecord, DnsName>) -> ZoneResult<()> + Send,
 ) -> ZoneResult<()> {
     let mut count = 0u32;
     while let Some(item) = reader.next_item()? {
         match item {
-            Item::Record(record) => each(Ok(&record)),
+            Item::Record(record) => each(Ok(&record))?,
             Item::Loss(_) => {
                 if let Some(owner) = reader.owner() {
-                    each(Err(owner));
+                    each(Err(owner))?;
                 }
             }
         }
@@ -576,7 +610,7 @@ async fn find(reader: Reader, apex: &DnsName) -> ZoneResult<Found> {
         overflow: false,
     };
     read_all(reader, |read| {
-        let Ok(record) = read else { return };
+        let Ok(record) = read else { return Ok(()) };
         if record.aged && claimable_type(record.rtype) && !found.names.contains_key(&record.name) {
             if found.names.len() >= MAX_CANDIDATES {
                 found.overflow = true;
@@ -591,7 +625,7 @@ async fn find(reader: Reader, apex: &DnsName) -> ZoneResult<Found> {
             }
         }
         if !matches!(record.rtype, Rtype::NS | Rtype::SOA) {
-            return;
+            return Ok(());
         }
         let server = match record.rdata.decode(record.rtype) {
             Ok(RecordData::Ns { host }) => Some(host),
@@ -605,6 +639,7 @@ async fn find(reader: Reader, apex: &DnsName) -> ZoneResult<Found> {
                 found.name_servers.insert(server);
             }
         }
+        Ok(())
     })
     .await?;
     Ok(found)
@@ -661,20 +696,24 @@ fn hold_lost(names: &mut HashMap<DnsName, NameInfo>, owner: &DnsName) {
 
 impl Found {
     /// The second read: everything the file says about the candidate names.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one record against the names that point, the candidate and the list"
+    )]
     async fn learn(&mut self, reader: Reader, checks: &Checks<'_>) -> ZoneResult<()> {
         let names = &mut self.names;
         let name_servers = &self.name_servers;
         let servers_unknown = self.name_servers_overflow;
         read_all(reader, |read| {
             let Ok(record) = read.map_err(|owner| hold_lost(names, &owner)) else {
-                return;
+                return Ok(());
             };
             let points = matches!(
                 record.rtype,
                 Rtype::NS | Rtype::SOA | Rtype::MX | Rtype::SRV | Rtype::CNAME | Rtype::DNAME
             );
             if !points && !names.contains_key(&record.name) {
-                return;
+                return Ok(());
             }
             let data = record.rdata.decode(record.rtype).ok();
             // The records that point at a candidate.
@@ -697,11 +736,11 @@ impl Found {
                 info.hold(reason);
             }
             let Some(info) = names.get_mut(&record.name) else {
-                return;
+                return Ok(());
             };
             if !claimable_type(record.rtype) {
                 info.hold(HeldReason::OtherData);
-                return;
+                return Ok(());
             }
             let set = info.set(record.rtype, record.line);
             set.aged_all &= record.aged;
@@ -746,6 +785,11 @@ impl Found {
                         }
                         _ => {}
                     }
+                    // Every reason a target gave so far is at least as strong: then the
+                    // store is not read.
+                    if set.reason.is_none() && checks.holds_dhcid(target)? {
+                        set.hold(HeldReason::OtherData);
+                    }
                     set.rule_ok &= checks.rule.name_ok(target) && !checks.except.contains(target);
                     Some(target.to_string())
                 }
@@ -761,6 +805,7 @@ impl Found {
                     set.more = set.more.saturating_add(1);
                 }
             }
+            Ok(())
         })
         .await
     }

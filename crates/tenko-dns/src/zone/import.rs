@@ -814,7 +814,7 @@ fn approved_set(previewed: &mut Previewed, approval: ClaimDigest) -> ZoneResult<
         _ => Err(ZoneError::new(
             claim::CLAIMABLE_CHANGED,
             409,
-            "the claimable names of this file are not the ones approved: the file, the zone or its records changed since the preview; preview it again",
+            "the claimable names of this file are not the ones approved: the file, the zone, its records or a DHCID at a pointer's target changed since the preview; preview it again",
         )
         .param(
             "digest",
@@ -1013,9 +1013,15 @@ impl ZoneService {
             let name_servers = name_servers(view.as_ref(), &zone, &request.scope)?;
             let zones = Self::zones(view.as_ref())?
                 .into_iter()
-                .map(|row| (row.zone.name, row.zone.update))
+                .map(|row| (row.zone.name.clone(), row.zone))
                 .collect();
-            let checks = claim::Checks::new(&zone.name, &request.claim, name_servers, zones);
+            let checks = claim::Checks::new(
+                &zone.name,
+                &request.claim,
+                name_servers,
+                zones,
+                view.as_ref(),
+            );
             let max_generate = self.config.max_generate;
             let text = &request.text;
             let apex = &zone.name;
