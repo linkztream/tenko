@@ -92,8 +92,9 @@ impl io::Write for HoldingLog {
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
         if String::from_utf8_lossy(line).contains(self.text) {
             self.reached.store(true, Ordering::SeqCst);
-            // Ends with an error once the sender is gone.
-            let _ = self.held.lock().expect("the hold").recv();
+            // Ends with an error once the sender is gone. A blocking section hands the worker on:
+            // this one may drive the timers, and then none fires while its thread is held.
+            let _ = tokio::task::block_in_place(|| self.held.lock().expect("the hold").recv());
         }
         Ok(line.len())
     }
