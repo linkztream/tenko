@@ -4,21 +4,23 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
-### Changed
-
-- The import of a Windows zone file keeps a PTR record static (`other_data`) when a name it points at holds a DHCID record, the mark of a DHCP server, in a zone that Tenko holds. Import the forward zone before its reverse zones (`docs/dns.md` section 4).
-
-### Fixed
-
-- `tenko import` counts all rows of the file. With more than 200 it said `rows: 200 read`.
-- The preview of an import tells which DHCP reservations the import ends or gives to another device, and which rows give an address to a device that does not get it. Until now it said nothing of them. `tenko import` prints these entries before it asks, and counts the entries of the loss report instead of its sheets.
-- A backup is written only when the keys that go into it open every secret in it. Before, `tenko backup create` beside a stopped node could write a file and report success although the keys it had loaded did not open the secrets, so the file could not be restored. Such a backup is now refused with `backup.check_failed` (exit status 9), which names the missing key or the damaged secret and what helps, and leaves no file; backups through the web UI, the schedule and before an update are checked the same way. **Worth a look:** run `tenko backup verify` on backups that were written beside a stopped node.
-- `tenko backup verify` fails a file that lacks the installation's active key (`backup.check_failed`, exit status 9). Before, it passed when the secrets opened, although a node restored from the file did not start. `tenko backup restore` still takes such a file, since it may be the last copy, and says in a note with which key settings the node starts.
-- `tenko backup restore --dry-run` works where the root file system is read-only, as in the container examples. It ended with `backup.io`.
+## [0.0.17] - 2026-12-30
 
 ### Security
 
-- On a Linux node with a sealed key-encryption key, the documented `tenko backup restore`, `kek rotate` and `cluster join` could store in clear, beside the data, the keys of the node that the backup or the join came from, root key included. They now refuse and name the section that helps. **Worth a look:** a key file in clear is a finding to act on: rotate, then delete it. If you ran one of them up to 0.0.16, later copies of the data directory may hold the keys, also without a finding: replace that root key everywhere, then the secrets (`docs/secrets.md` section 8). A host that cannot seal needs `TENKO_KEK__ALLOW_PLAIN=true`.
+- **Action required** if you ever ran `tenko backup restore`, `tenko kek rotate` or `tenko cluster join` as the documents said on a Linux node with a sealed key-encryption key. Up to 0.0.16 these could store the key in clear, in a file beside the data, and the pages could still say that it was sealed. The file holds the keys of the node that the backup or the join came from. Severity medium: it takes access to the data directory or to a copy of it. After the update, look at the findings: such a file is one to act on. Rotate the key first, then delete the file. If somebody may have a copy of the data directory from that time, also without a finding, replace the root key everywhere it is used, then the secrets (`docs/secrets.md` section 8).
+- These commands now refuse instead, and `docs/backup.md` section 6 has the ones that work. A host that cannot seal a key needs `TENKO_KEK__ALLOW_PLAIN=true` for them.
+
+### Fixed
+
+- A backup is written only when the keys in it open every secret in it. `tenko backup create` beside a stopped node could report success for a file that cannot be restored. **Worth a look:** run `tenko backup verify` on such files. It now also fails a file that lacks the active key; `backup restore` still takes one, with a note on what helps.
+- The preview of an import tells which DHCP reservations the import ends or gives to another device, and which rows give an address to a device that does not get it. Until now it said nothing of them. `tenko import` prints them before it asks, and counts all rows of the file.
+- `tenko backup restore --dry-run` works where the root file system is read-only, as in the container examples.
+
+### Changed
+
+- The import of a Windows zone file keeps a PTR record static when its target holds a DHCID record, the mark of a DHCP server. Import the forward zone before its reverse zones (`docs/dns.md` section 4), and import a reverse zone again that you imported with 0.0.16 or earlier.
+- The data format is the one of 0.0.16.
 
 ## [0.0.16] - 2026-12-29
 
