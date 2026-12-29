@@ -150,13 +150,13 @@ Where `kek.cred` lies beside the configuration file and the command was started 
 ```sh
 systemctl stop tenko
 runuser -u tenko -- sh -c 'cd /var/lib/tenko && old="before-restore-$(date +%Y%m%d-%H%M%S)" && mkdir -m 0700 "$old" || exit 1
+echo "the old state goes to /var/lib/tenko/$old"
 for name in store kek node restored restored.json recover.notice.json; do
   if [ -e "$name" ]; then mv "$name" "$old/" || exit 1; fi
-done
-echo "the old state is in /var/lib/tenko/$old"'
+done'
 ```
 
-Once the restored node works, delete the old state, the directory that the last line named: `runuser -u tenko -- rm -r /var/lib/tenko/before-restore-20261011-081500`. Do not leave it there: it may hold a key file in clear, and no finding looks into it.
+Each run of the block makes a directory of its own, also a run that stopped half way. Once the restored node works, delete every one: list them with `ls -d /var/lib/tenko/before-restore-*`, then `runuser -u tenko -- rm -r /var/lib/tenko/before-restore-20261011-081500` for each. Do not leave one there: it may hold a key file in clear, and no finding looks into it.
 
 **The restore with a sealed key**, as root. Run one block at a time and wait for it: the command has the terminal, so it takes the next line that you paste as its answer, for example as the passphrase. Paths are absolute, because the command does not start in your directory.
 

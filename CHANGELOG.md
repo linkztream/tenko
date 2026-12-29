@@ -8,18 +8,18 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Security
 
-- **Action required** if you ever ran `tenko backup restore`, `tenko kek rotate` or `tenko cluster join` as the documents said on a Linux node with a sealed key-encryption key. Up to 0.0.16 these could store the key in clear, in a file beside the data, and the pages could still say that it was sealed. The file holds the keys of the node that the backup or the join came from. Severity medium: it takes access to the data directory or to a copy of it. After the update, look at the findings: such a file is one to act on. Rotate the key first, then delete the file. If somebody may have a copy of the data directory from that time, also without a finding, replace the root key everywhere it is used, then the secrets (`docs/secrets.md` section 8).
-- These commands now refuse instead, and `docs/backup.md` section 6 has the ones that work. A host that cannot seal a key needs `TENKO_KEK__ALLOW_PLAIN=true` for them.
+- **Action required** if you ever ran `tenko backup restore`, `tenko kek rotate` or `tenko cluster join` as the documents said on a Linux node with a sealed key-encryption key. Up to 0.0.16 these could store the key in clear in a file beside the data, and the pages could still say that it was sealed. The file holds the keys of the node that the backup or the join came from. Severity medium: it takes access to the data directory or to a copy of it. After the update, such a file is a finding to act on. Rotate the key first, then delete the file. If somebody may have a copy of the data directory from then, also without a finding, replace the root key everywhere it is used, then the secrets (`docs/secrets.md` section 8).
+- These commands now refuse, and `docs/backup.md` section 6 has the ones that work. A host that cannot seal a key and has no key file is refused too: give it a key file, or accept a key in clear with `TENKO_KEK__ALLOW_PLAIN=true` for that one command.
 
 ### Fixed
 
-- A backup is written only when the keys in it open every secret in it. `tenko backup create` beside a stopped node could report success for a file that cannot be restored. **Worth a look:** run `tenko backup verify` on such files. It now also fails a file that lacks the active key; `backup restore` still takes one, with a note on what helps.
-- The preview of an import tells which DHCP reservations the import ends or gives to another device, and which rows give an address to a device that does not get it. Until now it said nothing of them. `tenko import` prints them before it asks, and counts all rows of the file.
-- `tenko backup restore --dry-run` works where the root file system is read-only, as in the container examples.
+- A backup is written only when the keys in it open every secret in it. `tenko backup create` beside a stopped node could report success for a file that cannot be restored. **Worth a look:** run `tenko backup verify` on such files. It now also fails a file that lacks the active key; `backup restore` still takes one.
+- The preview of a spreadsheet import tells which DHCP reservations the import ends or gives to another device, and which rows give an address to a device that does not get it (limits: `docs/MIGRATION.md`). `tenko import` prints them before it asks, and counts all rows of the file.
+- `tenko backup restore --dry-run` works where the root file system is read-only.
 
 ### Changed
 
-- The import of a Windows zone file keeps a PTR record static when its target holds a DHCID record, the mark of a DHCP server. Import the forward zone before its reverse zones (`docs/dns.md` section 4), and import a reverse zone again that you imported with 0.0.16 or earlier.
+- The import of a Windows zone file keeps a PTR record static when its target holds a DHCID record, the mark of a DHCP server. Import the forward zone before its reverse zones (`docs/dns.md` section 4). PTR records that an earlier import left open stay open: **Make names static** on the zone's page closes them and changes no data. Do not import a zone in use again for this: the file's records, name servers and SOA replace yours.
 - The data format is the one of 0.0.16.
 
 ## [0.0.16] - 2026-12-29
