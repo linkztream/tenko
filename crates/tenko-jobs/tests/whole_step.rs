@@ -315,14 +315,17 @@ async fn cut(whole: bool, moment: Moment, by: By) -> Ended {
             }
         })
     };
-    let restart = |runner: RunnerHandle| {
+    let restart = async |runner: RunnerHandle| {
         runner.abort();
+        // `abort` does not wait: a call still alive could take the release meant for the new one.
+        tenko_core::testing::wait_until_async("the old call is gone", async || last.running() == 0)
+            .await;
         engine.start().expect("restart")
     };
     match (moment, by) {
         (moment, By::Stop { .. }) => runner = stop(moment, runner, &last, act, &engine).await,
         (Moment::Running, By::Death) => {
-            runner = restart(runner);
+            runner = restart(runner).await;
             last.release(1);
         }
         (Moment::Running, _) => {
@@ -333,7 +336,7 @@ async fn cut(whole: bool, moment: Moment, by: By) -> Ended {
             last.release(1);
             ended(&engine, id).await;
             if matches!(by, By::Death) {
-                runner = restart(runner);
+                runner = restart(runner).await;
             } else {
                 act.await;
             }
@@ -343,7 +346,7 @@ async fn cut(whole: bool, moment: Moment, by: By) -> Ended {
             store.arm(AtCommit::Die { land });
             last.release(1);
             within(store.died.notified()).await;
-            runner = restart(runner);
+            runner = restart(runner).await;
             last.release(1);
         }
         (Moment::Answered, _) => {
