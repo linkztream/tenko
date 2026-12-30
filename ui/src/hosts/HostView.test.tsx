@@ -212,6 +212,15 @@ describe("the warning for a reserved host without MAC address or DUID (IPAM-18)"
     expect(warning()?.textContent).toMatch(/interface of its IPv4 address has no MAC address/);
   });
 
+  it.each(["client_id", "windows_key"])("is not shown when the interface has a %s in place of a MAC address", async (key) => {
+    const iface = ipamState().data.interface.get(INTERFACE_IDS["thermostat-1"] as string)!;
+    Object.assign(iface, { mac: null, [key]: "0100005e005329" });
+    await openHost("thermostat-1");
+    expect(headingMode()).toBe("reserved");
+    expect(cell(interfaceRows()[0] as HTMLElement, "mac")).not.toContain("00:00:5e");
+    expect(warning()).toBeNull();
+  });
+
   it("is not shown for a static host without a MAC address", async () => {
     await createHost({ name: "bench.example.test", mode: "static", interfaces: [{ name: "eth0" }] });
     await openHost("bench.example.test");

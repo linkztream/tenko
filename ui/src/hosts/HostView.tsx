@@ -70,7 +70,10 @@ interface HostData {
   jobsError?: unknown;
 }
 
-/** IPAM-18: a reserved host needs a MAC address for its IPv4 and a DUID for its IPv6 addresses. */
+/** Whether DHCPv4 can key a reservation by the interface, as the server decides it (crates/tenko-ipam/src/reserve.rs, identity). */
+const hasV4Identity = (i: Interface | undefined) => !!(i?.mac || i?.client_id || i?.windows_key);
+
+/** IPAM-18: a reserved host needs a MAC address or a client identifier for its IPv4 and a DUID for its IPv6 addresses. */
 export function missingIdentifiers(host: Host, interfaces: readonly Interface[], addresses: readonly Address[]): {
   mac: boolean;
   duid: boolean;
@@ -81,7 +84,7 @@ export function missingIdentifiers(host: Host, interfaces: readonly Interface[],
   const bound = addresses.filter((a) => !a.meta.deleted && a.interface && byId.has(a.interface));
   const v4 = bound.filter((a) => parseIp(a.ip)?.version === 4);
   const v6 = bound.filter((a) => parseIp(a.ip)?.version === 6);
-  const noMac = v4.some((a) => !byId.get(a.interface as string)?.mac) || (v4.length === 0 && v6.length === 0 && !live.some((i) => i.mac || i.duid));
+  const noMac = v4.some((a) => !hasV4Identity(byId.get(a.interface as string))) || (v4.length === 0 && v6.length === 0 && !live.some((i) => hasV4Identity(i) || i.duid));
   const noDuid = v6.some((a) => !byId.get(a.interface as string)?.duid);
   return { mac: noMac, duid: noDuid };
 }
