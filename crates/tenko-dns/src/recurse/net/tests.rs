@@ -1560,7 +1560,7 @@ async fn a_badcookie_without_a_cookie_plants_nothing() {
     plant_dead_cookies(&engine, 1);
     let resolved = ask(&engine, 0).await;
     assert_eq!(resolved.rcode, 2);
-    // The cookie is due and missing on both transports; then today's one query.
+    // The cookie is due and missing on both transports; then one query without the demand.
     assert_eq!(vias(&lab), [Via::Udp, Via::Tcp, Via::Udp]);
     assert_eq!(engine.infra().server(lab.ip(), Instant::now()).cookie, None);
 }
