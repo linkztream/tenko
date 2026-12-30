@@ -127,6 +127,10 @@
       <unit id="backup.schedule.target_dir_help">
         <segment><source>An absolute directory on every controller. Empty: the default of each controller, here {dir}.</source></segment>
       </unit>
+      <unit id="backup.schedule.target_dir_help_chosen">
+        <notes><note category="description">As backup.schedule.target_dir_help, while a directory is chosen: the default of the controller is not known then.</note></notes>
+        <segment><source>An absolute directory on every controller. Empty: the default of each controller.</source></segment>
+      </unit>
       <unit id="backup.schedule.include_config">
         <segment><source>Include the configuration file of the controller</source></segment>
       </unit>

@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { api } from "../../api/client";
 import { db } from "../../api/mock/db";
@@ -239,6 +239,18 @@ describe("the backup page", () => {
     expect(await screen.findByText(/Backup schedule saved: Every 12/)).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("backup-target").textContent).toBe("/srv/backups"));
     expect(screen.getByTestId("backup-next").textContent).not.toBe("Not scheduled");
+  });
+
+  it("names the default directory only while it is in use: a chosen one is not called the default", async () => {
+    await openPage();
+    const help = () => document.getElementById("bk-target-help")?.textContent;
+    await screen.findByTestId("backup-schedule");
+    expect(help()).toBe("An absolute directory on every controller. Empty: the default of each controller, here /var/lib/tenko/backups.");
+    cleanup();
+    backupState.settings = { ...backupState.settings, target_dir: "/srv/backups", effective_target_dir: "/srv/backups" };
+    await openPage();
+    await screen.findByTestId("backup-schedule");
+    expect(help()).toBe("An absolute directory on every controller. Empty: the default of each controller.");
   });
 
   it("checks the fields before it sends them", async () => {

@@ -127,6 +127,9 @@
       <unit id="backup.schedule.target_dir_help">
         <segment><source>An absolute directory on every controller. Empty: the default of each controller, here {dir}.</source><target>En absolut katalog på varje kontroller. Tomt: standardkatalogen för varje kontroller, här {dir}.</target></segment>
       </unit>
+      <unit id="backup.schedule.target_dir_help_chosen">
+        <segment><source>An absolute directory on every controller. Empty: the default of each controller.</source><target>En absolut katalog på varje kontroller. Tomt: standardkatalogen för varje kontroller.</target></segment>
+      </unit>
       <unit id="backup.schedule.include_config">
         <segment><source>Include the configuration file of the controller</source><target>Ta med kontrollerns konfigurationsfil</target></segment>
       </unit>

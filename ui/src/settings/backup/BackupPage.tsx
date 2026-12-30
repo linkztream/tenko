@@ -407,7 +407,7 @@ function ScheduleForm(props: { settings: BackupSettings; onSaved: () => void; on
           onInput={(e) => set({ targetDir: e.currentTarget.value })}
         />
         <span class={errors().targetDir ? "help bad field-error" : "help"} id="bk-target-help">
-          {errors().targetDir ?? t("backup.schedule.target_dir_help", { dir: props.settings.effective_target_dir })}
+          {errors().targetDir ?? (props.settings.target_dir ? t("backup.schedule.target_dir_help_chosen") : t("backup.schedule.target_dir_help", { dir: props.settings.effective_target_dir }))}
         </span>
       </div>
       <div class="field">

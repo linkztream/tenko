@@ -1088,6 +1088,7 @@ export type MessageKey =
   | "backup.schedule.saved"
   | "backup.schedule.target_dir"
   | "backup.schedule.target_dir_help"
+  | "backup.schedule.target_dir_help_chosen"
   | "backup.slot.passphrase"
   | "backup.slot.recipient"
   | "backup.state.age_label"
@@ -11872,6 +11873,7 @@ export const messageKeys: readonly MessageKey[] = [
   "backup.schedule.saved",
   "backup.schedule.target_dir",
   "backup.schedule.target_dir_help",
+  "backup.schedule.target_dir_help_chosen",
   "backup.slot.passphrase",
   "backup.slot.recipient",
   "backup.state.age_label",
