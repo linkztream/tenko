@@ -12,6 +12,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - **Reserve in DHCP** no longer fills in the MAC address and the client identifier of another device when you choose **A new interface**, or a host that has no MAC address.
 - More pages and dialogs say when Tenko could not read something. Before, they stopped working: the query log, the DNS cache, a mirrored source, the rules for names, a finding opened from a link, and the dialogs that claim or reserve an address, add a DHCP scope, edit a host, release a zone's names or report a bug.
 - The settings of a mirrored source show its partner, and the form of a host shows its site. Before, they said **No partner** and **None**.
+- The message about a key file in clear says when the file may go: when the rotation is done and names no controller as unreachable.
 
 ## [0.0.18] - 2026-12-31
 

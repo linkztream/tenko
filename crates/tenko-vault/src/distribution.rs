@@ -1057,9 +1057,10 @@ fn warnings(
                         DOWNGRADE_CODE,
                         format!(
                             "the key directory holds a key in clear, {file}: whoever has a copy of \
-                             it and of the data opens the secrets. Rotate the key, then delete the \
-                             file, in this order (docs/secrets.md, section 8, says how, and what \
-                             to replace when somebody may have a copy)"
+                             it and of the data opens the secrets. First rotate the key. Delete \
+                             the file only when the rotation is done and names no controller as \
+                             unreachable: until then secrets may need it (docs/secrets.md, section \
+                             8, says how, and what to replace when somebody may have a copy)"
                         ),
                         &[("cause", "plain_left".to_owned()), ("file", file)],
                     ));

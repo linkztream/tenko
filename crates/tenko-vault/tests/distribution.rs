@@ -893,6 +893,13 @@ async fn a_key_file_in_clear_is_named_until_it_is_gone() {
     let left = plain_left("kek-000001.plain");
     one.admin.sync_once().await.expect("the periodic round");
     assert_eq!(in_clear(&one.admin).await, std::slice::from_ref(&left));
+    // The text says when the file may go, not only the order (docs/secrets.md section 8).
+    let found = one.admin.status().await.expect("status").warnings;
+    let when = "only when the rotation is done and names no controller as unreachable";
+    assert!(
+        found.iter().any(|warning| warning.detail.contains(when)),
+        "{found:?}"
+    );
 
     one.admin.request_rotation(&ctx()).await.expect("request");
     let state = drive(&store, &one, &[]).await;
