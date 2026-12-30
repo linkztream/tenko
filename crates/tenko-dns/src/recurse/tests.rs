@@ -2523,3 +2523,369 @@ async fn an_address_without_a_route_keeps_no_zone_from_being_renewed() {
         assert_eq!(seen[..seen.len() - 1], *renewed, "{qname}");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// A silent server beside servers whose address is not known
+
+/// The servers of `four.test`: its own, with glue, and three in the TLD `far`, whose
+/// addresses no referral of `test` carries.
+const OWN: u8 = 71;
+const OWN2: u8 = 72;
+const FAR: u8 = 80;
+const SECOND: u8 = 81;
+const THIRD: u8 = 82;
+const THIRD2: u8 = 83;
+
+fn lab_ip6(last: u8) -> IpAddr {
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(last)))
+}
+
+/// `four.test` on its own servers `own` and on those in `far`; the servers in `silent` do
+/// not answer. Every server has an address of both families.
+fn four(own: &[u8], silent: &[u8]) -> Arc<MemAuthority> {
+    let host = |zone: MemZone, host: &str, last: u8| {
+        let IpAddr::V6(address) = lab_ip6(last) else {
+            unreachable!("an IPv6 address");
+        };
+        zone.record(name(host), 3600, glue(last)).record(
+            name(host),
+            3600,
+            RecordData::Aaaa { address },
+        )
+    };
+    let far = [
+        ("ns.second.far", SECOND),
+        ("ns1.third.far", THIRD),
+        ("ns2.third.far", THIRD2),
+    ];
+    let delegation = |zone: MemZone| {
+        let zone = own.iter().fold(zone, |zone, last| {
+            let server = format!("ns{last}.four.test");
+            host(
+                zone.record(name("four.test"), 3600, ns(&server)),
+                &server,
+                *last,
+            )
+        });
+        far.iter().fold(zone, |zone, (server, _)| {
+            zone.record(name("four.test"), 3600, ns(server))
+        })
+    };
+    let below = |zone: MemZone| {
+        let zone = zone.record(name("second.far"), 3600, ns("ns.second.far"));
+        let zone = zone.record(name("third.far"), 3600, ns("ns1.third.far"));
+        let zone = zone.record(name("third.far"), 3600, ns("ns2.third.far"));
+        far.iter()
+            .fold(zone, |zone, (server, last)| host(zone, server, *last))
+    };
+    let root = MemZone::new(DnsName::root())
+        .record(DnsName::root(), 86_400, soa("root.test"))
+        .record(DnsName::root(), 86_400, ns("a.root.test"))
+        .record(name("test"), 3600, ns("ns.test"))
+        .record(name("far"), 3600, ns("ns.far"));
+    let root = host(root, "a.root.test", ROOT);
+    let root = host(host(root, "ns.test", TLD), "ns.far", FAR);
+    let mut zones = vec![
+        (ROOT, root),
+        (TLD, delegation(zone("test", "ns.test"))),
+        (FAR, below(zone("far", "ns.far"))),
+        (
+            SECOND,
+            host(zone("second.far", "ns.second.far"), "ns.second.far", SECOND),
+        ),
+    ];
+    for last in [THIRD, THIRD2] {
+        let third = zone("third.far", "ns1.third.far");
+        let third = host(third, "ns1.third.far", THIRD);
+        zones.push((last, host(third, "ns2.third.far", THIRD2)));
+    }
+    for last in own.iter().copied().chain([SECOND, THIRD, THIRD2]) {
+        let four = MemZone::new(name("four.test")).record(name("four.test"), 3600, soa("test"));
+        zones.push((
+            last,
+            delegation(four).record(name("www.four.test"), 300, a([192, 0, 2, 4])),
+        ));
+    }
+    let mut lab = MemAuthority::new();
+    for address in [lab_ip, lab_ip6] {
+        for (last, zone) in &zones {
+            lab = lab.serve(address(*last), zone.clone());
+        }
+        for last in silent {
+            lab = lab.quirks(
+                address(*last),
+                Quirks {
+                    silent: true,
+                    ..Quirks::default()
+                },
+            );
+        }
+    }
+    Arc::new(lab)
+}
+
+/// The queries sent, each the last part of the server's address and the name.
+fn sent_to(lab: &MemAuthority) -> Vec<(u8, String)> {
+    lab.asked()
+        .iter()
+        .map(|asked| {
+            let last = match asked.server {
+                IpAddr::V4(server) => server.octets()[3],
+                IpAddr::V6(server) => server.octets()[15],
+            };
+            (last, asked.qname.as_str().to_owned())
+        })
+        .collect()
+}
+
+/// A primed engine over `authority`, a lab of [`four`], whose attempts have at most
+/// `timeout`, with an empty log.
+async fn four_engine<A: Authority>(
+    lab: &MemAuthority,
+    authority: A,
+    outbound: Outbound,
+    timeout: Duration,
+) -> Arc<Engine<A>> {
+    let mut settings = settings();
+    settings.recursion.outbound = outbound;
+    settings.recursion.timeout = timeout;
+    let hints = format!("{LAB_HINTS}a.root.test. 3600000 AAAA {}\n", lab_ip6(ROOT));
+    let engine = Arc::new(Engine::new(
+        authority,
+        Arc::new(Infra::new(settings.recursion.infra)),
+        Arc::new(ServerTable::new(1_000, Duration::from_secs(900))),
+        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
+        hints::parse(&hints).expect("hints"),
+        &settings,
+    ));
+    engine.prime().await.expect("primed");
+    lab.clear_log();
+    engine
+}
+
+/// The lab with silent servers that hang, and `server` as `loses` says.
+struct Losing {
+    lab: Hanging,
+    server: IpAddr,
+    loses: Loses,
+    seen: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+/// The queries a [`Losing`] server leaves unanswered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loses {
+    /// The first for each name.
+    First,
+    /// Those whose wait the resolution's clock ends, not the server's own time-out: its
+    /// answers take nearly all of that.
+    Hurried,
+}
+
+impl Losing {
+    fn new(lab: &Arc<MemAuthority>, server: u8, loses: Loses) -> Self {
+        Self {
+            lab: Hanging(Arc::clone(lab)),
+            server: lab_ip(server),
+            loses,
+            seen: std::sync::Mutex::default(),
+        }
+    }
+
+    fn loses(&self, query: &AuthorityQuery<'_>) -> bool {
+        if query.server.ip() != self.server {
+            return false;
+        }
+        if self.loses == Loses::Hurried {
+            return query.deadline >= query.clock;
+        }
+        let name = query.qname.to_ascii_lowercase();
+        let mut seen = self.seen.lock().expect("the names");
+        let first = !seen.contains(&name);
+        seen.push(name);
+        first
+    }
+}
+
+impl Authority for Losing {
+    async fn exchange<'a>(
+        &'a self,
+        query: &'a AuthorityQuery<'a>,
+        answer: &'a mut Vec<u8>,
+    ) -> Result<crate::recursion::Exchange, AuthorityError> {
+        let result = self.lab.exchange(query, answer).await;
+        if self.loses(query) {
+            // test-lint: allow sleep a lost query ends at its deadline
+            tokio::time::sleep_until(query.deadline.into()).await;
+            return Err(AuthorityError::Timeout);
+        }
+        result
+    }
+}
+
+/// The shortest attempt the engine makes, for a silent server that holds each one up.
+const SHORTEST: Duration = crate::infra::servers::MIN_TIMEOUT;
+/// An attempt no answer from memory is ever late for.
+const AMPLE: Duration = WorkBudget::DEFAULT.wall;
+
+const FOUR: &str = "www.four.test";
+
+#[tokio::test]
+async fn after_one_silence_another_server_is_looked_up_and_asked() {
+    // The measured case: the referral carries the address of one server of four, and that
+    // server is silent.
+    let referral = [to(ROOT, "test"), to(TLD, "four.test")];
+    let other = [
+        to(ROOT, "far"),
+        to(FAR, "second.far"),
+        to(SECOND, "ns.second.far"),
+        to(SECOND, FOUR),
+    ];
+    for outbound in [Outbound::V4, Outbound::V6] {
+        let lab = four(&[OWN], &[OWN]);
+        let engine = four_engine(&lab, Arc::clone(&lab), outbound, AMPLE).await;
+        let resolved = resolve_a(&engine, FOUR).await;
+        assert_eq!(resolved.rcode, 0, "{outbound:?}: {:?}", resolved.outcome);
+        assert_eq!(
+            sent_to(&lab),
+            [&referral[..], &[to(OWN, FOUR)], &other].concat(),
+            "{outbound:?}"
+        );
+    }
+    // Every server with a known address goes before a lookup.
+    let lab = four(&[OWN, OWN2], &[OWN, OWN2]);
+    let engine = four_engine(&lab, Arc::clone(&lab), Outbound::V4, AMPLE).await;
+    assert_eq!(resolve_a(&engine, FOUR).await.rcode, 0);
+    let mut seen = sent_to(&lab);
+    // Which of the two is first is chance now and then.
+    seen[2..4].sort();
+    assert_eq!(
+        seen,
+        [&referral[..], &[to(OWN, FOUR), to(OWN2, FOUR)], &other].concat()
+    );
+    // A first server that answers costs no lookup.
+    let lab = four(&[OWN], &[]);
+    let engine = four_engine(&lab, Arc::clone(&lab), Outbound::V4, AMPLE).await;
+    assert_eq!(resolve_a(&engine, FOUR).await.rcode, 0);
+    assert_eq!(
+        sent_to(&lab),
+        [&referral[..], &[to(OWN, FOUR)]].concat(),
+        "no more than before"
+    );
+}
+
+#[tokio::test]
+async fn a_lookup_that_meets_silence_keeps_a_lost_query_waiting_one_attempt() {
+    // The first query to the only server with a known address is lost, and the others can
+    // not be found: their TLD is silent. The server is asked again when the lookup has had
+    // the time of one attempt, not when it has given up.
+    let lab = four(&[OWN], &[FAR]);
+    let losing = Losing::new(&lab, OWN, Loses::First);
+    let engine = four_engine(&lab, losing, Outbound::V4, SHORTEST).await;
+    let qname = wire_name(FOUR);
+    let resolved = engine.resolve(question(&qname, types::A)).await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    let seen = sent_to(&lab);
+    assert_eq!(
+        (lab.asked_of(lab_ip(OWN)), seen.last()),
+        (2, Some(&to(OWN, FOUR)))
+    );
+    assert!(lab.asked_of(lab_ip(FAR)) <= 1, "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_lookup_cut_short_asks_the_parent_of_its_zone_again() {
+    // The servers' own zone lost its address and is renewed by its parent, which loses the
+    // first query for it.
+    let lab = four(&[OWN], &[OWN, THIRD, THIRD2]);
+    let losing = Losing::new(&lab, FAR, Loses::First);
+    let engine = four_engine(&lab, losing, Outbound::V4, SHORTEST).await;
+    let (infra, now) = (engine.infra(), Instant::now());
+    let far = [(lab_ip(FAR), 3600)];
+    infra.put_cut(&name("far"), vec![name("ns.far")], 3600, now);
+    infra.put_addresses(&name("ns.far"), &far, AddressOrigin::Glue, now);
+    infra.put_cut(&name("second.far"), vec![name("ns.second.far")], 3600, now);
+    let qname = wire_name(FOUR);
+    let resolved = engine.resolve(question(&qname, types::A)).await;
+    assert_eq!(
+        resolved.rcode,
+        0,
+        "{:?}: {:?}",
+        resolved.outcome,
+        sent_to(&lab)
+    );
+}
+
+#[tokio::test]
+async fn lookups_cut_short_leave_a_server_one_whole_attempt() {
+    // The TLD of the other servers answers in nearly the whole time of an attempt, which a
+    // lookup before another attempt does not have. More servers with a known address make
+    // more such lookups.
+    let own = [OWN, OWN2, 73];
+    let lab = four(&own, &own);
+    let losing = Losing::new(&lab, FAR, Loses::Hurried);
+    let engine = four_engine(&lab, losing, Outbound::V4, SHORTEST).await;
+    let qname = wire_name(FOUR);
+    let resolved = engine.resolve(question(&qname, types::A)).await;
+    let seen = sent_to(&lab);
+    assert_eq!(resolved.rcode, 0, "{:?}: {seen:?}", resolved.outcome);
+    let attempts = usize::from(WorkBudget::DEFAULT.attempts);
+    for name in ["second.far", "third.far"] {
+        let asked = seen.iter().filter(|asked| **asked == to(FAR, name));
+        assert!(asked.count() <= attempts, "{seen:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_answers_between_its_losses_is_asked_on() {
+    // One server, and one question for each label below its zone: it loses the first query
+    // for every one.
+    let lab = Arc::new(lab());
+    let engine = four_engine(
+        &lab,
+        Losing::new(&lab, ZONE, Loses::First),
+        Outbound::V4,
+        SHORTEST,
+    )
+    .await;
+    let qname = wire_name("a.b.c.wild.example.test");
+    let resolved = engine.resolve(question(&qname, types::A)).await;
+    let losses = lab.asked_of(lab_ip(ZONE)) / 2;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    assert!(
+        losses >= usize::from(WorkBudget::DEFAULT.attempts),
+        "{losses}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_leaves_three_queries_unanswered_is_asked_no_more() {
+    // The TLD of the other servers is silent as well: its lookup is cut short twice and
+    // then goes on with the attempt that is left, and no other lookup asks it.
+    let lab = four(&[OWN], &[OWN, FAR]);
+    let engine = four_engine(&lab, Hanging(Arc::clone(&lab)), Outbound::V4, SHORTEST).await;
+    let qname = wire_name(FOUR);
+    let resolved = engine.resolve(question(&qname, types::A)).await;
+    assert_eq!(resolved.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
+    let mut seen = sent_to(&lab);
+    seen.sort();
+    let attempts = usize::from(WorkBudget::DEFAULT.attempts);
+    let mut expected = vec![to(ROOT, "far"), to(ROOT, "test"), to(TLD, "four.test")];
+    expected.extend(vec![to(OWN, FOUR); attempts]);
+    expected.extend(vec![to(FAR, "second.far"); attempts]);
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn the_most_queries_silent_servers_draw_are_the_budget() {
+    // One known server and three to look up: five referrals and three queries for each of
+    // the four servers. As many known servers as a referral is followed with: the budget.
+    let many: Vec<u8> = (101..=113).collect();
+    let budget = usize::from(WorkBudget::DEFAULT.queries);
+    for (own, most) in [(&[OWN][..], 5 + 3 * 4), (&many, budget)] {
+        let lab = four(own, &[own, &[SECOND, THIRD, THIRD2]].concat());
+        let engine = four_engine(&lab, Arc::clone(&lab), Outbound::V4, AMPLE).await;
+        let resolved = resolve_a(&engine, FOUR).await;
+        assert_eq!(resolved.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
+        assert_eq!(lab.asked().len(), most, "{:?}", sent_to(&lab));
+    }
+}

@@ -50,7 +50,8 @@
 //! **Server selection** ([`crate::infra::ServerTable`]): the cut's addresses of the
 //! families in force (REC-Q9), not lame for the zone, not marked unreachable; the ones
 //! asked least for this query first, then the fastest smoothed round-trip time (one never
-//! measured first), servers in back-off last; one choice in 16 at random among the rest
+//! measured first), servers in back-off last, and a server whose address is not known, by a
+//! lookup, before any is asked again; one choice in 16 at random among the rest
 //! outside their back-off whose attempt and one more at the first of them end inside the
 //! clock the resolution has left, so that the exploration fails no resolution;
 //! the timeout of an attempt is four times the server's smoothed time between 300 ms and
@@ -493,6 +494,11 @@ struct Work {
     stack: Vec<Vec<u8>>,
     /// The zones whose referral the resolution followed, or went back to the parent for.
     referred: Vec<Vec<u8>>,
+    /// The queries in a row that a server left unanswered, whatever they asked: a lookup
+    /// cut short goes on with the attempts that are left.
+    unanswered: HashMap<IpAddr, u8>,
+    /// The lookups that ended with the time of the attempt they went before.
+    cut_short: u8,
     /// The CNAME and DNAME links followed.
     links: u8,
 }
@@ -506,6 +512,8 @@ impl Work {
             lower_case: Vec::new(),
             stack: Vec::new(),
             referred: Vec::new(),
+            unanswered: HashMap::new(),
+            cut_short: 0,
             links: 0,
         }
     }
@@ -1358,7 +1366,14 @@ impl<A: Authority> Engine<A> {
                         cut: None,
                     });
                 }
-                match self.walk(&name, qtype, depth, work).await {
+                let mut left = Vec::new();
+                let walked = self.walk(&name, qtype, depth, work, &mut left).await;
+                if let Err(FailureCause::Budget(BudgetBound::Time)) = walked {
+                    // No parent has answered for these: a lookup cut short asks again.
+                    let left: Vec<Vec<u8>> = left.iter().map(DnsName::to_wire).collect();
+                    work.referred.retain(|zone| !left.contains(zone));
+                }
+                match walked {
                     Err(cause) => return Err(Failed { cause, chain }),
                     // WP10.2: a positive answer keeps its denial records for the validator.
                     Ok((Step::Answer { records, denials }, cut)) => {
@@ -1508,7 +1523,8 @@ impl<A: Authority> Engine<A> {
     }
 
     /// Walks from the closest cut down to the server that answers `name`/`qtype`, asking
-    /// each cut's servers only for the labels they need (WP10.3, RFC 9156).
+    /// each cut's servers only for the labels they need (WP10.3, RFC 9156). `left` gets the
+    /// stranded zones the walk went back from and no referral has confirmed since.
     #[allow(clippy::too_many_lines, reason = "one walk, from cut to cut")]
     async fn walk(
         &self,
@@ -1516,14 +1532,13 @@ impl<A: Authority> Engine<A> {
         qtype: u16,
         depth: u8,
         work: &mut Work,
+        left: &mut Vec<DnsName>,
     ) -> Result<(Step, ZoneCut), FailureCause> {
         let mut cut = self
             .closest_cut(name, qtype, Instant::now())
             .ok_or(FailureCause::NoReachableAuthority)?;
         // WP10.3: QNAME minimization.
         let mut labels = Minimizer::new(self.settings.minimization, name, qtype);
-        // The stranded zones the walk went back from and no referral has confirmed since.
-        let mut left: Vec<DnsName> = Vec::new();
         // The servers of those zones whose lookup found no address: the parent may name them
         // again. Of this walk alone: a walk nearer the question has more lookups left.
         let mut failed: Vec<DnsName> = Vec::new();
@@ -1584,7 +1599,7 @@ impl<A: Authority> Engine<A> {
             }
             let Some(step) = step else {
                 cut = self
-                    .renewal(&cut, work, &mut left)
+                    .renewal(&cut, work, left)
                     .ok_or(FailureCause::NoReachableAuthority)?;
                 labels.restart();
                 continue;
@@ -1592,7 +1607,7 @@ impl<A: Authority> Engine<A> {
             let Step::Referral(referral) = step else {
                 // Answered from above a stranded cut: the parent no longer delegates the
                 // zone, and its word holds for later questions too.
-                for zone in &left {
+                for zone in left {
                     self.infra.remove_cut(zone);
                 }
                 return Ok((step, cut));
@@ -1643,7 +1658,7 @@ impl<A: Authority> Engine<A> {
     }
 
     /// The addresses of `cut`'s servers that may be asked now, with the attempts each had
-    /// for this question.
+    /// for this question, or left unanswered for any if those are more.
     fn candidates(
         &self,
         cut: &ZoneCut,
@@ -1661,7 +1676,8 @@ impl<A: Authority> Engine<A> {
                 if !self.family_allowed(address) || out.iter().any(|(seen, _)| *seen == address) {
                     continue;
                 }
-                let attempts = attempts.get(&address).copied().unwrap_or(0);
+                let attempts = attempts.get(&address).max(work.unanswered.get(&address));
+                let attempts = attempts.copied().unwrap_or(0);
                 if attempts >= work.budget.attempts {
                     continue;
                 }
@@ -1774,6 +1790,17 @@ impl<A: Authority> Engine<A> {
                     FailureCause::NoReachableAuthority
                 });
             };
+            // A server without a known address was never asked: it goes before a second
+            // attempt.
+            if candidates.iter().all(|(_, attempts)| *attempts > 0) {
+                if self
+                    .fetch_before(address, cut, depth, work, failed, &mut fetched)
+                    .await
+                {
+                    continue;
+                }
+                work.check(Instant::now())?;
+            }
             asked = true;
             *attempts.entry(address).or_insert(0) += 1;
             match self.exchange(address, name, qtype, work, &mut buf).await {
@@ -1926,6 +1953,37 @@ impl<A: Authority> Engine<A> {
         Ok(false)
     }
 
+    /// [`Engine::fetch_addresses`] before another attempt at `address`, in the time that
+    /// attempt may take, so that a lookup that meets silence never keeps a server that lost
+    /// one query waiting for long; a lookup cut short goes on at the next call. One fewer
+    /// are cut in a resolution than a server has attempts, so that a server that lost one
+    /// query in each has a whole attempt left in the lookup with the full clock.
+    async fn fetch_before(
+        &self,
+        address: IpAddr,
+        cut: &ZoneCut,
+        depth: u8,
+        work: &mut Work,
+        failed: &[DnsName],
+        fetched: &mut Vec<DnsName>,
+    ) -> bool {
+        if work.cut_short + 1 >= work.budget.attempts {
+            return false;
+        }
+        let attempt = self.servers.timeout(address, self.settings.timeout);
+        let clock = work.deadline;
+        work.deadline = clock.min(Instant::now() + attempt);
+        let found = self
+            .fetch_addresses(cut, depth, work, failed, fetched)
+            .await;
+        work.deadline = clock;
+        if let Err(FailureCause::Budget(BudgetBound::Time)) = found {
+            fetched.pop();
+            work.cut_short += 1;
+        }
+        matches!(found, Ok(true))
+    }
+
     /// One exchange with `address` for `name`/`qtype`, with the server's capabilities and
     /// cookies, writing the answer into `buf`; what it learned goes into the caches.
     async fn exchange(
@@ -1961,6 +2019,11 @@ impl<A: Authority> Engine<A> {
             sent: &work.sent,
         };
         let result = self.authority.exchange(&query, buf).await;
+        if let Err(AuthorityError::Timeout | AuthorityError::Unreachable(_)) = result {
+            *work.unanswered.entry(address).or_insert(0) += 1;
+        } else {
+            work.unanswered.remove(&address);
+        }
         match result {
             Ok(exchange) => {
                 self.note_exchange(&query, &exchange);

@@ -55,6 +55,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The **Settings** of a DHCP scope show the shared network that the scope is in. The field could say **None**, and then the scope could not be taken out of the network there. They no longer state or fill in lease times of the server that could not be read, and neither do the DHCPv6 tab, a new scope, a pool and a policy.
 - The page of a reserved host no longer says **No reservation possible** when its interface has a client identifier in place of a MAC address, as a reservation taken over from Windows has.
 - The lists of DHCP scopes, shared networks, classes, filters and policies and of DNS zones keep their rows when they cannot be read again. They went empty beside the error.
+- A new installation checks DNSSEC from its first answer. Until now it did so only after a minute, and a restart in that minute began it again. If you use Tenko to forward to a server that removes DNSSEC signatures, names now fail from the start and not after a minute (`docs/dns-resolver.md` section 10.1). A clock that is years behind at the first start no longer makes Tenko keep old keys of the root.
+- Names of a domain no longer fail about once an hour because one of its name servers is silent. With the built-in recursion Tenko could ask that server three times, for up to six seconds, before it looked for another one, and many devices give up after five. When every address it knows has been asked once, it now looks for another server before it asks any of them again.
 
 ## [0.0.17] - 2026-12-30
 
