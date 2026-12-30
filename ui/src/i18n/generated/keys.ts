@@ -4778,6 +4778,7 @@ export type MessageKey =
   | "errors.dhcp.reservation.duplicate"
   | "errors.dhcp.reservation.leased"
   | "errors.dhcp.reservation.no_identity"
+  | "errors.dhcp.reservation.other_host"
   | "errors.dhcp.scope.attached"
   | "errors.dhcp.scope.exists"
   | "errors.dhcp.scope.invalid"
@@ -9869,6 +9870,7 @@ export interface MessageArgs {
   "errors.dhcp.policy.invalid": { field: string | number };
   "errors.dhcp.reservation.duplicate": { gets: string | number; host: string | number; ip: string | number };
   "errors.dhcp.reservation.leased": { family: string; ip: string | number; until: string | number };
+  "errors.dhcp.reservation.other_host": { host: string | number; ip: string | number };
   "errors.dhcp.scope.invalid": { field: string | number };
   "errors.dhcp.settings.invalid": { field: string | number };
   "errors.dhcp.shared_network.in_use": { count: number };
@@ -15563,6 +15565,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dhcp.reservation.duplicate",
   "errors.dhcp.reservation.leased",
   "errors.dhcp.reservation.no_identity",
+  "errors.dhcp.reservation.other_host",
   "errors.dhcp.scope.attached",
   "errors.dhcp.scope.exists",
   "errors.dhcp.scope.invalid",

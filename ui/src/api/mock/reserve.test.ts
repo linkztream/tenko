@@ -66,6 +66,19 @@ describe("reserving an address", () => {
     expect(err.params.address).toBe("192.0.2.41");
   });
 
+  it("warns that it takes the address from another host, and of none when no other host has it", async () => {
+    const id = ADDRESS_IDS["192.0.2.30"] as string;
+    const body = { new_host: "scanner-1", mac: "02:00:5e:10:00:30" };
+    for (const dryRun of [true, false]) {
+      const { warnings } = await reserve(id, body, dryRun);
+      expect(warnings.map((w) => [w.code, w.object?.id, w.params, w.requires_ack])).toEqual([["dhcp.reservation.other_host", id, { ip: "192.0.2.30", host: "printer-1" }, false]]);
+    }
+    // It is the new host's own now.
+    expect((await reserve(id, { mac: "02:00:5e:10:00:30" })).warnings).toEqual([]);
+    const created = await api.post("/api/v1/addresses", { body: { ip: "192.0.2.78" } as never });
+    expect((await reserve(created.item?.id as string, { new_host: "scanner-2", mac: "02:00:5e:10:00:78" })).warnings).toEqual([]);
+  });
+
   it("creates the address of the value route and refuses a viewer", async () => {
     const result = await api.post("/api/v1/addresses/reserve", { body: { ip: "192.0.2.79", new_host: "laptop2", mac: "02:00:5e:10:00:79" } as never });
     expect(result.address?.ip).toBe("192.0.2.79");

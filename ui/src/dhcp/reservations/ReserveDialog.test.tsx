@@ -2,7 +2,7 @@
 // address list's row menu, and from the lease list; the prefill (host, interface, MAC address,
 // client identifier, name), the sentences before the save, the save in one request with one audit
 // record, the reservation shown afterwards, the address inside a pool, the box that asks when
-// another device has the address, a host that is registered already (found by its name, offered by
+// another device or another host has the address, a host that is registered already (found by its name, offered by
 // its MAC address), the lease that already is a reservation, and who is offered the action.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
@@ -748,6 +748,48 @@ describe("from the lease list", () => {
     expect(printerMode()).toBe("reserved");
   });
 
+  const taken = "192.0.2.30 is taken from printer-1. printer-1 goes on using it until somebody changes the address on the device, so two devices can have the same address.";
+
+  /** The box that asks when the address of printer-1 is reserved for a new host. */
+  async function takeFromPrinter(d: HTMLElement): Promise<HTMLElement> {
+    fireEvent.change(field(d, "reserve-host"), { target: { value: "new" } });
+    fireEvent.input(field(d, "reserve-new-host"), { target: { value: "scanner-1" } });
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "02:00:5e:10:00:99" } });
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    return screen.findByTestId("dialog-plan");
+  }
+
+  it("asks before the save when another host has the address, names it, and writes nothing without a yes", async () => {
+    const writes = recordWrites();
+    const d = await printerDialog();
+    const box = await takeFromPrinter(d);
+    expect((await within(box).findByTestId("plan-warnings")).textContent).toBe(taken);
+    // Nobody has the address on lease.
+    expect(within(box).queryByTestId("reserve-holder")).toBeNull();
+    fireEvent.click(within(box).getByTestId("plan-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("dialog-plan")).toBeNull());
+    expect(applied(writes())).toEqual([]);
+    const { address, host } = ipamState().data;
+    expect(address.get(ADDRESS_IDS["192.0.2.30"] as string)?.interface).toBe(INTERFACE_IDS["printer-1"]);
+    expect([...host.values()].some((h) => h.name === "scanner-1")).toBe(false);
+
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await confirmPlan();
+    const done = await within(d).findByTestId("reserve-done");
+    expect(within(done).getByTestId("reserve-warning").textContent).toBe(taken);
+    expect(applied(writes())).toHaveLength(1);
+  });
+
+  it("says in one box that another host has the address and another device has it on lease", async () => {
+    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.30" });
+    const box = await takeFromPrinter(await printerDialog());
+    const said = (await within(box).findByTestId("plan-warnings")).textContent;
+    expect(said).toContain(taken);
+    expect(said).toContain("192.0.2.30 is in use by another device");
+    expect(within(box).getByTestId("reserve-holder").textContent).toBe("The other device: old-box 00:00:5e:00:53:77.");
+    expect(screen.getAllByTestId("dialog-plan")).toHaveLength(1);
+  });
+
   it("asks when a leased address is reserved for another device than the lease's", async () => {
     // The client of 192.0.2.108 sends a client identifier, which does not go along to the other device.
     const d = await reserveLease("192.0.2.108");
@@ -836,6 +878,8 @@ describe("from the lease list", () => {
     expect(writes()).toEqual([]);
     expect(save().disabled).toBe(false);
     fireEvent.click(save());
+    // It is taken from printer-1, so the box asks.
+    await confirmPlan();
     await within(d).findByTestId("reserve-done");
     expect(writes()[0]?.url).toContain(`/api/v1/addresses/${ADDRESS_IDS["192.0.2.30"]}/reserve`);
   });

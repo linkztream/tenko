@@ -13,6 +13,7 @@ use tenko_core::{
     },
     ipam::{RangeRole, Stamp},
 };
+use tenko_ipam::tables::HOSTS;
 use tenko_store::{KeyRange, ReadConsistency, ReadViewExt, WriteBatch, tables};
 
 use super::super::tenancy::testkit::{Api, Policy, Reply};
@@ -578,4 +579,95 @@ async fn t1_an_address_another_device_leases_is_a_409_on_its_field() {
         assert_eq!(reply.body["errors"][0]["field"], "ip", "{}", reply.body);
     }
     assert_eq!(audit_count(&api).await, before);
+}
+
+/// The warnings of a reservation that say the address was another host's.
+fn other_host(reply: &Reply) -> Vec<&Value> {
+    let warnings = reply.assert_json(200).body["warnings"].as_array();
+    (warnings.expect("warnings").iter())
+        .filter(|w| w["code"] == "dhcp.reservation.other_host")
+        .collect()
+}
+
+/// Issue 266: an address that a live host has is taken from it with one warning that names the
+/// host, by both routes, for a new host and for one that is there, in the dry run and in the write.
+#[tokio::test]
+async fn an_address_of_another_host_is_taken_from_it_with_a_warning_that_names_the_host() {
+    let (api, _) = network(true).await;
+    let mut n = 60;
+    for mode in ["static", "dynamic", "unmanaged"] {
+        for (by_value, new) in [(false, true), (true, false)] {
+            n += 1;
+            let (ip, holder) = (format!("192.0.2.{n}"), format!("nas{n}"));
+            let (_, interface) = host(&api, &holder, mode, &json!({ "name": "lan" })).await;
+            let id = address(&api, &json!({ "ip": ip, "interface": interface })).await;
+            let mut body = json!({ "mac": format!("02:00:5e:10:00:{n}") });
+            if new {
+                body["new_host"] = json!(format!("dev{n}"));
+            } else {
+                let (there, name) = (json!({ "name": "lan" }), format!("dev{n}"));
+                body["host"] = json!(host(&api, &name, "static", &there).await.0);
+            }
+            let mut path = format!("/addresses/{id}/reserve");
+            if by_value {
+                body["ip"] = json!(ip);
+                path = "/addresses/reserve".to_owned();
+            }
+            for query in ["?dry_run=true", ""] {
+                let case = format!("{mode} {path}{query}");
+                let reply = api.post(&format!("{path}{query}"), &body).await;
+                let told = other_host(&reply);
+                assert_eq!(told.len(), 1, "{case}: {}", reply.body);
+                let params = json!({ "ip": ip, "host": holder });
+                assert_eq!(told[0]["params"], params, "{case}");
+                assert_eq!(told[0]["object"]["id"], id, "{case}");
+                assert_eq!(told[0]["requires_ack"], false, "{case}");
+                assert_eq!(reply.body["host"]["name"], format!("dev{n}"), "{case}");
+            }
+            // The reservation is in place, and the address is its host's own.
+            if !new {
+                let again = api.post(&path, &body).await;
+                assert_eq!(again.body["unchanged"], true);
+                assert_eq!(other_host(&again), [&Value::Null; 0]);
+            }
+        }
+    }
+}
+
+/// Issue 266: the address of the chosen host itself, of no host and of a deleted one is taken from
+/// nobody.
+#[tokio::test]
+async fn an_address_that_no_other_live_host_has_warns_of_none() {
+    let (api, _) = network(true).await;
+    let (own, interface) = host(&api, "nas70", "static", &json!({ "name": "lan" })).await;
+    let id = address(&api, &json!({ "ip": "192.0.2.70", "interface": interface })).await;
+    let same = json!({ "mac": "02:00:5e:10:00:70" });
+    let port = json!({ "host": own, "new_interface": "wlan", "mac": "02:00:5e:10:00:71" });
+    for body in [same, port] {
+        let reply = reserve(&api, &id, &body).await;
+        assert_eq!(other_host(&reply), [&Value::Null; 0], "{body}");
+        assert_eq!(reply.body["host"]["id"], own);
+        assert_eq!(reply.body["unchanged"], false);
+    }
+
+    let unbound = address(&api, &json!({ "ip": "192.0.2.72" })).await;
+    let new = json!({ "new_host": "dev72", "mac": "02:00:5e:10:00:72" });
+    let reply = reserve(&api, &unbound, &new).await;
+    assert_eq!(other_host(&reply), [&Value::Null; 0]);
+
+    // IPAM deletes the address with its host. A row that says otherwise names nobody either.
+    let (gone, interface) = host(&api, "nas73", "static", &json!({ "name": "lan" })).await;
+    let id = address(&api, &json!({ "ip": "192.0.2.73", "interface": interface })).await;
+    let gone = gone.parse().expect("an id");
+    let view = api.store().read(ReadConsistency::Local).await;
+    let row = view.expect("view").get_typed(&HOSTS, &gone).expect("read");
+    let (mut row, _) = row.expect("the host");
+    let system = Principal::system(SystemComponent::Api);
+    row.meta.deleted = Some(Stamp::new(Timestamp::now(), system.clone()));
+    let mut batch = WriteBatch::new(system, Timestamp::now());
+    batch.put_typed(&HOSTS, &gone, &row).expect("the host");
+    api.store().propose(batch).await.expect("commit");
+    let new = json!({ "new_host": "dev73", "mac": "02:00:5e:10:00:73" });
+    let reply = reserve(&api, &id, &new).await;
+    assert_eq!(other_host(&reply), [&Value::Null; 0]);
 }

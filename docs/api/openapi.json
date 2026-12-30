@@ -2392,7 +2392,7 @@
           "addresses"
         ],
         "summary": "Reserve an address in DHCP",
-        "description": "Writes the IPAM rows a DHCP reservation is derived from (docs/dhcp.md section 2) in one batch: the host (`host`, or `new_host` for a new one, else the host of the address's interface) becomes `reserved`; the interface (`interface`, or `new_interface`, else the address's interface on that host, else the host's only interface, else a new `eth0`) gets `mac` and `client_id`; the address is bound to it with `status` `active` or `planned`. The address must lie in a prefix with a DHCP scope; the scope need not be enabled. Checked like the IPAM writes it makes; one audit record `ipam.address.reserve`.",
+        "description": "Writes the IPAM rows a DHCP reservation is derived from (docs/dhcp.md section 2) in one batch: the host (`host`, or `new_host` for a new one, else the host of the address's interface) becomes `reserved`; the interface (`interface`, or `new_interface`, else the address's interface on that host, else the host's only interface, else a new `eth0`) gets `mac` and `client_id`; the address is bound to it with `status` `active` or `planned`. The address must lie in a prefix with a DHCP scope; the scope need not be enabled. An address of another live host whose mode is not `reserved` is taken from it, with the warning `dhcp.reservation.other_host`. Checked like the IPAM writes it makes; one audit record `ipam.address.reserve`.",
         "operationId": "reserve_address",
         "parameters": [
           {

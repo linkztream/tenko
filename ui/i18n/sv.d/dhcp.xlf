@@ -1616,6 +1616,9 @@
       <unit id="errors.dhcp.reservation.duplicate">
         <segment><source>{host} has both {gets} and {ip} reserved in this network, but DHCP gives a device only one of them. It gets {gets}, never {ip}. Remove the address that you do not want.</source><target>{host} har både {gets} och {ip} reserverade i det här nätet, men DHCP ger en enhet bara en av dem. Den får {gets}, aldrig {ip}. Ta bort den adress som du inte vill ha.</target></segment>
       </unit>
+      <unit id="errors.dhcp.reservation.other_host">
+        <segment><source>{ip} is taken from {host}. {host} goes on using it until somebody changes the address on the device, so two devices can have the same address.</source><target>{ip} tas från {host}. {host} fortsätter att använda adressen tills någon byter den i själva enheten, så två enheter kan ha samma adress.</target></segment>
+      </unit>
       <unit id="errors.dhcp.store_refused">
         <segment><source>The store refused the lease write. Try again shortly.</source><target>Lagret nekade skrivningen av lånet. Försök igen om en stund.</target></segment>
       </unit>

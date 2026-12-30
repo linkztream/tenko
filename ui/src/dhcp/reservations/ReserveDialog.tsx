@@ -7,8 +7,8 @@
 // or, where no lease is, the observations; a host that has it already is offered, never chosen)
 // and an optional client identifier (what the dialog fills in belongs to one device and stays behind
 // when another one is chosen), and the status (an active address stays active). Before the
-// save it says in sentences what will change, and asks when another device has the address or the
-// device gets another reserved address in the network: the save is tried as a dry run first. An
+// save it says in sentences what will change, and asks when another device or another host has the
+// address or the device gets another reserved address in the network: the save is tried as a dry run first. An
 // address inside a DHCP pool is reserved as any other: the pool keeps it for its client (IPAM-23).
 // The save is one request (`POST /addresses/{id}/reserve`, or `POST /addresses/reserve` for an
 // address IPAM does not hold yet) that writes every row in one batch, so a refusal changes nothing.
@@ -74,8 +74,8 @@ const placeOf = (s: ReserveSource) => s.address ?? s.at ?? { ip: s.lease?.addr ?
 
 /** The dialog asks before it writes when another device has the address. */
 const HELD: readonly string[] = ["dhcp.reservation.leased", "ipam.address.abandoned"];
-/** It asks also when DHCP gives the device another reserved address of the network. */
-const DUPLICATE = "dhcp.reservation.duplicate";
+/** It asks also when DHCP gives the device another reserved address of the network, or another host has the address. */
+const ASKED: readonly string[] = [...HELD, "dhcp.reservation.duplicate", "dhcp.reservation.other_host"];
 
 /** What the dialog reads once when it opens. */
 interface Loaded {
@@ -420,7 +420,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
       const tried = await send({ dryRun: true, acknowledge: [] });
       const codes = tried.warnings.map((w) => w.code);
       const held = codes.some((code) => HELD.includes(code));
-      if (held || codes.includes(DUPLICATE)) setAsking({ holder: held ? await leaseHolder(ipNow(), data.vrf) : undefined });
+      if (codes.some((code) => ASKED.includes(code))) setAsking({ holder: held ? await leaseHolder(ipNow(), data.vrf) : undefined });
       else saved(await send({ dryRun: false, acknowledge: [] }));
     } catch (err) {
       setError(err);

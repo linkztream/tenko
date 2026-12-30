@@ -6,8 +6,9 @@
 // planned; created by the value route when IPAM does not hold it) change together or not at all.
 // After the commands the plan checks what the server checks: a DHCP scope on the address's prefix
 // (404 `dhcp.scope.not_found`), a client identity (409 `dhcp.reservation.no_identity`) and no other
-// reserved host with that identity in the scope (409 `dhcp.reservation.conflict`); the planner
-// warns of another device's lease at the address (ipam/plan-leases.ts). Operators and
+// reserved host with that identity in the scope (409 `dhcp.reservation.conflict`). It warns when the
+// address was on another host (`dhcp.reservation.other_host`), and the planner of another device's
+// lease at the address (ipam/plan-leases.ts). Operators and
 // administrators write; the lease list asks `leaseReservation` whether a lease is its client's
 // reservation and which host has the client's reservation in the scope.
 import type { HttpHandler } from "msw";
@@ -108,6 +109,11 @@ function checkReservation(ws: Workspace, addressId: string): void {
       params: { client: key, hosts: [host.id, owner.id].sort().join(",") },
       errors: [{ field: "mac", code: "dhcp.reservation.conflict" }],
     });
+  }
+  const before = store.data.address.get(addressId)?.interface;
+  const was = live(store.data.host.get(store.data.interface.get(before ?? "")?.host ?? ""));
+  if (was && was.id !== host.id) {
+    ws.warn("dhcp.reservation.other_host", `${address.ip} is taken from host ${was.name}`, { kind: "address", id: address.id }, { ip: address.ip, host: was.name });
   }
 }
 

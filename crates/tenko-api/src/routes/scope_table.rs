@@ -31,7 +31,9 @@ use axum::Extension;
 use serde_json::{Value, json};
 use tenko_auth::{settings::Profile, testing::TestEnv};
 use tenko_core::{
-    ConnectorId, NodeId, ObservationId, Timestamp,
+    ConnectorId, NodeId, ObservationId, Principal, SystemComponent, Timestamp,
+    dhcp::{Scope, tables::SCOPES},
+    ipam::Stamp,
     observe::{Observation, ObservationSource, Observed, ObservedHost},
     testing::TempDir,
 };
@@ -47,7 +49,7 @@ use tenko_ipam::{
     vlan::Controllers,
 };
 use tenko_jobs::{EngineConfig, JobEngine};
-use tenko_store::Store;
+use tenko_store::{Store, WriteBatch};
 use tokio::sync::watch;
 use utoipa::openapi::{PathItem, path::Operation};
 use uuid::Uuid;
@@ -1997,6 +1999,78 @@ async fn a_supernet_read_without_its_subtree_shows_nothing_of_its_children() {
         .expect("the supernet");
     assert_eq!(whole["utilization"]["used"], "2", "{whole}");
     assert_ne!(whole["utilization"]["covered"], "0", "{whole}");
+}
+
+// ----- a reservation of an address that a host outside the scope has ---------------------------
+
+/// Issue 266: a reservation that takes an address from another host changes that host too, so an
+/// account that may not change it, or not even read it, is refused, and the answer does not name
+/// the host. Who gets the warning with the name may read the host.
+#[tokio::test]
+async fn a_reservation_takes_no_address_from_a_host_outside_the_scope_and_does_not_name_it() {
+    let mut lab = Lab::new().await;
+    let prefix = lab.id("prefix_in").parse().expect("an id");
+    let now = Timestamp::now();
+    let system = Principal::system(SystemComponent::Dhcp);
+    let stamp = Stamp::new(now, system.clone());
+    let scope: Scope = serde_json::from_value(json!({
+        "prefix": prefix, "enabled": false, "created": stamp, "updated": stamp
+    }))
+    .expect("a scope");
+    let mut batch = WriteBatch::new(system, now);
+    batch.put_typed(&SCOPES, &prefix, &scope).expect("a scope");
+    let store = &lab.harness.env.store;
+    store.propose(batch).await.expect("commit");
+    // The address lies in the network of site A, its host stands at site B.
+    let names = ["host_guest", "interface_guest", "address_guest"];
+    let mac = "00:00:5e:00:53:40";
+    lab.host(names, "guest-host", "site_b", mac, "192.0.2.40")
+        .await;
+    let (host, id) = (lab.id("host_guest"), lab.id("address_guest"));
+    // With this one the host stays in the network when it loses the other.
+    let kept = json!({ "ip": "192.0.2.41", "interface": lab.id("interface_guest") });
+    lab.create("address_kept", "/addresses", kept).await;
+    let read = format!("/hosts/{host}");
+    lab.call("GET", &read, Cookie(&lab.site_op), None)
+        .await
+        .assert_problem(403, "auth.out_of_scope");
+
+    let by_id = json!({ "new_host": "taker", "mac": "00:00:5e:00:53:41" });
+    let mut by_value = by_id.clone();
+    by_value["ip"] = json!("192.0.2.40");
+    let cases = [
+        (format!("/addresses/{id}/reserve"), by_id),
+        ("/addresses/reserve".to_owned(), by_value),
+    ];
+    for (path, body) in &cases {
+        for query in ["?dry_run=true", ""] {
+            let path = format!("{path}{query}");
+            let reply = lab
+                .call("POST", &path, Cookie(&lab.site_op), Some(body))
+                .await;
+            reply.assert_problem(403, "auth.out_of_scope");
+            for mark in ["guest-host", &host] {
+                assert!(!reply.text.contains(mark), "{path}: {}", reply.text);
+            }
+        }
+    }
+    // The operator of the network may change the host, whose addresses all lie there.
+    let (path, body) = &cases[0];
+    let path = format!("{path}?dry_run=true");
+    let reply = lab
+        .call("POST", &path, Cookie(&lab.prefix_op), Some(body))
+        .await;
+    reply.assert_status(200);
+    let warning = &reply.body["warnings"][0];
+    assert_eq!(
+        warning["code"], "dhcp.reservation.other_host",
+        "{}",
+        reply.text
+    );
+    assert_eq!(warning["params"]["host"], "guest-host");
+    lab.call("GET", &read, Cookie(&lab.prefix_op), None)
+        .await
+        .assert_status(200);
 }
 
 // ----- the size limit of a move comes first ---------------------------------------------------

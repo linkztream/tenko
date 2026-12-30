@@ -18,9 +18,10 @@
 //! ([`ReservationCheck`], carried in [`PlanOptions::reservation`](crate::PlanOptions)): the
 //! address lies in a prefix with a scope (`dhcp.scope.not_found`), the interface has a
 //! client identity (`dhcp.reservation.no_identity`, IPAM-18) and no other `reserved` host
-//! presents the same identity in the scope (`dhcp.reservation.conflict`, IPAM-23). Every
-//! reservation request of one scope expects and bumps the counter [`reserve_counter`], so
-//! two of them never commit from the same view.
+//! presents the same identity in the scope (`dhcp.reservation.conflict`, IPAM-23). It warns when
+//! the address was on another live host (`dhcp.reservation.other_host`). Every reservation
+//! request of one scope expects and bumps the counter [`reserve_counter`], so two of them never
+//! commit from the same view.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

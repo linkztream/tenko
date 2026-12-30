@@ -166,6 +166,26 @@ impl Planner<'_> {
             .param("hosts", sorted_pair(host.id, other.id))
             .field("mac", dhcp_codes::RESERVATION_CONFLICT));
         }
+        self.check_other_host(&address, host.id)
+    }
+
+    /// Warns when the address was on another live host before the plan: the reservation tells that
+    /// device nothing, so it goes on using the address.
+    fn check_other_host(&mut self, address: &Address, host: HostId) -> IpamResult<()> {
+        let mut old = Planner::new(self.ws.view(), self.cx, self.options);
+        let was = match old.try_load::<Address>(address.id)? {
+            Some((was, _)) => old.host_of_address(&was)?,
+            None => None,
+        };
+        if let Some(was) = was.filter(|was| was.id != host && !was.meta.is_deleted()) {
+            let (ip, name) = (address.ip, was.name);
+            let message = format!(
+                "{ip} is taken from host {name}, which goes on using it until somebody changes it on the device"
+            );
+            let params = [("ip", ip.to_string()), ("host", name.to_string())];
+            let code = dhcp_codes::RESERVATION_OTHER_HOST;
+            self.warn(code, message, Some(address.id.into()), &params, false);
+        }
         Ok(())
     }
 
