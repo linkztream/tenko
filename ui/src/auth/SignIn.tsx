@@ -1,11 +1,13 @@
-import { useSearchParams } from "@solidjs/router";
+import { useNavigate, useSearchParams } from "@solidjs/router";
 import { createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { api } from "../api/client";
 import { errorMessage, isApiError } from "../api/problem";
 import type { SecondFactorMethod } from "../api/types";
+import { paths } from "../app/paths";
 import { cycleTheme, theme } from "../app/prefs";
 import { Icon } from "../components/Icon";
 import { Mark, Wordmark } from "../components/Mark";
+import { toast } from "../components/toast";
 import { availableLocales, locale, setLocale, storeLocale, t } from "../i18n";
 import { themeLabel } from "../shell/TopBar";
 import { acceptLogin } from "./session";
@@ -30,6 +32,7 @@ const AFTER_PASSKEY_FAILED: SecondFactorMethod[] = ["totp", "webauthn", "recover
  */
 export default function SignIn() {
   const [params] = useSearchParams();
+  const navigate = useNavigate();
   const [stage, setStage] = createSignal<Stage>("passkey");
   const [busy, setBusy] = createSignal(false);
   const [waiting, setWaiting] = createSignal(false);
@@ -187,6 +190,15 @@ export default function SignIn() {
     }
   };
 
+  /** Who has an app and still spends a recovery code has perhaps lost it. */
+  const offerNewApp = () =>
+    toast({
+      title: t("auth.signin.recovery_used"),
+      body: t("auth.signin.recovery_lost_app"),
+      sticky: true,
+      actions: [{ label: t("shell.banner.fix"), run: () => navigate(paths.account("security")) }],
+    });
+
   const submitCode = async (e: Event) => {
     e.preventDefault();
     const ch = challenge();
@@ -201,6 +213,7 @@ export default function SignIn() {
     try {
       const path = method() === "totp" ? "/api/v1/auth/login/totp" : "/api/v1/auth/login/recovery";
       await acceptLogin(await api.post(path, { body: { challenge_id: ch.id, code: code().trim() } }));
+      if (method() === "recovery" && ch.methods.includes("totp")) offerNewApp();
     } catch (err) {
       setCode("");
       fail(err);

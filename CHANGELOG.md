@@ -4,6 +4,25 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Added
+
+- **Replace the app** on the account page, for a new or lost phone. Where the authenticator app is the only second factor, it leads through a change of the password, which also ends your other sessions and tokens. After a sign-in with a recovery code, a message says where the button is.
+
+### Changed
+
+- **Updates** says from when its release list is beside "You are running the newest release", and claims nothing before a list was read. After a restart, **Last checked** says "Not since Tenko started" instead of "Not checked yet".
+- **Backup** says where the backup file is and how to copy it off the machine.
+- `docs/backup.md` section 6 says before the commands why a restore on a node that has already started is refused, and what to do.
+
+### Fixed
+
+- **Add user** says that an account without a password cannot sign in.
+- The first sign-in asks for a new password only, in your language, and no longer says that the first password broke the rules.
+- **Generate new codes** says why it is refused without a passkey or an authenticator app. It said "Bad Request". Where a sign-in is too old for a change on the account page, the page has the button **Sign in again**.
+- The account page no longer says that a sign-in method is the only one you have when its removal failed because the account was changed at the same moment.
+- An account that is not an administrator no longer sees a removed authenticator app as set up when it comes back to the account page.
+- The page of a user showed names such as `account.devices.forget` instead of the words in its list of known devices. So did the message when the browser cannot copy.
+
 ## [0.0.17] - 2026-12-30
 
 ### Security

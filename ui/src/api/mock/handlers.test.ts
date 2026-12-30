@@ -638,14 +638,14 @@ describe("webauthn", () => {
     // Standard asks administrators for a second factor: TOTP is left, so the passkey can go,
     // but then TOTP is the last one.
     expect((await del(`/api/v1/auth/webauthn/credentials/${passkey.id}`)).status).toBe(204);
-    expectProblem(await del("/api/v1/auth/totp"), 409, "auth.conflict");
+    expectProblem(await del("/api/v1/auth/totp"), 409, "auth.factor.last_required");
 
     // The break-glass account has no password: its only key stays.
     const start = await post<WebAuthnLoginOptions>("/api/v1/auth/webauthn/login/start", { break_glass: true });
     await post("/api/v1/auth/webauthn/login/finish", { ceremony_id: start.body.ceremony_id, credential: assertion() });
     const keys = await get<Page<CredentialInfo>>("/api/v1/auth/webauthn/credentials");
     const key = keys.body.items[0] as CredentialInfo;
-    expectProblem(await del(`/api/v1/auth/webauthn/credentials/${key.id}`), 409, "auth.conflict");
+    expectProblem(await del(`/api/v1/auth/webauthn/credentials/${key.id}`), 409, "auth.factor.last_required");
   });
 });
 

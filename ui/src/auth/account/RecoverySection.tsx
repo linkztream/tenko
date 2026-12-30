@@ -1,20 +1,22 @@
 import { createSignal, Show } from "solid-js";
 import { api } from "../../api/client";
+import { isApiError } from "../../api/problem";
 import { ConfirmDialog } from "../../components/Dialog";
 import { Icon } from "../../components/Icon";
-import { Notice } from "../../components/Notice";
 import { t } from "../../i18n";
 import type { MethodsData } from "./data";
-import { describeError } from "./shared";
+import { Refused } from "./shared";
 
 /** Recovery codes (IAM-06): what they are and how to replace them; the old ones stop working. */
 export function RecoverySection(props: { data: MethodsData; onCodes: (codes: string[]) => void }) {
   const [asking, setAsking] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<unknown>(null);
+  // The server said that there is no second factor, which the page could not read by itself.
+  const [refused, setRefused] = createSignal(false);
 
   // Codes only make sense next to a passkey or an authenticator app (the server says the same).
-  const possible = () => props.data.totp() === true || (props.data.keys()?.length ?? 0) > 0 || props.data.totp() === undefined;
+  const possible = () => props.data.totp() === true || (props.data.keys()?.length ?? 0) > 0 || (props.data.totp() === undefined && !refused());
 
   const generate = async () => {
     setError(null);
@@ -25,7 +27,9 @@ export function RecoverySection(props: { data: MethodsData; onCodes: (codes: str
       props.data.refetch();
       props.onCodes(res.codes);
     } catch (err) {
-      setError(describeError(err));
+      const noFactor = isApiError(err, "auth.invalid_request");
+      setRefused(noFactor);
+      setError(noFactor ? t("account.recovery.needs_factor") : err);
     } finally {
       setBusy(false);
     }
@@ -55,6 +59,7 @@ export function RecoverySection(props: { data: MethodsData; onCodes: (codes: str
           <button
             type="button"
             class="btn"
+            data-testid="account-recovery-generate"
             disabled={!possible()}
             onClick={() => {
               setError(null);
@@ -72,11 +77,7 @@ export function RecoverySection(props: { data: MethodsData; onCodes: (codes: str
           body={
             <>
               <p>{t("account.recovery.confirm_body")}</p>
-              <Show when={error()}>
-                <Notice kind="bad" role="alert">
-                  {error()}
-                </Notice>
-              </Show>
+              <Refused error={error()} />
             </>
           }
           confirmLabel={t("account.recovery.generate")}

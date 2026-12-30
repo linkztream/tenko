@@ -365,7 +365,7 @@ const deleteCredential = route("delete", "/api/v1/auth/webauthn/credentials/{id}
   // have, cannot be removed.
   const secondFactorsLeft = (user.totp ? 1 : 0) + user.credentials.length - 1;
   const onlyLogin = user.password === null && user.credentials.length === 1;
-  if (onlyLogin || (needsSecondFactor(user, db.settings) && secondFactorsLeft === 0)) return fail("auth.conflict");
+  if (onlyLogin || (needsSecondFactor(user, db.settings) && secondFactorsLeft === 0)) return fail("auth.factor.last_required");
   user.credentials.splice(index, 1);
   if (!user.totp && user.credentials.length === 0) user.recovery_codes = [];
   commit("admin", { ...userChange(user), tables: ["auth.users", "auth.credentials"] }, [user]);
@@ -514,7 +514,7 @@ const totpEnrollFinish = route("post", "/api/v1/auth/totp/enroll/finish", async 
 const removeTotp = route("delete", "/api/v1/auth/totp", () => {
   const { user } = requireSession();
   if (!user.totp) return fail("auth.totp.not_enrolled");
-  if (needsSecondFactor(user, db.settings) && user.credentials.length === 0) return fail("auth.conflict");
+  if (needsSecondFactor(user, db.settings) && user.credentials.length === 0) return fail("auth.factor.last_required");
   user.totp = false;
   if (user.credentials.length === 0) user.recovery_codes = [];
   commit("admin", userChange(user), [user]);

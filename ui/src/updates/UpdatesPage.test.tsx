@@ -13,6 +13,7 @@ import { authState, setSessionForTest } from "../auth/session";
 import { pageActions } from "./restart";
 import { signInAdmin } from "./testkit";
 import UpdatesPage from "./UpdatesPage";
+import { whenText } from "./words";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -123,6 +124,56 @@ describe("the updates page", () => {
     expect(screen.getByText("There is no newer release.")).toBeTruthy();
     expect(screen.queryByTestId("update-release")).toBeNull();
     expect(screen.queryByTestId("updates-install")).toBeNull();
+  });
+
+  it("says from when the release list is, beside the sentence that there is nothing newer", async () => {
+    await signInAdmin();
+    mockUpdates.running = "0.2.0";
+    mockUpdates.lastChecked = null;
+    mockUpdates.manifest = { origin: "fetched", at: "2026-10-01T06:00:00Z", releases: 3 };
+    await openPage();
+    const newest = screen.getByTestId("updates-newest");
+    expect(newest.textContent).toContain("You are running the newest release.");
+    expect(newest.textContent).toContain(`The release list is from ${whenText("2026-10-01T06:00:00Z")}.`);
+    // A check since then that answered is the newer reading; one that failed is not.
+    mockUpdates.lastChecked = "2026-10-03T06:00:00Z";
+    fireEvent.click(screen.getByTestId("updates-check"));
+    await waitFor(() => expect(newest.textContent).not.toContain(whenText("2026-10-01T06:00:00Z")));
+  });
+
+  it("does not take a check that failed for a reading of the list", async () => {
+    await signInAdmin();
+    mockUpdates.running = "0.2.0";
+    mockUpdates.lastChecked = "2026-10-03T06:00:00Z";
+    mockUpdates.lastError = "update.fetch_failed";
+    mockUpdates.manifest = { origin: "fetched", at: "2026-10-01T06:00:00Z", releases: 3 };
+    await openPage();
+    expect(screen.getByTestId("updates-newest").textContent).toContain(whenText("2026-10-01T06:00:00Z"));
+    expect(screen.getByTestId("updates-last-checked").textContent).toBe(whenText("2026-10-03T06:00:00Z"));
+  });
+
+  it("claims nothing about the newest release before a list was read", async () => {
+    await signInAdmin();
+    mockUpdates.lastChecked = null;
+    mockUpdates.manifest = null;
+    mockUpdates.releases = [];
+    await openPage();
+    for (const id of ["updates-newest", "updates-uptodate", "updates-releases"]) {
+      expect(screen.getByTestId(id).textContent).toContain("Not known: Tenko has not read a release list yet.");
+    }
+    expect(screen.queryByText(/newest release\./)).toBeNull();
+    expect(screen.queryByText("There is no newer release.")).toBeNull();
+    expect(screen.getByTestId("updates-last-checked").textContent).toBe("Not since Tenko started.");
+  });
+
+  // An uploaded list hides a fetched one from the page, so the page never knows whether there was a check before.
+  it.each(["fetched", "uploaded"] as const)("says after a restart that no check has run since, beside a list that was %s", async (origin) => {
+    await signInAdmin();
+    mockUpdates.lastChecked = null;
+    mockUpdates.manifest = { origin, at: "2026-10-01T06:00:00Z", releases: 3 };
+    await openPage();
+    expect(screen.getByTestId("updates-last-checked").textContent).toBe("Not since Tenko started.");
+    expect(screen.getByTestId("updates-manifest-info").textContent).toContain(whenText("2026-10-01T06:00:00Z"));
   });
 
   it("says that the installation offers no updates when the server has no update service", async () => {

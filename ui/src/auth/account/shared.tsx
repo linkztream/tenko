@@ -1,28 +1,52 @@
 // Pieces the account pages share: error wording, reading live lists, copying a secret and
 // the dialog that shows recovery codes exactly once.
-import { createSignal } from "solid-js";
+import { createSignal, Show } from "solid-js";
 import { api } from "../../api/client";
 import type { LiveQuery } from "../../api/live";
 import { errorMessage, isApiError } from "../../api/problem";
+import { paths } from "../../app/paths";
 import { Dialog } from "../../components/Dialog";
+import { Notice } from "../../components/Notice";
 import { RecoveryCodes } from "../../components/RecoveryCodes";
 import { toast } from "../../components/toast";
 import { t } from "../../i18n";
 import { establish } from "../session";
+import { SignInAgain } from "../SignInAgain";
 import { CeremonyError } from "../webauthn";
 
-/** The translated message of any error of the account pages, including passkey ceremonies. */
+/** The translated message of any error of the account pages, including passkey ceremonies; a text is one already. */
 export function describeError(err: unknown): string {
+  if (typeof err === "string") return err;
   if (err instanceof CeremonyError) return t(`auth.signin.ceremony.${err.reason}`);
   return errorMessage(err);
 }
 
 /**
- * The server refuses to remove a factor the profile requires and that is the only one left:
- * `auth.factor.last_required` from the backend (`auth.conflict` in older answers).
+ * Why an act on the sign-in methods was refused. A sign-in that is too old for the act comes
+ * with the button that renews it.
  */
-export function isLastFactorRefusal(err: unknown): boolean {
-  return isApiError(err, "auth.factor.last_required") || isApiError(err, "auth.conflict");
+export function Refused(props: { error: unknown }) {
+  return (
+    <Show when={props.error}>
+      <Show
+        when={isApiError(props.error, "auth.step_up_required")}
+        fallback={
+          <Notice kind="bad" role="alert" testid="error-notice" code={isApiError(props.error) ? props.error.code : undefined}>
+            {describeError(props.error)}
+          </Notice>
+        }
+      >
+        <SignInAgain
+          back={paths.account("security")}
+          title={t("account.step_up.title")}
+          body={t("account.step_up.body")}
+          button={t("account.step_up.button")}
+          testid="account-step-up"
+          buttonTestid="account-sign-in-again"
+        />
+      </Show>
+    </Show>
+  );
 }
 
 /**
@@ -39,7 +63,7 @@ export async function copyText(text: string): Promise<void> {
     await navigator.clipboard.writeText(text);
     toast({ title: t("common.action.copied"), kind: "ok" });
   } catch {
-    toast({ title: t("account.copy_failed"), kind: "bad" });
+    toast({ title: t("common.copy_failed"), kind: "bad" });
   }
 }
 

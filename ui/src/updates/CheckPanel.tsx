@@ -87,7 +87,8 @@ export function CheckPanel(props: {
           </dd>
           <dt>{t("updates.check.last")}</dt>
           <dd data-testid="updates-last-checked">
-            <Show when={check().last_checked} fallback={t("updates.check.never")}>
+            {/* The server forgets the time of its last check when it restarts, as an update makes it do. */}
+            <Show when={check().last_checked} fallback={t("updates.check.not_since_start")}>
               {whenText(check().last_checked)}
             </Show>
           </dd>

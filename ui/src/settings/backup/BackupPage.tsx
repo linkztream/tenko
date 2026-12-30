@@ -4,14 +4,14 @@
 // and the command that restores one of them on a new host. Restoring and downloading are not
 // offered in the UI in Phase 1. Administrators only; a change needs a sign-in within the last
 // five minutes (`auth.step_up_required`).
-import { A, useNavigate } from "@solidjs/router";
+import { A } from "@solidjs/router";
 import { createSignal, For, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
 import { createLiveQuery, latest } from "../../api/live";
 import { isApiError } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { copyText } from "../../auth/account/shared";
-import { signOut } from "../../auth/session";
+import { SignInAgain } from "../../auth/SignInAgain";
 import { Dialog } from "../../components/Dialog";
 import { Hint } from "../../components/Hint";
 import { Icon } from "../../components/Icon";
@@ -68,7 +68,14 @@ export default function BackupPage() {
         <p class="muted">{t("backup.lede")}</p>
         <ErrorNotice error={status.value.error} />
         <Show when={stepUp()}>
-          <StepUp />
+          <SignInAgain
+            back={paths.settings("backup")}
+            title={t("backup.step_up.title")}
+            body={t("backup.step_up.body")}
+            button={t("backup.step_up.sign_in")}
+            testid="backup-step-up"
+            buttonTestid="backup-sign-in-again"
+          />
         </Show>
         <Show when={latest(status)} fallback={<Show when={!status.value.error}><p class="muted" role="status">{t("common.loading")}</p></Show>}>
           {(s) => (
@@ -186,6 +193,7 @@ export default function BackupPage() {
               <Show when={creating()}>
                 <CreateDialog
                   recipient={Boolean(s().settings.recipient)}
+                  dir={s().settings.effective_target_dir}
                   onDone={(run) => {
                     setJob(run.job ?? null);
                     status.refetch();
@@ -202,25 +210,6 @@ export default function BackupPage() {
           )}
         </Show>
       </div>
-    </div>
-  );
-}
-
-/** The answer to `auth.step_up_required`: sign in again and come back to this page. */
-function StepUp() {
-  const navigate = useNavigate();
-  const signInAgain = async () => {
-    await signOut();
-    navigate(paths.signIn(paths.settings("backup")), { replace: true });
-  };
-  return (
-    <div data-testid="backup-step-up">
-      <Notice kind="warn" role="alert" title={t("backup.step_up.title")}>
-        <p>{t("backup.step_up.body")}</p>
-        <button type="button" class="btn sm" data-testid="backup-sign-in-again" onClick={() => void signInAgain()}>
-          {t("backup.step_up.sign_in")}
-        </button>
-      </Notice>
     </div>
   );
 }
@@ -442,7 +431,7 @@ function ScheduleForm(props: { settings: BackupSettings; onSaved: () => void; on
 }
 
 /** "Back up now": to the configured recipient, with a passphrase typed twice as an addition. */
-function CreateDialog(props: { recipient: boolean; onDone: (run: BackupRun) => void; onStepUp: () => void; onClose: () => void }) {
+function CreateDialog(props: { recipient: boolean; dir: string; onDone: (run: BackupRun) => void; onStepUp: () => void; onClose: () => void }) {
   const [passphrase, setPassphrase] = createSignal("");
   const [again, setAgain] = createSignal("");
   const [submitted, setSubmitted] = createSignal(false);
@@ -489,6 +478,7 @@ function CreateDialog(props: { recipient: boolean; onDone: (run: BackupRun) => v
         <div class="dialog-body">
           <ErrorNotice error={error()} />
           <p class="muted">{t("backup.create.body")}</p>
+          <p class="muted">{t("backup.copy_off", { dir: props.dir })}</p>
           <p data-testid="backup-create-key">{props.recipient ? t("backup.create.with_recipient") : t("backup.create.passphrase_only")}</p>
           <div class="field">
             <label for="bk-pass">{props.recipient ? t("backup.create.passphrase_optional") : t("backup.create.passphrase")}</label>
@@ -554,6 +544,7 @@ function RestoreDialog(props: { run: BackupRun; onClose: () => void }) {
       </h2>
       <div class="dialog-body">
         <p>{t("backup.restore.body")}</p>
+        <p>{t("backup.copy_off", { dir: props.run.target_dir })}</p>
         <dl class="kv">
           <For each={values()}>
             {([key, label, value]) => (

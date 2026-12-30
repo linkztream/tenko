@@ -96,7 +96,13 @@ export function InstallPanel(props: {
         <div class="card upd-card">
           <Show
             when={props.status.update_available}
-            fallback={<p data-testid="updates-uptodate">{t("updates.install.up_to_date", { version: props.status.running })}</p>}
+            fallback={
+              <p data-testid="updates-uptodate">
+                {props.status.manifest
+                  ? t("updates.install.up_to_date", { version: props.status.running })
+                  : t("updates.check.list_none")}
+              </p>
+            }
           >
             <Show when={install().from_source}>
               <p>{t("updates.install.lead", { version: newest() })}</p>

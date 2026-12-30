@@ -122,6 +122,50 @@ test("the second step asks for the passkey first, and on an IP address for a rec
   expect((await authenticator.credentials())[0]?.signCount).toBeGreaterThan(0);
 });
 
+test("a lost authenticator app is replaced after a sign-in with a recovery code", async ({ page, api, signedIn }) => {
+  void signedIn;
+  // The app is the only second factor, and the profile wants one: the server does not remove it.
+  const { enrolled } = await api.enrollTotp();
+  await api.patch("/settings/security", { mfa: "administrators" });
+  await page.goto("/");
+  await signOut(page);
+  await page.getByTestId("signin-use-password").click();
+  await page.getByTestId("field-user-name").fill(ADMIN.name);
+  await page.getByTestId("field-password").fill(ADMIN.password);
+  await page.getByTestId("form-submit").click();
+  await withKey(page, "signin-method", "recovery").click();
+  await page.getByTestId("field-code").fill(enrolled.recovery_codes?.[0] ?? "");
+  await page.getByTestId("form-submit").click();
+
+  // The message after the sign-in leads to the page.
+  await page.getByTestId("toast-action").click();
+  await expect(page.getByTestId("page-account")).toBeVisible();
+  expect((await api.session()).required_strength).toBe("password_totp");
+  await page.getByTestId("account-totp-replace").click();
+  await page.getByTestId("confirm-ok").click();
+  await expect(page.getByTestId("dialog-confirm")).toHaveCount(0);
+  await expect(page.getByTestId("acct-pw-remove-factors")).toBeChecked();
+  await expect(page.getByTestId("field-current-password")).toBeFocused();
+  const own = "amber-window-thistle-86";
+  await page.getByTestId("field-current-password").fill(ADMIN.password);
+  await page.getByTestId("field-new-password").fill(own);
+  await page.getByTestId("field-confirm-password").fill(own);
+  await page.getByTestId("account-password-submit").click();
+  await expect(withKey(page, "account-totp-status", "off")).toBeVisible();
+
+  // The new app, with new recovery codes; then a sign-in with it.
+  await page.getByTestId("account-totp-setup").click();
+  const app = new Authenticator((await page.getByTestId("account-totp-secret").innerText()).replace(/\s+/g, ""));
+  await page.getByTestId("field-totp-code").fill(app.code());
+  await page.getByTestId("account-totp-verify").click();
+  expect(await acknowledgeRecoveryCodes(page)).not.toEqual(enrolled.recovery_codes);
+  await api.logout();
+  const login = await api.loginPassword(ADMIN.name, own);
+  if (login.status !== "second_factor") throw new Error("expected a second factor");
+  await api.post("/auth/login/totp", { challenge_id: login.challenge_id, code: app.code() }, { idempotencyKey: null });
+  expect((await api.session()).strength).toBe("password_totp");
+});
+
 test("a TOTP code cannot be used twice", async ({ api, signedIn }) => {
   expect(signedIn.session.user.name).toBe(ADMIN.name);
   const { authenticator } = await api.enrollTotp();

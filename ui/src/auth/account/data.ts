@@ -14,6 +14,18 @@ import type { CredentialInfo, FactorSummary } from "../../api/types";
 import { session } from "../session";
 import { latest } from "./shared";
 
+/**
+ * The session in which this UI removed the app. The session keeps the strength it signed in
+ * with, which tells of an app that is gone, also after the page was left and opened again.
+ */
+const [appRemovedIn, setAppRemovedIn] = createSignal<string | undefined>();
+
+/** Whether the way this session signed in tells of an app; undefined when it tells nothing. */
+function appOfSignIn(): boolean | undefined {
+  const s = session();
+  return s?.strength === "password_totp" ? s.session_id !== appRemovedIn() : undefined;
+}
+
 export interface MethodsData {
   credentials: LiveQuery<CredentialInfo[]>;
   factors: LiveQuery<FactorSummary | null>;
@@ -68,10 +80,11 @@ export function createMethodsData(): MethodsData {
     credentials,
     factors,
     keys: () => latest(credentials),
-    totp: () => totpHint() ?? known()?.totp ?? (session()?.strength === "password_totp" ? true : undefined),
+    totp: () => totpHint() ?? known()?.totp ?? appOfSignIn(),
     codesLeft: () => known()?.recovery_codes,
     setTotp: (enrolled) => {
       setTotpHint(enrolled);
+      setAppRemovedIn(enrolled ? undefined : session()?.session_id);
       factors.refetch();
     },
     refetch: () => {

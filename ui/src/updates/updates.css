@@ -2,6 +2,11 @@
 .upd-card { display: grid; gap: var(--sp-5); padding: var(--sp-5) var(--sp-6); }
 .upd-card p { margin: 0; line-height: var(--lh-text); }
 .upd-kv { grid-template-columns: 160px minmax(0, 1fr); }
+@media (max-width: 560px) {
+  .upd-kv { grid-template-columns: minmax(0, 1fr); }
+}
+/* A long hint beside the switch does not squeeze it on a narrow page. */
+.upd-card .switch input { flex: none; }
 .upd-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); }
 .upd-card .form-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); }
 .upd-card .field .input[type="file"] { height: auto; padding: var(--sp-2) var(--sp-4); max-width: 100%; }

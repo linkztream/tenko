@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xliff xmlns="urn:oasis:names:tc:xliff:document:2.0" xmlns:mda="urn:oasis:names:tc:xliff:metadata:2.0" version="2.0" srcLang="en" trgLang="sv">
+  <file id="tenko-ui">
+    <group id="updates">
+      <unit id="updates.check.list_read">
+        <notes><note category="description">Beside the sentence that there is nothing newer. when is a date and time: the list was the current one then, so not always when it was last read.</note></notes>
+        <segment><source>The release list is from {when}.</source><target>Utgåvelistan är från {when}.</target></segment>
+      </unit>
+      <unit id="updates.check.not_since_start">
+        <notes><note category="description">Last checked, while Tenko has not checked since it started. It does not remember whether it did before.</note></notes>
+        <segment><source>Not since Tenko started.</source><target>Inte sedan Tenko startade.</target></segment>
+      </unit>
+      <unit id="updates.check.list_none">
+        <notes><note category="description">Instead of the sentences that there is nothing newer, while there is no release list at all.</note></notes>
+        <segment><source>Not known: Tenko has not read a release list yet.</source><target>Okänt: Tenko har inte läst någon utgåvelista än.</target></segment>
+      </unit>
+    </group>
+  </file>
+</xliff>

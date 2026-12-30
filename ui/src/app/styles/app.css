@@ -142,7 +142,8 @@
 /* Simple lists and tables outside the data grid. */
 .list { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--sp-3); }
 table.plain { width: 100%; border-collapse: collapse; font-size: var(--fs-13); background: var(--surface); }
-table.plain th { padding: 0 var(--cell-px); height: 30px; text-align: start; color: var(--ink-3); font-size: var(--fs-12); font-weight: var(--fw-medium); background: var(--surface-2); border-bottom: 1px solid var(--line-strong); white-space: nowrap; }
+/* Relative: a heading for screen readers alone (.sr-only) scrolls with its table and does not widen the page. */
+table.plain th { position: relative; padding: 0 var(--cell-px); height: 30px; text-align: start; color: var(--ink-3); font-size: var(--fs-12); font-weight: var(--fw-medium); background: var(--surface-2); border-bottom: 1px solid var(--line-strong); white-space: nowrap; }
 table.plain td { padding: 0 var(--cell-px); height: var(--row-h); border-bottom: 1px solid var(--line); vertical-align: middle; }
 table.plain td.r, table.plain th.r { text-align: end; }
 table.plain tr:hover td { background: var(--surface-2); }
@@ -198,6 +199,7 @@ textarea.input { height: auto; padding: var(--sp-3) var(--sp-4); line-height: va
 /* Recovery codes panel. */
 .recovery { display: grid; gap: var(--sp-5); }
 .ackrow { display: flex; align-items: center; gap: var(--sp-4); font-weight: var(--fw-medium); cursor: pointer; }
+.ackrow > .cb { flex: none; }
 
 /* The CA root download (internal CA mode). */
 .ca-root { display: flex; align-items: center; gap: var(--sp-4); flex-wrap: wrap; margin-top: var(--sp-4); }

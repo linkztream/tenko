@@ -174,7 +174,6 @@ export type MessageKey =
   | "access.user.service"
   | "account.codes.lede"
   | "account.codes.title"
-  | "account.copy_failed"
   | "account.devices.col.actions"
   | "account.devices.col.known_since"
   | "account.devices.col.last_sign_in"
@@ -292,6 +291,9 @@ export type MessageKey =
   | "account.sessions.strength.pin"
   | "account.sessions.this"
   | "account.sessions.title"
+  | "account.step_up.body"
+  | "account.step_up.button"
+  | "account.step_up.title"
   | "account.title"
   | "account.tokens.col.created"
   | "account.tokens.col.expires"
@@ -331,6 +333,14 @@ export type MessageKey =
   | "account.totp.remove_refused"
   | "account.totp.remove_title"
   | "account.totp.removed"
+  | "account.totp.replace"
+  | "account.totp.replace_body"
+  | "account.totp.replace_ends"
+  | "account.totp.replace_go"
+  | "account.totp.replace_last"
+  | "account.totp.replace_step_password"
+  | "account.totp.replace_step_setup"
+  | "account.totp.replace_title"
   | "account.totp.scan_or_key"
   | "account.totp.setup"
   | "account.totp.setup_title"
@@ -984,6 +994,8 @@ export type MessageKey =
   | "auth.signin.password"
   | "auth.signin.product"
   | "auth.signin.recovery_code"
+  | "auth.signin.recovery_lost_app"
+  | "auth.signin.recovery_used"
   | "auth.signin.retry_in"
   | "auth.signin.retry_in_minutes"
   | "auth.signin.second_lead_passkey"
@@ -1013,6 +1025,7 @@ export type MessageKey =
   | "auth.strength.password"
   | "auth.strength.password_totp"
   | "auth.strength.pin"
+  | "backup.copy_off"
   | "backup.create.again"
   | "backup.create.body"
   | "backup.create.done"
@@ -1380,6 +1393,7 @@ export type MessageKey =
   | "common.action.show"
   | "common.ca_root.download"
   | "common.ca_root.help"
+  | "common.copy_failed"
   | "common.count.items"
   | "common.greeting"
   | "common.hint.values"
@@ -4561,6 +4575,7 @@ export type MessageKey =
   | "errors.auth.password.too_long"
   | "errors.auth.password.too_short"
   | "errors.auth.password.trivial"
+  | "errors.auth.password_change_required"
   | "errors.auth.provider.chain_changed"
   | "errors.auth.provider.chain_unverified"
   | "errors.auth.provider.exists"
@@ -8718,8 +8733,10 @@ export type MessageKey =
   | "updates.check.found"
   | "updates.check.heading"
   | "updates.check.last"
-  | "updates.check.never"
+  | "updates.check.list_none"
+  | "updates.check.list_read"
   | "updates.check.none"
+  | "updates.check.not_since_start"
   | "updates.check.now"
   | "updates.check.off_air_gapped"
   | "updates.check.off_setting"
@@ -8988,6 +9005,7 @@ export interface MessageArgs {
   "auth.signin.locked_host": { command: string | number };
   "auth.signin.retry_in": { seconds: number };
   "auth.signin.retry_in_minutes": { minutes: number };
+  "backup.copy_off": { dir: string | number };
   "backup.create.done": { file: string | number };
   "backup.create.error.short": { min: number };
   "backup.create.passphrase_help": { min: number };
@@ -10607,6 +10625,7 @@ export interface MessageArgs {
   "updates.backup.stale": { age: string | number };
   "updates.blocked.other": { reason: string | number };
   "updates.blocked.unsupported_platform": { platform: string | number };
+  "updates.check.list_read": { when: string | number };
   "updates.check.on": { hours: number };
   "updates.code_unknown": { code: string | number };
   "updates.install.button": { version: string | number };
@@ -10824,7 +10843,6 @@ export const messageKeys: readonly MessageKey[] = [
   "access.user.service",
   "account.codes.lede",
   "account.codes.title",
-  "account.copy_failed",
   "account.devices.col.actions",
   "account.devices.col.known_since",
   "account.devices.col.last_sign_in",
@@ -10942,6 +10960,9 @@ export const messageKeys: readonly MessageKey[] = [
   "account.sessions.strength.pin",
   "account.sessions.this",
   "account.sessions.title",
+  "account.step_up.body",
+  "account.step_up.button",
+  "account.step_up.title",
   "account.title",
   "account.tokens.col.created",
   "account.tokens.col.expires",
@@ -10981,6 +11002,14 @@ export const messageKeys: readonly MessageKey[] = [
   "account.totp.remove_refused",
   "account.totp.remove_title",
   "account.totp.removed",
+  "account.totp.replace",
+  "account.totp.replace_body",
+  "account.totp.replace_ends",
+  "account.totp.replace_go",
+  "account.totp.replace_last",
+  "account.totp.replace_step_password",
+  "account.totp.replace_step_setup",
+  "account.totp.replace_title",
   "account.totp.scan_or_key",
   "account.totp.setup",
   "account.totp.setup_title",
@@ -11634,6 +11663,8 @@ export const messageKeys: readonly MessageKey[] = [
   "auth.signin.password",
   "auth.signin.product",
   "auth.signin.recovery_code",
+  "auth.signin.recovery_lost_app",
+  "auth.signin.recovery_used",
   "auth.signin.retry_in",
   "auth.signin.retry_in_minutes",
   "auth.signin.second_lead_passkey",
@@ -11663,6 +11694,7 @@ export const messageKeys: readonly MessageKey[] = [
   "auth.strength.password",
   "auth.strength.password_totp",
   "auth.strength.pin",
+  "backup.copy_off",
   "backup.create.again",
   "backup.create.body",
   "backup.create.done",
@@ -12030,6 +12062,7 @@ export const messageKeys: readonly MessageKey[] = [
   "common.action.show",
   "common.ca_root.download",
   "common.ca_root.help",
+  "common.copy_failed",
   "common.count.items",
   "common.greeting",
   "common.hint.values",
@@ -15211,6 +15244,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.auth.password.too_long",
   "errors.auth.password.too_short",
   "errors.auth.password.trivial",
+  "errors.auth.password_change_required",
   "errors.auth.provider.chain_changed",
   "errors.auth.provider.chain_unverified",
   "errors.auth.provider.exists",
@@ -19368,8 +19402,10 @@ export const messageKeys: readonly MessageKey[] = [
   "updates.check.found",
   "updates.check.heading",
   "updates.check.last",
-  "updates.check.never",
+  "updates.check.list_none",
+  "updates.check.list_read",
   "updates.check.none",
+  "updates.check.not_since_start",
   "updates.check.now",
   "updates.check.off_air_gapped",
   "updates.check.off_setting",

@@ -17,7 +17,7 @@ import { InstallProgress } from "./InstallProgress";
 import { releaseNotesUrl } from "./notes";
 import { ReleaseCard, ReleaseNotesLink } from "./ReleaseCard";
 import { refreshUpdateStatus } from "./status";
-import { codeText, whenText } from "./words";
+import { codeText, listReadText, whenText } from "./words";
 import "./marks.css";
 import "./updates.css";
 
@@ -166,13 +166,26 @@ function Running(props: { status: UpdateStatus }) {
           <dd class="mono">{s().platform}</dd>
           <dt>{t("updates.running.newest")}</dt>
           <dd data-testid="updates-newest">
-            <Show when={s().update_available && (s().latest ?? s().releases[0]?.version)} fallback={t("updates.running.up_to_date")}>
+            <Show when={s().update_available && (s().latest ?? s().releases[0]?.version)} fallback={<UpToDate status={s()} />}>
               {(version) => <span class="mono">{version()}</span>}
             </Show>
           </dd>
         </dl>
       </div>
     </section>
+  );
+}
+
+/** Nothing newer is known: by which list, since an old one, or none, does not tell what is newest now. */
+function UpToDate(props: { status: UpdateStatus }) {
+  return (
+    <Show when={listReadText(props.status)} fallback={t("updates.check.list_none")}>
+      {(read) => (
+        <>
+          {t("updates.running.up_to_date")} <span class="muted">{read()}</span>
+        </>
+      )}
+    </Show>
   );
 }
 
@@ -216,7 +229,7 @@ function Releases(props: { status: UpdateStatus }) {
         {t("updates.releases.heading")}
         <span class="aside">{t("updates.releases.count", { count: props.status.releases.length })}</span>
       </h2>
-      <Show when={props.status.releases.length > 0} fallback={<p class="muted">{t("updates.releases.none")}</p>}>
+      <Show when={props.status.releases.length > 0} fallback={<p class="muted">{props.status.manifest ? t("updates.releases.none") : t("updates.check.list_none")}</p>}>
         <For each={props.status.releases}>{(release, i) => <ReleaseCard release={release} newest={i() === 0} notesUrl={releaseNotesUrl(props.status, release.version)} />}</For>
       </Show>
     </section>

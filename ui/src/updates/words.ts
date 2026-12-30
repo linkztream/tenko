@@ -3,7 +3,7 @@
 // the server; a code this UI has no words for is shown as it is, which is readable enough
 // to report.
 import { formatDate, formatDateTime, formatNumber, t, tDynamic } from "../i18n";
-import type { InstallBlock, UpdateCheck } from "./api";
+import type { InstallBlock, UpdateCheck, UpdateStatus } from "./api";
 
 /** Why an install cannot start from here, in a sentence. */
 export function blockedText(reason: InstallBlock | string, platform?: string): string {
@@ -77,6 +77,19 @@ export function formatFileSize(bytes: number): string {
 /** A date and time from the server, or a dash for none. */
 export function whenText(at: string | null | undefined): string {
   return at ? formatDateTime(at) : "–";
+}
+
+/**
+ * From when the release list is, as a sentence; undefined without a list. The server stores the
+ * time of the list, which moves only when its content does, and keeps the time of its last check
+ * until it restarts: the newer of the two counts, unless that check failed.
+ */
+export function listReadText(status: UpdateStatus): string | undefined {
+  const { manifest, check } = status;
+  if (!manifest) return undefined;
+  const checked = check.last_error ? null : check.last_checked;
+  const when = checked && Date.parse(checked) > Date.parse(manifest.at) ? checked : manifest.at;
+  return t("updates.check.list_read", { when: whenText(when) });
 }
 
 /** The release date `YYYY-MM-DD` as a date in the current language. */

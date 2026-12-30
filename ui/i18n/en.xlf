@@ -799,7 +799,7 @@
         <segment><source>Your security profile requires a second factor. Add a passkey or an authenticator app.</source></segment>
       </unit>
       <unit id="shell.banner.password_change">
-        <segment><source>Your password no longer meets the policy. Change it now.</source></segment>
+        <segment><source>Choose a new password to continue. An administrator set the one you have, or it no longer meets the rules.</source></segment>
       </unit>
       <unit id="shell.banner.fix">
         <segment><source>Open security and sign-in</source></segment>
@@ -1255,7 +1255,7 @@
       <unit id="account.nav.label">
         <segment><source>Account sections</source></segment>
       </unit>
-      <unit id="account.copy_failed">
+      <unit id="common.copy_failed">
         <segment><source>Could not copy. Select the text and copy it by hand.</source></segment>
       </unit>
       <unit id="account.codes.title">
@@ -1497,7 +1497,7 @@
         <segment><source>You will no longer be asked for a code from the app when you sign in. If your profile asks for a second factor, add a passkey first.</source></segment>
       </unit>
       <unit id="account.totp.remove_refused">
-        <segment><source>Your profile needs a second factor and the authenticator app is the only one you have. Add a passkey first, then remove the app.</source></segment>
+        <segment><source>Your profile needs a second factor and the authenticator app is the only one you have. Add a passkey first, then remove the app. If you changed or lost your phone, choose Replace the app.</source></segment>
       </unit>
       <unit id="account.recovery.title">
         <segment><source>Recovery codes</source></segment>
@@ -2020,7 +2020,7 @@
         <segment><source>Initial password</source></segment>
       </unit>
       <unit id="settings.users.field.password_help">
-        <segment><source>Optional. The user must change it at the first sign-in.</source></segment>
+        <segment><source>Optional. The user must change it at the first sign-in. Left empty, the account cannot sign in until you set a password on its page.</source></segment>
       </unit>
       <unit id="settings.users.field.new_password">
         <segment><source>New password</source></segment>
@@ -7274,9 +7274,6 @@
       </unit>
       <unit id="updates.check.last">
         <segment><source>Last checked</source></segment>
-      </unit>
-      <unit id="updates.check.never">
-        <segment><source>Not checked yet</source></segment>
       </unit>
       <unit id="updates.check.error">
         <segment><source>Last error</source></segment>

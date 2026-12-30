@@ -77,6 +77,15 @@ describe("user administration", () => {
     expect(await within(dialog).findByText("That user name is taken.")).toBeTruthy();
   });
 
+  it("says beside the first password what follows from leaving it empty", async () => {
+    await signInAs();
+    await openUsers();
+    fireEvent.click(screen.getByRole("button", { name: "Add user" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add user" });
+    const help = document.getElementById(within(dialog).getByLabelText("Initial password").getAttribute("aria-describedby") ?? "");
+    expect(help?.textContent).toContain("Left empty, the account cannot sign in until you set a password on its page.");
+  });
+
   it("adds a user who then appears in the list", async () => {
     await signInAs();
     const { table } = await openUsers();

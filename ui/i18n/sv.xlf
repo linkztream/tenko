@@ -799,7 +799,7 @@
         <segment><source>Your security profile requires a second factor. Add a passkey or an authenticator app.</source><target>Din säkerhetsprofil kräver en andra faktor. Lägg till en nyckel eller en autentiseringsapp.</target></segment>
       </unit>
       <unit id="shell.banner.password_change">
-        <segment><source>Your password no longer meets the policy. Change it now.</source><target>Ditt lösenord uppfyller inte längre reglerna. Byt det nu.</target></segment>
+        <segment><source>Choose a new password to continue. An administrator set the one you have, or it no longer meets the rules.</source><target>Välj ett nytt lösenord för att fortsätta. En administratör har satt det du har, eller så uppfyller det inte längre reglerna.</target></segment>
       </unit>
       <unit id="shell.banner.fix">
         <segment><source>Open security and sign-in</source><target>Öppna säkerhet och inloggning</target></segment>
@@ -1253,7 +1253,7 @@
       <unit id="account.nav.label">
         <segment><source>Account sections</source><target>Kontots avsnitt</target></segment>
       </unit>
-      <unit id="account.copy_failed">
+      <unit id="common.copy_failed">
         <segment><source>Could not copy. Select the text and copy it by hand.</source><target>Det gick inte att kopiera. Markera texten och kopiera för hand.</target></segment>
       </unit>
       <unit id="account.codes.title">
@@ -1495,7 +1495,7 @@
         <segment><source>You will no longer be asked for a code from the app when you sign in. If your profile asks for a second factor, add a passkey first.</source><target>Du får inte längre frågan om en kod från appen när du loggar in. Om profilen kräver en andra faktor bör du lägga till en nyckel först.</target></segment>
       </unit>
       <unit id="account.totp.remove_refused">
-        <segment><source>Your profile needs a second factor and the authenticator app is the only one you have. Add a passkey first, then remove the app.</source><target>Profilen kräver en andra faktor och autentiseringsappen är den enda du har. Lägg först till en nyckel och ta sedan bort appen.</target></segment>
+        <segment><source>Your profile needs a second factor and the authenticator app is the only one you have. Add a passkey first, then remove the app. If you changed or lost your phone, choose Replace the app.</source><target>Profilen kräver en andra faktor och autentiseringsappen är den enda du har. Lägg först till en nyckel och ta sedan bort appen. Om du har bytt eller tappat bort telefonen väljer du Byt app.</target></segment>
       </unit>
       <unit id="account.recovery.title">
         <segment><source>Recovery codes</source><target>Återställningskoder</target></segment>
@@ -2018,7 +2018,7 @@
         <segment><source>Initial password</source><target>Första lösenord</target></segment>
       </unit>
       <unit id="settings.users.field.password_help">
-        <segment><source>Optional. The user must change it at the first sign-in.</source><target>Valfritt. Användaren måste byta det vid första inloggningen.</target></segment>
+        <segment><source>Optional. The user must change it at the first sign-in. Left empty, the account cannot sign in until you set a password on its page.</source><target>Valfritt. Användaren måste byta det vid första inloggningen. Om du lämnar det tomt kan kontot inte logga in förrän du anger ett lösenord på kontots sida.</target></segment>
       </unit>
       <unit id="settings.users.field.new_password">
         <segment><source>New password</source><target>Nytt lösenord</target></segment>
@@ -7272,9 +7272,6 @@
       </unit>
       <unit id="updates.check.last">
         <segment><source>Last checked</source><target>Senast kontrollerad</target></segment>
-      </unit>
-      <unit id="updates.check.never">
-        <segment><source>Not checked yet</source><target>Inte kontrollerad än</target></segment>
       </unit>
       <unit id="updates.check.error">
         <segment><source>Last error</source><target>Senaste fel</target></segment>

@@ -4,12 +4,12 @@ import { isApiError } from "../../api/problem";
 import type { FactorEnrolled, TotpEnrollment } from "../../api/types";
 import { ConfirmDialog } from "../../components/Dialog";
 import { Icon } from "../../components/Icon";
-import { Notice } from "../../components/Notice";
 import { QrCode } from "../../components/QrCode";
 import { toast } from "../../components/toast";
 import { formatNumber, t } from "../../i18n";
+import { session } from "../session";
 import type { MethodsData } from "./data";
-import { copyText, describeError, isLastFactorRefusal } from "./shared";
+import { copyText, describeError, Refused } from "./shared";
 
 /** The secret in blocks of four characters, easier to read and to type. */
 export function groupSecret(secret: string): string {
@@ -21,18 +21,22 @@ function provisioningLink(uri: string): string | undefined {
   return uri.startsWith("otpauth://") ? uri : undefined;
 }
 
-/** The authenticator app (TOTP): status, set-up with the key and a first code, removal (IAM-06). */
+/** The authenticator app (TOTP): status, set-up with the key and a first code, removal, replacement (IAM-06). */
 export function TotpSection(props: {
   data: MethodsData;
   onCodes: (codes: string[]) => void;
   onReauthenticate: () => void;
+  /** Leads to the change of the password that also removes the app. */
+  onReplaceWithPassword: () => void;
 }) {
   const [enrollment, setEnrollment] = createSignal<TotpEnrollment | null>(null);
   const [code, setCode] = createSignal("");
   const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal<string | null>(null);
-  const [removing, setRemoving] = createSignal(false);
-  const [removeError, setRemoveError] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<unknown>(null);
+  // What the open dialog is about.
+  const [asking, setAsking] = createSignal<"remove" | "replace" | null>(null);
+  const [removeError, setRemoveError] = createSignal<unknown>(null);
+  const [refusedLast, setRefusedLast] = createSignal(false);
   let codeInput: HTMLInputElement | undefined;
   let startButton: HTMLButtonElement | undefined;
 
@@ -44,7 +48,7 @@ export function TotpSection(props: {
       setCode("");
     } catch (err) {
       if (isApiError(err, "auth.totp.already_enrolled")) props.data.setTotp(true);
-      setError(describeError(err));
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -82,8 +86,12 @@ export function TotpSection(props: {
       if (isApiError(err, "auth.challenge_invalid")) {
         setEnrollment(null);
         setError(t("account.totp.expired"));
+      } else if (isApiError(err, "auth.step_up_required")) {
+        // No code finishes this set-up any more, only a new sign-in.
+        setEnrollment(null);
+        setError(err);
       } else {
-        setError(describeError(err));
+        setError(err);
         setCode("");
         codeInput?.focus();
       }
@@ -92,20 +100,50 @@ export function TotpSection(props: {
     }
   };
 
-  const remove = async () => {
+  const ask = (what: "remove" | "replace") => {
+    setRemoveError(null);
+    setRefusedLast(false);
+    setAsking(what);
+  };
+
+  /** Removes the app, and says whether it is gone. */
+  const remove = async (): Promise<boolean> => {
     setRemoveError(null);
     setBusy(true);
     try {
       await api.delete("/api/v1/auth/totp");
-      setRemoving(false);
+      setAsking(null);
       props.data.setTotp(false);
       toast({ title: t("account.totp.removed"), kind: "ok" });
+      return true;
     } catch (err) {
       if (isApiError(err, "auth.totp.not_enrolled")) props.data.setTotp(false);
-      setRemoveError(isLastFactorRefusal(err) ? t("account.totp.remove_refused") : describeError(err));
+      setRefusedLast(isApiError(err, "auth.factor.last_required"));
+      if (!refusedLast()) setRemoveError(err);
+      else if (asking() === "remove") setRemoveError(t("account.totp.remove_refused"));
+      return false;
     } finally {
       setBusy(false);
     }
+  };
+
+  /**
+   * The server neither removes the last factor that the profile needs nor enrolls a second app
+   * beside the first, so the only way to a new app is the password change that removes the factors.
+   */
+  const needsPassword = () =>
+    asking() === "replace" &&
+    (refusedLast() ||
+      (props.data.keys()?.length === 0 && !["pin", "password"].includes(session()?.required_strength ?? "password")));
+
+  const confirm = async () => {
+    if (needsPassword()) {
+      setAsking(null);
+      props.onReplaceWithPassword();
+      return;
+    }
+    const replacing = asking() === "replace";
+    if ((await remove()) && replacing) await start();
   };
 
   return (
@@ -145,18 +183,17 @@ export function TotpSection(props: {
               </Show>
             }
           >
-            <button type="button" class="btn sm" onClick={() => setRemoving(true)} data-testid="account-totp-remove">
+            <button type="button" class="btn sm" onClick={() => ask("replace")} data-testid="account-totp-replace">
+              {t("account.totp.replace")}
+            </button>
+            <button type="button" class="btn sm" onClick={() => ask("remove")} data-testid="account-totp-remove">
               {t("common.action.remove")}
             </button>
           </Show>
         </div>
       </div>
 
-      <Show when={error() && enrollment() === null}>
-        <Notice kind="bad" role="alert">
-          {error()}
-        </Notice>
-      </Show>
+      <Refused error={enrollment() === null ? error() : null} />
 
       <Show when={enrollment()}>
         {(enroll) => (
@@ -220,7 +257,7 @@ export function TotpSection(props: {
               <Show when={error()}>
                 <div class="note bad" role="alert" id="acct-totp-error" data-testid="account-totp-error">
                   <Icon name="alert" size="sm" />
-                  <span class="grow">{error()}</span>
+                  <span class="grow">{describeError(error())}</span>
                 </div>
               </Show>
               <div class="form-row">
@@ -236,26 +273,40 @@ export function TotpSection(props: {
         )}
       </Show>
 
-      <Show when={removing()}>
-        <ConfirmDialog
-          title={t("account.totp.remove_title")}
-          body={
-            <>
-              <p>{t("account.totp.remove_body")}</p>
-              <Show when={removeError()}>
-                <Notice kind="bad" role="alert">
-                  {removeError()}
-                </Notice>
-              </Show>
-            </>
-          }
-          confirmLabel={t("common.action.remove")}
-          cancelLabel={t("common.action.cancel")}
-          danger
-          busy={busy()}
-          onConfirm={() => void remove()}
-          onClose={() => setRemoving(false)}
-        />
+      <Show when={asking()}>
+        {(what) => (
+          <ConfirmDialog
+            title={what() === "replace" ? t("account.totp.replace_title") : t("account.totp.remove_title")}
+            body={
+              <>
+                <Show
+                  when={needsPassword()}
+                  fallback={<p>{what() === "replace" ? t("account.totp.replace_body") : t("account.totp.remove_body")}</p>}
+                >
+                  <p>{t("account.totp.replace_last")}</p>
+                  <ol>
+                    <li>{t("account.totp.replace_step_password")}</li>
+                    <li>{t("account.totp.replace_step_setup")}</li>
+                  </ol>
+                  <p>{t("account.totp.replace_ends")}</p>
+                </Show>
+                <Refused error={removeError()} />
+              </>
+            }
+            confirmLabel={
+              needsPassword()
+                ? t("account.totp.replace_go")
+                : what() === "replace"
+                  ? t("account.totp.replace")
+                  : t("common.action.remove")
+            }
+            cancelLabel={t("common.action.cancel")}
+            danger={!needsPassword()}
+            busy={busy()}
+            onConfirm={() => void confirm()}
+            onClose={() => setAsking(null)}
+          />
+        )}
       </Show>
     </section>
   );

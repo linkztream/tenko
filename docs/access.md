@@ -406,7 +406,18 @@ The utilization of a node leaves out the prefixes below it that the principal ma
 
 ## 11. Password change required
 
-An account that must change its password (after an administrator reset it) gets 403 `auth.password_change_required` on every route except four: `POST /auth/password`, `POST /auth/password/check`, `POST /auth/logout` and `GET /auth/session`. The check is on the server; the web UI shows the change form first.
+An account that must change its password (at its first sign-in with a password that an administrator chose, after an administrator set a new one, or when the password no longer meets the policy) gets 403 `auth.password_change_required` on every route except four: `POST /auth/password`, `POST /auth/password/check`, `POST /auth/logout` and `GET /auth/session`. The check is on the server; until the change the account page of the web UI shows the change form and no other sign-in method.
+
+An account that an administrator adds without a password has no way to sign in until the administrator sets one on the user's page.
+
+### Replacing a lost authenticator app
+
+A recovery code stands in for the code of the app at the sign-in, and the session is as strong as one with the app. The server neither enrolls a second app beside the first (409 `auth.totp.already_enrolled`) nor removes the last factor that the account's sign-in requirement needs (409 `auth.factor.last_required`). **Replace the app** on the account page therefore has two ways:
+
+- With a passkey, or where no second factor is required, it removes the old app and starts the set-up of the new one.
+- Where the app is the only second factor, it leads to the change of the password with **Also remove my passkeys, authenticator app and recovery codes** ticked (`POST /auth/password` with `remove_factors`). The account then has the new password alone, and the new app is set up on the same page, which brings new recovery codes. The change also ends the other sessions and the tokens of the account.
+
+Every step but the password change needs a sign-in within the last five minutes; an older one gets the button **Sign in again**, which comes back to the page.
 
 ## 12. API
 

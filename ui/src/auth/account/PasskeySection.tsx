@@ -1,14 +1,14 @@
 import { createSignal, For, onCleanup, Show } from "solid-js";
 import { api } from "../../api/client";
+import { isApiError } from "../../api/problem";
 import type { CredentialInfo, FactorEnrolled } from "../../api/types";
 import { ConfirmDialog } from "../../components/Dialog";
 import { Icon, type IconName } from "../../components/Icon";
-import { Notice } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { formatDate, formatRelative, t } from "../../i18n";
 import { registerPasskey, webauthnAvailable } from "../webauthn";
 import type { MethodsData } from "./data";
-import { describeError, isLastFactorRefusal } from "./shared";
+import { describeError, Refused } from "./shared";
 
 type Kind = "synced" | "hardware" | "device";
 
@@ -32,9 +32,9 @@ export function PasskeySection(props: {
 }) {
   const [label, setLabel] = createSignal("");
   const [waiting, setWaiting] = createSignal<"passkey" | "key" | null>(null);
-  const [error, setError] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<unknown>(null);
   const [removing, setRemoving] = createSignal<CredentialInfo | null>(null);
-  const [removeError, setRemoveError] = createSignal<string | null>(null);
+  const [removeError, setRemoveError] = createSignal<unknown>(null);
   const [busy, setBusy] = createSignal(false);
   let controller: AbortController | undefined;
   onCleanup(() => controller?.abort());
@@ -60,7 +60,7 @@ export function PasskeySection(props: {
       if (res.recovery_codes?.length) props.onCodes(res.recovery_codes);
       if (res.reauthenticate) props.onReauthenticate();
     } catch (err) {
-      setError(describeError(err));
+      setError(err);
     } finally {
       setWaiting(null);
     }
@@ -75,7 +75,7 @@ export function PasskeySection(props: {
       toast({ title: t("account.passkey.removed", { name: c.label }), kind: "ok" });
       props.data.refetch();
     } catch (err) {
-      setRemoveError(isLastFactorRefusal(err) ? t("account.passkey.remove_refused") : describeError(err));
+      setRemoveError(isApiError(err, "auth.factor.last_required") ? t("account.passkey.remove_refused") : err);
     } finally {
       setBusy(false);
     }
@@ -201,11 +201,7 @@ export function PasskeySection(props: {
             </div>
           )}
         </Show>
-        <Show when={error()}>
-          <Notice kind="bad" role="alert">
-            {error()}
-          </Notice>
-        </Show>
+        <Refused error={error()} />
       </form>
 
       <Show when={removing()}>
@@ -215,11 +211,7 @@ export function PasskeySection(props: {
             body={
               <>
                 <p>{t("account.passkey.remove_body")}</p>
-                <Show when={removeError()}>
-                  <Notice kind="bad" role="alert">
-                    {removeError()}
-                  </Notice>
-                </Show>
+                <Refused error={removeError()} />
               </>
             }
             confirmLabel={t("common.action.remove")}

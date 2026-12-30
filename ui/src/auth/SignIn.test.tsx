@@ -1,12 +1,13 @@
-import { fireEvent, screen, waitFor } from "@solidjs/testing-library";
+import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
-import { db, resetMockDb } from "../api/mock/db";
+import { db, findUserByName, resetMockDb } from "../api/mock/db";
 import { MOCK_PASSWORDS, MOCK_RECOVERY_CODES, MOCK_TOTP_CODE } from "../api/mock/fixtures";
 import { PROFILE_MATRIX } from "../api/mock/profiles";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
 import { locale, setLocale } from "../i18n";
+import { resetToasts } from "./account/testkit";
 import { authState, session, setSessionForTest } from "./session";
 import SignIn from "./SignIn";
 import { passkeyBlocker } from "./webauthn";
@@ -91,12 +92,34 @@ describe("sign-in", () => {
   });
 
   it("accepts a recovery code as the second factor", async () => {
-    show();
+    const { location } = show();
     signInWithPassword("alex", MOCK_PASSWORDS.alex);
     fireEvent.click(await screen.findByRole("button", { name: "Use a recovery code (each code works once)" }));
     fireEvent.input(screen.getByLabelText("Recovery code"), { target: { value: MOCK_RECOVERY_CODES[0] } });
     fireEvent.click(screen.getByRole("button", { name: "Verify" }));
     await waitFor(() => expect(authState()).toBe("signed-in"));
+    // Whoever lost the app is told where to replace it, and is taken there.
+    const offer = await screen.findByTestId("toast");
+    expect(offer.textContent).toContain("Choose Replace the app on the page Security and sign-in.");
+    fireEvent.click(within(offer).getByRole("button", { name: "Open security and sign-in" }));
+    await waitFor(() => expect(location()).toBe("/account/security"));
+  });
+
+  it("does not speak of a lost app after a recovery code to an account that has none", async () => {
+    resetToasts();
+    const alex = findUserByName("alex");
+    if (!alex) throw new Error("the mock has no alex");
+    alex.totp = false;
+    show();
+    signInWithPassword("alex", MOCK_PASSWORDS.alex);
+    // Its passkey does not work in this browser, so the code is what the page asks for.
+    fireEvent.input(await screen.findByLabelText("Recovery code"), { target: { value: MOCK_RECOVERY_CODES[0] } });
+    const verify = screen.getByRole("button", { name: "Verify" }) as HTMLButtonElement;
+    fireEvent.click(verify);
+    await waitFor(() => expect(authState()).toBe("signed-in"));
+    // The form is done with its answer.
+    await waitFor(() => expect(verify.disabled).toBe(false));
+    expect(screen.queryByTestId("toast")).toBeNull();
   });
 
   it("says why a password is refused, in the user's language", async () => {

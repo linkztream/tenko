@@ -142,6 +142,21 @@ describe("the backup page", () => {
     expect(screen.getByTestId("backup-last-good").textContent).toContain("now");
   });
 
+  it("says how to get the file off the node: an old one from where it was written, a new one from where it will be", async () => {
+    const way = (dir: string) => `copy the file from ${dir} on the machine that made it, signed in there as administrator (root on Linux).`;
+    // The target directory was changed after the backup in the list was made.
+    backupState.settings = { ...backupState.settings, target_dir: "/srv/backups", effective_target_dir: "/srv/backups" };
+    await openPage();
+    expect(screen.getByTestId("backup-runs").textContent).not.toContain("/srv/backups");
+    fireEvent.click(screen.getByTestId("backup-restore-open"));
+    const old = await screen.findByTestId("dialog-backup-restore");
+    expect(old.textContent).toContain(way("/var/lib/tenko/backups"));
+    expect(old.textContent).not.toContain("/srv/backups");
+    fireEvent.click(within(old).getByTestId("form-cancel"));
+    fireEvent.click(screen.getByTestId("backup-now"));
+    expect((await screen.findByTestId("dialog-backup")).textContent).toContain(way("/srv/backups"));
+  });
+
   it("backs up to the recipient without a passphrase when one is configured", async () => {
     backupState.settings.recipient = RECIPIENT;
     await openPage();

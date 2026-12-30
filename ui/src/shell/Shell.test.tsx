@@ -153,6 +153,12 @@ describe("the session of an open page", () => {
     expect(says(weak)).toBe(true);
   });
 
+  it("does not say of a first password, or one an administrator set, that it stopped meeting the rules", async () => {
+    await openApp(() => (alex().password_change_required = true));
+    expect(says("An administrator set the one you have, or it no longer meets the rules.")).toBe(true);
+    expect(says("Your password no longer meets the policy.")).toBe(false);
+  });
+
   it("a password that is changed elsewhere starts the stopped stream again (KR22)", async () => {
     stream.opensByItself(false);
     await openApp(() => (alex().password_change_required = true));

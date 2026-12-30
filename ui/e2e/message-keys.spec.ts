@@ -34,3 +34,27 @@ test("the zone flip page shows no message keys", async ({ page, signedIn }) => {
   await expectRendered(page, page.getByTestId("page-migrate-zone-flip"), "en");
   await expectTitleRendered(page);
 });
+
+test("the page of a user with a known device shows no message keys", async ({ page, api, signedIn }) => {
+  void signedIn;
+  // A sign-in makes the browser a known device; the first-run setup does not.
+  await api.logout();
+  await api.loginPassword();
+  await page.goto(`/settings/users/${(await api.session()).user.id}`);
+  await expect(page.getByTestId("known-devices")).toBeVisible();
+  await expectRendered(page, page.locator("body"), "en");
+});
+
+test("a copy that the browser refuses says so on the backup page, not a message key", async ({ page, api, signedIn }) => {
+  void signedIn;
+  await api.post("/system/backups", { passphrase: "lantern-quartz-harbor" });
+  // As over plain HTTP by an address, where a browser offers no clipboard.
+  await page.addInitScript(() => Object.defineProperty(navigator, "clipboard", { value: undefined }));
+  await page.goto("/settings/backup");
+  await page.getByTestId("backup-restore-open").click();
+  // The copy button beside the file name.
+  await page.locator("dd", { has: page.getByTestId("backup-restore-file") }).getByRole("button").click();
+  const toast = withKey(page, "toast", "bad");
+  await expect(toast).toBeVisible();
+  await expectRendered(page, toast, "en");
+});

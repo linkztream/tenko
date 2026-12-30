@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xliff xmlns="urn:oasis:names:tc:xliff:document:2.0" xmlns:mda="urn:oasis:names:tc:xliff:metadata:2.0" version="2.0" srcLang="en" trgLang="sv">
+  <file id="tenko-ui">
+    <group id="account">
+      <unit id="errors.auth.password_change_required">
+        <notes><note category="description">Answer to every request but the change itself while the account must change its password.</note></notes>
+        <segment><source>Choose a new password first. Tenko refuses everything else until then.</source><target>Välj ett nytt lösenord först. Fram till dess nekar Tenko allt annat.</target></segment>
+      </unit>
+      <unit id="account.step_up.title">
+        <notes><note category="description">Title of the notice that a change on the account page needs a newer sign-in.</note></notes>
+        <segment><source>Sign in again to continue</source><target>Logga in igen för att fortsätta</target></segment>
+      </unit>
+      <unit id="account.step_up.body">
+        <notes><note category="description">Body of the same notice.</note></notes>
+        <segment><source>This needs a sign-in within the last five minutes. Sign in again and you return to this page.</source><target>Det här kräver en inloggning inom de senaste fem minuterna. Logga in igen så kommer du tillbaka till den här sidan.</target></segment>
+      </unit>
+      <unit id="account.step_up.button">
+        <notes><note category="description">Button of the same notice: signs out and opens the sign-in page.</note></notes>
+        <segment><source>Sign in again</source><target>Logga in igen</target></segment>
+      </unit>
+      <unit id="account.totp.replace">
+        <notes><note category="description">Button beside Remove, and the confirmation in its dialog. Other texts name this button.</note></notes>
+        <segment><source>Replace the app</source><target>Byt app</target></segment>
+      </unit>
+      <unit id="account.totp.replace_title">
+        <notes><note category="description">Title of the dialog of that button.</note></notes>
+        <segment><source>Replace the authenticator app</source><target>Byt autentiseringsapp</target></segment>
+      </unit>
+      <unit id="account.totp.replace_body">
+        <notes><note category="description">Dialog when the old app can be removed at once.</note></notes>
+        <segment><source>The app you have now stops working at once. Then you set up the new one on this page. Until that is done, your account has no app.</source><target>Appen du har nu slutar fungera direkt. Sedan konfigurerar du den nya på den här sidan. Tills det är klart har kontot ingen app.</target></segment>
+      </unit>
+      <unit id="account.totp.replace_last">
+        <notes><note category="description">Dialog when the app is the only second factor: why there is a detour. Two numbered steps follow.</note></notes>
+        <segment><source>Your profile needs a second factor and the authenticator app is the only one you have. Tenko therefore removes it when you change your password:</source><target>Profilen kräver en andra faktor och autentiseringsappen är den enda du har. Därför tar Tenko bort den när du byter lösenord:</target></segment>
+      </unit>
+      <unit id="account.totp.replace_step_password">
+        <notes><note category="description">First step. The box is the one of the password form (account.password.remove_factors).</note></notes>
+        <segment><source>Change your password at the top of this page. The box that also removes the app and the recovery codes is ticked for you.</source><target>Byt lösenord överst på den här sidan. Rutan som också tar bort appen och återställningskoderna är redan ikryssad.</target></segment>
+      </unit>
+      <unit id="account.totp.replace_step_setup">
+        <notes><note category="description">Second step.</note></notes>
+        <segment><source>Set up the new app on this page right after that. You then get new recovery codes.</source><target>Konfigurera den nya appen på den här sidan direkt efteråt. Då får du nya återställningskoder.</target></segment>
+      </unit>
+      <unit id="account.totp.replace_ends">
+        <notes><note category="description">What the change of the password also does, below the steps.</note></notes>
+        <segment><source>Your other sessions are signed out, and your tokens stop working.</source><target>Dina andra sessioner loggas ut och dina token slutar fungera.</target></segment>
+      </unit>
+      <unit id="account.totp.replace_go">
+        <notes><note category="description">Button that closes the dialog, ticks the box and moves to the password form.</note></notes>
+        <segment><source>Go to the password</source><target>Gå till lösenordet</target></segment>
+      </unit>
+      <unit id="auth.signin.recovery_used">
+        <notes><note category="description">Title of the message after a sign-in with a recovery code.</note></notes>
+        <segment><source>You signed in with a recovery code</source><target>Du loggade in med en återställningskod</target></segment>
+      </unit>
+      <unit id="auth.signin.recovery_lost_app">
+        <notes><note category="description">Body of the same message. Names the button account.totp.replace and the page account.title.</note></notes>
+        <segment><source>Is your authenticator app gone? Choose Replace the app on the page Security and sign-in.</source><target>Har du inte kvar autentiseringsappen? Välj Byt app på sidan Säkerhet och inloggning.</target></segment>
+      </unit>
+    </group>
+  </file>
+</xliff>

@@ -3,11 +3,11 @@ import { api } from "../../api/client";
 import { fieldErrorMessage, isApiError } from "../../api/problem";
 import type { PasswordCheckResult, PasswordPolicy, PolicyViolation } from "../../api/types";
 import { Icon } from "../../components/Icon";
-import { ErrorNotice, Notice } from "../../components/Notice";
+import { Notice } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { t, tDynamic } from "../../i18n";
 import { session } from "../session";
-import { refreshSession } from "./shared";
+import { Refused, refreshSession } from "./shared";
 
 type ItemState = "idle" | "pending" | "ok" | "bad" | "off";
 
@@ -85,9 +85,10 @@ function profileName(): string {
 /**
  * Change of the password or PIN, with the live checklist of the policy (IAM-03, IAM-04).
  * The change ends the other sessions and the tokens; on request it removes the other
- * factors too, and then `onFactorsRemoved` runs.
+ * factors too, and then `onFactorsRemoved` runs. When `replacingApp` turns true, the form asks
+ * for that: the box is ticked and the first field has the focus.
  */
-export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
+export function PasswordSection(props: { onFactorsRemoved?: () => void; replacingApp?: boolean }) {
   const [current, setCurrent] = createSignal("");
   const [next, setNext] = createSignal("");
   const [confirm, setConfirm] = createSignal("");
@@ -99,7 +100,7 @@ export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
   const [busy, setBusy] = createSignal(false);
   const [removeFactors, setRemoveFactors] = createSignal(false);
   const [error, setError] = createSignal<unknown>(null);
-  let currentInput!: HTMLInputElement;
+  let currentInput: HTMLInputElement | undefined;
   let nextInput!: HTMLInputElement;
   let confirmInput!: HTMLInputElement;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -151,6 +152,13 @@ export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
   onCleanup(() => {
     clearTimeout(timer);
     controller?.abort();
+  });
+
+  createEffect(() => {
+    if (!props.replacingApp) return;
+    setRemoveFactors(true);
+    // After the dialog that asked for it has given the focus back.
+    queueMicrotask(() => currentInput?.focus());
   });
 
   const fresh = () => {
@@ -232,7 +240,7 @@ export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
       void refreshSession();
     } catch (err) {
       setError(err);
-      if (isApiError(err, "auth.password.incorrect")) currentInput.focus();
+      if (isApiError(err, "auth.password.incorrect")) currentInput?.focus();
     } finally {
       setBusy(false);
     }
@@ -258,6 +266,7 @@ export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
             <input
               ref={currentInput}
               id="acct-pw-current"
+              data-testid="field-current-password"
               class="input"
               type="password"
               autocomplete="current-password"
@@ -277,6 +286,7 @@ export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
               <input
                 ref={nextInput}
                 id="acct-pw-new"
+                data-testid="field-new-password"
                 class="input"
                 type={show() ? "text" : "password"}
                 autocomplete="new-password"
@@ -327,6 +337,7 @@ export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
             <input
               ref={confirmInput}
               id="acct-pw-confirm"
+              data-testid="field-confirm-password"
               class="input"
               type={show() ? "text" : "password"}
               autocomplete="new-password"
@@ -363,7 +374,7 @@ export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
 
           <Show when={error() && !wrongCurrent()}>
             <div>
-              <ErrorNotice error={error()} />
+              <Refused error={error()} />
               <Show when={policyErrors().length}>
                 <ul class="acct-errlist">
                   <For each={policyErrors()}>{(message) => <li>{message}</li>}</For>
@@ -376,6 +387,7 @@ export function PasswordSection(props: { onFactorsRemoved?: () => void }) {
             <button
               type="submit"
               class="btn primary"
+              data-testid="account-password-submit"
               disabled={busy() || !next() || !confirm() || mismatch() || unacceptable() || checking()}
             >
               {t("account.password.submit")}
