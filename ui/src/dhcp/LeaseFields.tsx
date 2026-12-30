@@ -1,10 +1,12 @@
 // The lease times of a scope, a pool, a policy and the server, edited in minutes, hours or days and
 // sent in seconds. `LeaseFields` is the three values; `LeaseChoice` adds the switch "use the server's
-// lease times" that a scope, a pool and a policy have.
-import { For, Show } from "solid-js";
+// lease times" that a scope, a pool and a policy have, and `createLeaseDraft` what those forms start from.
+import { createEffect, createResource, createSignal, For, Show, untrack } from "solid-js";
+import { kept } from "../api/live";
 import { Notice } from "../components/Notice";
 import { formatDuration, t } from "../i18n";
-import { droppedTimes, LEASE_UNITS, type LeaseDraft, type LeaseField, type LeaseProblem, type LeaseUnit } from "./model";
+import { getSettings } from "./api";
+import { draftOfLease, droppedTimes, LEASE_UNITS, type LeaseDraft, type LeaseField, type LeaseProblem, type LeaseUnit } from "./model";
 import { Check, describedBy } from "./Parts";
 import type { LeaseTimes } from "./types";
 
@@ -13,6 +15,23 @@ const FIELDS: readonly LeaseField[] = ["min", "default", "max"];
 /** The translated message of a local lease check. */
 export function leaseProblem(problem: LeaseProblem): string {
   return t(`dhcp.check.lease_${problem}`);
+}
+
+/** The fields until the lease times of the server are read or something is typed: a time that nobody gave is not filled in, since a save would store it. */
+const NO_LEASE: LeaseDraft = { default: { value: "", unit: "hours" }, min: { value: "", unit: "hours" }, max: { value: "", unit: "hours" } };
+
+/** The lease times of a form: the stored ones, else the server's once they are read. Call inside a component. */
+export function createLeaseDraft(stored: LeaseTimes | null | undefined) {
+  const [settings, { refetch }] = createResource(() => getSettings());
+  const read = kept(settings);
+  /** The lease times of the server, undefined until they are read. */
+  const server = () => read()?.lease;
+  const [lease, setLease] = createSignal<LeaseDraft>(stored ? draftOfLease(stored) : NO_LEASE);
+  createEffect(() => {
+    const base = server();
+    if (base && untrack(lease) === NO_LEASE) setLease(draftOfLease(base));
+  });
+  return { settings, read, readAgain: () => void refetch(), server, lease, setLease };
 }
 
 export function LeaseFields(props: {

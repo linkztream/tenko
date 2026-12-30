@@ -3,7 +3,8 @@
 // it whole), "Use the defaults" sends `clear_v6`. The valid lifetime is the scope's default lease
 // time, else the server's; the preferred lifetime may not be above it.
 import { createResource, createSignal, Show, untrack } from "solid-js";
-import { ErrorNotice } from "../../components/Notice";
+import { kept } from "../../api/live";
+import { ErrorNotice, ReadAgain } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { formatDuration, formatNumber, t } from "../../i18n";
 import { mayWriteDhcp } from "../access";
@@ -11,8 +12,6 @@ import { getSettings, updateScope, type Scope, type Scope6Settings } from "../ap
 import { defaultPreferred, MAX_INTERFACE_ID, octets, preferredOfText, unseen } from "../model";
 import { Check, describedBy, errorFor, Field, fieldErrors, hasField } from "../Parts";
 import { createShownScope } from "../shownScope";
-
-const SERVER_VALID_SECS = 86_400;
 
 /** The three settings as the form shows them. */
 interface Draft {
@@ -29,9 +28,11 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
   const [shown, setShown] = createShownScope(() => props.scope);
   const initial = draftOf(untrack(shown).v6);
   const writable = () => mayWriteDhcp();
-  const [settings] = createResource(() => getSettings());
-  // The valid lifetime of an address is the lease time of the scope (a pool or a range may set its own).
-  const validSecs = () => props.scope.lease?.default_secs ?? (settings.error ? SERVER_VALID_SECS : (settings.latest?.lease?.default_secs ?? SERVER_VALID_SECS));
+  const [settings, { refetch: readSettings }] = createResource(() => getSettings());
+  const serverSettings = kept(settings);
+  // The valid lifetime of an address is the lease time of the scope (a pool or a range may set its own); undefined
+  // until the server's is read, and then the server alone refuses a longer preferred lifetime.
+  const validSecs = () => props.scope.lease?.default_secs ?? serverSettings()?.lease?.default_secs;
 
   const [preferred, setPreferred] = createSignal(initial.preferred);
   const [rapid, setRapid] = createSignal(initial.rapid);
@@ -50,8 +51,9 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
     event.preventDefault();
     if (busy() || !writable()) return;
     const e: Record<string, string> = {};
-    const parsed = preferredOfText(preferred(), validSecs());
-    if (!parsed.ok) e.preferred = t(`dhcp.v6.check.preferred_${parsed.problem}`, { valid: formatNumber(validSecs()) });
+    const valid = validSecs() ?? Infinity;
+    const parsed = preferredOfText(preferred(), valid);
+    if (!parsed.ok) e.preferred = t(`dhcp.v6.check.preferred_${parsed.problem}`, { valid: formatNumber(valid) });
     const now = draftOf(shown().v6);
     const id = interfaceId();
     // A stored value goes back as it is: only a new one is checked.
@@ -109,16 +111,21 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
             value={preferred()}
             disabled={!writable()}
             readOnly={busy()}
-            placeholder={String(defaultPreferred(validSecs()))}
+            placeholder={validSecs() === undefined ? "" : String(defaultPreferred(validSecs()!))}
             aria-invalid={errors().preferred ? "true" : undefined}
             aria-describedby={describedBy("preferred", errors().preferred, "help")}
             data-testid="field-preferred"
             onInput={(ev) => setPreferred(ev.currentTarget.value)}
           />
         </Field>
-        <p class="muted" data-testid="v6-preferred-default" data-value={String(defaultPreferred(validSecs()))}>
-          {t("dhcp.v6.preferred_default", { seconds: formatNumber(defaultPreferred(validSecs())), valid: formatDuration(validSecs()) })}
-        </p>
+        <Show when={validSecs()}>
+          {(valid) => (
+            <p class="muted" data-testid="v6-preferred-default" data-value={String(defaultPreferred(valid()))}>
+              {t("dhcp.v6.preferred_default", { seconds: formatNumber(defaultPreferred(valid())), valid: formatDuration(valid()) })}
+            </p>
+          )}
+        </Show>
+        <ReadAgain error={props.scope.lease ? undefined : settings.error} busy={settings.loading} testid="v6-lease-retry" onRetry={() => void readSettings()} />
         <Check id="rapid_commit" label={t("dhcp.v6.field.rapid_commit")} checked={rapid()} onChange={setRapid} disabled={!writable() || busy()} help={t("dhcp.v6.field.rapid_commit_help")} />
         <Field id="interface_id" label={t("dhcp.v6.field.interface_id")} error={errors().interface_id} help={t("dhcp.v6.field.interface_id_help")}>
           <input

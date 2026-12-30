@@ -166,7 +166,8 @@ describe("the DHCPv6 tab", () => {
     const writes = recordIfMatch();
     open(DHCP_IDS.lanV6, "v6");
     await loaded();
-    await screen.findByTestId("scope-v6");
+    // The valid lifetime is the server's: the form compares with it once it is read.
+    await screen.findByTestId("v6-preferred-default");
     change("field-preferred", "86401");
     fireEvent.click(screen.getByTestId("v6-save"));
     const error = await screen.findByTestId("field-error");

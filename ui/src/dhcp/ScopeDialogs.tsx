@@ -3,19 +3,17 @@
 import { createMemo, createResource, createSignal, For, Show, untrack } from "solid-js";
 import { session } from "../auth/session";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
-import { ErrorNotice } from "../components/Notice";
+import { ErrorNotice, ReadAgain } from "../components/Notice";
 import { toast } from "../components/toast";
 import { t } from "../i18n";
 import { parseIp } from "../ipam/ip";
 import { restrictedByDefault } from "../setup/dhcp";
-import { createScope, deleteScope, getSettings, listNetworks, listSharedNetworks, type LeaseTimes, type Scope, type ScopeCreate } from "./api";
-import { LeaseChoice, leaseProblem } from "./LeaseFields";
-import { draftOfLease, isIpv4, leaseOfDraft, type LeaseDraft, type LeaseField } from "./model";
+import { createScope, deleteScope, listNetworks, listSharedNetworks, type LeaseTimes, type Scope, type ScopeCreate } from "./api";
+import { createLeaseDraft, LeaseChoice, leaseProblem } from "./LeaseFields";
+import { draftOfLease, isIpv4, leaseOfDraft, type LeaseField } from "./model";
 import { Check, describedBy, errorFor, Field, fieldErrors, hasField } from "./Parts";
 import { leaseWords } from "./words";
 import "./dhcp.css";
-
-const FALLBACK_LEASE: LeaseDraft = draftOfLease({ default_secs: 86_400, min_secs: 3600, max_secs: 604_800 });
 
 /** The tri-state of a setting a scope may leave to the server. */
 export type Tri = "inherit" | "true" | "false";
@@ -55,12 +53,11 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
   let prefixSelect!: HTMLSelectElement;
   const [networks] = createResource(() => listNetworks());
   const [shared] = createResource(() => listSharedNetworks());
-  const [settings] = createResource(() => getSettings());
+  const { settings, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(undefined);
   const [prefix, setPrefix] = createSignal("");
   // Off until the person ticks it: the scope has no options yet, and another server may still serve the network.
   const [enabled, setEnabled] = createSignal(false);
   const [inherit, setInherit] = createSignal(true);
-  const [lease, setLease] = createSignal<LeaseDraft>(FALLBACK_LEASE);
   const [authoritative, setAuthoritative] = createSignal<Tri>("inherit");
   const [serverId, setServerId] = createSignal("");
   const [network, setNetwork] = createSignal("");
@@ -83,7 +80,6 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
     const picked = free().find((p) => p.id === prefix());
     return picked !== undefined && !isIpv4(picked.cidr);
   };
-  const serverLease = () => (settings.error ? undefined : settings.latest?.lease);
 
   const toggleInherit = (on: boolean) => {
     setInherit(on);
@@ -162,6 +158,7 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
           errors={leaseErrors()}
           serverWords={inherit() && serverLease() ? t("dhcp.lease.server_now", { lease: leaseWords(serverLease() as LeaseTimes) }) : undefined}
         />
+        <ReadAgain error={settings.error} busy={settings.loading} testid="lease-retry" onRetry={readAgain} />
         <TriSelect id="authoritative" label={t("dhcp.scope.field.authoritative")} value={authoritative()} onChange={setAuthoritative} />
         <Show when={!chosenV6()}>
           <Field id="server_id" label={t("dhcp.scope.field.server_id")} error={errorFor(errors(), "server_id")} help={t("dhcp.scope.field.server_id_help")}>

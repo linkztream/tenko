@@ -8,7 +8,7 @@ import { createLiveQuery, latest } from "../api/live";
 import { paths } from "../app/paths";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
-import { ErrorNotice, Notice } from "../components/Notice";
+import { ErrorNotice, Notice, ReadAgain } from "../components/Notice";
 import { toast } from "../components/toast";
 import { DataGrid } from "../grid/DataGrid";
 import type { Column, RowAction } from "../grid/types";
@@ -19,7 +19,6 @@ import {
   clearPool,
   createExclusion,
   deleteExclusion,
-  getSettings,
   listClasses,
   listExclusions,
   listPools,
@@ -30,26 +29,22 @@ import {
   type PoolSet,
   type Scope,
 } from "./api";
-import { LeaseChoice, leaseProblem, PreferredCut } from "./LeaseFields";
-import { checkExclusion, draftOfLease, isV6, leaseOfDraft, networkOf, rangeBits, secsOf, type LeaseDraft, type LeaseField } from "./model";
+import { createLeaseDraft, LeaseChoice, leaseProblem, PreferredCut } from "./LeaseFields";
+import { checkExclusion, draftOfLease, isV6, leaseOfDraft, networkOf, rangeBits, secsOf, type LeaseField } from "./model";
 import { OptionSetDialog } from "./options/OptionSetDialog";
 import { describedBy, DhcpProblem, errorFor, Field, fieldErrors, hasField, unavailable } from "./Parts";
 import { PdPools } from "./v6/PdPools";
 import { V4Only } from "./v6/V4Only";
 import { leaseWords, poolCountWords } from "./words";
 
-const SERVER_LEASE = { default_secs: 86_400, min_secs: 3600, max_secs: 604_800 };
-
 // ---------------------------------------------------------------------------------
 // Pools
 
 function PoolDialog(props: { pool: Pool; classes: readonly DhcpClass[]; /** The scope of a DHCPv6 pool: such a pool admits no classes. */ v6?: Scope | undefined; onClose: () => void; onDone: () => void }) {
   const pool = untrack(() => props.pool);
-  const [settings] = createResource(() => getSettings());
-  const serverLease = () => (settings.error ? SERVER_LEASE : (settings.latest?.lease ?? SERVER_LEASE));
+  const { settings, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(pool.settings?.lease);
   const [admitted, setAdmitted] = createSignal<string[]>([...(pool.settings?.classes ?? [])]);
   const [inherit, setInherit] = createSignal(!pool.settings?.lease);
-  const [lease, setLease] = createSignal<LeaseDraft>(draftOfLease(pool.settings?.lease ?? SERVER_LEASE));
   const [errors, setErrors] = createSignal<Record<string, string>>({});
   const [leaseErrors, setLeaseErrors] = createSignal<Partial<Record<LeaseField, string>>>({});
   const [error, setError] = createSignal<unknown>();
@@ -108,7 +103,8 @@ function PoolDialog(props: { pool: Pool; classes: readonly DhcpClass[]; /** The 
           inherit={inherit()}
           onInherit={(on) => {
             setInherit(on);
-            if (!on && !pool.settings?.lease) setLease(draftOfLease(serverLease()));
+            const base = serverLease();
+            if (!on && !pool.settings?.lease && base) setLease(draftOfLease(base));
           }}
           value={lease()}
           onChange={setLease}
@@ -116,6 +112,7 @@ function PoolDialog(props: { pool: Pool; classes: readonly DhcpClass[]; /** The 
           errors={leaseErrors()}
           serverWords={t("dhcp.pool.lease_inherit_help")}
         />
+        <ReadAgain error={settings.error} busy={settings.loading} testid="lease-retry" onRetry={readAgain} />
         <Show when={!inherit()}>
           <PreferredCut preferred={props.v6?.v6?.preferred_secs} valid={secsOf(lease().default)} />
         </Show>

@@ -6,16 +6,16 @@
 // Only what changed is sent. The server cannot take back an authoritative setting or a server
 // identifier once the scope has one, so the form does not offer to.
 import { A } from "@solidjs/router";
-import { createEffect, createResource, createSignal, For, Show, untrack } from "solid-js";
+import { createResource, createSignal, For, Show, untrack } from "solid-js";
 import { createLiveQuery, kept } from "../api/live";
 import { ErrorNotice, ReadAgain } from "../components/Notice";
 import { toast } from "../components/toast";
 import { formatDateTime, formatNumber, t } from "../i18n";
 import { parseIp } from "../ipam/ip";
 import { mayWriteDhcp } from "./access";
-import { getSettings, getUtilization, listClasses, listSharedNetworks, updateScope, type Scope, type ScopePatch } from "./api";
-import { LeaseChoice, leaseProblem, PreferredCut } from "./LeaseFields";
-import { draftOfLease, isV6, leaseOfDraft, percentOf, sameLease, secsOf, type LeaseDraft, type LeaseField } from "./model";
+import { getUtilization, listClasses, listSharedNetworks, updateScope, type Scope, type ScopePatch } from "./api";
+import { createLeaseDraft, LeaseChoice, leaseProblem, PreferredCut } from "./LeaseFields";
+import { draftOfLease, isV6, leaseOfDraft, percentOf, sameLease, secsOf, type LeaseField } from "./model";
 import { Check, describedBy, errorFor, Field, fieldErrors, hasField } from "./Parts";
 import { dhcpPaths } from "./paths";
 import { boolOf, triOf, TriSelect, type Tri } from "./ScopeDialogs";
@@ -23,9 +23,6 @@ import { createShownScope } from "./shownScope";
 import { NIL_ID } from "./types";
 import { V4Only } from "./v6/V4Only";
 import { leaseWords, poolCountWords } from "./words";
-
-/** The fields until the lease times of the server are read or something is typed: a time that nobody gave is not filled in, since a save would store it. */
-const NO_LEASE: LeaseDraft = { default: { value: "", unit: "hours" }, min: { value: "", unit: "hours" }, max: { value: "", unit: "hours" } };
 
 function Utilization(props: { prefix: string }) {
   const query = createLiveQuery({
@@ -83,18 +80,10 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
   const [classes, { refetch: readClasses }] = createResource(() => listClasses());
   const networks = kept(shared);
   const classList = kept(classes);
-  const [settings, { refetch: readSettings }] = createResource(() => getSettings());
-  const serverSettings = kept(settings);
-  /** The lease times of the server, undefined until they are read. */
-  const serverLease = () => serverSettings()?.lease;
+  const { settings, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(initial.lease);
 
   const [enabled, setEnabled] = createSignal(initial.enabled ?? true);
   const [inherit, setInherit] = createSignal(!initial.lease);
-  const [lease, setLease] = createSignal<LeaseDraft>(initial.lease ? draftOfLease(initial.lease) : NO_LEASE);
-  createEffect(() => {
-    const base = serverLease();
-    if (base && untrack(lease) === NO_LEASE) setLease(draftOfLease(base));
-  });
   const [authoritative, setAuthoritative] = createSignal<Tri>(triOf(initial.authoritative));
   const [serverId, setServerId] = createSignal(initial.server_id ?? "");
   const [network, setNetwork] = createSignal(initial.shared_network ?? "");
@@ -183,7 +172,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
             errors={{ ...leaseErrors(), ...(errorFor(errors(), "lease") && !leaseErrors().default ? { default: errorFor(errors(), "lease") } : {}) }}
             serverWords={serverLease() && t("dhcp.lease.server_now", { lease: leaseWords(serverLease()!) })}
           />
-          <ReadAgain error={settings.error} busy={settings.loading} testid="scope-lease-retry" onRetry={() => void readSettings()} />
+          <ReadAgain error={settings.error} busy={settings.loading} testid="scope-lease-retry" onRetry={readAgain} />
           <PreferredCut preferred={props.scope.v6?.preferred_secs} valid={inherit() ? serverLease()?.default_secs : secsOf(lease().default)} />
           <Show when={isV6(props.scope)}>
             <p class="muted" data-testid="scope-v6-lease-note">

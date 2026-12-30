@@ -9,7 +9,7 @@ import { createMemo, createResource, createSignal, For, Index, Show, untrack } f
 import { createLiveQuery, latest } from "../../api/live";
 import { ConfirmDialog, Dialog } from "../../components/Dialog";
 import { Icon } from "../../components/Icon";
-import { ErrorNotice, Notice } from "../../components/Notice";
+import { ErrorNotice, Notice, ReadAgain } from "../../components/Notice";
 import { PageHead } from "../../components/PageHead";
 import { toast } from "../../components/toast";
 import { DataGrid } from "../../grid/DataGrid";
@@ -18,11 +18,11 @@ import { formatNumber, t } from "../../i18n";
 import { compareIp, containsIp, parseIp } from "../../ipam/ip";
 import { MatchRow, matchProblem } from "../classes/MatchEditor";
 import { mayWriteDhcp } from "../access";
-import { createPolicy, deletePolicy, getSettings, listClasses, listPolicies, listPolicyOptionSets, listScopes, updatePolicy, type DhcpClass, type Join, type Policy, type PolicyAction, type Scope, type Term } from "../api";
+import { createPolicy, deletePolicy, listClasses, listPolicies, listPolicyOptionSets, listScopes, updatePolicy, type DhcpClass, type Join, type Policy, type PolicyAction, type Scope, type Term } from "../api";
 import { createZoneChoices, DdnsFields, startingDraft, zoneNameIn } from "../ddns/DdnsFields";
 import { ddnsFieldErrors, ddnsOfDraft, draftOfDdns, namesDdns, type DdnsDraft, type DdnsField } from "../ddns/model";
 import { DhcpNav } from "../DhcpNav";
-import { LeaseChoice, leaseProblem } from "../LeaseFields";
+import { createLeaseDraft, LeaseChoice, leaseProblem } from "../LeaseFields";
 import { OptionSetEditor } from "../options/OptionSetEditor";
 import {
   draftOfLease,
@@ -34,7 +34,6 @@ import {
   termOfDraft,
   TERM_KINDS,
   validDhcpName,
-  type LeaseDraft,
   type LeaseField,
   type TermDraft,
   type TermKind,
@@ -45,7 +44,6 @@ import { actionWords, conditionWords } from "../words";
 import "../dhcp.css";
 import "./policies.css";
 
-const SERVER_LEASE = { default_secs: 86_400, min_secs: 3600, max_secs: 604_800 };
 
 function TermEditor(props: { index: number; value: TermDraft; classes: readonly DhcpClass[]; onChange: (next: TermDraft) => void; onRemove?: (() => void) | undefined; error?: string | undefined }) {
   const isClass = () => props.value.kind === "class" || props.value.kind === "not_class";
@@ -117,9 +115,8 @@ function PolicyDialog(props: {
 }) {
   let nameInput!: HTMLInputElement;
   const item = untrack(() => props.item);
-  const [settings] = createResource(() => getSettings());
+  const { settings, read, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(item?.action?.lease);
   const zones = createZoneChoices();
-  const serverLease = () => (settings.error ? SERVER_LEASE : (settings.latest?.lease ?? SERVER_LEASE));
   const [name, setName] = createSignal(item?.name ?? "");
   const [scope, setScope] = createSignal(item?.scope ?? "");
   const [order, setOrder] = createSignal(item ? String(item.order) : "");
@@ -129,7 +126,6 @@ function PolicyDialog(props: {
   const [rangeFirst, setRangeFirst] = createSignal(item?.action?.range?.first ?? "");
   const [rangeLast, setRangeLast] = createSignal(item?.action?.range?.last ?? "");
   const [inherit, setInherit] = createSignal(!item?.action?.lease);
-  const [lease, setLease] = createSignal<LeaseDraft>(draftOfLease(item?.action?.lease ?? SERVER_LEASE));
   const [ddnsOn, setDdnsOn] = createSignal(item?.action?.ddns !== undefined && item.action.ddns !== null);
   const [ddns, setDdns] = createSignal<DdnsDraft>(item?.action?.ddns ? draftOfDdns(item.action.ddns) : startingDraft(undefined));
   const [ddnsTouched, setDdnsTouched] = createSignal(false);
@@ -145,7 +141,7 @@ function PolicyDialog(props: {
   const toggleDdns = (on: boolean) => {
     setDdnsOn(on);
     // A DDNS action that is new starts from the settings of the server, with DDNS on.
-    if (on && !item?.action?.ddns && !ddnsTouched() && !settings.error && settings.latest) setDdns(startingDraft(settings.latest.ddns));
+    if (on && !item?.action?.ddns && !ddnsTouched() && read()) setDdns(startingDraft(read()!.ddns));
   };
   const [error, setError] = createSignal<unknown>();
   const [busy, setBusy] = createSignal(false);
@@ -329,7 +325,8 @@ function PolicyDialog(props: {
               inherit={inherit()}
               onInherit={(on) => {
                 setInherit(on);
-                if (!on && !item?.action?.lease) setLease(draftOfLease(serverLease()));
+                const base = serverLease();
+                if (!on && !item?.action?.lease && base) setLease(draftOfLease(base));
               }}
               value={lease()}
               onChange={setLease}
@@ -337,6 +334,7 @@ function PolicyDialog(props: {
               errors={leaseErrors()}
               serverWords={t("dhcp.policy.lease_inherit_help")}
             />
+            <ReadAgain error={settings.error} busy={settings.loading} testid="lease-retry" onRetry={readAgain} />
           </fieldset>
           <fieldset class="dhcp-matches-field" data-testid="policy-ddns">
             <legend>{t("dhcp.policy.ddns.legend")}</legend>
