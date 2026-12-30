@@ -11,9 +11,6 @@
 .acct-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-5); flex-wrap: wrap; }
 .acct-head > h2 { font-size: var(--fs-14); }
 
-/* A factor row whose name is the section heading (authenticator app, recovery codes). */
-.factor h2 { font-size: var(--fs-13); display: flex; align-items: center; gap: var(--sp-4); }
-
 /* Meta lines: facts side by side, with a hairline between them. */
 .acct-meta { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-5); margin: 0; }
 .acct-meta > span + span { padding-inline-start: var(--sp-5); border-inline-start: 1px solid var(--line-strong); }

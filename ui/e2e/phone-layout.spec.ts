@@ -12,6 +12,8 @@ import { arrangeScope } from "./support/dhcp";
 import { expect, test } from "./support/fixtures";
 import { expectRendered } from "./support/i18n";
 import { measureLayout } from "./support/layout";
+import { acknowledgeRecoveryCodes, withKey } from "./support/ui";
+import { addPlatformAuthenticator } from "./support/webauthn";
 
 test.use({ viewport: { width: 390, height: 844 }, locale: "sv-SE" });
 
@@ -66,6 +68,18 @@ test("the main pages fit a phone", async ({ page, api, signedIn }) => {
     }
   }
   expect(found).toEqual({});
+
+  // The account again with a passkey: its row holds a name, a tag and a button that stays beside them.
+  await addPlatformAuthenticator(page);
+  await page.goto("/account");
+  await page.getByTestId("field-passkey-label").fill("Reservsäkerhetsnyckel");
+  await page.getByTestId("account-passkey-add").click();
+  await acknowledgeRecoveryCodes(page);
+  await expect(withKey(page, "account-passkey", "Reservsäkerhetsnyckel")).toBeVisible();
+  for (const width of [390, 360]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await page.evaluate(measureLayout), `${width} /account with a passkey`).toEqual([]);
+  }
 
   // The bars and the banner alone fill a window this low (400 % zoom): it scrolls, and the page keeps some room.
   await page.setViewportSize({ width: 320, height: 180 });
