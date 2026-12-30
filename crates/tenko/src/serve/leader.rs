@@ -60,6 +60,18 @@ use tokio_util::sync::CancellationToken;
 /// `dns` role of this process when it starts.
 pub(crate) static ANCHOR_WIRING: std::sync::LazyLock<Arc<tenko_dns::anchors::AnchorWiring>> =
     std::sync::LazyLock::new(|| Arc::new(tenko_dns::anchors::AnchorWiring::new()));
+
+/// The trust anchor service of this version over `store`.
+pub(crate) fn anchor_service(store: &Arc<dyn Store>) -> Arc<tenko_dns::anchors::AnchorService> {
+    tenko_dns::anchors::AnchorService::new(
+        Arc::clone(store),
+        tenko_dns::anchors::AnchorServiceConfig {
+            release: env!("CARGO_PKG_VERSION").to_owned(),
+            ..tenko_dns::anchors::AnchorServiceConfig::default()
+        },
+        Arc::clone(&ANCHOR_WIRING),
+    )
+}
 // WP10.2: end.
 
 /// Event kind of a change of office.
@@ -327,17 +339,7 @@ pub(crate) fn spawn(
     // WP10.2: the trust anchor service (RFC 5011) and the expiry of negative trust
     // anchors, `dns.trust_anchors`, over the store; the `dns` role wires the resolver it
     // asks into `ANCHOR_WIRING` when it starts.
-    services.push(
-        tenko_dns::anchors::AnchorService::new(
-            Arc::clone(&store),
-            tenko_dns::anchors::AnchorServiceConfig {
-                release: env!("CARGO_PKG_VERSION").to_owned(),
-                ..tenko_dns::anchors::AnchorServiceConfig::default()
-            },
-            Arc::clone(&ANCHOR_WIRING),
-        )
-        .leader_service(),
-    );
+    services.push(anchor_service(&store).leader_service());
     // WP10.2: end.
     let names: Vec<&'static str> = services.iter().map(|service| service.name()).collect();
     view.registered(&names);

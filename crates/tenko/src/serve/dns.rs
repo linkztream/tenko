@@ -3,7 +3,8 @@
 //! The start step `dns` runs after the API is up, when the node runs the role and the DNS
 //! module is on:
 //!
-//! 1. The engine's metric families join the process registry.
+//! 1. The engine's metric families join the process registry, and a new installation gets
+//!    the root's shipped trust anchors.
 //! 2. The role's derived index joins the store (`tenko_dns::store_feed`), which builds the
 //!    first image of the `dns` tables from a local read; the catalog (index, views,
 //!    forwarding rules) is built from it, aside from the async threads.
@@ -854,6 +855,11 @@ pub(crate) async fn start(parts: Parts<'_>) -> Result<(DnsRole, String), StartEr
         tenko_dns::metrics::register_recursion(metrics);
     }
     let log_profile = log_profile(resolved, store.as_ref()).await;
+    // WP10.2: on a new installation the root's trust anchors are stored before the first
+    // catalog is read; the leader services start after the role listens.
+    if let Err(error) = super::leader::anchor_service(&store).seed_root().await {
+        tracing::warn!(%error, "the root's trust anchors could not be read or stored; a node that has none gives answers without validation");
+    }
     let feed_store = Arc::clone(&store);
     let mut feed = tokio::task::spawn_blocking(move || store_feed::register(feed_store))
         .await

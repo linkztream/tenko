@@ -240,6 +240,29 @@ impl AnchorService {
             .map_err(|error| error.to_string())
     }
 
+    /// Writes the root's row when there is none. The `dns` role calls it before it reads
+    /// its first catalog, so that it accepts no answer without the shipped anchors; a
+    /// stored row is the leader's to change.
+    ///
+    /// # Errors
+    ///
+    /// A store error as text.
+    pub async fn seed_root(&self) -> Result<(), String> {
+        let view = self
+            .store
+            .read(ReadConsistency::Local)
+            .await
+            .map_err(|error| error.to_string())?;
+        let stored = view
+            .get_typed(&TRUST_ANCHORS, &DnsName::root())
+            .map_err(|error| error.to_string())?;
+        drop(view);
+        if stored.is_none() {
+            self.ensure_root(None, Timestamp::now()).await?;
+        }
+        Ok(())
+    }
+
     /// The root's row: created from the shipped anchors when absent, replaced by the
     /// current shipped set when every stored key is a shipped one of another release.
     async fn ensure_root(&self, epoch: Option<u64>, now: Timestamp) -> Result<usize, String> {
@@ -545,6 +568,9 @@ impl LeaderService for Service {
     }
 
     async fn run(&self, epoch: u64, stop: CancellationToken) -> Result<(), String> {
+        // The root's row stands from the start of the term; the refreshes come with the
+        // first tick, when the resolver has had time to prime.
+        self.0.ensure_root(Some(epoch), Timestamp::now()).await?;
         loop {
             // A Lab hold-down of seconds brings the pace with it.
             let hold_down = self.0.wiring.hold_down();
@@ -728,6 +754,31 @@ mod tests {
             changes,
             vec![(crypto::key_tag(&other), AnchorState::Removed)]
         );
+    }
+
+    #[tokio::test]
+    async fn the_root_s_row_does_not_wait_for_the_first_look() {
+        let store: Arc<dyn Store> = Arc::new(tenko_store::MemStore::default());
+        let config = AnchorServiceConfig {
+            release: "1.0.0".to_owned(),
+            // Longer than any wait of a test.
+            tick: Duration::from_secs(86_400),
+        };
+        let service = AnchorService::new(Arc::clone(&store), config, Arc::default());
+        let stop = CancellationToken::new();
+        let term = tokio::spawn({
+            let (service, stop) = (service.leader_service(), stop.clone());
+            async move { service.run(0, stop).await }
+        });
+        let row = tenko_core::testing::wait_until_async("the root's row", async || {
+            let view = store.read(ReadConsistency::Local).await.expect("read");
+            view.get_typed(&TRUST_ANCHORS, &DnsName::root())
+                .expect("the table")
+        })
+        .await;
+        assert!(row.0.trusted().next().is_some(), "{row:?}");
+        stop.cancel();
+        assert_eq!(term.await.expect("the term"), Ok(()));
     }
 
     #[test]

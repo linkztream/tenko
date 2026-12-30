@@ -76,9 +76,12 @@ pub trait AnchorResolver: Send + Sync {
 }
 
 /// The root's trust anchor from the shipped IANA file: the keys valid at `now` as DS keys
-/// in the state Valid, with the source `shipped` of `release`.
+/// in the state Valid, with the source `shipped` of `release`. A clock from before the date
+/// of the shipped root hints is wrong: the keys are then those valid on that date.
 pub fn shipped_root(release: &str, now: Timestamp) -> TrustAnchor {
-    let unix = i64::try_from(now.unix_nanos() / 1_000_000_000).unwrap_or(i64::MAX);
+    let shipped_on = format!("{}T00:00:00Z", shipped::ROOT_HINTS_DATE).parse();
+    let day = shipped_on.map_or(now, |date: Timestamp| date.max(now));
+    let unix = i64::try_from(day.unix_nanos() / 1_000_000_000).unwrap_or(i64::MAX);
     let keys = shipped::valid_at(unix)
         .map(|anchor| {
             let mut rdata = anchor.key_tag.to_be_bytes().to_vec();

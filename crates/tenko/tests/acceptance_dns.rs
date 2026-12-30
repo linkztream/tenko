@@ -47,6 +47,7 @@ const QUERY_ID: u16 = 0x7e57;
 const TYPE_A: u16 = 1;
 const TYPE_SOA: u16 = 6;
 const NOERROR: u8 = 0;
+const SERVFAIL: u8 = 2;
 const NXDOMAIN: u8 = 3;
 
 /// An upstream resolver in the test: answers every A query with 203.0.113.9.
@@ -228,6 +229,7 @@ fn the_dns_role_serves_zones_forwards_and_survives_a_restart() {
     assert_eq!((header(&soa).rcode, header(&soa).ancount), (NOERROR, 1));
 
     // A name outside the zones goes to the upstream.
+    api.trust_unsigned(&["example.org"]);
     let outside = udp(dns, OUTSIDE, TYPE_A);
     let head = header(&outside);
     assert!(head.ra && !head.aa, "{head:?}");
@@ -448,6 +450,8 @@ fn the_forwarder_follows_rules_caches_flushes_and_refuses_strangers() {
     let mut api = Api::new(&node);
     api.setup(&token);
 
+    api.trust_unsigned(&["example.org", "example.net"]);
+
     // A rule for example.net sends its names to its own upstream.
     let rule = api
         .post(
@@ -638,6 +642,8 @@ fn a_fetched_block_list_blocks_its_names_with_the_extended_error() {
     let mut api = Api::new(&node);
     api.setup(&token);
 
+    api.trust_unsigned(&["example.org"]);
+
     // A URL list in hosts form, fetched now as a job.
     let list = api
         .post(
@@ -791,6 +797,9 @@ fn the_installers_forwarders_get_every_name_outside_the_zones() {
         "{line}"
     );
     assert!(!line.contains("not used"), "{line}");
+    let (api, status) = signed_in(&node, &server);
+    assert!(!warns_unused(&status), "{status}");
+    api.trust_unsigned(&["example.org"]);
     let answer = ask_until(
         "the forwarder's answer",
         || udp(dns, OUTSIDE, TYPE_A),
@@ -798,8 +807,41 @@ fn the_installers_forwarders_get_every_name_outside_the_zones() {
     );
     assert!(header(&answer).ra);
     assert!(asked.load(Ordering::Relaxed) >= 1);
-    let (_, status) = signed_in(&node, &server);
-    assert!(!warns_unused(&status), "{status}");
+    server.stop().assert_graceful_shutdown();
+}
+
+#[test]
+fn a_new_installation_has_its_trust_anchors_before_its_first_answer() {
+    let (upstream, _) = upstream();
+    let dns: SocketAddr = (Ipv4Addr::LOCALHOST, free_port().release()).into();
+    let mut node = Node::new()
+        .with_args(&["--roles", "controller,dns"])
+        .with_config(
+            &installed(INSTALLED_FORWARDERS, dns).replace("192.0.2.1", &upstream.to_string()),
+        );
+    // A client that asks from before the start: the first answer the node ever gives. The
+    // upstream has no signatures for a name under the signed root, so it is no answer.
+    let client = std::thread::spawn(move || {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a client");
+        socket
+            // test-lint: allow deadline the pace of the questions; the wait below has the limit
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .expect("timeout");
+        wait_until("the node's first answer", || {
+            let _ = socket.send_to(&query(QUERY_ID, OUTSIDE, TYPE_A), dns);
+            let mut buf = vec![0u8; 65_535];
+            let (len, _) = socket.recv_from(&mut buf).ok()?;
+            buf.truncate(len);
+            Some(buf)
+        })
+    });
+    let (mut server, _) = dns_line(&mut node);
+    let first = client.join().expect("the client");
+    assert_eq!(header(&first).rcode, SERVFAIL, "EDE {:?}", ede(&first));
+    assert!(!holds(&first, [203, 0, 113, 9]));
+    let (api, _) = signed_in(&node, &server);
+    let anchors = api.get("/dns/trust-anchors").expect(200);
+    assert_eq!(anchors["items"][0]["zone"], ".", "{anchors}");
     server.stop().assert_graceful_shutdown();
 }
 

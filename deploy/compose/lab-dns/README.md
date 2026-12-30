@@ -70,6 +70,7 @@ prefetch = false            # so that an entry really expires
 
 [dns.recursion]
 enabled = false             # these rounds forward through [dns] forwarders (see below)
+validate = false            # BIND's zones have no signatures (the Lab profile allows it)
 ```
 
 Since the recursive resolver (WP10.1) a node recurses by default and uses `[dns] forwarders`
@@ -282,7 +283,7 @@ timeout_ms = 1000
 prefetch = false
 ```
 
-Validation is on (the default of every profile). Once the node is up, the round adds the lab root's DS as its trust anchor through `POST /dns/trust-anchors` with `replace_root` (the route of `tenko dns trust-anchor add . --ds <ds> --replace-root`, allowed under the Lab profile only), which replaces the shipped root anchor the leader service wrote at start; the same DS is `delv`'s anchor. The other rounds forward through `[dns] forwarders` and therefore write `[dns.recursion] enabled = false`, as described above.
+Validation is on (the default of every profile). Once the node is up, the round adds the lab root's DS as its trust anchor through `POST /dns/trust-anchors` with `replace_root` (the route of `tenko dns trust-anchor add . --ds <ds> --replace-root`, allowed under the Lab profile only), which replaces the shipped root anchor the node stored at start; the same DS is `delv`'s anchor. The other rounds forward through `[dns] forwarders` and therefore write `[dns.recursion] enabled = false`, as described above.
 
 ### The rows
 

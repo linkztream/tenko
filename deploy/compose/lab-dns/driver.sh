@@ -179,8 +179,11 @@ prefetch = false
 
 [dns.recursion]
 # These rounds forward to BIND through [dns] forwarders, which a recursing node uses only
-# where a view says forward (WP10.1).
+# where a view says forward (WP10.1). BIND's zones have no signatures and no chain from the
+# root, so the node, which has the root's trust anchors from its first answer, would refuse
+# them; the rounds of recursion.sh validate.
 enabled = false
+validate = false
 $tls
 TOML
   chmod 0444 "$node_dir/tenko.toml"

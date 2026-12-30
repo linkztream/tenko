@@ -426,6 +426,18 @@ fn the_infrastructure_cache_keeps_its_rules() {
     assert_eq!(infra.sizes(), InfraSizes::default());
 }
 
+#[test]
+fn a_clock_from_before_the_release_does_not_choose_the_root_s_keys() {
+    // A device whose clock starts at a fixed date until the time is set. The row is written
+    // once, so the keys of that date would stay.
+    for clock in ["1970-01-01", "2012-01-01", "2018-01-01", "2020-01-01"] {
+        let now: Timestamp = format!("{clock}T00:00:00Z").parse().expect("time");
+        let root = anchors::shipped_root("0.0.2", now);
+        let tags: Vec<u16> = root.keys.iter().map(|key| key.key_tag).collect();
+        assert_eq!(tags, [20326, 38696], "{clock}");
+    }
+}
+
 #[tokio::test]
 async fn the_anchors_start_from_the_shipped_file() {
     let now: Timestamp = "2026-10-22T00:00:00Z".parse().expect("time");

@@ -21,7 +21,7 @@ use std::{
 use reqwest::{Method, header::HeaderMap};
 use serde_json::{Value, json};
 use tenko_auth::totp::{TotpParams, code_at, step_at};
-use tenko_core::testing::{WAIT_LIMIT, wait_until_within};
+use tenko_core::testing::{WAIT_LIMIT, wait_until, wait_until_within};
 
 use super::{ADMIN, Node, PASSWORD};
 
@@ -262,6 +262,21 @@ impl Api {
             Some(Self::json_body(body)),
             &[("If-Match", if_match)],
         )
+    }
+
+    /// Has the dns role take the names at and below `zones` without signatures, as an
+    /// operator does for an upstream that has none: a negative trust anchor each.
+    pub fn trust_unsigned(&self, zones: &[&str]) {
+        for zone in zones {
+            let body = json!({ "zone": zone, "reason": "the test's upstream does not sign" });
+            self.post("/dns/ntas", &body).expect(201);
+        }
+        wait_until("the dns role to take the negative trust anchors", || {
+            let status = self.get("/system/status").expect(200);
+            let warnings = status["warnings"].as_array().cloned().unwrap_or_default();
+            let active = warnings.iter().filter(|w| w["code"] == "dns.nta.active");
+            active.count() == zones.len()
+        });
     }
 
     /// `DELETE` with `If-Match` of `revision`, or `*`.

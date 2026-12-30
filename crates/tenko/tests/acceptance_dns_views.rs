@@ -201,6 +201,7 @@ fn views_split_one_zone_by_client_transport_interface_and_weight_without_a_cache
     let token = wait_for_setup_token(&server);
     let mut api = Api::new(&node);
     api.setup(&token);
+    api.trust_unsigned(&["example.net"]);
     node.login().assert_code(0);
 
     // One zone, three scopes: www is .1 by default, .10 inside, .20 outside.

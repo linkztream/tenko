@@ -47,7 +47,7 @@ In an Active Directory domain, take the time from the domain controllers. A doma
 controller that keeps time from its own clock reports an error of about ten seconds. If the
 host does not accept it, raise `RootDistanceMaxSec=` (systemd-timesyncd) or `maxdistance`
 (chrony). Otherwise point every node at the same approved sources, four where you can, and
-prefer sources with NTS (authenticated NTP): in chrony, the option `nts` on a `server` line.
+prefer sources with NTS (authenticated NTP): in chrony, the option `nts` on a `server` line. A host that asks Tenko itself for names needs at least one time server by address: with a wrong clock no DNSSEC signature is valid, so the name of a time server in a signed zone cannot be looked up.
 A container uses the clock of its host: synchronize the host.
 
 `timedatectl` on Linux and `w32tm /query /status` on Windows show whether the host is
