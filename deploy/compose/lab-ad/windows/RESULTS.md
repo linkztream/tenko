@@ -1,8 +1,9 @@
 # Results of the Windows interop lab (E44)
 
-Three runs on the same lab domain: 2026-12-07 on 0.0.12-rc.8 (the first table),
-[2026-12-28 on 0.0.15](#the-run-of-2026-12-28-0015) and
-[2026-12-30 on 0.0.16](#the-run-of-2026-12-30-0016), and [one row on 0.0.14](#one-row-on-0014).
+Four runs on the same lab domain: 2026-12-07 on 0.0.12-rc.8 (the first table),
+[2026-12-28 on 0.0.15](#the-run-of-2026-12-28-0015),
+[2026-12-30 on 0.0.16](#the-run-of-2026-12-30-0016) and, later that day,
+[on 0.0.17](#the-run-of-2026-12-30-0017); and [one row on 0.0.14](#one-row-on-0014).
 A row that a later run replaces stays, and says so. The files that the rows of 2026-12-07 name under Kept are not in the repository; the
 recordings that are here have [a section of their own](#the-recordings).
 
@@ -86,7 +87,23 @@ each row.
 | W3 | Tenko adopts `TENKO-DNS$`; versions agree | **Pass** | | `The self-test passed`, key version 3 on both controllers |
 | W4 | The zones on Tenko, by import | **Pass** | | `losses: none` for each of the three zones, both times; claimable were pc1 and srv1, A and PTR, and nothing else |
 | W5 | Both DCs have every record of `Netlogon.dns` at Tenko | **Pass** | | `0 missing`; the import had brought the records, so the count shows no registration. Registered again: `no event`. dc1, dc2, pc1 and srv1 own their names, each its own |
-| W13 | After a node restart: BADKEY, new TKEY, success | **Pass** for pc1 and srv1, at the first try; dc1 and dc2 `no event`, their updates not counted | `captures/w13-pc1.pcap`, `captures/w13-srv1.pcap` | Both signed on one key at 08:45:03Z and 08:45:26Z. Tenko restarted at 08:45:40Z. At 08:46:18Z the first signed update on the old key: REFUSED, TSIG error 17, the request's own MAC of 28 octets (packet 37 of pc1, 29 of srv1). A new TKEY 1.4 ms (pc1) and 1.0 ms (srv1) later, and the updates of A and PTR on the new key `NoError`. No event 8006 to 8020. The node counted 2 `notauth` with `gss` and 2 `unknown_context`: pc1 and srv1, so no controller signed on a key from before the restart. Whether the controllers' next updates were accepted was not read; their logs name no failure |
+| W13 | After a node restart: BADKEY, new TKEY, success | **Pass** for pc1 and srv1, at the first try; dc1 and dc2 `no event`, their updates not counted | `captures/w13-pc1.pcap`, `captures/w13-srv1.pcap` | Both signed on one key at 08:45:03Z and 08:45:26Z. Tenko restarted at 08:45:40Z. At 08:46:18Z the first signed update on the old key: REFUSED, TSIG error 17, the request's own MAC of 28 octets (packet 37 of pc1, 29 of srv1). A new TKEY 1.4 ms (pc1) and 1.0 ms (srv1) later, and the updates of A and PTR on the new key `NoError`. No event 8006 to 8020. The node counted 2 `notauth` with `gss` and 2 `unknown_context`: pc1 and srv1, so no controller signed on a key from before the restart. Whether the controllers' next updates were accepted was not read; their logs name no failure. dc2 was tried on 0.0.17 (below) |
+
+## The run of 2026-12-30 (0.0.17)
+
+The same domain, later the same day. The zones came to Tenko by the import of W4, without
+losses and with `0 missing` after it, and both controllers became secondaries of Tenko's zones.
+The run tried what the earlier ones had left open. One try of each row.
+
+- Date of the run: 2026-12-30, 13:22-14:01Z
+- Tenko version: 0.0.17 (tag v0.0.17, commit 3e96d032c0c76b2e180a6e481b3cc202c5311b62)
+
+| Step | What it shows | Pass or fail | Kept | Notes |
+|---|---|---|---|---|
+| W8, W9 | Registrations that Netlogon starts by itself, with `UpdateSecurityLevel` 256 | **Pass**; no hourly round seen | | Two rounds from each controller: dc1 at 13:38:00Z and 13:58:02Z, 26 updates each; dc2 at 13:39:05Z and 13:59:07Z, 25 each. All signed from the first try, all accepted, no event 5774. The level was set in the registry, under the key of the policy, not by a group policy; it took hold without a restart. The gaps between dc1's rounds were 5, 10 and 20 minutes; where that stops was not seen |
+| W12 | pc1 cannot overwrite srv1's A record | **Pass** | | 13:32:58Z, signed by Windows as pc1's own computer account. An update of pc1's own name was accepted. An address added to srv1's A record, and srv1's address replaced: both refused (error 9005), and srv1's address and owner in Tenko stayed as they were. A script asked Windows' DNS client for the updates, since `ipconfig /registerdns` writes the machine's own name alone. Tenko counted one refused update more than these two; which one is not settled |
+| W13 | A controller after a node restart: BADKEY, new TKEY, success | **Pass** for dc2; dc1 not tried on an old key | | dc2 registered twice, 20 s apart, on one key. Tenko restarted at 13:30:40Z. At 13:30:45Z dc2's next update, on the old key: REFUSED, TSIG error 17, the request's own MAC. It asked for a new key 1.2 ms after the refusal, and the update was accepted 1.9 ms after the refusal. No event on dc2. It was recorded; the recording is not in the repository. The rounds of dc1 in the row W8, W9 came after the same restart |
+| W14 | The whole `dcdiag /test:dns` on both DCs | **Pass** | | 13:31:56-13:33:48Z: Auth, Basc, Forw, Del, Dyn and RReg `PASS` on both, which have the DNS Server role, as secondaries. Ext is `n/a`: it is not part of the default test. The test deletes its record `dcdiag-test-record`, but the name keeps its owner in Tenko |
 
 ## The recordings
 
@@ -111,18 +128,20 @@ account went with the rollback after each run.
 ## What these runs have not shown
 
 - Controllers without the DNS Server role (W6, W7): both kept it in every run.
-- All of `dcdiag /test:dns` after 0.0.12-rc.8: 0.0.15 has its record registration test only, 0.0.16 none.
-- The refused overwrite of srv1's A record: W12 tried its PTR record alone, on 0.0.12-rc.8, and
-  0.0.14 was tried with other names, from Linux.
+- The part Ext of `dcdiag /test:dns`, which the default test leaves out.
+- The refused overwrite of srv1's PTR record after 0.0.12-rc.8: 0.0.17 tried its A record.
 - A Windows 11 client on a fresh installation: the client of W10 was the lab's own, renamed.
 - A whole hour between two rounds of Netlogon: the longest pause seen was 40 minutes (2026-12-07),
-  and about 5 minutes with level 256 on.
+  and 20 minutes with level 256 on (0.0.17).
+- More than one round that Netlogon starts by itself with level 256 set by group policy: 0.0.15 saw
+  one from each controller, and on 0.0.17 the registry set the level.
 - `UpdateSecurityLevel` 256 by group policy on `srv1` or a client after 0.0.12-rc.8.
 - W13 for an update with an OPT record or one longer than 512 octets over UDP, which still get the
   answer of RFC 8945 ([dns.md](../../../../docs/dns.md) section 13.11); for a key that ended by
   age; for a Windows DHCP server that signs for its clients; over IPv6; on other builds of
   Windows.
-- A controller's update after a restart of Tenko, in a recording or a count.
+- dc1's update on a key from before a restart of Tenko: of the controllers dc2 alone was tried
+  (0.0.17).
 
 ## The questions of R120 (from W5, W8 and W13)
 
@@ -131,8 +150,8 @@ account went with the rollback after each run.
 | Does Windows send TKEY over TCP only, and its updates over UDP or TCP? | TKEY over TCP only (every capture). Updates over UDP; TCP only as a retry after a TC answer. |
 | Which mechanisms does it offer in SPNEGO, and does the negotiation take one TKEY leg? | One leg: TKEY mode 3, error 0, signed answer; Tenko's `tkey continue` stays 0. The SPNEGO mechanism list is in the captures, not decoded here. |
 | Does it accept the signed TKEY answer and sign its update on the same context? | Yes: the signed update follows on the same key name without a new TKEY. |
-| Does it reuse a context for several updates, and for how long? | Netlogon on the controllers: no, a new context for almost every update (28 TKEY for 29 updates in W5; the same in W8 and W13). The DNS client (pc1, srv1): yes, across registrations minutes apart (pc1 from W12 at 10:01 to W13 at 10:06; srv1 against Windows DNS too). |
-| What does it do after BADKEY on a dropped context (W13)? | The Windows 11 DNS client logs 8020 and stops; no new TKEY within 60 s nor on the next manual registration (F-7); a registration about 32 min later negotiated a new context and succeeded. Against Windows DNS, which answers a dead context with REFUSED (signed, error 0, sections echoed), the same client negotiates a new TKEY at once (results/ref/tsig-compare.txt). From 0.0.16 on Tenko's answer is REFUSED with BADKEY and the request's own MAC, and the client and srv1 sent a new TKEY 1.0 to 1.4 ms after it (2026-12-30). |
+| Does it reuse a context for several updates, and for how long? | Netlogon on the controllers: no, a new context for almost every update (28 TKEY for 29 updates in W5; the same in W8 and W13). The DNS client (pc1, srv1): yes, across registrations minutes apart (pc1 from W12 at 10:01 to W13 at 10:06; srv1 against Windows DNS too). dc2 signed two registrations 20 s apart on one key (0.0.17). |
+| What does it do after BADKEY on a dropped context (W13)? | The Windows 11 DNS client logs 8020 and stops; no new TKEY within 60 s nor on the next manual registration (F-7); a registration about 32 min later negotiated a new context and succeeded. Against Windows DNS, which answers a dead context with REFUSED (signed, error 0, sections echoed), the same client negotiates a new TKEY at once (results/ref/tsig-compare.txt). From 0.0.16 on Tenko's answer is REFUSED with BADKEY and the request's own MAC, and the client and srv1 sent a new TKEY 1.0 to 1.4 ms after it (2026-12-30); on 0.0.17 dc2 did, 1.2 ms after it. |
 | Is any update refused, and why? | Unsigned first tries (default policy only) are refused by the access list (key none). Signed updates are refused only for ownership (W12). Tenko also answers some UDP updates with an empty TC=1 or not at all (its rate limiter; F-4, F-5): Windows retries after TC over TCP, and resends an unanswered update after 5 s with the same id. |
 
 ## The questions of R121 (from W2, W5, W11 and W12)
@@ -154,7 +173,8 @@ account went with the rollback after each run.
 ## The dcdiag tests that need the DNS Server role (W6, W14)
 
 Not applicable: the controllers keep the role as secondaries. With the zones as secondaries of
-Tenko every `dcdiag /test:dns` column passes (Auth, Basc, Forw, Del, Dyn, RReg).
+Tenko every part of the default `dcdiag /test:dns` passes (Auth, Basc, Forw, Del, Dyn, RReg), on
+0.0.12-rc.8 and 0.0.17.
 
 ## Findings
 
