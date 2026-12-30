@@ -639,6 +639,20 @@ mod tests {
         );
     }
 
+    /// Every warning of the plan is printed by its message, whatever its code.
+    #[test]
+    fn the_answer_prints_the_warnings_of_the_plan() {
+        let taken = "192.0.2.20 is taken from host nas01, which goes on using it until somebody changes it on the device";
+        let answer = json!({ "dry_run": true, "warnings": [
+            { "code": "dhcp.reservation.leased", "message": "192.0.2.20 is held" },
+            { "code": "dhcp.reservation.other_host", "message": taken }
+        ] });
+        let text = reserve_text(&answer);
+        let printed: Vec<_> = text.lines().skip(1).collect();
+        let taken = format!("warning: {taken}");
+        assert_eq!(printed, ["warning: 192.0.2.20 is held", taken.as_str()]);
+    }
+
     #[test]
     fn a_row_shows_the_four_truths_and_the_rule() {
         let item = json!({
