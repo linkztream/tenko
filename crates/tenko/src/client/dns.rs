@@ -21,6 +21,11 @@
 //! given as separate arguments when none of them has a blank in it
 //! (`MX 10 mx.example.test`).
 //!
+//! DS, TLSA, SVCB and HTTPS are read by the zone file reader of the server: `"12345 13 2
+//! <digest>"` (DS: key tag, algorithm, digest type, digest), `"3 1 1 <digest>"` (TLSA:
+//! usage, selector, matching type, data), `"1 . alpn=h2,h3 port=8443"` (SVCB, HTTPS:
+//! priority, target, parameters; `.` is the owner name itself).
+//!
 //! # Answers the commands read
 //!
 //! - **Batch.** `POST /dns/zones/{id}/records/batch` answers `{dry_run, changes[], serial,
@@ -47,8 +52,14 @@ use ipnet::IpNet;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Map, Value, json};
 use tenko_api::{client::Client, dto::Page, problem::ProblemDetails};
-use tenko_core::Revision;
-use tenko_dns::zone::import::HeldReason;
+use tenko_core::{
+    Revision,
+    dns::{DnsName, Rdata, RecordData},
+};
+use tenko_dns::zone::{
+    import::HeldReason,
+    zonefile::{self, Item},
+};
 use uuid::Uuid;
 
 use super::{ClientOpts, Failure, Output, Target, table};
@@ -989,6 +1000,11 @@ pub struct ZoneUpdateArgs {
     /// (`wpad`, `autodiscover`, ...): the whole list, comma-separated; an empty text clears it.
     #[arg(long, value_name = "LABELS")]
     pub protected_labels: Option<String>,
+    /// Whether Tenko's DHCP server may write the names of its clients into the zone. A zone
+    /// that was never told follows the security profile: Home and Lab allow it, Standard
+    /// and Hardened do not.
+    #[arg(long, value_name = "BOOL")]
+    pub dhcp_updates: Option<bool>,
 }
 
 /// Arguments of `tenko dns record list`.
@@ -1030,7 +1046,8 @@ pub struct ChangeArgs {
     /// The owner name: relative to the zone, absolute, or @ for the apex.
     #[arg(value_name = "NAME")]
     pub name: String,
-    /// The record type: A, AAAA, CNAME, DNAME, MX, NS, PTR, TXT, SRV or CAA.
+    /// The record type: A, AAAA, CNAME, DNAME, MX, NS, PTR, TXT, SRV, CAA, DS, TLSA, SVCB or
+    /// HTTPS.
     #[arg(value_name = "TYPE")]
     pub rtype: String,
     /// The records, one argument each, in presentation form.
@@ -1764,9 +1781,12 @@ async fn zone_make_static(target: &Target, args: &ZoneMakeStaticArgs) -> Result<
     Ok(Output::text(out))
 }
 
-async fn zone_update(target: &Target, args: &ZoneUpdateArgs) -> Result<Output, Failure> {
-    let client = target.connect().await?;
-    let zone = resolve_zone(&client, &args.zone).await?;
+/// The PATCH that the arguments ask for on the zone as it was read, and the revision that it
+/// expects: `--if-match`, or that of the zone when the body carries its update policy.
+fn zone_patch(
+    zone: &Value,
+    args: &ZoneUpdateArgs,
+) -> Result<(Map<String, Value>, Option<u64>), Failure> {
     let mut body = Map::new();
     if let Some(serial) = args.serial {
         body.insert("serial".to_owned(), json!(serial.api()));
@@ -1787,9 +1807,9 @@ async fn zone_update(target: &Target, args: &ZoneUpdateArgs) -> Result<Output, F
     if args.mname.is_some() || args.rname.is_some() || soa_flags.iter().any(|(_, v)| v.is_some()) {
         // The SOA is replaced as a whole: start from the one the zone has.
         let mut soa = zone.get("soa").cloned().unwrap_or_else(|| json!({}));
-        let apex = text(&zone, &["name"]).to_owned();
+        let apex = text(zone, &["name"]);
         if let Some(mname) = &args.mname {
-            soa["mname"] = json!(qualify_data(mname, &apex));
+            soa["mname"] = json!(qualify_data(mname, apex));
         }
         if let Some(rname) = &args.rname {
             soa["rname"] = json!(mailbox_name(rname));
@@ -1801,29 +1821,40 @@ async fn zone_update(target: &Target, args: &ZoneUpdateArgs) -> Result<Output, F
         }
         body.insert("soa".to_owned(), soa);
     }
-    if let Some(labels) = &args.protected_labels {
-        // The update policy is replaced as a whole: start from the one the zone has.
+    let mut expect = args.if_match;
+    if args.protected_labels.is_some() || args.dhcp_updates.is_some() {
+        // The update policy is replaced as a whole: start from the one the zone has, and only
+        // while the zone still has it.
         let mut update = zone.get("update").cloned().unwrap_or_else(|| json!({}));
-        update["protected_labels"] = json!(
-            labels
-                .split(',')
-                .map(|label| label.trim().to_ascii_lowercase())
-                .filter(|label| !label.is_empty())
-                .collect::<Vec<_>>()
-        );
+        expect = expect.or_else(|| zone.get("revision").and_then(Value::as_u64));
+        if let Some(labels) = &args.protected_labels {
+            update["protected_labels"] = json!(
+                labels
+                    .split(',')
+                    .map(|label| label.trim().to_ascii_lowercase())
+                    .filter(|label| !label.is_empty())
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(dhcp) = args.dhcp_updates {
+            update["dhcp"] = json!(dhcp);
+        }
         body.insert("update".to_owned(), update);
     }
     if body.is_empty() {
         return Err(usage(
-            "nothing to change: give --serial, --description, --catalog, --protected-labels or an SOA option",
+            "nothing to change: give --serial, --description, --catalog, --protected-labels, --dhcp-updates or an SOA option",
         ));
     }
+    Ok((body, expect))
+}
+
+async fn zone_update(target: &Target, args: &ZoneUpdateArgs) -> Result<Output, Failure> {
+    let client = target.connect().await?;
+    let zone = resolve_zone(&client, &args.zone).await?;
+    let (body, expect) = zone_patch(&zone, args)?;
     let answer: Value = client
-        .patch(
-            &zone_path(&zone),
-            &Value::Object(body),
-            revision(args.if_match),
-        )
+        .patch(&zone_path(&zone), &Value::Object(body), revision(expect))
         .await?;
     if target.json {
         return Ok(Output::json(&answer));
@@ -1881,6 +1912,16 @@ const fn field_count(rtype: &str) -> Option<usize> {
         b"MX" => Some(2),
         b"CAA" => Some(3),
         b"SRV" => Some(4),
+        _ => None,
+    }
+}
+
+/// The least number of fields of a type that the zone file reader of the server reads here.
+fn zone_file_fields(rtype: &str) -> Option<usize> {
+    match rtype {
+        "DS" | "TLSA" => Some(4),
+        // The parameters may be missing.
+        "SVCB" | "HTTPS" => Some(2),
         _ => None,
     }
 }
@@ -2022,8 +2063,108 @@ fn parse_record(rtype: &str, tokens: &[String], zone: &str) -> Result<Value, Str
     })
 }
 
+/// Whether the zone file reader would drop the end of the data as a comment: a semicolon that
+/// is neither quoted nor escaped starts one.
+fn has_comment(data: &str) -> bool {
+    let (mut quoted, mut escaped) = (false, false);
+    for c in data.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One record of [`zone_file_fields`], read as the server reads it from a zone file. The
+/// target of a service binding follows the rule of names inside record data here.
+fn parse_zone_file_record(rtype: &str, data: &str, zone: &str) -> Result<Value, String> {
+    if has_comment(data) {
+        return Err(format!(
+            "a semicolon starts a comment in `{data}`: leave it out, or give it in quotes or after a backslash"
+        ));
+    }
+    let mut data = data.trim().to_owned();
+    if matches!(rtype, "SVCB" | "HTTPS")
+        && let Some((priority, rest)) = data.split_once(char::is_whitespace)
+    {
+        let rest = rest.trim_start();
+        let (target, params) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        data = format!("{priority} {}. {params}", qualify_data(target, zone));
+    }
+    let apex: DnsName = zone
+        .parse()
+        .map_err(|_| format!("bad zone name `{zone}`"))?;
+    let reason = |error: tenko_dns::zone::ZoneError| {
+        let params = &error.coded().params;
+        params
+            .get("reason")
+            .cloned()
+            .unwrap_or_else(|| error.to_string())
+    };
+    let mut reader =
+        zonefile::Reader::new(&format!("@ {rtype} {data}\n"), &apex, 1).map_err(reason)?;
+    let record = match reader.next_item().map_err(reason)? {
+        Some(Item::Record(record)) => record,
+        Some(Item::Loss(loss)) => return Err(loss.detail),
+        None => return Err(format!("{rtype} needs data")),
+    };
+    if !matches!(reader.next_item(), Ok(None)) {
+        return Err(format!("give one record in each argument, not `{data}`"));
+    }
+    let typed = record.rdata.decode(record.rtype);
+    let typed = typed.map_err(|error| error.reason.to_owned())?;
+    serde_json::to_value(&typed).map_err(|error| error.to_string())
+}
+
+/// Refuses a DS or TLSA record whose digest is not as long as its type makes it (RFC 4034,
+/// 4509 and 6605; RFC 6698). The server stores a cut one: the child zone of such a DS then
+/// fails at every validating resolver, and such a TLSA matches no certificate. A cut one that
+/// is stored already can still be removed.
+fn check_digest(record: &Value) -> Result<(), String> {
+    let (kind, digest) = match text(record, &["type"]) {
+        "DS" => ("digest_type", "digest"),
+        "TLSA" => ("matching_type", "data"),
+        _ => return Ok(()),
+    };
+    let given = text(record, &[digest]).len();
+    if given == 0 {
+        return Err("the digest is missing".to_owned());
+    }
+    let digits = match (kind, record[kind].as_u64()) {
+        ("digest_type", Some(1)) => 40,
+        ("digest_type", Some(2)) | ("matching_type", Some(1)) => 64,
+        ("digest_type", Some(4)) => 96,
+        ("matching_type", Some(2)) => 128,
+        _ => return Ok(()),
+    };
+    if given == digits {
+        return Ok(());
+    }
+    Err(format!(
+        "a digest of type {} has {digits} hexadecimal digits, and this one has {given}: copy the whole digest",
+        record[kind]
+    ))
+}
+
 /// The `records` of a change.
 fn parse_records(rtype: &str, data: &[String], zone: &str) -> Result<Vec<Value>, String> {
+    if let Some(least) = zone_file_fields(rtype) {
+        // `DS 12345 13 2 <digest>`: the arguments are the fields of one record.
+        let one = data.len() >= least && !data.iter().any(|arg| arg.contains(char::is_whitespace));
+        let records = if one {
+            vec![data.join(" ")]
+        } else {
+            data.to_vec()
+        };
+        return records
+            .iter()
+            .map(|record| parse_zone_file_record(rtype, record, zone))
+            .collect();
+    }
     group_data(rtype, data)?
         .iter()
         .map(|tokens| parse_record(rtype, tokens, zone))
@@ -2076,14 +2217,20 @@ fn present(record: &Value) -> String {
             field("expire"),
             field("minimum")
         ),
-        _ => {
+        _ => present_as_zone_file(record).unwrap_or_else(|| {
             let mut rest = record.clone();
             if let Some(object) = rest.as_object_mut() {
                 object.remove("type");
             }
             rest.to_string()
-        }
+        }),
     }
+}
+
+/// A record as the server writes it in a zone file; `None` for data that it does not know.
+fn present_as_zone_file(record: &Value) -> Option<String> {
+    let data: RecordData = serde_json::from_value(record.clone()).ok()?;
+    zonefile::presentation(data.rtype(), &Rdata::from_data(&data)).ok()
 }
 
 /// The records of an RRset in presentation form.
@@ -2185,6 +2332,9 @@ async fn record_change(target: &Target, args: &ChangeArgs, op: Op) -> Result<Out
     let zone = resolve_zone(&client, &args.zone).await?;
     let apex = text(&zone, &["name"]).to_owned();
     let records = parse_records(&rtype, &args.data, &apex).map_err(usage)?;
+    if matches!(op, Op::Add | Op::Set) {
+        records.iter().try_for_each(check_digest).map_err(usage)?;
+    }
     let mut change = json!({
         "op": op.api(),
         "name": qualify_owner(&args.name, &apex),
@@ -3738,6 +3888,38 @@ mod tests {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    /// A change of the update policy sends the whole policy, so it must not reach a zone that
+    /// somebody else changed after it was read: their access lists would be lost.
+    #[test]
+    fn a_change_of_the_update_policy_expects_the_zone_as_it_was_read() {
+        let zone = json!({"name": "example.test", "revision": 7,
+                          "update": {"allowed": ["lan"], "protected_labels": ["proxy"]}});
+        let patch = |flags: &[&str]| {
+            let line = [&["zone", "update", "example.test"], flags].concat();
+            let DnsCommand::Zone {
+                action: ZoneCommand::Update(args),
+            } = parse(&line).expect("valid")
+            else {
+                panic!("not a zone update");
+            };
+            let (body, expect) = zone_patch(&zone, &args).expect("a change");
+            (Value::Object(body), expect)
+        };
+        let dhcp =
+            json!({"update": {"allowed": ["lan"], "protected_labels": ["proxy"], "dhcp": true}});
+        let labels = json!({"update": {"allowed": ["lan"], "protected_labels": ["wiki"]}});
+        assert_eq!(patch(&["--dhcp-updates", "true"]), (dhcp.clone(), Some(7)));
+        assert_eq!(patch(&["--protected-labels", "wiki"]), (labels, Some(7)));
+        assert_eq!(
+            patch(&["--dhcp-updates", "true", "--if-match", "5"]),
+            (dhcp, Some(5))
+        );
+        assert_eq!(
+            patch(&["--description", "new"]),
+            (json!({"description": "new"}), None)
+        );
+    }
+
     #[test]
     fn commands_have_their_names() {
         let cases: &[(&[&str], &str)] = &[
@@ -3999,6 +4181,129 @@ mod tests {
             let result = parse_records(rtype, &strings(&data), zone);
             assert!(result.is_err(), "{rtype} {data:?} should be refused");
         }
+    }
+
+    /// What the zone file reader of the server reads is what the command sends, and what it
+    /// shows is read back as the same record.
+    #[test]
+    fn digests_and_service_bindings_are_read_as_in_a_zone_file() {
+        let (ab, cd) = ("ab".repeat(28), "cd".repeat(4));
+        let ds = json!({"type": "DS", "key_tag": 12345, "algorithm": 13, "digest_type": 2,
+                        "digest": format!("{ab}{cd}")});
+        let tlsa = json!({"type": "TLSA", "usage": 3, "selector": 1, "matching_type": 1,
+                          "data": format!("{ab}{cd}")});
+        let split = format!("12345 13 2 {} {}", ab.to_uppercase(), cd.to_uppercase());
+        let whole = format!("{ab}{cd}");
+        let cases: &[(&str, &[&str], Value)] = &[
+            ("DS", &[&split], ds.clone()),
+            ("DS", &["12345", "13", "2", &ab, &cd], ds),
+            ("TLSA", &["3", "1", "1", &whole], tlsa),
+            (
+                "HTTPS",
+                &["1", ".", "alpn=h2,h3", "port=8443", "ipv4hint=192.0.2.10"],
+                json!({"type": "HTTPS", "priority": 1, "target": ".", "params": [
+                    {"key": 1, "value": "026832026833"},
+                    {"key": 3, "value": "20fb"},
+                    {"key": 4, "value": "c000020a"},
+                ]}),
+            ),
+            (
+                "SVCB",
+                &["1  dns  alpn=dot dohpath=/dns-query{?dns}"],
+                json!({"type": "SVCB", "priority": 1, "target": "dns.example.test", "params": [
+                    {"key": 1, "value": "03646f74"},
+                    {"key": 7, "value": "2f646e732d71756572797b3f646e737d"},
+                ]}),
+            ),
+            (
+                "SVCB",
+                &[r#"1 . key9="a;b" key10=a\;b"#],
+                json!({"type": "SVCB", "priority": 1, "target": ".", "params": [
+                    {"key": 9, "value": "613b62"},
+                    {"key": 10, "value": "613b62"},
+                ]}),
+            ),
+            (
+                "SVCB",
+                &["0", "svc.example.net"],
+                json!({"type": "SVCB", "priority": 0, "target": "svc.example.net", "params": []}),
+            ),
+        ];
+        for (rtype, data, record) in cases {
+            let read = parse_records(rtype, &strings(data), "example.test");
+            assert_eq!(read, Ok(vec![record.clone()]), "{rtype} {data:?}");
+            let again = parse_records(rtype, &[present(record)], "example.test");
+            assert_eq!(again, Ok(vec![record.clone()]), "{}", present(record));
+        }
+        let two = [format!("1 13 2 {whole}"), format!("2 13 2 {whole}")];
+        assert_eq!(
+            parse_records("DS", &two, "example.test").map(|r| r.len()),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn bad_digests_and_service_bindings_say_what_is_wrong() {
+        for (rtype, data, reason) in [
+            (
+                "DS",
+                "70000 13 2 abcd",
+                "the key tag is a number from 0 to 65535",
+            ),
+            ("TLSA", "3 1 one abcd", "the matching type is a number"),
+            ("HTTPS", "1", "the target is missing"),
+            (
+                "HTTPS",
+                "1 . port=70000",
+                "the port is a number from 0 to 65535",
+            ),
+            ("SVCB", "1 . color=blue", "`color` is not a parameter key"),
+            (
+                "SVCB",
+                "1 . port=1 port=2",
+                "the parameter port is given twice",
+            ),
+            ("DS", "1 13 2 ab\nwww IN A 192.0.2.1", "one record"),
+            // A comment in a zone file: the rest of the line would be lost without a word.
+            ("HTTPS", "1 . alpn=h2;port=443", "semicolon"),
+            ("SVCB", r#"1 . key9="a;b\";c" ; port=443"#, "semicolon"),
+            ("DS", "1 13 2 abcd ; the old key", "semicolon"),
+        ] {
+            let refused = parse_records(rtype, &strings(&[data]), "example.test")
+                .expect_err("the data is refused");
+            assert!(refused.contains(reason), "{rtype} {data}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_cut_digest_is_refused() {
+        let digest = |rtype: &str, fields: &str, octets: usize| {
+            let data = [format!("{fields} {}", "ab".repeat(octets))];
+            check_digest(&parse_records(rtype, &data, "example.test").expect("valid")[0])
+        };
+        for (rtype, fields, octets) in [
+            ("DS", "1 13 1", 20),
+            ("DS", "1 13 2", 32),
+            ("DS", "1 13 4", 48),
+            ("TLSA", "3 1 1", 32),
+            ("TLSA", "3 1 2", 64),
+        ] {
+            assert_eq!(digest(rtype, fields, octets), Ok(()), "{rtype} {fields}");
+            for wrong in [octets - 1, octets + 1] {
+                let refused = digest(rtype, fields, wrong).expect_err("a cut digest");
+                assert!(
+                    refused.contains(&format!("{} hexadecimal digits", 2 * octets)),
+                    "{refused}"
+                );
+            }
+        }
+        assert_eq!(
+            digest("DS", "1 13 200", 0),
+            Err("the digest is missing".to_owned())
+        );
+        // A whole certificate (matching type 0), and a digest type this command does not know.
+        assert_eq!(digest("TLSA", "3 0 0", 700), Ok(()));
+        assert_eq!(digest("DS", "1 13 200", 3), Ok(()));
     }
 
     #[test]

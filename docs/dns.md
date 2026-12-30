@@ -130,7 +130,24 @@ A retry with the same `Idempotency-Key` gets the stored answer of the first requ
 tenko dns record add example.test www A 192.0.2.10 --ttl 300 --dry-run
 tenko dns record replace example.test www A 192.0.2.10 192.0.2.11
 tenko dns record delete example.test www A
+tenko dns record add example.test branch DS 12345 13 2 <digest>
+tenko dns record add example.test _25._tcp.mail TLSA 3 1 1 <digest>
+tenko dns record add example.test www HTTPS 1 . alpn=h2,h3 port=8443
 ```
+
+The command line and the web UI edit A, AAAA, CNAME, DNAME, MX, NS, PTR, SRV, TXT, CAA, DS, TLSA, SVCB and HTTPS. In the dialog of the web UI the last four have a field for each part of the data:
+
+| Type | Fields | Stands at |
+|---|---|---|
+| DS | key tag, algorithm, digest type, digest | the name of a child zone, beside its NS records; never the zone itself or a wildcard |
+| TLSA | usage, selector, matching type, digest | `_port._protocol.host`, such as `_25._tcp.mail` |
+| SVCB, HTTPS | priority, server (`.` is the name itself), settings | the name of the service; a web site has its HTTPS record at its own name |
+
+- The settings of SVCB and HTTPS are written as in a zone file: `alpn`, `port`, `ipv4hint`, `ipv6hint`, `ech`, `mandatory`, `no-default-alpn`, `dohpath`, `ohttp` and `keyNNNNN` (section 4). A semicolon in a value stands in quotes or after a backslash: in a zone file it starts a comment, so without them the web UI and the command line refuse it.
+- One line that is pasted into the first field of the data fills in all of them. A line that starts with its name fills in an empty Name, and the TTL when it has one. It is refused when Name holds another name. A set that exists keeps its TTL.
+- The web UI and the command line refuse a digest that is not as long as its type makes it: 40, 64 or 96 hexadecimal digits for the DS digest types 1, 2 and 4, and 64 or 128 for the TLSA matching types 1 and 2. The API and a zone file import take a cut digest: with a cut DS the child zone fails at every resolver that validates, and a cut TLSA matches no certificate.
+- To change a record in place in the web UI, open its cell: the data is one line, as in a zone file. The TTL and the other records of the set stay.
+- NAPTR, SSHFP and the other types are changed through the API or a zone file. The API holds them as raw data.
 
 ```
 POST /api/v1/dns/zones/{id}/records/batch?dry_run=true
@@ -1201,7 +1218,7 @@ A zone's `update` policy (the `DnsUpdatePolicy` of the API):
 | `allowed` | none | The access lists (section 6) whose clients may update the zone. None means nobody |
 | `require_tsig` | `true` | An update must be signed with a key that an allowing `key` entry of the lists names |
 | `may_replace_ipam` | `false` | An update may change an RRset whose origin is `ipam` (section 13.4). Off, it guards that RRset, not the name: in a zone that keeps no owners an update signed with a TSIG key can still delegate or redirect the name or one above it (below) |
-| `dhcp` | the profile's | Whether Tenko DHCP may write its clients' names into the zone ([dhcp.md](dhcp.md) section 13); not set: Home and Lab allow, Standard and Hardened do not until the operator allows it |
+| `dhcp` | the profile's | Whether Tenko DHCP may write its clients' names into the zone ([dhcp.md](dhcp.md) section 13); not set: Home and Lab allow, Standard and Hardened do not until the operator allows it. Set it with `tenko dns zone update <zone> --dhcp-updates true`, or with "Let Tenko's DHCP server write names here" in the zone's settings |
 | `kerberos` | none | The realms whose principals may sign updates with GSS-TSIG, the ownership rule and the privileged groups (section 13.11); none means no GSS-TSIG |
 | `protected_labels` | none | First labels the zone protects beside the built-in ones (below): lowercase host labels, each once, at most 64; a built-in label is refused as redundant (`dns.zone.invalid` with the field `update.protected_labels`) |
 
@@ -1241,12 +1258,14 @@ REFUSED in steps 2 to 5 carries the extended error 18 (Prohibited) with the reas
 | Hardened | No update | Always, TSIG or GSS-TSIG: an unsigned update is refused even when the zone switched `require_tsig` off, and a zone with Kerberos settings keeps the ownership rules of section 13.11 whatever its `ownership` says |
 | Lab | No update | Never required: an unsigned update from an address the lists allow passes; a list that names only keys still asks for its key |
 
-A zone overrides the default by naming access lists in `allowed` (every profile), and in Home and Standard by switching `require_tsig` off; Hardened and Lab hold their rule for the signature whatever the zone says. The settings tab of a primary zone in the web UI has the section "Dynamic updates" with the access lists, the two switches and the profile's rule beside them. TGL-09 concerns updates from external clients; the DDNS path of Tenko DHCP is internal and follows the `dhcp` field (DHCP-13).
+A zone overrides the default by naming access lists in `allowed` (every profile), and in Home and Standard by switching `require_tsig` off; Hardened and Lab hold their rule for the signature whatever the zone says. The settings tab of a primary zone in the web UI has the section "Dynamic updates" with the access lists, the switches and the profile's rule beside them. TGL-09 concerns updates from external clients; the DDNS path of Tenko DHCP is internal and follows the `dhcp` field (DHCP-13).
 
 ```
 PATCH /api/v1/dns/zones/{id}
 {"update": {"allowed": ["0190d1c2-..."], "require_tsig": true, "may_replace_ipam": false}}
 ```
+
+**A `PATCH` replaces the whole policy.** A field that is left out goes back to its default: `{"update": {"dhcp": true}}` alone takes away the access lists, the protected labels and the Kerberos settings. Read the zone, change the field in its `update`, and send all of it with the zone's revision in `If-Match`. `tenko dns zone update` with `--dhcp-updates` or `--protected-labels` does this, and ends in 412 when somebody else changed the zone in between: run it again.
 
 ### 13.3 Prerequisites
 

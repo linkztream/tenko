@@ -17,6 +17,7 @@ import { Icon } from "../components/Icon";
 import { ErrorNotice, Notice } from "../components/Notice";
 import { toast } from "../components/toast";
 import { TimeAgo } from "../grid/cells";
+import { profileOpensZones } from "../dhcp/ddns/model";
 import { formatDateTime, t, type MessageKey } from "../i18n";
 import { parseIp } from "../ipam/ip";
 import {
@@ -632,14 +633,15 @@ function TransferState(props: { zone: Zone }) {
 // ---------------------------------------------------------------------------------
 // WP6.2: dynamic updates (RFC 2136). Who may update a primary zone: the access lists of
 // `update.allowed` (none means nobody), whether a TSIG key is required, and whether updates may
-// replace the records IPAM manages; the profile's rule (TGL-09) is explained beside them.
+// replace the records IPAM manages; the profile's rule (TGL-09) is explained beside them. And
+// whether Tenko's own DHCP server may write names in the zone (`update.dhcp`).
 
 type UpdatePolicy = NonNullable<ZonePatch["update"]>;
 
 /**
  * The update policy as the form edits it, every default filled in. Fields the form does not
- * edit (`dhcp`, and any the server adds) stay as the zone has them: a PATCH replaces the whole
- * policy, so a rebuilt one would drop them.
+ * edit (any the server adds) stay as the zone has them: a PATCH replaces the whole policy, so a
+ * rebuilt one would drop them.
  */
 function updatePolicyOf(policy: UpdatePolicy | null | undefined): UpdatePolicy {
   const { allowed, require_tsig, may_replace_ipam, protected_labels, kerberos, ...rest } = policy ?? {};
@@ -661,10 +663,16 @@ function createUpdateDraft(zone: Zone) {
   const [requireTsig, setRequireTsig] = createSignal(policy0.require_tsig ?? true);
   const [mayReplaceIpam, setMayReplaceIpam] = createSignal(policy0.may_replace_ipam ?? false);
   const [protectedText, setProtectedText] = createSignal((policy0.protected_labels ?? []).join(", "));
+  // A zone that never chose follows the profile, and keeps doing so until the person switches it.
+  const byProfile = profileOpensZones(profileInForce());
+  const [dhcp, setDhcp] = createSignal(base.dhcp ?? byProfile);
+  /** Whether the zone has a stored choice, which a change of the profile leaves as it is. */
+  const [dhcpChosen, setDhcpChosen] = createSignal(typeof base.dhcp === "boolean");
   const kerberos = createKerberosDraft(base.kerberos);
   /** The policy as the form has it now: the zone's own fields, with the edited ones replaced. */
   const current = (): UpdatePolicy => {
     const next: UpdatePolicy = { ...base, allowed: allowed(), require_tsig: requireTsig(), may_replace_ipam: mayReplaceIpam() };
+    if (dhcp() !== (base.dhcp ?? byProfile)) next.dhcp = dhcp();
     // The server leaves an empty list out; so does the form, so that "no change" stays one.
     const labels = splitList(protectedText()).map((label) => label.toLowerCase());
     if (labels.length > 0) next.protected_labels = labels;
@@ -685,6 +693,9 @@ function createUpdateDraft(zone: Zone) {
     setRequireTsig,
     mayReplaceIpam,
     setMayReplaceIpam,
+    dhcp,
+    setDhcp,
+    dhcpChosen,
     protectedText,
     setProtectedText,
     kerberos,
@@ -692,6 +703,7 @@ function createUpdateDraft(zone: Zone) {
     rebase: (saved: Zone) => {
       base = saved.update ?? {};
       policy0 = updatePolicyOf(base);
+      setDhcpChosen(typeof base.dhcp === "boolean");
       setProtectedText((policy0.protected_labels ?? []).join(", "));
     },
   };
@@ -784,6 +796,18 @@ function UpdateSection(props: { draft: UpdateDraft; errors: Record<string, strin
         checked={props.draft.mayReplaceIpam()}
         disabled={props.disabled}
         onChange={props.draft.setMayReplaceIpam}
+      />
+      <Check
+        id="update.dhcp"
+        label={t("dns.update.dhcp")}
+        help={[
+          t("dns.update.dhcp_help"),
+          t(profileOpensZones(profile()) ? "dns.update.dhcp_default_on" : "dns.update.dhcp_default_off", { profile: profileName() }),
+          t(props.draft.dhcpChosen() ? "dns.update.dhcp_chosen" : "dns.update.dhcp_follows"),
+        ].join(" ")}
+        checked={props.draft.dhcp()}
+        disabled={props.disabled}
+        onChange={props.draft.setDhcp}
       />
       <Field id="update.protected_labels" label={t("dns.update.protected_labels")} error={props.errors["update.protected_labels"]} help={t("dns.update.protected_labels_help")}>
         <input

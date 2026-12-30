@@ -51,7 +51,7 @@ import { checkMessage, OriginTag, originWord } from "./Parts";
 import { DiffDialog, requestKeys, RrsetDialog, TakeOverDialog, type KeyOf, type Review } from "./RecordDialogs";
 
 /** The types offered by the type filter. */
-const FILTER_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT", "CAA", "DNAME", "DS"] as const;
+const FILTER_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT", "CAA", "DNAME", "DS", "TLSA", "SVCB", "HTTPS"] as const;
 
 type ReviewDialog = { kind: "diff"; review: Accessor<Review>; show: Setter<Review>; keyOf: KeyOf };
 type Dialog =
@@ -307,7 +307,7 @@ export function RecordsTab(props: { zone: Zone; onWritten: () => void }) {
       hint={batch() ? t("dns.batch.hint") : t("dns.rrset.edit_hint")}
       validate={(v) => {
         const parsed = parseRecord(p.row.rrset.type, v, zoneName());
-        return parsed.ok ? null : checkMessage(parsed.code);
+        return parsed.ok ? null : checkMessage(parsed);
       }}
       commit={(v) => {
         const parsed = parseRecord(p.row.rrset.type, v, zoneName(), p.row.record);

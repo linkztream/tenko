@@ -3353,15 +3353,21 @@ export type MessageKey =
   | "dns.cache.ttl_s"
   | "dns.cache.view_default"
   | "dns.check.caa"
-  | "dns.check.ds"
   | "dns.check.empty"
+  | "dns.check.hex"
+  | "dns.check.hex_length"
   | "dns.check.ipv4"
   | "dns.check.ipv6"
   | "dns.check.mx"
   | "dns.check.name"
   | "dns.check.number"
   | "dns.check.outside"
+  | "dns.check.range"
   | "dns.check.srv"
+  | "dns.check.svc_key"
+  | "dns.check.svc_target"
+  | "dns.check.svc_twice"
+  | "dns.check.svc_value"
   | "dns.check.target"
   | "dns.check.ttl"
   | "dns.check.txt"
@@ -3381,6 +3387,31 @@ export type MessageKey =
   | "dns.coming.body"
   | "dns.coming.title"
   | "dns.coming.zones"
+  | "dns.data.algorithm"
+  | "dns.data.algorithm_help"
+  | "dns.data.data"
+  | "dns.data.data_help"
+  | "dns.data.digest"
+  | "dns.data.digest_help"
+  | "dns.data.digest_type"
+  | "dns.data.digest_type_help"
+  | "dns.data.key_tag"
+  | "dns.data.key_tag_help"
+  | "dns.data.line_help"
+  | "dns.data.matching_type"
+  | "dns.data.matching_type_help"
+  | "dns.data.one_line"
+  | "dns.data.other_name"
+  | "dns.data.params"
+  | "dns.data.params_help"
+  | "dns.data.priority"
+  | "dns.data.priority_help"
+  | "dns.data.selector"
+  | "dns.data.selector_help"
+  | "dns.data.target"
+  | "dns.data.target_help"
+  | "dns.data.usage"
+  | "dns.data.usage_help"
   | "dns.dnssec.algorithm.ecdsa_p256_sha256"
   | "dns.dnssec.algorithm.ed25519"
   | "dns.dnssec.algorithm_label"
@@ -4117,6 +4148,7 @@ export type MessageKey =
   | "dns.owners.released"
   | "dns.owners.sid_help"
   | "dns.owners.sid_invalid"
+  | "dns.record.field_error"
   | "dns.record.line_error"
   | "dns.records.any_origin"
   | "dns.records.any_type"
@@ -4196,6 +4228,7 @@ export type MessageKey =
   | "dns.rrset.field.ds_help"
   | "dns.rrset.field.name"
   | "dns.rrset.field.name_help"
+  | "dns.rrset.field.tlsa_help"
   | "dns.rrset.field.ttl"
   | "dns.rrset.field.type"
   | "dns.rrset.saved"
@@ -4304,6 +4337,12 @@ export type MessageKey =
   | "dns.update.default_home"
   | "dns.update.default_lab"
   | "dns.update.default_standard"
+  | "dns.update.dhcp"
+  | "dns.update.dhcp_chosen"
+  | "dns.update.dhcp_default_off"
+  | "dns.update.dhcp_default_on"
+  | "dns.update.dhcp_follows"
+  | "dns.update.dhcp_help"
   | "dns.update.kerberos.body"
   | "dns.update.kerberos.domain_add"
   | "dns.update.kerberos.domain_help"
@@ -4763,6 +4802,7 @@ export type MessageKey =
   | "errors.dns.record.conflict"
   | "errors.dns.record.exists"
   | "errors.dns.record.invalid"
+  | "errors.dns.record.invalid.ds"
   | "errors.dns.record.origin"
   | "errors.dns.recursion.disabled"
   | "errors.dns.transfer.refused"
@@ -9566,6 +9606,13 @@ export interface MessageArgs {
   "dns.cache.ttl_h": { value: string | number };
   "dns.cache.ttl_min": { value: string | number };
   "dns.cache.ttl_s": { value: string | number };
+  "dns.check.hex_length": { count: string | number; given: string | number };
+  "dns.check.range": { max: string | number };
+  "dns.check.svc_key": { param: string | number };
+  "dns.check.svc_twice": { param: string | number };
+  "dns.check.svc_value": { param: string | number };
+  "dns.data.line_help": { field: string | number };
+  "dns.data.other_name": { name: string | number };
   "dns.dnssec.parent_ds": { ds: string | number; zone: string | number };
   "dns.fwd.check.address": { entry: string | number };
   "dns.fwd.check.path": { entry: string | number };
@@ -9662,6 +9709,7 @@ export interface MessageArgs {
   "dns.owners.release_body": { name: string | number; principal: string | number };
   "dns.owners.release_title": { name: string | number };
   "dns.owners.released": { count: number; name: string | number };
+  "dns.record.field_error": { field: string | number; message: string | number };
   "dns.record.line_error": { line: string | number; message: string | number };
   "dns.records.label": { zone: string | number };
   "dns.recursion.infra.of": { count: string | number; max: string | number };
@@ -9673,8 +9721,9 @@ export interface MessageArgs {
   "dns.rrset.edit_data": { name: string | number; type: string | number };
   "dns.rrset.edit_ttl": { name: string | number; type: string | number };
   "dns.rrset.field.data_help": { example: string | number };
-  "dns.rrset.field.ds_help": { example: string | number };
+  "dns.rrset.field.ds_help": { zone: string | number };
   "dns.rrset.field.name_help": { zone: string | number };
+  "dns.rrset.field.tlsa_help": { zone: string | number };
   "dns.rrset.saved": { count: number; serial: string | number };
   "dns.settings.saved": { name: string | number };
   "dns.takeover.body": { origin: string | number };
@@ -9688,6 +9737,8 @@ export interface MessageArgs {
   "dns.update.default_home": { profile: string | number };
   "dns.update.default_lab": { profile: string | number };
   "dns.update.default_standard": { profile: string | number };
+  "dns.update.dhcp_default_off": { profile: string | number };
+  "dns.update.dhcp_default_on": { profile: string | number };
   "dns.update.kerberos.ownership_hardened": { profile: string | number };
   "dns.update.kerberos.privileged_remove": { sid: string | number };
   "dns.update.require_tsig_hardened": { profile: string | number };
@@ -14046,15 +14097,21 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.cache.ttl_s",
   "dns.cache.view_default",
   "dns.check.caa",
-  "dns.check.ds",
   "dns.check.empty",
+  "dns.check.hex",
+  "dns.check.hex_length",
   "dns.check.ipv4",
   "dns.check.ipv6",
   "dns.check.mx",
   "dns.check.name",
   "dns.check.number",
   "dns.check.outside",
+  "dns.check.range",
   "dns.check.srv",
+  "dns.check.svc_key",
+  "dns.check.svc_target",
+  "dns.check.svc_twice",
+  "dns.check.svc_value",
   "dns.check.target",
   "dns.check.ttl",
   "dns.check.txt",
@@ -14074,6 +14131,31 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.coming.body",
   "dns.coming.title",
   "dns.coming.zones",
+  "dns.data.algorithm",
+  "dns.data.algorithm_help",
+  "dns.data.data",
+  "dns.data.data_help",
+  "dns.data.digest",
+  "dns.data.digest_help",
+  "dns.data.digest_type",
+  "dns.data.digest_type_help",
+  "dns.data.key_tag",
+  "dns.data.key_tag_help",
+  "dns.data.line_help",
+  "dns.data.matching_type",
+  "dns.data.matching_type_help",
+  "dns.data.one_line",
+  "dns.data.other_name",
+  "dns.data.params",
+  "dns.data.params_help",
+  "dns.data.priority",
+  "dns.data.priority_help",
+  "dns.data.selector",
+  "dns.data.selector_help",
+  "dns.data.target",
+  "dns.data.target_help",
+  "dns.data.usage",
+  "dns.data.usage_help",
   "dns.dnssec.algorithm.ecdsa_p256_sha256",
   "dns.dnssec.algorithm.ed25519",
   "dns.dnssec.algorithm_label",
@@ -14810,6 +14892,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.owners.released",
   "dns.owners.sid_help",
   "dns.owners.sid_invalid",
+  "dns.record.field_error",
   "dns.record.line_error",
   "dns.records.any_origin",
   "dns.records.any_type",
@@ -14889,6 +14972,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.rrset.field.ds_help",
   "dns.rrset.field.name",
   "dns.rrset.field.name_help",
+  "dns.rrset.field.tlsa_help",
   "dns.rrset.field.ttl",
   "dns.rrset.field.type",
   "dns.rrset.saved",
@@ -14997,6 +15081,12 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.update.default_home",
   "dns.update.default_lab",
   "dns.update.default_standard",
+  "dns.update.dhcp",
+  "dns.update.dhcp_chosen",
+  "dns.update.dhcp_default_off",
+  "dns.update.dhcp_default_on",
+  "dns.update.dhcp_follows",
+  "dns.update.dhcp_help",
   "dns.update.kerberos.body",
   "dns.update.kerberos.domain_add",
   "dns.update.kerberos.domain_help",
@@ -15456,6 +15546,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dns.record.conflict",
   "errors.dns.record.exists",
   "errors.dns.record.invalid",
+  "errors.dns.record.invalid.ds",
   "errors.dns.record.origin",
   "errors.dns.recursion.disabled",
   "errors.dns.transfer.refused",

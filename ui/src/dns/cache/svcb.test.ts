@@ -82,8 +82,14 @@ describe("svcbText", () => {
     expect(svcbText(svc([[65280, "0041"]]))).toBe("1 . key65280=\\000A");
     // 0x00, a backslash, a quote, a space and a comma.
     expect(svcbText(svc([[65280, "005c22202c"]]))).toBe('1 . key65280=\\000\\\\\\"\\032,');
+    // A semicolon starts a comment in a zone file, and a parenthesis goes on over the line.
+    expect(svcbText(svc([[65280, "3b2829"]]))).toBe("1 . key65280=\\;\\(\\)");
     expect(svcbText(svc([[65281, ""]]))).toBe("1 . key65281");
-    expect(svcbText(svc([[7, "2f646e73"]]))).toBe("1 . key7=/dns");
+    expect(svcbText(svc([[9, "2f646e73"]]))).toBe("1 . key9=/dns");
+  });
+
+  it("writes dohpath and ohttp by name, as the server does in a zone file", () => {
+    expect(svcbText(svc([[7, "2f646e732d71756572797b3f646e737d"], [8, ""]]))).toBe("1 . dohpath=/dns-query{?dns} ohttp");
   });
 
   it("writes a registered key whose value does not fit it in the generic form", () => {

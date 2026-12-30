@@ -4,7 +4,7 @@
 // against the real server while it answers the DNS routes with 501 (until WP4.2 lands).
 // WP6.2 adds the dynamic update section of the settings tab.
 //
-// EVERY SCENARIO BUT THE LAST AND THE TWO THAT SAY "real zone routes" FAKES THE DNS ROUTES
+// EVERY SCENARIO BUT THE LAST AND THE THREE THAT SAY "real zone routes" FAKES THE DNS ROUTES
 // (support/dns-mock.ts, which says why): the views are proven against the declared contract with
 // the mock service; the rest of the API (setup, sign-in, the shell, events) is the real server.
 
@@ -17,12 +17,13 @@ import { gridRow, withKey } from "./support/ui";
 
 const record = (page: Page, key: string): Locator => gridRow(page, "dns-records", key);
 
-async function addRrset(page: Page, name: string, type: string, data: string): Promise<void> {
+/** Adds an RRset: `data` is the text of its records, or for a type with fields of its own their texts by name. */
+async function addRrset(page: Page, name: string, type: string, data: string | Record<string, string>): Promise<void> {
   await page.getByTestId("dns-rrset-add").click();
   const dialog = page.getByTestId("dialog-rrset-form");
   await dialog.getByTestId("field-name").fill(name);
   await dialog.getByTestId("field-type").selectOption(type);
-  await dialog.getByTestId("field-data").fill(data);
+  for (const [field, text] of Object.entries(typeof data === "string" ? { data } : data)) await dialog.getByTestId(`field-${field}`).fill(text);
   await dialog.getByTestId("form-submit").click();
   await expect(dialog).toHaveCount(0);
 }
@@ -101,7 +102,7 @@ test("adds the DS of a child zone, changes it in place and shows the refusal at 
   const fake = await FakeDns.install(page);
   await page.goto(`/dns/zones/${fake.zone("example.test")?.id}`);
   // The digest as other servers print it: upper case, with a space.
-  await addRrset(page, "lab", "DS", `12345 13 2 ${"AB".repeat(28)} ${"CD".repeat(4)}`);
+  await addRrset(page, "lab", "DS", { key_tag: "12345", algorithm: "13", digest_type: "2", digest: `${"AB".repeat(28)} ${"CD".repeat(4)}` });
   const digest = "ab".repeat(28) + "cd".repeat(4);
   const data = record(page, "lab/DS/0").locator('[data-col="data"]');
   await expect(data).toHaveText(`12345 13 2 ${digest}`);
@@ -113,11 +114,69 @@ test("adds the DS of a child zone, changes it in place and shows the refusal at 
 
   await page.getByTestId("dns-rrset-add").click();
   const dialog = page.getByTestId("dialog-rrset-form");
-  await dialog.getByTestId("field-name").fill("@");
   await dialog.getByTestId("field-type").selectOption("DS");
-  await dialog.getByTestId("field-data").fill(`12345 13 2 ${digest}`);
+  // The line as the DNSSEC tab copies it fills the fields, the name too.
+  await dialog.getByTestId("field-key_tag").evaluate((el, text) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text", text);
+    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  }, `lab.example.test. IN DS 12345 13 2 ${digest}`);
+  await expect(dialog.getByTestId("field-digest")).toHaveValue(digest);
+  await expect(dialog.getByTestId("field-name")).toHaveValue("lab.example.test.");
+  await dialog.getByTestId("field-name").fill("@");
   await dialog.getByTestId("form-submit").click();
-  await expect(dialog.getByTestId("error-notice")).toHaveAttribute("data-code", "dns.record.invalid");
+  await expect(dialog.getByTestId("field-error")).toHaveAttribute("data-field", "name");
+  await expect(dialog.getByTestId("field-name")).toBeFocused();
+});
+
+// No fake: the server's own rules for these records and for the update policy are the point here.
+test("adds a DS, TLSA and HTTPS from their fields and switches DHCP names for a zone (real zone routes)", async ({ page, api, signedIn }) => {
+  void signedIn;
+  const { id } = await api.post<{ id: string }>("/dns/zones", {
+    name: "example.test",
+    kind: "primary",
+    serial: "counter",
+    soa: { mname: "ns1.example.test", rname: "hostmaster.example.test" },
+    name_servers: ["ns1.example.test"],
+  });
+  const stored = async (type: string) => (await api.get<{ items: { ttl: number; records: object[] }[] }>(`/dns/zones/${id}/records`, { type })).items.map(({ ttl, records }) => ({ ttl, records }));
+  await page.goto(`/dns/zones/${id}`);
+  const digest = "ab".repeat(32);
+  const ds = { key_tag: "12345", algorithm: "13", digest_type: "2", digest };
+  await addRrset(page, "lab", "DS", ds);
+  await addRrset(page, "_25._tcp.mail", "TLSA", { usage: "3", selector: "1", matching_type: "1", data: digest });
+  await expect(record(page, "_25._tcp.mail/TLSA/0").locator('[data-col="data"]')).toHaveText(`3 1 1 ${digest}`);
+  await addRrset(page, "shop", "HTTPS", { priority: "1", target: ".", params: "port=8443 alpn=h2,h3" });
+  await addRrset(page, "shop", "HTTPS", { priority: "2", target: "www", params: "" });
+  await editCell(page, "shop/HTTPS/0", "ttl", "600");
+  await editCell(page, "shop/HTTPS/0", "data", "1 . alpn=h3");
+  await expect(record(page, "shop/HTTPS/0").locator('[data-col="data"]')).toHaveText("1 . alpn=h3");
+  expect(await stored("DS")).toEqual([{ ttl: 3600, records: [{ type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest }] }]);
+  expect(await stored("HTTPS")).toEqual([
+    { ttl: 600, records: [{ type: "HTTPS", priority: 2, target: "www.example.test", params: [] }, { type: "HTTPS", priority: 1, target: ".", params: [{ key: 1, value: "026833" }] }] },
+  ]);
+
+  // The zone itself is no place for a DS, and the dialog says so at the name.
+  await page.getByTestId("dns-rrset-add").click();
+  const dialog = page.getByTestId("dialog-rrset-form");
+  await dialog.getByTestId("field-type").selectOption("DS");
+  for (const [field, text] of Object.entries({ name: "@", ...ds })) await dialog.getByTestId(`field-${field}`).fill(text);
+  await dialog.getByTestId("form-submit").click();
+  await expect(dialog.getByTestId("field-error")).toHaveAttribute("data-field", "name");
+
+  // The e2e server runs Lab, whose zones take the names of DHCP clients until one says no.
+  const policy = async () => (await api.get<{ update?: object }>(`/dns/zones/${id}`)).update;
+  await page.goto(`/dns/zones/${id}/settings`);
+  const form = page.getByTestId("zone-settings");
+  await expect(form.getByTestId("field-name_servers")).toHaveValue("ns1.example.test");
+  await form.getByTestId("field-update.protected_labels").fill("proxy");
+  await form.getByTestId("form-submit").click();
+  await expect.poll(policy).toEqual({ allowed: [], require_tsig: true, may_replace_ipam: false, protected_labels: ["proxy"] });
+  await expect(form.getByTestId("form-submit")).toBeEnabled();
+  await expect(form.getByTestId("field-update.dhcp")).toBeChecked();
+  await form.getByTestId("field-update.dhcp").uncheck();
+  await form.getByTestId("form-submit").click();
+  await expect.poll(policy).toEqual({ allowed: [], require_tsig: true, may_replace_ipam: false, protected_labels: ["proxy"], dhcp: false });
 });
 
 test("keeps an RRset of IPAM read-only until it is taken over", async ({ page, signedIn }) => {

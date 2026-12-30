@@ -9,7 +9,7 @@ export type SvcRecord = Extract<RecordData, { type: "SVCB" | "HTTPS" }>;
 // form (hex); the presentation format of section 2.1 is `priority target key=value ...` in key
 // order, the registered keys by name (section 14.3.2) and any other as `keyNNNNN`.
 
-/** The registered keys of RFC 9460 by number. */
+/** The keys with a name, by number: RFC 9460, dohpath of RFC 9461 and ohttp of RFC 9540, as on the server. */
 const SVC_KEYS: Readonly<Record<number, string>> = {
   0: "mandatory",
   1: "alpn",
@@ -18,10 +18,20 @@ const SVC_KEYS: Readonly<Record<number, string>> = {
   4: "ipv4hint",
   5: "ech",
   6: "ipv6hint",
+  7: "dohpath",
+  8: "ohttp",
 };
 
 function keyName(key: number): string {
   return SVC_KEYS[key] ?? `key${key}`;
+}
+
+/** The number of a key as it is written, a name or `keyNNNNN`; null when it is none. */
+export function svcKey(name: string): number | null {
+  const text = name.toLowerCase();
+  const named = Object.keys(SVC_KEYS).find((key) => SVC_KEYS[Number(key)] === text);
+  const key = Number(named ?? /^key(0|[1-9]\d{0,4})$/.exec(text)?.[1] ?? NaN);
+  return key <= 65_535 ? key : null;
 }
 
 /** The bytes of a hex string, or null when it is not one. */
@@ -35,17 +45,17 @@ function hexBytes(hex: string): number[] | null {
 const BACKSLASH = "\\";
 
 /** A byte string as a zone file character-string without quotes (RFC 1035 section 5.1): the
- * printable ASCII characters as they are, a backslash and a double quote with a backslash in
- * front, every other byte (the space too) as a backslash and three decimal digits. In an alpn
- * list (`list`) a comma and a backslash of an identifier are escaped for the list first and then
- * for the zone file, RFC 9460 appendix D: `\\,` and `\\\\`. */
+ * printable ASCII characters as they are, a backslash, a double quote, a semicolon and a
+ * parenthesis with a backslash in front, every other byte (the space too) as a backslash and
+ * three decimal digits. In an alpn list (`list`) a comma and a backslash of an identifier are
+ * escaped for the list first and then for the zone file, RFC 9460 appendix D: `\\,` and `\\\\`. */
 function escapeBytes(bytes: readonly number[], list = false): string {
   let out = "";
   for (const byte of bytes) {
     const c = String.fromCharCode(byte);
     if (byte < 0x21 || byte > 0x7e) out += `${BACKSLASH}${String(byte).padStart(3, "0")}`;
     else if (list && (c === "," || c === BACKSLASH)) out += c === "," ? `${BACKSLASH}${BACKSLASH},` : BACKSLASH.repeat(4);
-    else if (c === BACKSLASH || c === '"') out += `${BACKSLASH}${c}`;
+    else if ('\\";()'.includes(c)) out += `${BACKSLASH}${c}`;
     else out += c;
   }
   return out;
@@ -100,6 +110,7 @@ function knownValue(key: number, bytes: readonly number[]): string | null {
       return ids.length > 0 ? ids.join(",") : null;
     }
     case 2:
+    case 8:
       return bytes.length === 0 ? "" : null;
     case 3:
       return bytes.length === 2 ? String(u16(0)) : null;
@@ -109,6 +120,8 @@ function knownValue(key: number, bytes: readonly number[]): string | null {
       return bytes.length > 0 ? btoa(String.fromCharCode(...bytes)) : null;
     case 6:
       return bytes.length > 0 && bytes.length % 16 === 0 ? chunks(16).map(ipv6).join(",") : null;
+    case 7:
+      return bytes.length > 0 ? escapeBytes(bytes) : null;
     default:
       return null;
   }

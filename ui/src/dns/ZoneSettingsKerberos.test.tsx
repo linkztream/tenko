@@ -73,6 +73,19 @@ describe("saving the update section keeps what the form does not edit", () => {
     expect(storedPolicy()).toMatchObject({ dhcp: true, kerberos: { owner_hold_days: 21 } });
   });
 
+  it.each([true, false])("sends the stored policy with the DHCP switch alone changed from %s", async (dhcp) => {
+    const stored: Policy = { allowed: [DNS_IDS.acl.internal, DNS_IDS.acl.peers], require_tsig: false, may_replace_ipam: true, protected_labels: ["proxy", "intranet"], dhcp, kerberos: kerberos() };
+    givenPolicy(stored);
+    const writes = recordWrites();
+    const { form } = await settings();
+    expect(input(form, "field-update.dhcp").checked).toBe(dhcp);
+    fireEvent.click(input(form, "field-update.dhcp"));
+    fireEvent.click(within(form).getByTestId("form-submit"));
+    expect(await screen.findByText("Settings of example.test saved")).toBeTruthy();
+    expect(patches(writes).map((w) => w.body?.update)).toEqual([{ ...stored, dhcp: !dhcp }]);
+    expect(storedPolicy()).toEqual({ ...stored, dhcp: !dhcp });
+  });
+
   it("leaves the policy out when only another section changed", async () => {
     givenPolicy({ allowed: [], require_tsig: true, may_replace_ipam: false, dhcp: false, kerberos: kerberos() });
     const writes = recordWrites();

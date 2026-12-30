@@ -3,15 +3,29 @@
 // for the editors, and the local checks a form makes before the server decides. No DOM, no
 // i18n: errors are short codes that the views translate (`dns.check.<code>`).
 import { normalizeIp, parseCidr, parseIp } from "../ipam/ip";
-import { svcbText } from "./svcb";
+import { svcbText, svcKey, type SvcRecord } from "./svcb";
 import type { AclEntry, Origin, RecordData, RecordDiff, RrSet, Zone, ZoneKind } from "./types";
 
 /** The largest TTL (RFC 2181: 2^31 - 1 seconds). */
 export const MAX_TTL = 2_147_483_647;
 
 /** The types the record editors write; others are shown and deleted but not edited as text. */
-export const EDITABLE_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT", "CAA", "DNAME", "DS"] as const;
+export const EDITABLE_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT", "CAA", "DNAME", "DS", "TLSA", "SVCB", "HTTPS"] as const;
 export type EditableType = (typeof EDITABLE_TYPES)[number];
+
+/** The types that a form takes field by field, in the order of their zone file form. The last field takes what is left of a line. */
+export const DATA_FIELDS = {
+  DS: ["key_tag", "algorithm", "digest_type", "digest"],
+  TLSA: ["usage", "selector", "matching_type", "data"],
+  SVCB: ["priority", "target", "params"],
+  HTTPS: ["priority", "target", "params"],
+} as const;
+export type FieldType = keyof typeof DATA_FIELDS;
+export type DataField = (typeof DATA_FIELDS)[FieldType][number];
+
+export function hasFields(type: string): type is FieldType {
+  return Object.hasOwn(DATA_FIELDS, type);
+}
 
 export function isEditableType(type: string): type is EditableType {
   return (EDITABLE_TYPES as readonly string[]).includes(type);
@@ -29,10 +43,15 @@ export type CheckCode =
   | "srv"
   | "mx"
   | "caa"
-  | "ds"
   | "txt"
   | "empty"
   | "type";
+
+/** What is wrong with one field of `DATA_FIELDS`; the views show `dns.check.<code>` with the arguments. */
+export interface FieldProblem {
+  code: "range" | "hex" | "hex_length" | "svc_target" | "svc_key" | "svc_twice" | "svc_value";
+  args?: Record<string, string | number>;
+}
 
 // ---------------------------------------------------------------------------------
 // Names
@@ -213,10 +232,16 @@ function uint(text: string | undefined, max: number): number | null {
   return n <= max ? n : null;
 }
 
-/** The octets of a whole DS digest by digest type: SHA-1, SHA-256, SHA-384. */
+/**
+ * The octets of a whole digest by its type: SHA-1, SHA-256 and SHA-384 of a DS (RFC 4034, 4509 and
+ * 6605), SHA-256 and SHA-512 of a TLSA (RFC 6698). The server stores a cut one: the child zone of
+ * such a DS then fails at every validating resolver, and such a TLSA matches no certificate.
+ */
 const DS_OCTETS: Record<number, number> = { 1: 20, 2: 32, 4: 48 };
+const TLSA_OCTETS: Record<number, number> = { 1: 32, 2: 64 };
 
-export type Parsed = { ok: true; data: RecordData } | { ok: false; code: CheckCode };
+/** The record, or what is wrong: with the text as a whole, or with one field of `DATA_FIELDS`. */
+export type Parsed = { ok: true; data: RecordData } | { ok: false; code: CheckCode } | ({ ok: false; field: DataField } & FieldProblem);
 
 const bad = (code: CheckCode): Parsed => ({ ok: false, code });
 
@@ -277,18 +302,140 @@ export function parseRecord(type: string, text: string, zone: string, from?: Rec
         ? { ok: true, data: { type: "CAA", flags, tag: from?.type === "CAA" && from.tag.toLowerCase() === tag ? from.tag : tag, value: value[0] ?? "" } }
         : bad("caa");
     }
-    case "DS": {
-      const [tag, algorithm, digestType] = [uint(parts[0], 65535), uint(parts[1], 255), uint(parts[2], 255)];
-      const digest = parts.slice(3).join("").toLowerCase();
-      if (tag === null || algorithm === null || digestType === null || !/^([0-9a-f]{2})+$/.test(digest)) return bad("ds");
-      // The server stores a cut digest, and the child zone would then fail at every validating resolver.
-      const octets = DS_OCTETS[digestType];
-      if (octets !== undefined && digest.length !== 2 * octets) return bad("ds");
-      return { ok: true, data: { type: "DS", key_tag: tag, algorithm, digest_type: digestType, digest } };
+    case "DS":
+    case "TLSA":
+    case "SVCB":
+    case "HTTPS": {
+      const parsed = parseFields(type, splitFields(type, t), zone);
+      if (parsed.ok) return parsed;
+      const [[field, problem]] = Object.entries(parsed.problems) as [[DataField, FieldProblem]];
+      return { ok: false, field, ...problem };
     }
     default:
       return bad("type");
   }
+}
+
+/** A record of `type` in its zone file form as the texts of its fields, "" for each one that is missing. */
+export function splitFields(type: FieldType, text: string): string[] {
+  const { length } = DATA_FIELDS[type];
+  return (new RegExp(`^${"(\\S*)\\s*".repeat(length - 1)}(.*)$`, "s").exec(text.trim()) ?? []).slice(1);
+}
+
+/** The record of the texts of its fields (`DATA_FIELDS`), or what is wrong with each bad one, in their order. */
+export function parseFields(
+  type: FieldType,
+  texts: readonly string[],
+  zone: string,
+): { ok: true; data: RecordData } | { ok: false; problems: Partial<Record<DataField, FieldProblem>> } {
+  const problems: Partial<Record<DataField, FieldProblem>> = {};
+  const [a = "", b = "", c = "", d = ""] = texts.map((text) => text.trim());
+  const number = (field: DataField, text: string, max: number): number => {
+    const n = uint(text, max);
+    if (n === null) problems[field] = { code: "range", args: { max } };
+    return n ?? 0;
+  };
+  const hex = (field: DataField, text: string, octets: number | undefined): string => {
+    const digits = text.replace(/\s+/g, "").toLowerCase();
+    if (!/^([0-9a-f]{2})+$/.test(digits)) problems[field] = { code: "hex" };
+    else if (octets !== undefined && digits.length !== 2 * octets) problems[field] = { code: "hex_length", args: { count: 2 * octets, given: digits.length } };
+    return digits;
+  };
+  let data: RecordData;
+  if (type === "DS") {
+    data = {
+      type,
+      key_tag: number("key_tag", a, 65535),
+      algorithm: number("algorithm", b, 255),
+      digest_type: number("digest_type", c, 255),
+      digest: hex("digest", d, DS_OCTETS[Number(c)]),
+    };
+  } else if (type === "TLSA") {
+    data = {
+      type,
+      usage: number("usage", a, 255),
+      selector: number("selector", b, 255),
+      matching_type: number("matching_type", c, 255),
+      data: hex("data", d, TLSA_OCTETS[Number(c)]),
+    };
+  } else {
+    const priority = number("priority", a, 65535);
+    const name = target(b, zone);
+    if (name === null) problems.target = { code: "svc_target" };
+    const params = parseSvcParams(c);
+    if (!Array.isArray(params)) problems.params = params;
+    data = { type, priority, target: name ?? "", params: Array.isArray(params) ? params : [] };
+  }
+  return Object.keys(problems).length > 0 ? { ok: false, problems } : { ok: true, data };
+}
+
+// The parameters of an SVCB or HTTPS record, read by the rules of the server's zone file reader
+// (crates/tenko-dns/src/zone/zonefile/svcb.rs). `svcbText` writes them. A value is worked on as a
+// string with one character for each octet, and is hexadecimal in the record.
+
+const octetHex = (octets: string): string => [...octets].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+const u16Hex = (n: number): string => n.toString(16).padStart(4, "0");
+
+/** The items of a comma-separated list, where a backslash keeps the next character in its item; null when one is empty. */
+function listItems(text: string): string[] | null {
+  if (!/^(?:[^\\,]|\\.)+(?:,(?:[^\\,]|\\.)+)*$/s.test(text)) return null;
+  return (text.match(/(?:[^\\,]|\\.)+/gs) ?? []).map((item) => item.replace(/\\(.)/gs, "$1"));
+}
+
+/** The value of a key with a name in wire form (RFC 9460 section 7, RFC 9461, RFC 9540); null when it does not fit the key. */
+function svcValue(key: number, value: string): string | null {
+  const each = (wire: (item: string) => string | null): string | null => {
+    const items = listItems(value)?.map(wire);
+    return items && !items.includes(null) ? items.join("") : null;
+  };
+  switch (key) {
+    case 0: {
+      const keys = (listItems(value) ?? [""]).map((name) => svcKey(name) ?? -1).sort((x, y) => x - y);
+      return keys[0] === -1 || new Set(keys).size < keys.length ? null : keys.map(u16Hex).join("");
+    }
+    case 1:
+      return each((id) => (id.length <= 255 ? octetHex(String.fromCharCode(id.length) + id) : null));
+    case 3: {
+      const port = uint(value, 65535);
+      return port === null ? null : u16Hex(port);
+    }
+    case 4:
+    case 6:
+      return each((item) => {
+        const ip = parseIp(item);
+        return ip?.version === key ? ip.value.toString(16).padStart(key === 4 ? 8 : 32, "0") : null;
+      });
+    case 5:
+      return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==|[A-Za-z0-9+/][A-Za-z0-9+/=]))$/.test(value) ? octetHex(atob(value)) : null;
+    case 7:
+      return value === "" ? null : octetHex(value);
+    default:
+      return value === "" ? "" : null;
+  }
+}
+
+/**
+ * The parameters in key order, or what is wrong with the first bad one. A semicolon and a parenthesis stand
+ * in quotes or after a backslash: a zone file has them for a comment and for a record of several lines.
+ */
+function parseSvcParams(text: string): SvcRecord["params"] | FieldProblem {
+  const word = /(?:[^\s"\\;()]|\\.|"(?:[^"\\]|\\.)*")+/gs;
+  const open = text.replace(word, "").trim();
+  if (open !== "") return { code: "svc_key", args: { param: open } };
+  const params: SvcRecord["params"] = [];
+  for (const typed of text.match(word) ?? []) {
+    const [, name = typed, quoted, plain] = /^([^="]+)(?:=(?:"((?:[^"\\]|\\.)*)"|((?:[^"\\]|\\.)*)))?$/s.exec(typed) ?? [];
+    const key = svcKey(name);
+    if (key === null) return { code: "svc_key", args: { param: name } };
+    if (params.some((p) => p.key === key)) return { code: "svc_twice", args: { param: name } };
+    const written = quoted ?? plain ?? "";
+    const bytes = /^(?:[^\\]|\\\d{3}|\\\D)*$/s.test(written) ? octets(written) : [256];
+    const value = bytes.every((byte) => byte < 256) ? bytes.map((byte) => String.fromCharCode(byte)).join("") : null;
+    const wire = value === null ? null : /^key/i.test(name) ? octetHex(value) : svcValue(key, value);
+    if (wire === null) return { code: "svc_value", args: { param: name } };
+    params.push({ key, value: wire });
+  }
+  return params.sort((x, y) => x.key - y.key);
 }
 
 /** Parses one record per line; the first bad line answers its code and line number (from 1). */
@@ -296,13 +443,13 @@ export function parseRecords(
   type: string,
   text: string,
   zone: string,
-): { ok: true; records: RecordData[] } | { ok: false; code: CheckCode; line: number } {
+): { ok: true; records: RecordData[] } | (Exclude<Parsed, { ok: true }> & { line: number }) {
   const lines = text.split("\n").map((l) => l.trim());
   const records: RecordData[] = [];
   for (const [i, line] of lines.entries()) {
     if (line === "") continue;
     const parsed = parseRecord(type, line, zone);
-    if (!parsed.ok) return { ok: false, code: parsed.code, line: i + 1 };
+    if (!parsed.ok) return { ...parsed, line: i + 1 };
     records.push(parsed.data);
   }
   if (records.length === 0) return { ok: false, code: "empty", line: 1 };

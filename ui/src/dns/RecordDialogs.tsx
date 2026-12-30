@@ -2,16 +2,35 @@
 // the diff of its dry run and Apply, and the confirmation that takes over an RRset another writer owns
 // (IPAM keeps `ipam` records; a change of one replaces it and makes it manual).
 import { createSignal, For, Show, untrack } from "solid-js";
+import { Dynamic } from "solid-js/web";
+import { errorMessage, isApiError } from "../api/problem";
 import { newIdempotencyKey, outcomeUnknown } from "../api/client";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { ErrorNotice, Notice } from "../components/Notice";
-import { t } from "../i18n";
-import type { BatchResult, RecordChange, RrSet, Zone } from "./api";
-import { diffKind, EDITABLE_TYPES, ownerName, parseRecords, parseTtl, recordText, relativeName, validName, type EditableType } from "./model";
+import { t, type MessageKey } from "../i18n";
+import type { BatchResult, RecordChange, RecordData, RrSet, Zone } from "./api";
+import {
+  DATA_FIELDS,
+  diffKind,
+  EDITABLE_TYPES,
+  hasFields,
+  inZone,
+  ownerName,
+  parseFields,
+  parseRecords,
+  parseTtl,
+  recordText,
+  relativeName,
+  splitFields,
+  validName,
+  type DataField,
+  type EditableType,
+  type FieldType,
+} from "./model";
 import { checkMessage, describedBy, Field, originWord } from "./Parts";
 
-/** An example of the data of each type, one record per line, for the help line. */
-const EXAMPLE: Record<EditableType, string> = {
+/** An example of the data of each type that is typed one record per line, for the help line. */
+const EXAMPLE: Record<Exclude<EditableType, FieldType>, string> = {
   A: "192.0.2.10",
   AAAA: "2001:db8::10",
   CNAME: "www",
@@ -22,9 +41,10 @@ const EXAMPLE: Record<EditableType, string> = {
   SRV: "0 100 389 ldap",
   TXT: '"v=spf1 -all"',
   CAA: '0 issue "ca.example.test"',
-  // In groups, so the line wraps on a narrow screen.
-  DS: "12345 13 2 0123456789abcdef 0123456789abcdef 0123456789abcdef 0123456789abcdef",
 };
+
+/** The help of the name for the types that stand at a name of a special kind. */
+const NAME_HELP: Partial<Record<string, MessageKey>> = { DS: "dns.rrset.field.ds_help", TLSA: "dns.rrset.field.tlsa_help" };
 
 /** The idempotency key of a request, for one dialog: only the request before, sent again from the same dialog, is a retry. */
 export type KeyOf = (request: string) => string;
@@ -49,19 +69,76 @@ export function RrsetDialog(props: {
   onClose: () => void;
 }) {
   let first!: HTMLInputElement | HTMLTextAreaElement;
+  let form!: HTMLFormElement;
   // The RRset and the zone are fixed for the life of the dialog.
   const { fixed, zoneName, zoneTtl } = untrack(() => ({ fixed: props.rrset, zoneName: props.zone.name, zoneTtl: props.zone.soa.ttl }));
   const [name, setName] = createSignal(fixed ? relativeName(fixed.name, zoneName) : "");
   const [type, setType] = createSignal<string>(fixed?.type ?? "A");
   const [ttl, setTtl] = createSignal(String(fixed?.ttl ?? zoneTtl ?? 3600));
   const [data, setData] = createSignal("");
+  /** The fields of a type that has its own (`DATA_FIELDS`), in their order. */
+  const [parts, setParts] = createSignal<readonly string[]>([]);
   const [errors, setErrors] = createSignal<Record<string, string>>({});
   const [error, setError] = createSignal<unknown>();
   const [busy, setBusy] = createSignal(false);
 
   const keyOf = requestKeys();
 
-  const example = () => EXAMPLE[type() as EditableType] ?? "";
+  const example = () => EXAMPLE[type() as keyof typeof EXAMPLE] ?? "";
+  const fieldType = () => {
+    const kind = type();
+    return hasFields(kind) ? kind : undefined;
+  };
+  const nameHelp = () => t(NAME_HELP[type()] ?? "dns.rrset.field.name_help", { zone: props.zone.name });
+
+  /** The records that were typed; what is wrong with them goes to `e`, by field. */
+  const typedRecords = (e: Record<string, string>): RecordData[] => {
+    const kind = fieldType();
+    if (kind) {
+      const parsed = parseFields(kind, parts(), props.zone.name);
+      if (parsed.ok) return [parsed.data];
+      for (const [field, problem] of Object.entries(parsed.problems)) e[field] = checkMessage(problem);
+      return [];
+    }
+    const parsed = parseRecords(type(), data(), props.zone.name);
+    if (parsed.ok) return parsed.records;
+    e.data = t("dns.record.line_error", { line: parsed.line, message: checkMessage(parsed) });
+    return [];
+  };
+
+  /**
+   * A whole line pasted into the first field fills all of them. One that starts with its name fills in the name
+   * and the TTL too, and is refused beside another name: its record belongs nowhere else.
+   */
+  const onPaste = (event: ClipboardEvent, kind: FieldType) => {
+    const line = (event.clipboardData?.getData("text") ?? "").trim();
+    const [head = "", owner, seconds] = new RegExp(`^(?:(?!IN\\s)(\\S+)\\s+)?(?:(\\d+)\\s+)?(?:IN\\s+)?${kind}\\s+`, "i").exec(line) ?? [];
+    const texts = splitFields(kind, line.slice(head.length));
+    if (!/^\d+$/.test(texts[0] ?? "") || !texts[1]) return;
+    event.preventDefault();
+    if (line.includes("\n")) {
+      setErrors({ [DATA_FIELDS[kind][0]]: t("dns.data.one_line") });
+      return;
+    }
+    if (owner && name().trim() === "") setName(owner);
+    const stands = owner && ownerName(owner, props.zone.name);
+    if (stands && stands !== ownerName(name(), props.zone.name)) {
+      setErrors({ name: t("dns.data.other_name", { name: stands }) });
+      first.focus();
+      return;
+    }
+    // The TTL is one for a whole set: one that stands keeps its own.
+    if (seconds && !fixed) setTtl(seconds);
+    setParts(texts);
+    setErrors({});
+  };
+
+  const changeType = (next: string) => {
+    // SVCB and HTTPS have the same fields: what was typed stays.
+    if (String(DATA_FIELDS[next as FieldType]) !== String(DATA_FIELDS[type() as FieldType])) setParts([]);
+    setType(next);
+    setErrors({});
+  };
 
   const submit = async (event: Event) => {
     event.preventDefault();
@@ -69,21 +146,31 @@ export function RrsetDialog(props: {
     const e: Record<string, string> = {};
     const owner = ownerName(name(), props.zone.name);
     if (!validName(owner)) e.name = t("dns.check.name");
+    else if (!inZone(owner, props.zone.name)) e.name = t("dns.check.outside");
     const seconds = parseTtl(ttl());
     if (seconds === null) e.ttl = t("dns.check.ttl");
-    const parsed = parseRecords(type(), data(), props.zone.name);
-    if (!parsed.ok) e.data = t("dns.record.line_error", { line: parsed.line, message: checkMessage(parsed.code) });
+    const records = typedRecords(e);
     setErrors(e);
-    if (Object.keys(e).length > 0 || !parsed.ok) return;
+    if (Object.keys(e).length > 0) {
+      const bad = form.querySelector<HTMLElement>('[aria-invalid="true"]');
+      bad?.focus();
+      // The message stands below its field, where the buttons cover it on a phone.
+      bad?.closest(".field")?.scrollIntoView?.({ block: "center" });
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
       // A TTL sets the whole RRset: one that nobody touched may be older than the server's.
       const untouched = fixed && !props.deleted && seconds === fixed.ttl;
-      await props.onSubmit({ op: "add", name: owner, type: type(), ...(untouched ? {} : { ttl: seconds }), records: parsed.records }, keyOf);
+      await props.onSubmit({ op: "add", name: owner, type: type(), ...(untouched ? {} : { ttl: seconds }), records }, keyOf);
       props.onClose();
     } catch (err) {
-      setError(err);
+      // The fields of the data were checked, so these refusals are about the name.
+      if (fieldType() && (isApiError(err, "dns.record.invalid") || isApiError(err, "dns.record.conflict"))) {
+        setErrors({ name: errorMessage(err) });
+        first.focus();
+      } else setError(err);
     } finally {
       setBusy(false);
     }
@@ -94,9 +181,9 @@ export function RrsetDialog(props: {
   return (
     <Dialog label={title()} onClose={props.onClose} class="dialog wide dns-dialog" testid="dialog-rrset-form" initialFocus={() => first}>
       <h2 class="dialog-title">{title()}</h2>
-      <form class="dialog-body dns-form" onSubmit={(e) => void submit(e)} novalidate>
+      <form ref={form} class="dialog-body dns-form" onSubmit={(e) => void submit(e)} novalidate>
         <div class="field-row">
-          <Field id="name" label={t("dns.rrset.field.name")} error={errors().name} help={t("dns.rrset.field.name_help", { zone: props.zone.name })}>
+          <Field id="name" label={t("dns.rrset.field.name")} error={errors().name} help={nameHelp()}>
             <input
               ref={(el) => {
                 if (!fixed) first = el;
@@ -114,7 +201,7 @@ export function RrsetDialog(props: {
             />
           </Field>
           <Field id="type" label={t("dns.rrset.field.type")}>
-            <select id="dns-f-type" class="select" value={type()} disabled={!!fixed} data-testid="field-type" onChange={(e) => setType(e.currentTarget.value)}>
+            <select id="dns-f-type" class="select" value={type()} disabled={!!fixed} data-testid="field-type" onChange={(e) => changeType(e.currentTarget.value)}>
               <For each={EDITABLE_TYPES}>{(k) => <option value={k}>{k}</option>}</For>
             </select>
           </Field>
@@ -131,22 +218,59 @@ export function RrsetDialog(props: {
             />
           </Field>
         </div>
-        <Field id="data" label={t("dns.rrset.field.data")} error={errors().data} help={t(type() === "DS" ? "dns.rrset.field.ds_help" : "dns.rrset.field.data_help", { example: example() })}>
-          <textarea
-            ref={(el) => {
-              if (fixed) first = el;
-            }}
-            id="dns-f-data"
-            class="input mono"
-            rows={4}
-            value={data()}
-            spellcheck={false}
-            aria-invalid={errors().data ? "true" : undefined}
-            aria-describedby={describedBy("data", errors().data, "help")}
-            data-testid="field-data"
-            onInput={(e) => setData(e.currentTarget.value)}
-          />
-        </Field>
+        <Show
+          when={fieldType()}
+          keyed
+          fallback={
+            <Field id="data" label={t("dns.rrset.field.data")} error={errors().data} help={t("dns.rrset.field.data_help", { example: example() })}>
+              <textarea
+                ref={(el) => {
+                  if (fixed) first = el;
+                }}
+                id="dns-f-data"
+                class="input mono"
+                rows={4}
+                value={data()}
+                spellcheck={false}
+                aria-invalid={errors().data ? "true" : undefined}
+                aria-describedby={describedBy("data", errors().data, "help")}
+                data-testid="field-data"
+                onInput={(e) => setData(e.currentTarget.value)}
+              />
+            </Field>
+          }
+        >
+          {(kind) => {
+            const fields: readonly DataField[] = DATA_FIELDS[kind];
+            const control = (field: DataField, i: number) => (
+              <Field id={field} label={t(`dns.data.${field}`)} error={errors()[field]} help={t(`dns.data.${field}_help`)}>
+                <Dynamic
+                  component={i === fields.length - 1 ? "textarea" : "input"}
+                  ref={(el: HTMLInputElement | HTMLTextAreaElement) => {
+                    if (fixed && i === 0) first = el;
+                  }}
+                  id={`dns-f-${field}`}
+                  class="input mono"
+                  value={parts()[i] ?? ""}
+                  spellcheck={false}
+                  autocomplete="off"
+                  aria-invalid={errors()[field] ? "true" : undefined}
+                  aria-describedby={describedBy(field, errors()[field], "help")}
+                  data-testid={`field-${field}`}
+                  onPaste={(e: ClipboardEvent) => i === 0 && onPaste(e, kind)}
+                  onInput={(e: InputEvent & { currentTarget: HTMLInputElement }) => setParts(fields.map((_, j) => (j === i ? e.currentTarget.value : (parts()[j] ?? ""))))}
+                />
+              </Field>
+            );
+            return (
+              <>
+                <p class="help">{t("dns.data.line_help", { field: t(`dns.data.${DATA_FIELDS[kind][0]}`) })}</p>
+                <div class="field-row">{fields.slice(0, -1).map(control)}</div>
+                {control(fields[fields.length - 1] as DataField, fields.length - 1)}
+              </>
+            );
+          }}
+        </Show>
         <ErrorNotice error={error()} />
         <div class="dialog-actions">
           <button type="button" class="btn ghost" data-testid="form-cancel" onClick={() => props.onClose()}>

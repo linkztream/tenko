@@ -53,15 +53,25 @@ const setOf = (name: string, type: string) => sets().find((s) => s.name === name
 const batches = (writes: ReturnType<typeof recordWrites>) => writes().filter((w) => w.url.includes("/records/batch"));
 const ds = (key_tag: number, octet: string) => ({ type: "DS" as const, key_tag, algorithm: 13, digest_type: 2, digest: octet.repeat(32) });
 
-/** Opens the dialog of a new RRset and fills in a DS. */
-async function fillDs(name: string, data: string): Promise<HTMLElement> {
+/** Types into the fields of the record dialog, by their names. */
+function fillFields(dialog: HTMLElement, fields: Record<string, string>): void {
+  for (const [field, value] of Object.entries(fields)) fireEvent.input(within(dialog).getByTestId(`field-${field}`), { target: { value } });
+}
+
+/** Opens the dialog of a new RRset and fills in the fields of its type. */
+async function fillRecord(name: string, type: string, fields: Record<string, string>): Promise<HTMLElement> {
   fireEvent.click(screen.getByTestId("dns-rrset-add"));
   const dialog = await screen.findByTestId("dialog-rrset-form");
-  fireEvent.input(within(dialog).getByTestId("field-name"), { target: { value: name } });
-  fireEvent.change(within(dialog).getByTestId("field-type"), { target: { value: "DS" } });
-  fireEvent.input(within(dialog).getByTestId("field-data"), { target: { value: data } });
+  fireEvent.change(within(dialog).getByTestId("field-type"), { target: { value: type } });
+  fillFields(dialog, { name, ...fields });
   return dialog;
 }
+
+const DS_FIELDS = { key_tag: "12345", algorithm: "13", digest_type: "2", digest: "ab".repeat(32) };
+/** What a dialog says is wrong, by field. */
+const fieldErrorsOf = (dialog: HTMLElement) => Object.fromEntries(within(dialog).queryAllByTestId("field-error").map((e) => [e.dataset.field, e.textContent]));
+const addRecord = (dialog: HTMLElement) => fireEvent.click(within(dialog).getByTestId("form-submit"));
+const dialogGone = () => waitFor(() => expect(screen.queryByTestId("dialog-rrset-form")).toBeNull());
 
 const www = () => setOf("www.example.test", "A");
 const a = (address: string) => ({ type: "A" as const, address });
@@ -258,25 +268,191 @@ describe("the record grid", () => {
     await waitFor(() => expect(rows("dns-records").map((r) => r.dataset.key)).toContain("printer/A/1"));
   });
 
-  it("adds a DS record through the dialog and refuses a cut digest at its line", async () => {
+  it("adds a DS record through the dialog and refuses a cut digest at its field", async () => {
     const writes = recordWrites();
-    open();
+    const view = open();
     await loaded();
-    const dialog = await fillDs("lab", `12345 13 2 ${"AB".repeat(32)}\n12346 13 2 ${"CD".repeat(31)}`);
+    const dialog = await fillRecord("lab", "DS", { ...DS_FIELDS, digest: "CD".repeat(31) });
     // The records go in the parent zone, which is the mistake the form invites.
     expect(within(dialog).getByText(/A DS goes in the parent zone, at the name of the child zone\./)).toBeTruthy();
-    fireEvent.click(within(dialog).getByTestId("form-submit"));
-    expect((await within(dialog).findByTestId("field-error")).textContent).toBe(
-      "Line 2: A DS record is four fields: key tag, algorithm, digest type and the whole digest in hexadecimal, without the name and IN DS.",
-    );
+    addRecord(dialog);
+    await waitFor(() => expect(fieldErrorsOf(dialog)).toEqual({ digest: "This needs 64 characters and has 62. Copy the whole digest." }));
+    expect(document.activeElement).toBe(within(dialog).getByTestId("field-digest"));
+    expect(within(dialog).getByTestId("field-digest").getAttribute("aria-invalid")).toBe("true");
+    expect(await axeViolations(view.container)).toEqual([]);
     expect(batches(writes)).toHaveLength(0);
-    fireEvent.input(within(dialog).getByTestId("field-data"), { target: { value: `12345 13 2 ${"AB".repeat(32)}` } });
-    fireEvent.click(within(dialog).getByTestId("form-submit"));
-    await waitFor(() => expect(screen.queryByTestId("dialog-rrset-form")).toBeNull());
+    fillFields(dialog, { digest: `${"AB".repeat(28)}\n ${"AB".repeat(4)}` });
+    addRecord(dialog);
+    await dialogGone();
     expect(batches(writes)[0]?.body).toEqual({
       changes: [{ op: "add", name: "lab.example.test", type: "DS", ttl: 3600, records: [ds(12345, "ab")] }],
     });
     await waitFor(() => expect(rows("dns-records").map((r) => r.dataset.key)).toContain("lab/DS/0"));
+  });
+
+  it("fills the fields from a pasted line, also from the one that the DNSSEC tab copies", async () => {
+    open();
+    await loaded();
+    const dialog = await fillRecord("lab", "DS", {});
+    const value = (field: string) => (within(dialog).getByTestId(`field-${field}`) as HTMLInputElement).value;
+    const paste = (text: string) => fireEvent.paste(within(dialog).getByTestId("field-key_tag"), { clipboardData: { getData: () => text } });
+    const read = () => ["key_tag", "algorithm", "digest_type", "digest"].map(value);
+    const empty = { key_tag: "", algorithm: "", digest_type: "", digest: "" };
+    expect(within(dialog).getByText("One record at a time. A whole line that you paste into Key tag fills in all the fields.")).toBeTruthy();
+    const line = `12345 13 2 ${"AB".repeat(32)}`;
+    for (const text of [`${line}\n`, `lab.example.test. IN DS ${line}`, `LAB IN DS ${line}`, `IN DS ${line}`, `DS ${line}`]) {
+      fillFields(dialog, empty);
+      expect(paste(text)).toBe(false);
+      expect(read()).toEqual(["12345", "13", "2", "AB".repeat(32)]);
+      expect([value("name"), value("ttl")]).toEqual(["lab", "3600"]);
+    }
+    // A number alone: the browser pastes it into the field as it is.
+    fillFields(dialog, empty);
+    expect(paste("12345")).toBe(true);
+    // Two records, as the DNSSEC tab copies them while a key is replaced: the browser would join the lines.
+    expect(paste(`lab.example.test. IN DS ${line}\nlab.example.test. IN DS ${line}`)).toBe(false);
+    expect(fieldErrorsOf(dialog)).toEqual({ key_tag: "Paste one line at a time." });
+    expect(read()).toEqual(["", "", "", ""]);
+    expect(paste(line)).toBe(false);
+    expect(fieldErrorsOf(dialog)).toEqual({});
+  });
+
+  it("takes the name and the TTL of a pasted line, and never sends its record to another name", async () => {
+    const writes = recordWrites();
+    open();
+    await loaded();
+    const dialog = await fillRecord("", "HTTPS", {});
+    const paste = (text: string) => fireEvent.paste(within(dialog).getByTestId("field-priority"), { clipboardData: { getData: () => text } });
+    fillFields(dialog, { name: "www" });
+    expect(paste("shop.example.test. 300 IN HTTPS 1 . alpn=h2 port=8443")).toBe(false);
+    expect(fieldErrorsOf(dialog)).toEqual({ name: "The line is for shop.example.test. Change the name, or paste a line for this one." });
+    expect(document.activeElement).toBe(within(dialog).getByTestId("field-name"));
+    addRecord(dialog);
+    await waitFor(() => expect(Object.keys(fieldErrorsOf(dialog))).toEqual(["priority", "target"]));
+    fillFields(dialog, { name: " " });
+    paste("shop.example.test. 300 IN HTTPS 1 . alpn=h2 port=8443");
+    addRecord(dialog);
+    await dialogGone();
+    expect(batches(writes).map((w) => w.body)).toEqual([
+      {
+        changes: [
+          { op: "add", name: "shop.example.test", type: "HTTPS", ttl: 300, records: [{ type: "HTTPS", priority: 1, target: ".", params: [{ key: 1, value: "026832" }, { key: 3, value: "20fb" }] }] },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps the name and the TTL of a set that a pasted line adds to", async () => {
+    sets().push({ ...setOf("mail.example.test", "A")!, name: "lab.example.test", type: "DS", ttl: 120, records: [ds(1, "ab")] });
+    open();
+    await loaded(15);
+    await rowAction(row("dns-records", "lab/DS/0"), "add");
+    const dialog = await screen.findByTestId("dialog-rrset-form");
+    const paste = (text: string) => fireEvent.paste(within(dialog).getByTestId("field-key_tag"), { clipboardData: { getData: () => text } });
+    paste(`branch IN DS 2 13 2 ${"cd".repeat(32)}`);
+    expect(Object.keys(fieldErrorsOf(dialog))).toEqual(["name"]);
+    paste(`lab 300 IN DS 2 13 2 ${"cd".repeat(32)}`);
+    addRecord(dialog);
+    await dialogGone();
+    expect(setOf("lab.example.test", "DS")).toMatchObject({ ttl: 120, records: [ds(1, "ab"), ds(2, "cd")] });
+  });
+
+  it("keeps what was typed when the type changes to one with the same fields", async () => {
+    open();
+    await loaded();
+    const typed = { priority: "1", target: ".", params: "alpn=h2" };
+    const dialog = await fillRecord("shop", "SVCB", typed);
+    const values = (fields: string[]) => Object.fromEntries(fields.map((f) => [f, (within(dialog).getByTestId(`field-${f}`) as HTMLInputElement).value]));
+    const change = (type: string) => fireEvent.change(within(dialog).getByTestId("field-type"), { target: { value: type } });
+    change("HTTPS");
+    expect(values(["priority", "target", "params"])).toEqual(typed);
+    change("TLSA");
+    expect(values(["usage", "selector", "matching_type", "data"])).toEqual({ usage: "", selector: "", matching_type: "", data: "" });
+  });
+
+  it.each<[string, string, Record<string, string>, RecordData]>([
+    [
+      "TLSA",
+      "_25._tcp.mail",
+      { usage: "3", selector: "1", matching_type: "1", data: "AB".repeat(32) },
+      { type: "TLSA", usage: 3, selector: 1, matching_type: 1, data: "ab".repeat(32) },
+    ],
+    [
+      "HTTPS",
+      "shop",
+      { priority: "1", target: ".", params: "alpn=h2,h3 port=8443" },
+      { type: "HTTPS", priority: 1, target: ".", params: [{ key: 1, value: "026832026833" }, { key: 3, value: "20fb" }] },
+    ],
+    ["SVCB", "_dns", { priority: "0", target: "www", params: "" }, { type: "SVCB", priority: 0, target: "www.example.test", params: [] }],
+  ])("adds a %s record from its fields", async (type, name, fields, record) => {
+    const writes = recordWrites();
+    open();
+    await loaded();
+    const dialog = await fillRecord(name, type, {});
+    addRecord(dialog);
+    // Every field that is needed says so at once; the parameters may be missing.
+    await waitFor(() => expect(Object.keys(fieldErrorsOf(dialog))).toEqual(Object.keys(fields).filter((field) => field !== "params")));
+    expect(batches(writes)).toHaveLength(0);
+    fillFields(dialog, fields);
+    addRecord(dialog);
+    await dialogGone();
+    expect(batches(writes)[0]?.body).toEqual({ changes: [{ op: "add", name: `${name}.example.test`, type, ttl: 3600, records: [record] }] });
+    await waitFor(() => expect(rows("dns-records").map((r) => r.dataset.key)).toContain(`${name}/${type}/0`));
+  });
+
+  it("says at the field which setting of a service record is wrong", async () => {
+    open();
+    await loaded();
+    const dialog = await fillRecord("www", "HTTPS", { priority: "1", target: "." });
+    const says = async (params: string, message: string) => {
+      fillFields(dialog, { params });
+      addRecord(dialog);
+      await waitFor(() => expect(fieldErrorsOf(dialog)).toEqual({ params: message }));
+    };
+    await says("color=blue", "There is no setting color. Write for example alpn=h2,h3 or port=8443.");
+    await says("alpn=h2;port=443", "There is no setting ;. Write for example alpn=h2,h3 or port=8443.");
+    await says("port=1 port=2", "The setting port is there twice. Keep one of them.");
+    await says("port=65536", "The value of port does not fit. Write for example alpn=h2,h3, port=8443 or ipv4hint=192.0.2.10.");
+  });
+
+  const twoOf: [string, string, RecordData, RecordData][] = [
+    ["DS", `12345 13 2 ${"cd".repeat(32)}`, ds(1, "ab"), ds(12345, "cd")],
+    [
+      "TLSA",
+      `3 1 1 ${"cd".repeat(32)}`,
+      { type: "TLSA", usage: 3, selector: 1, matching_type: 1, data: "ab".repeat(32) },
+      { type: "TLSA", usage: 3, selector: 1, matching_type: 1, data: "cd".repeat(32) },
+    ],
+    ["SVCB", "2 www port=853", { type: "SVCB", priority: 1, target: "a.test", params: [] }, { type: "SVCB", priority: 2, target: "www.example.test", params: [{ key: 3, value: "0355" }] }],
+    ["HTTPS", "1 . alpn=h3", { type: "HTTPS", priority: 1, target: ".", params: [{ key: 1, value: "026832" }] }, { type: "HTTPS", priority: 1, target: ".", params: [{ key: 1, value: "026833" }] }],
+  ];
+  it.each(twoOf)("an edit of a %s keeps the TTL and the other record of its set", async (type, text, from, to) => {
+    const other = { ...from, ...(from.type === "DS" ? { key_tag: 9 } : from.type === "TLSA" ? { usage: 1 } : { priority: 9 }) } as RecordData;
+    sets().push({ ...setOf("mail.example.test", "A")!, name: "lab.example.test", type, ttl: 120, records: [from, other] });
+    open();
+    await loaded(16);
+    fireEvent.change(screen.getByTestId("filter-type"), { target: { value: type } });
+    await loaded(2);
+    await editCell(`lab/${type}/0`, "data", text);
+    await waitFor(() => expect(setOf("lab.example.test", type)).toMatchObject({ ttl: 120, records: [other, to] }));
+  });
+
+  it.each<[RecordData, string, string]>([
+    [ds(1, "ab"), `x 13 2 ${"ab".repeat(32)}`, "Key tag: Give a whole number from 0 to 65535."],
+    [ds(1, "ab"), "1 13 2 abcd", "Digest: This needs 64 characters and has 4. Copy the whole digest."],
+    [{ type: "HTTPS", priority: 1, target: ".", params: [] }, "1 . port=x", "Settings: The value of port does not fit. Write for example alpn=h2,h3, port=8443 or ipv4hint=192.0.2.10."],
+  ])("says in the cell which part of the data is wrong: %j", async (record, text, message) => {
+    const writes = recordWrites();
+    sets().push({ ...setOf("mail.example.test", "A")!, name: "lab.example.test", type: record.type, records: [record] });
+    open();
+    await loaded(15);
+    const data = cell(row("dns-records", `lab/${record.type}/0`), "data");
+    fireEvent.dblClick(data);
+    const editor = await within(data).findByTestId("cell-editor");
+    fireEvent.input(editor, { target: { value: text } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await waitFor(() => expect(data.textContent).toContain(message));
+    expect(batches(writes)).toHaveLength(0);
   });
 
   it("edits a DS record in place and adds one to its set", async () => {
@@ -295,18 +471,53 @@ describe("the record grid", () => {
     await rowAction(lab(), "add");
     const dialog = await screen.findByTestId("dialog-rrset-form");
     expect((within(dialog).getByTestId("field-type") as HTMLSelectElement).value).toBe("DS");
-    fireEvent.input(within(dialog).getByTestId("field-data"), { target: { value: `12347 13 2 ${"ef".repeat(32)}` } });
+    expect(document.activeElement).toBe(within(dialog).getByTestId("field-key_tag"));
+    fillFields(dialog, { ...DS_FIELDS, key_tag: "12347", digest: "ef".repeat(32) });
     fireEvent.click(within(dialog).getByTestId("form-submit"));
     await waitFor(() => expect(setOf("lab.example.test", "DS")?.records).toEqual([ds(12346, "cd"), ds(12347, "ef")]));
   });
 
-  it.each(["@", "*"])("shows the refusal of the server in the dialog for a DS at %s", async (name) => {
+  it("refuses a name outside the zone before anything is sent", async () => {
+    const writes = recordWrites();
     open();
     await loaded();
-    const dialog = await fillDs(name, `12345 13 2 ${"ab".repeat(32)}`);
-    fireEvent.click(within(dialog).getByTestId("form-submit"));
-    expect((await within(dialog).findByTestId("error-notice")).dataset.code).toBe("dns.record.invalid");
+    const dialog = await fillRecord("lab.other.test.", "DS", DS_FIELDS);
+    addRecord(dialog);
+    await waitFor(() => expect(fieldErrorsOf(dialog)).toEqual({ name: "The name is outside the zone." }));
+    expect(batches(writes)).toHaveLength(0);
+  });
+
+  const DS_PLACE = "A DS record goes in the parent zone, at the name of the child zone. It cannot stand at the zone itself (@) or at a name with *. Change the name.";
+  it.each(["@", "*"])("shows the refusal of the server at the name for a DS at %s, and where a DS goes", async (name) => {
+    open();
+    await loaded();
+    const dialog = await fillRecord(name, "DS", DS_FIELDS);
+    addRecord(dialog);
+    await waitFor(() => expect(fieldErrorsOf(dialog)).toEqual({ name: DS_PLACE }));
+    expect(document.activeElement).toBe(within(dialog).getByTestId("field-name"));
     expect(sets().some((s) => s.type === "DS")).toBe(false);
+  });
+
+  it("says where a DS goes when the review of a batch is refused", async () => {
+    open();
+    await loaded();
+    fireEvent.click(screen.getByTestId("dns-batch-toggle"));
+    addRecord(await fillRecord("@", "DS", DS_FIELDS));
+    await dialogGone();
+    fireEvent.click(screen.getByTestId("dns-batch-review"));
+    const diff = await screen.findByTestId("dialog-batch-diff");
+    expect((await within(diff).findByTestId("error-notice")).textContent).toBe(DS_PLACE);
+  });
+
+  it.each(["ftp", "lab"])("shows at the name that a service record cannot stand beside an alias or a delegation: %s", async (name) => {
+    sets().push({ ...setOf("mail.example.test", "A")!, name: "lab.example.test", type: "NS", records: [{ type: "NS", host: "ns1.lab.example.test" }] });
+    open();
+    await loaded(15);
+    const dialog = await fillRecord(name, "HTTPS", { priority: "1", target: "." });
+    addRecord(dialog);
+    const why = `The records of ${name}.example.test conflict: a CNAME stands alone, the apex keeps its NS, and the name of a child zone holds only NS, DS, A and AAAA.`;
+    await waitFor(() => expect(fieldErrorsOf(dialog)).toEqual({ name: why }));
+    expect(setOf(`${name}.example.test`, "HTTPS")).toBeUndefined();
   });
 
   it("deletes an RRset after the confirmation", async () => {

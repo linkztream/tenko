@@ -355,7 +355,88 @@
         <segment><source>One record per line, for example {example}. A name without a dot is relative to the zone.</source><target>En post per rad, till exempel {example}. Ett namn utan punkt är relativt zonen.</target></segment>
       </unit>
       <unit id="dns.rrset.field.ds_help">
-        <segment><source>One record per line, for example {example}. A DS goes in the parent zone, at the name of the child zone.</source><target>En post per rad, till exempel {example}. En DS-post läggs in i föräldrazonen, vid barnzonens namn.</target></segment>
+        <segment><source>Relative to {zone}. A DS goes in the parent zone, at the name of the child zone.</source><target>Relativt {zone}. En DS-post läggs in i föräldrazonen, vid barnzonens namn.</target></segment>
+      </unit>
+      <unit id="dns.rrset.field.tlsa_help">
+        <segment><source>Port, protocol and server, relative to {zone}: for example _25._tcp.mail for a mail server.</source><target>Port, protokoll och server, relativt {zone}: till exempel _25._tcp.mail för en e-postserver.</target></segment>
+      </unit>
+      <unit id="dns.data.line_help">
+        <notes><note category="description">Above the fields of a DS, TLSA, SVCB or HTTPS record.</note></notes>
+        <segment><source>One record at a time. A whole line that you paste into {field} fills in all the fields.</source><target>En post i taget. En hel rad som du klistrar in i {field} fyller i alla fält.</target></segment>
+      </unit>
+      <unit id="dns.data.one_line">
+        <segment><source>Paste one line at a time.</source><target>Klistra in en rad i taget.</target></segment>
+      </unit>
+      <unit id="dns.data.other_name">
+        <notes><note category="description">A line that was pasted into a field, and the field Name has another name.</note></notes>
+        <segment><source>The line is for {name}. Change the name, or paste a line for this one.</source><target>Raden gäller {name}. Ändra namnet, eller klistra in en rad för det här namnet.</target></segment>
+      </unit>
+      <unit id="dns.data.key_tag">
+        <segment><source>Key tag</source><target>Nyckeltagg</target></segment>
+      </unit>
+      <unit id="dns.data.key_tag_help">
+        <segment><source>The number of the key in the child zone.</source><target>Numret på nyckeln i barnzonen.</target></segment>
+      </unit>
+      <unit id="dns.data.algorithm">
+        <segment><source>Algorithm</source><target>Algoritm</target></segment>
+      </unit>
+      <unit id="dns.data.algorithm_help">
+        <segment><source>The kind of key, as a number. Often 13.</source><target>Sorten av nyckel, som ett tal. Ofta 13.</target></segment>
+      </unit>
+      <unit id="dns.data.digest_type">
+        <segment><source>Digest type</source><target>Digesttyp</target></segment>
+      </unit>
+      <unit id="dns.data.digest_type_help">
+        <segment><source>How the digest was made. Often 2.</source><target>Hur digesten är gjord. Ofta 2.</target></segment>
+      </unit>
+      <unit id="dns.data.digest">
+        <segment><source>Digest</source><target>Digest</target></segment>
+      </unit>
+      <unit id="dns.data.digest_help">
+        <segment><source>Copy all of it from the child zone. Spaces are removed.</source><target>Kopiera hela från barnzonen. Mellanslag tas bort.</target></segment>
+      </unit>
+      <unit id="dns.data.usage">
+        <segment><source>Usage</source><target>Användning</target></segment>
+      </unit>
+      <unit id="dns.data.usage_help">
+        <notes><note category="description">The certificate usage of a TLSA record.</note></notes>
+        <segment><source>Most often 3: the certificate of the server itself.</source><target>Oftast 3: serverns eget certifikat.</target></segment>
+      </unit>
+      <unit id="dns.data.selector">
+        <segment><source>Selector</source><target>Urval</target></segment>
+      </unit>
+      <unit id="dns.data.selector_help">
+        <segment><source>1 is the public key of the certificate, 0 the whole certificate.</source><target>1 är certifikatets publika nyckel, 0 hela certifikatet.</target></segment>
+      </unit>
+      <unit id="dns.data.matching_type">
+        <segment><source>Matching type</source><target>Matchningstyp</target></segment>
+      </unit>
+      <unit id="dns.data.matching_type_help">
+        <segment><source>1 is SHA-256, 2 is SHA-512, 0 is no digest.</source><target>1 är SHA-256, 2 är SHA-512, 0 är ingen digest.</target></segment>
+      </unit>
+      <unit id="dns.data.data">
+        <segment><source>Certificate digest</source><target>Certifikatets digest</target></segment>
+      </unit>
+      <unit id="dns.data.data_help">
+        <segment><source>Copy all of it, for example from the tool that made the certificate. Spaces are removed.</source><target>Kopiera hela, till exempel från verktyget som gjorde certifikatet. Mellanslag tas bort.</target></segment>
+      </unit>
+      <unit id="dns.data.priority">
+        <segment><source>Priority</source><target>Prioritet</target></segment>
+      </unit>
+      <unit id="dns.data.priority_help">
+        <segment><source>The lowest is tried first. 0 only points to another name.</source><target>Den lägsta prövas först. 0 pekar bara vidare till ett annat namn.</target></segment>
+      </unit>
+      <unit id="dns.data.target">
+        <segment><source>Server</source><target>Server</target></segment>
+      </unit>
+      <unit id="dns.data.target_help">
+        <segment><source>A single dot is the name above. A name without a dot is relative to the zone.</source><target>En ensam punkt är namnet ovan. Ett namn utan punkt är relativt zonen.</target></segment>
+      </unit>
+      <unit id="dns.data.params">
+        <segment><source>Settings</source><target>Inställningar</target></segment>
+      </unit>
+      <unit id="dns.data.params_help">
+        <segment><source>With a space between them, for example alpn=h2,h3 port=8443 ipv4hint=192.0.2.10. Leave this empty with priority 0.</source><target>Med mellanslag mellan, till exempel alpn=h2,h3 port=8443 ipv4hint=192.0.2.10. Lämna tomt vid prioritet 0.</target></segment>
       </unit>
       <unit id="dns.rrset.edit_ttl">
         <segment><source>TTL of {name} {type}</source><target>TTL för {name} {type}</target></segment>
@@ -394,6 +475,10 @@
       <unit id="dns.record.line_error">
         <segment><source>Line {line}: {message}</source><target>Rad {line}: {message}</target></segment>
       </unit>
+      <unit id="dns.record.field_error">
+        <notes><note category="description">What is wrong with one part of a record that is typed as one line.</note></notes>
+        <segment><source>{field}: {message}</source><target>{field}: {message}</target></segment>
+      </unit>
       <unit id="dns.check.name">
         <segment><source>Not a valid DNS name.</source><target>Inte ett giltigt DNS-namn.</target></segment>
       </unit>
@@ -424,8 +509,26 @@
       <unit id="dns.check.caa">
         <segment><source>Give flags, a tag and a quoted value, for example 0 issue "ca.example.test".</source><target>Ange flaggor, en tagg och ett citerat värde, till exempel 0 issue "ca.example.test".</target></segment>
       </unit>
-      <unit id="dns.check.ds">
-        <segment><source>A DS record is four fields: key tag, algorithm, digest type and the whole digest in hexadecimal, without the name and IN DS.</source><target>En DS-post har fyra fält: nyckeltagg, algoritm, digesttyp och hela digesten hexadecimalt, utan namnet och IN DS.</target></segment>
+      <unit id="dns.check.range">
+        <segment><source>Give a whole number from 0 to {max}.</source><target>Ange ett heltal från 0 till {max}.</target></segment>
+      </unit>
+      <unit id="dns.check.hex">
+        <segment><source>Use only the digits 0 to 9 and the letters a to f, an even number of them.</source><target>Använd bara siffrorna 0 till 9 och bokstäverna a till f, ett jämnt antal.</target></segment>
+      </unit>
+      <unit id="dns.check.hex_length">
+        <segment><source>This needs {count} characters and has {given}. Copy the whole digest.</source><target>Här behövs {count} tecken, men det är {given}. Kopiera hela digesten.</target></segment>
+      </unit>
+      <unit id="dns.check.svc_target">
+        <segment><source>Give a server name, or a single dot for the record's own name.</source><target>Ange ett servernamn, eller en ensam punkt för postens eget namn.</target></segment>
+      </unit>
+      <unit id="dns.check.svc_key">
+        <segment><source>There is no setting {param}. Write for example alpn=h2,h3 or port=8443.</source><target>Det finns ingen inställning {param}. Skriv till exempel alpn=h2,h3 eller port=8443.</target></segment>
+      </unit>
+      <unit id="dns.check.svc_twice">
+        <segment><source>The setting {param} is there twice. Keep one of them.</source><target>Inställningen {param} finns två gånger. Behåll en av dem.</target></segment>
+      </unit>
+      <unit id="dns.check.svc_value">
+        <segment><source>The value of {param} does not fit. Write for example alpn=h2,h3, port=8443 or ipv4hint=192.0.2.10.</source><target>Värdet för {param} passar inte. Skriv till exempel alpn=h2,h3, port=8443 eller ipv4hint=192.0.2.10.</target></segment>
       </unit>
       <unit id="dns.check.txt">
         <segment><source>Give text, or strings in double quotes.</source><target>Ange text eller strängar inom citattecken.</target></segment>
@@ -1134,8 +1237,12 @@
       <unit id="errors.dns.record.invalid">
         <segment><source>The records of {name} {type} break a rule of their type.</source><target>Posterna i {name} {type} bryter mot en regel för sin typ.</target></segment>
       </unit>
+      <unit id="errors.dns.record.invalid.ds">
+        <notes><note category="description">The refusal dns.record.invalid of a DS record; the UI gives it this code.</note></notes>
+        <segment><source>A DS record goes in the parent zone, at the name of the child zone. It cannot stand at the zone itself (@) or at a name with *. Change the name.</source><target>En DS-post läggs in i föräldrazonen, vid barnzonens namn. Den kan inte stå vid zonen själv (@) eller vid ett namn med *. Ändra namnet.</target></segment>
+      </unit>
       <unit id="errors.dns.record.conflict">
-        <segment><source>The records of {name} conflict: a CNAME stands alone, and the apex keeps its NS.</source><target>Posterna för {name} krockar: en CNAME står ensam, och zonens topp behåller sina NS.</target></segment>
+        <segment><source>The records of {name} conflict: a CNAME stands alone, the apex keeps its NS, and the name of a child zone holds only NS, DS, A and AAAA.</source><target>Posterna för {name} krockar: en CNAME står ensam, zonens topp behåller sina NS, och namnet på en barnzon har bara NS, DS, A och AAAA.</target></segment>
       </unit>
       <unit id="errors.dns.record.origin">
         <segment><source>{name} {type} is kept by another writer. Take it over first to change it here.</source><target>{name} {type} sköts av en annan källa. Ta över det först för att ändra det här.</target></segment>
@@ -2319,6 +2426,28 @@
       </unit>
       <unit id="dns.update.may_replace_ipam_help">
         <segment><source>Off: an update that would change a record of the origin ipam is refused, so that IPAM stays the source of its names.</source><target>Av: en uppdatering som skulle ändra en post med ursprunget ipam nekas, så att IPAM förblir källan för sina namn.</target></segment>
+      </unit>
+      <unit id="dns.update.dhcp">
+        <segment><source>Let Tenko's DHCP server write names here</source><target>Låt Tenkos DHCP-server skriva namn här</target></segment>
+      </unit>
+      <unit id="dns.update.dhcp_help">
+        <segment><source>On: a device that gets its address from Tenko can get its name in this zone too.</source><target>På: en enhet som får sin adress av Tenko kan också få sitt namn i den här zonen.</target></segment>
+      </unit>
+      <unit id="dns.update.dhcp_default_on">
+        <notes><note category="description">Follows dns.update.dhcp_help.</note></notes>
+        <segment><source>With the profile {profile} this is on from the start.</source><target>Med profilen {profile} är det på från början.</target></segment>
+      </unit>
+      <unit id="dns.update.dhcp_default_off">
+        <notes><note category="description">Follows dns.update.dhcp_help.</note></notes>
+        <segment><source>With the profile {profile} this is off from the start.</source><target>Med profilen {profile} är det av från början.</target></segment>
+      </unit>
+      <unit id="dns.update.dhcp_follows">
+        <notes><note category="description">Follows dns.update.dhcp_default_on or dns.update.dhcp_default_off.</note></notes>
+        <segment><source>This zone follows the profile until you change the switch.</source><target>Zonen följer profilen tills du ändrar här.</target></segment>
+      </unit>
+      <unit id="dns.update.dhcp_chosen">
+        <notes><note category="description">Follows dns.update.dhcp_default_on or dns.update.dhcp_default_off.</note></notes>
+        <segment><source>This zone keeps its own choice if the profile changes.</source><target>Zonen behåller sitt eget val om profilen ändras.</target></segment>
       </unit>
       <unit id="dns.update.protected_labels">
         <segment><source>Protected names</source><target>Skyddade namn</target></segment>

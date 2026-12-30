@@ -17,6 +17,7 @@ import {
   isReverse,
   ownerName,
   parseAclEntries,
+  parseFields,
   parseRecord,
   parseRecords,
   parseTtl,
@@ -286,16 +287,16 @@ describe("parseRecord", () => {
     expect(parsed).toMatchObject({ ok: true, data: { digest: "ab".repeat(28) + "cd".repeat(4) } });
   });
   it.each([
-    ["a key tag above 65535", `65536 13 2 ${"ab".repeat(32)}`],
-    ["an algorithm above 255", `12345 256 2 ${"ab".repeat(32)}`],
-    ["a digest type above 255", `12345 13 256 ${"ab".repeat(32)}`],
-    ["an odd number of hex digits", "12345 13 3 abc"],
-    ["a digest that is not hexadecimal", `12345 13 2 ${"xy".repeat(32)}`],
-    ["no digest", "12345 13 2"],
-    ["a missing field", `12345 13 ${"ab".repeat(32)}`],
-    ["the name and IN DS in front", `lab.example.test. IN DS 12345 13 2 ${"ab".repeat(32)}`],
-  ])("answers ds for %s", (_name, text) => {
-    expect(parseRecord("DS", text, ZONE)).toEqual({ ok: false, code: "ds" });
+    ["a key tag above 65535", `65536 13 2 ${"ab".repeat(32)}`, "key_tag", "range"],
+    ["an algorithm above 255", `12345 256 2 ${"ab".repeat(32)}`, "algorithm", "range"],
+    ["a digest type above 255", `12345 13 256 ${"ab".repeat(32)}`, "digest_type", "range"],
+    ["an odd number of hex digits", "12345 13 3 abc", "digest", "hex"],
+    ["a digest that is not hexadecimal", `12345 13 2 ${"xy".repeat(32)}`, "digest", "hex"],
+    ["no digest", "12345 13 2", "digest", "hex"],
+    ["a missing field", `12345 13 ${"ab".repeat(32)}`, "digest_type", "range"],
+    ["the name and IN DS in front", `lab.example.test. IN DS 12345 13 2 ${"ab".repeat(32)}`, "key_tag", "range"],
+  ])("names the bad field of a DS with %s", (_name, text, field, code) => {
+    expect(parseRecord("DS", text, ZONE)).toMatchObject({ ok: false, field, code });
   });
   it("takes the largest key tag, algorithm and digest type", () => {
     expect(parseRecord("DS", "65535 255 255 ab", ZONE)).toMatchObject({ ok: true, data: { key_tag: 65535, algorithm: 255, digest_type: 255 } });
@@ -307,13 +308,19 @@ describe("parseRecord", () => {
   ])("asks for the whole digest of digest type %i: %i octets", (digestType, octets) => {
     const parse = (length: number) => parseRecord("DS", `12345 13 ${digestType} ${"ab".repeat(length)}`, ZONE);
     expect(parse(octets).ok).toBe(true);
-    expect(parse(octets - 1)).toEqual({ ok: false, code: "ds" });
-    expect(parse(octets + 1)).toEqual({ ok: false, code: "ds" });
+    expect(parse(octets - 1)).toEqual({ ok: false, field: "digest", code: "hex_length", args: { count: 2 * octets, given: 2 * (octets - 1) } });
+    expect(parse(octets + 1)).toEqual({ ok: false, field: "digest", code: "hex_length", args: { count: 2 * octets, given: 2 * (octets + 1) } });
   });
   it("answers empty for blank text and type for a type it does not edit", () => {
     expect(parseRecord("A", "   ", ZONE)).toEqual({ ok: false, code: "empty" });
     expect(parseRecord("SOA", "x", ZONE)).toEqual({ ok: false, code: "type" });
-    expect(parseRecord("TLSA", "x", ZONE)).toEqual({ ok: false, code: "type" });
+    expect(parseRecord("NAPTR", "x", ZONE)).toEqual({ ok: false, code: "type" });
+  });
+  it("answers the first bad field, in the order of the line, for a record with fields of its own", () => {
+    expect(parseRecord("DS", "x 13 y abcd", ZONE)).toEqual({ ok: false, field: "key_tag", code: "range", args: { max: 65535 } });
+    expect(parseRecord("TLSA", "3 1 1 abcd", ZONE)).toEqual({ ok: false, field: "data", code: "hex_length", args: { count: 64, given: 4 } });
+    expect(parseRecord("SVCB", "1", ZONE)).toEqual({ ok: false, field: "target", code: "svc_target" });
+    expect(parseRecord("HTTPS", "1 . color=blue", ZONE)).toEqual({ ok: false, field: "params", code: "svc_key", args: { param: "color" } });
   });
 });
 
@@ -331,6 +338,9 @@ describe("round trip of recordText and parseRecord", () => {
     { type: "CAA", flags: 128, tag: "issuewild", value: "ca.example.test" },
     { type: "DNAME", target: "other.example.test" },
     { type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: "ab".repeat(32) },
+    { type: "TLSA", usage: 3, selector: 1, matching_type: 1, data: "ab".repeat(32) },
+    { type: "SVCB", priority: 0, target: "svc.example.test", params: [] },
+    { type: "HTTPS", priority: 1, target: ".", params: [{ key: 1, value: "026832026833" }, { key: 3, value: "20fb" }] },
   ];
   it("covers every editable type", () => {
     expect(new Set(samples.map((s) => s.type))).toEqual(new Set(EDITABLE_TYPES));
@@ -349,6 +359,11 @@ describe("what an editor opens with, saved as it is", () => {
     { type: "AAAA", address: "::ffff:192.0.2.1" },
     { type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: "ab".repeat(32) },
     { type: "DS", key_tag: 0, algorithm: 0, digest_type: 9, digest: "ab" },
+    { type: "TLSA", usage: 255, selector: 0, matching_type: 0, data: "ab".repeat(700) },
+    // Each key with a value of its own form, one that does not fit it, and a key without a name.
+    { type: "SVCB", priority: 1, target: "lan", params: [{ key: 0, value: "00010003" }, { key: 1, value: "03612c620463205c64" }, { key: 2, value: "" }, { key: 3, value: "01bb" }] },
+    { type: "SVCB", priority: 1, target: "lan", params: [{ key: 4, value: "c000020ac000020b" }, { key: 5, value: "000102" }, { key: 6, value: "20010db8000000000000000000000001" }, { key: 7, value: "2f647b3f646e737d" }, { key: 8, value: "" }] },
+    { type: "HTTPS", priority: 1, target: ".", params: [{ key: 1, value: "0568" }, { key: 2, value: "00" }, { key: 3, value: "01" }, { key: 8, value: "22" }, { key: 65280, value: "005c22203b2c28e5" }, { key: 65535, value: "" }] },
     { type: "TXT", strings: texts },
     { type: "TXT", strings: ["k".repeat(255), "k".repeat(45)] },
     ...texts.map((text): RecordData => ({ type: "TXT", strings: [text] })),
@@ -361,6 +376,8 @@ describe("what an editor opens with, saved as it is", () => {
       { type: "NS", host: name },
       { type: "MX", preference: 10, exchange: name },
       { type: "SRV", priority: 1, weight: 2, port: 3, target: name },
+      { type: "SVCB", priority: 0, target: name, params: [] },
+      { type: "HTTPS", priority: 1, target: name, params: [{ key: 1, value: "026832" }] },
     ]),
   ];
 
@@ -378,6 +395,89 @@ describe("what an editor opens with, saved as it is", () => {
   it("takes another CAA tag in lower case", () => {
     const from: RecordData = { type: "CAA", flags: 0, tag: "Issue", value: "x" };
     expect(parseRecord("CAA", '0 IssueWild "x"', ZONE, from)).toEqual({ ok: true, data: { ...from, tag: "issuewild" } });
+  });
+});
+
+describe("parseFields", () => {
+  const params = (text: string) => {
+    const parsed = parseFields("HTTPS", ["1", ".", text], ZONE);
+    return parsed.ok ? (parsed.data as Extract<RecordData, { type: "HTTPS" }>).params : parsed.problems;
+  };
+
+  it("names every bad field at once", () => {
+    expect(parseFields("DS", ["65536", "x", "", "abc"], ZONE)).toEqual({
+      ok: false,
+      problems: { key_tag: { code: "range", args: { max: 65535 } }, algorithm: { code: "range", args: { max: 255 } }, digest_type: { code: "range", args: { max: 255 } }, digest: { code: "hex" } },
+    });
+    expect(parseFields("SVCB", ["", "", "port"], ZONE)).toEqual({
+      ok: false,
+      problems: { priority: { code: "range", args: { max: 65535 } }, target: { code: "svc_target" }, params: { code: "svc_value", args: { param: "port" } } },
+    });
+  });
+
+  // RFC 6698 section 2.1.3: 0 is the data itself, 1 is SHA-256 and 2 is SHA-512.
+  it.each([
+    ["1", 32],
+    ["2", 64],
+  ])("asks for the whole digest of matching type %s: %i octets", (type, octets) => {
+    const parse = (length: number) => parseFields("TLSA", ["3", "1", type, "ab".repeat(length)], ZONE);
+    expect(parse(octets).ok).toBe(true);
+    for (const wrong of [octets - 1, octets + 1]) {
+      expect(parse(wrong)).toEqual({ ok: false, problems: { data: { code: "hex_length", args: { count: 2 * octets, given: 2 * wrong } } } });
+    }
+  });
+  it("takes a whole certificate of any length for matching type 0", () => {
+    expect(parseFields("TLSA", ["3", "0", "0", "AB CD\nef"], ZONE)).toEqual({ ok: true, data: { type: "TLSA", usage: 3, selector: 0, matching_type: 0, data: "abcdef" } });
+  });
+
+  // The cases of `values_fit_their_keys` and `list_items_split_at_unescaped_commas` in
+  // crates/tenko-dns/src/zone/zonefile/svcb.rs, and those of its reader of keys.
+  it.each<[string, [number, string][]]>([
+    ["", []],
+    ["port=443 alpn=h2,h3", [[1, "026832026833"], [3, "01bb"]]],
+    ['alpn="h2,h3"  ipv4hint="192.0.2.1,192.0.2.2"', [[1, "026832026833"], [4, "c0000201c0000202"]]],
+    ["ALPN=h2 No-Default-ALPN", [[1, "026832"], [2, ""]]],
+    ["mandatory=port,alpn alpn=h2 port=1", [[0, "00010003"], [1, "026832"], [3, "0001"]]],
+    ["mandatory=key65000", [[0, "fde8"]]],
+    [String.raw`alpn=a\\,b`, [[1, "03612c62"]]],
+    ["ech=AQID", [[5, "010203"]]],
+    ["ech=AQ==", [[5, "01"]]],
+    ["ipv6hint=2001:db8::1", [[6, "20010db8000000000000000000000001"]]],
+    ["dohpath=/q{?dns} ohttp", [[7, "2f717b3f646e737d"], [8, ""]]],
+    [String.raw`key65000=\000a key1=\002h2`, [[1, "026832"], [65000, "0061"]]],
+    ["key7 key2=", [[2, ""], [7, ""]]],
+    [String.raw`key9="a;b" key10=a\;b`, [[9, "613b62"], [10, "613b62"]]],
+  ])("reads %s", (text, expected) => {
+    expect(params(text)).toEqual(expected.map(([key, value]) => ({ key, value })));
+  });
+
+  it.each([
+    ["color=blue", "svc_key", "color"],
+    ["key07=x", "svc_key", "key07"],
+    ["key65536=x", "svc_key", "key65536"],
+    ["=h2", "svc_key", "=h2"],
+    ['alpn="h2', "svc_key", '"'],
+    // The server reads the rest as a comment, and what stands in parentheses as more fields.
+    ["alpn=h2;port=443", "svc_key", ";"],
+    ["alpn=h2 ; port=443", "svc_key", ";"],
+    ["alpn=h2(3)", "svc_key", "()"],
+    ["port=1 key3=\\000\\002", "svc_twice", "key3"],
+    ["port=65536", "svc_value", "port"],
+    ["alpn", "svc_value", "alpn"],
+    ["alpn=h2,", "svc_value", "alpn"],
+    [`alpn=${"a".repeat(256)}`, "svc_value", "alpn"],
+    ["mandatory=alpn,alpn", "svc_value", "mandatory"],
+    ["mandatory=bogus", "svc_value", "mandatory"],
+    ["no-default-alpn=x", "svc_value", "no-default-alpn"],
+    ["ohttp=x", "svc_value", "ohttp"],
+    ["ipv4hint=2001:db8::1", "svc_value", "ipv4hint"],
+    ["ipv6hint=192.0.2.1", "svc_value", "ipv6hint"],
+    ["ech=AQI", "svc_value", "ech"],
+    ["dohpath=", "svc_value", "dohpath"],
+    [String.raw`key9=\256`, "svc_value", "key9"],
+    [String.raw`key9=\12`, "svc_value", "key9"],
+  ])("refuses %s", (text, code, param) => {
+    expect(params(text)).toEqual({ params: { code, args: { param } } });
   });
 });
 

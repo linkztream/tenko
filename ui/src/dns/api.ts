@@ -11,6 +11,7 @@
 import { api } from "../api/client";
 import type { components } from "../api/generated/schema";
 import { fetchAll } from "../api/paginate";
+import { ApiError, isApiError } from "../api/problem";
 import type { Acl, AclCreate, AclPatch, AuditRecord, BatchResult, DnsKey, ImportReport, KeyCreate, KeyCreated, NameOwner, NameOwnerAssign, NameOwnerReleased, Origin, RecordChange, RrSet, TransferStatus, Zone, ZoneCreate, ZoneFileDialect, ZonePatch } from "./types";
 
 export * from "./types";
@@ -84,6 +85,10 @@ export function changeRecords(id: string, changes: readonly RecordChange[], dryR
     body: { changes: changes.map(wireChange) },
     idempotencyKey,
     signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
+  }).catch((err: unknown) => {
+    // The server refuses a DS at the apex or a wildcard: its own message says where one belongs.
+    if (!isApiError(err, "dns.record.invalid") || err.params.type !== "DS") throw err;
+    throw new ApiError({ status: err.status, code: "dns.record.invalid.ds", title: err.title, detail: err.detail, params: err.params });
   });
 }
 

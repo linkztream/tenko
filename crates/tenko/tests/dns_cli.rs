@@ -6,7 +6,7 @@ mod serve_support;
 
 use std::fs;
 
-use serve_support::{Node, Outcome};
+use serve_support::{Node, Outcome, api::Api};
 
 const ZONE: &str = "example.test";
 const COPY: &str = "copy.test";
@@ -622,6 +622,171 @@ fn records_that_answer_for_other_names_are_found_and_removed() {
             "www.example.test A 192.0.2.80",
         ]
     );
+
+    server.stop().assert_graceful_shutdown();
+}
+
+/// Creates [`ZONE`] with a default TTL of 300 seconds.
+fn create_zone(node: &Node) {
+    node.client(&[
+        "dns",
+        "zone",
+        "create",
+        ZONE,
+        "--ns",
+        "ns1",
+        "--mname",
+        "ns1",
+        "--rname",
+        "hostmaster@example.test",
+        "--ttl",
+        "300",
+    ])
+    .assert_code(0);
+}
+
+/// DS, TLSA, SVCB and HTTPS from the command line: what the server took is listed as it was
+/// typed, a changed record leaves the TTL and the other records alone, and a refusal says why.
+#[test]
+fn digests_and_service_bindings_are_added_changed_and_removed() {
+    let mut node = Node::new();
+    let mut server = node.start();
+    node.setup_and_login(&server);
+    create_zone(&node);
+
+    let record = |op: &str, name: &str, rtype: &str, data: &[&str]| {
+        let mut args = vec!["dns", "record", op, ZONE, name, rtype];
+        args.extend(data);
+        node.client(&args)
+    };
+    let list =
+        |rtype: &str| record_lines(&node.client(&["dns", "record", "list", ZONE, "--type", rtype]));
+    let (one, two, three) = ("AB".repeat(32), "CD".repeat(32), "EF".repeat(32));
+
+    record("add", "lab", "NS", &["ns1.lab"]).assert_code(0);
+    let old = format!("12345 13 2 {one}");
+    record("add", "lab", "DS", &[&old, "--ttl", "120"]).assert_code(0);
+    record(
+        "add",
+        "lab",
+        "DS",
+        &["12346", "13", "2", &two.to_lowercase()],
+    )
+    .assert_code(0);
+    assert_eq!(
+        list("DS"),
+        [
+            format!("lab.example.test DS {old}"),
+            format!("lab.example.test DS 12346 13 2 {two}"),
+        ]
+    );
+    // The key of the child changed: the new DS comes, the old one goes, the other stays.
+    record("add", "lab", "DS", &["12347", "13", "2", &three])
+        .assert_code(0)
+        .assert_stdout_contains(&format!("+ lab.example.test 120 DS 12347 13 2 {three}"))
+        .assert_stdout_contains(&format!("+ lab.example.test 120 DS 12346 13 2 {two}"));
+    record("remove", "lab", "DS", &[&old]).assert_code(0);
+    assert_eq!(
+        list("DS"),
+        [
+            format!("lab.example.test DS 12346 13 2 {two}"),
+            format!("lab.example.test DS 12347 13 2 {three}"),
+        ]
+    );
+    record("add", "lab", "DS", &["12348", "13", "2", &one[..40]])
+        .assert_code(2)
+        .assert_stderr_contains("64 hexadecimal digits");
+    record("add", "@", "DS", &[&old])
+        .assert_code(5)
+        .assert_stderr_contains("DS belongs to the parent zone, not the apex");
+
+    let tlsa = format!("3 1 1 {one}");
+    record("add", "_25._tcp.mail", "TLSA", &[&tlsa]).assert_code(0);
+    assert_eq!(
+        list("TLSA"),
+        [format!("_25._tcp.mail.example.test TLSA {tlsa}")]
+    );
+    record(
+        "add",
+        "www",
+        "HTTPS",
+        &["1", ".", "alpn=h3,h2", "port=8443"],
+    )
+    .assert_code(0);
+    record("add", "_dns", "SVCB", &["1 dns alpn=dot"]).assert_code(0);
+    assert_eq!(
+        list("HTTPS"),
+        ["www.example.test HTTPS 1 . alpn=h3,h2 port=8443"]
+    );
+    assert_eq!(
+        list("SVCB"),
+        ["_dns.example.test SVCB 1 dns.example.test. alpn=dot"]
+    );
+    record("remove", "www", "HTTPS", &["1 . port=8443 alpn=h3,h2"]).assert_code(0);
+    assert_eq!(list("HTTPS"), [""; 0]);
+
+    server.stop().assert_graceful_shutdown();
+}
+
+/// `--dhcp-updates` changes one field: the clients that may update the zone, its protected
+/// labels and its Kerberos settings stay.
+#[test]
+fn dhcp_updates_are_switched_without_the_rest_of_the_update_policy() {
+    let mut node = Node::new();
+    let mut server = node.start();
+    node.setup_and_login(&server);
+    create_zone(&node);
+    let acl = node.client(&[
+        "dns",
+        "acl",
+        "create",
+        "lan",
+        "--entry",
+        "192.0.2.0/24",
+        "--json",
+    ]);
+    acl.assert_code(0);
+    let zone = || node.client(&["dns", "zone", "get", ZONE, "--json"]).json();
+    let mut policy = serde_json::json!({
+        "allowed": [acl.json()["id"]],
+        "require_tsig": true,
+        "may_replace_ipam": true,
+        "protected_labels": ["proxy"],
+        "kerberos": {
+            "realms": ["CORP.EXAMPLE.TEST"],
+            "ownership": "windows",
+            "owner_hold_days": 21,
+            "privileged": ["S-1-5-21-1000-2000-3000-512"],
+        },
+    });
+    let mut api = Api::new(&node);
+    api.login_password();
+    let path = format!("/dns/zones/{}", zone()["id"].as_str().expect("an id"));
+    api.patch(&path, &serde_json::json!({ "update": policy }), None)
+        .ok();
+    assert_eq!(zone()["update"], policy);
+
+    for value in ["true", "false"] {
+        node.client(&["dns", "zone", "update", ZONE, "--dhcp-updates", value])
+            .assert_code(0);
+        policy["dhcp"] = serde_json::json!(value == "true");
+        assert_eq!(zone()["update"], policy);
+    }
+    // Both parts of the policy in one command.
+    node.client(&[
+        "dns",
+        "zone",
+        "update",
+        ZONE,
+        "--dhcp-updates",
+        "true",
+        "--protected-labels",
+        "intranet",
+    ])
+    .assert_code(0);
+    policy["dhcp"] = serde_json::json!(true);
+    policy["protected_labels"] = serde_json::json!(["intranet"]);
+    assert_eq!(zone()["update"], policy);
 
     server.stop().assert_graceful_shutdown();
 }

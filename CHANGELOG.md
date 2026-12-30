@@ -6,11 +6,18 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Added
 
+- **Replace the app** on the account page, for a new or lost phone. Where the authenticator app is the only second factor, it leads through a change of the password, which also ends your other sessions and tokens. After a sign-in with a recovery code, a message says where the button is.
+- **Reserve in DHCP** finds a host that you have registered, by its name or its MAC address. When a host has the MAC address you type already, the dialog offers that host, so that one device does not become two hosts.
+- The lease list marks a lease that Tenko took over from the DHCP server before it, and a device whose identity is a guess, and says what that means.
+- TLSA, SVCB and HTTPS records can be added and changed in the web UI and with `tenko dns record`, and DS records with `tenko dns record` too. In the web UI these four types have a field for each part, with a line of help, and a line that you paste into the first of them fills in all of them, with its name and TTL. A digest that was cut when it was copied is refused.
+- A zone's **Settings** have a switch that lets Tenko's DHCP server write names in the zone, and `tenko dns zone update` has `--dhcp-updates true` or `false`. Both leave the zone's access lists, protected names and Kerberos settings as they are. A change through the API that sends `dhcp` alone still resets those (`docs/dns.md` section 13.2).
+
 ### Changed
 
 - **Updates** says from when its release list is beside "You are running the newest release", and claims nothing before a list was read. After a restart, **Last checked** says "Not since Tenko started" instead of "Not checked yet".
 - **Backup** says where the backup file is and how to copy it off the machine.
 - `docs/backup.md` section 6 says before the commands why a restore on a node that has already started is refused, and what to do.
+- `tenko dns record list` writes DS, TLSA, SVCB, HTTPS and the other special types as a zone file does. It wrote them as JSON. A script should read them with `--json`, which is as before.
 
 ### Fixed
 
@@ -31,10 +38,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - A discovered device that Tenko could not add by itself, because another device leases its address, says so in words. Tenko does not try again by itself: approve it when the other device has left. Other failures no longer show a code there.
 - The jobs list shows a plus sign after its count while older jobs can load.
 - **Reserve this address** on such a guessed lease fills in the MAC address, not the guessed client identifier. A device that identifies itself in another way could lose the reserved address when the lease ended.
-
-- **Replace the app** on the account page, for a new or lost phone. Where the authenticator app is the only second factor, it leads through a change of the password, which also ends your other sessions and tokens. After a sign-in with a recovery code, a message says where the button is.
-- **Reserve in DHCP** finds a host that you have registered, by its name or its MAC address. When a host has the MAC address you type already, the dialog offers that host, so that one device does not become two hosts.
-- The lease list marks a lease that Tenko took over from the DHCP server before it, and a device whose identity is a guess, and says what that means.
+- The web UI says where a DS record belongs when the server refuses it: at the name of the child zone, not at the zone itself. It also says that the name of a child zone holds only NS, DS, A and AAAA records, when another type is refused there.
 
 ## [0.0.17] - 2026-12-30
 

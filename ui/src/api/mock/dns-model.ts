@@ -12,6 +12,7 @@
 import type { components } from "../generated/schema";
 import type { ImportReport, NameOwner, OriginCount, RecordChange, TypeCount, Zone } from "../../dns/types";
 import { canonical, cutString, inZone, octets, parseRecord, rrsetKey, sameRecord, validName } from "../../dns/model";
+import { svcbText } from "../../dns/svcb";
 import { normalizeIp } from "../../ipam/ip";
 import {
   CLAIM_HELD_LISTED,
@@ -700,6 +701,9 @@ function checkOwner(sets: readonly DnsRrSet[], zone: DnsZone, { name, type }: Re
   if (owner.some((s) => s.type === "CNAME") && owner.length > 1) {
     fail(409, "dns.record.conflict", { name, type, reason: "a CNAME cannot stand beside other data" });
   }
+  if (name !== zone.name && owner.some((s) => s.type === "NS") && owner.some((s) => !["NS", "DS", "A", "AAAA"].includes(s.type))) {
+    fail(409, "dns.record.conflict", { name, type, reason: "only DS, DNSSEC records and glue addresses stand beside a delegation" });
+  }
   if (name === zone.name && type === "NS" && !owner.some((s) => s.type === "NS")) {
     recordError(name, type, "the zone apex needs an NS set");
   }
@@ -878,7 +882,7 @@ export function parseZoneFile(text: string, zone: string, dialect: S["ZoneFileDi
     // Data names in a zone file are relative to $ORIGIN unless they end with a dot.
     const absolute = rest
       .split(/\s+/)
-      .map((word) => (/^[a-z_][a-z0-9_.-]*$/i.test(word) && !word.endsWith(".") && !/^\d/.test(word) && type !== "TXT" && type !== "CAA" && type !== "DS" ? `${word}.${origin}.` : word))
+      .map((word, i) => (/^[a-z_][a-z0-9_.-]*$/i.test(word) && !word.endsWith(".") && !/^\d/.test(word) && holdsName(type, i) ? `${word}.${origin}.` : word))
       .join(" ");
     const parsed = parseRecord(type, absolute, zone);
     if (!parsed.ok) {
@@ -890,6 +894,12 @@ export function parseZoneFile(text: string, zone: string, dialect: S["ZoneFileDi
     } else records.push({ name: owner, type, ttl, line, data: parsed.data, ...(aged ? { aged } : {}) });
   }
   return { records, losses };
+}
+
+/** Whether word `i` of the data of a type can be a name: of a service record only the target. */
+function holdsName(type: string, i: number): boolean {
+  if (type === "SVCB" || type === "HTTPS") return i === 1;
+  return !["TXT", "CAA", "DS", "TLSA"].includes(type);
 }
 
 interface FileSet extends ClaimSet {
@@ -1085,6 +1095,11 @@ function dataText(r: RecordData): string {
       return `${r.flags} ${r.tag} ${quoted(r.value)}`;
     case "DS":
       return `${r.key_tag} ${r.algorithm} ${r.digest_type} ${r.digest.toUpperCase()}`;
+    case "TLSA":
+      return `${r.usage} ${r.selector} ${r.matching_type} ${r.data.toUpperCase()}`;
+    case "SVCB":
+    case "HTTPS":
+      return svcbText({ ...r, target: fqdn(r.target) });
     case "SOA":
       return `${fqdn(r.mname)} ${fqdn(r.rname)} ${r.serial} ${r.refresh} ${r.retry} ${r.expire} ${r.minimum}`;
     default:

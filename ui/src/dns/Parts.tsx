@@ -7,9 +7,9 @@ import { ApiError, errorMessage } from "../api/problem";
 import { paths } from "../app/paths";
 import { ErrorNotice, Notice } from "../components/Notice";
 import { session } from "../auth/session";
-import { t } from "../i18n";
+import { t, tDynamic } from "../i18n";
 import type { Origin, Zone, ZoneKind } from "./api";
-import { isReverse, type CheckCode } from "./model";
+import { isReverse, type CheckCode, type DataField, type FieldProblem } from "./model";
 
 /** The server has no DNS service yet (501, WP4.2 builds it). */
 export function notBuilt(err: unknown): boolean {
@@ -81,8 +81,10 @@ export function originWord(origin: Origin): string {
   return t(`dns.origin.${origin}`);
 }
 
-export function checkMessage(code: CheckCode): string {
-  return t(`dns.check.${code}`);
+/** What a local check found. With a `field`, which part of a record that is typed as one line. */
+export function checkMessage(found: { code: CheckCode | FieldProblem["code"]; args?: FieldProblem["args"]; field?: DataField }): string {
+  const message = tDynamic(`dns.check.${found.code}`, found.args) ?? t("errors.generic.field");
+  return found.field ? t("dns.record.field_error", { field: t(`dns.data.${found.field}`), message }) : message;
 }
 
 /** The kind of a zone with its serving state: stub zones go through the forwarder, an unserved zone (a takeover run's copy) answers nothing. */

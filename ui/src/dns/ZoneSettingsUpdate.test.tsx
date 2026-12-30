@@ -224,6 +224,36 @@ describe("the update section of a primary zone", () => {
     expect(lab.textContent).toContain("takes unsigned updates from the lists whatever this setting says");
   });
 
+  // docs/dhcp.md section 13.1: what a zone that never chose does under each profile.
+  it.each([
+    ["home", true, "With the profile Home this is on from the start."],
+    ["standard", false, "With the profile Standard this is off from the start."],
+    ["hardened", false, "With the profile Hardened this is off from the start."],
+    ["lab", true, "With the profile Lab this is on from the start."],
+  ] as const)("shows the DHCP switch as the profile %s has it, and stores a choice only when one is made", async (profile, on, rule) => {
+    withProfile(profile);
+    const policy = () => dnsState().zones.find((z) => z.id === PRIMARY)?.update;
+    const { form } = await settings(PRIMARY);
+    const dhcp = input(form, "field-update.dhcp");
+    expect(dhcp.checked).toBe(on);
+    const says = () => within(form).getByTestId("zone-update").textContent;
+    expect(says()).toContain(`${rule} This zone follows the profile until you change the switch.`);
+    // Switched and switched back is no choice: the zone goes on following the profile.
+    fireEvent.click(dhcp);
+    fireEvent.click(dhcp);
+    fireEvent.click(input(form, "field-update.may_replace_ipam"));
+    fireEvent.click(within(form).getByTestId("form-submit"));
+    await waitFor(() => expect(policy()).toEqual({ allowed: [], require_tsig: true, may_replace_ipam: true }));
+    // Then each choice is stored, also the one that is the same as the profile's.
+    for (const choice of [!on, on]) {
+      await waitFor(() => expect((within(form).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(dhcp);
+      fireEvent.click(within(form).getByTestId("form-submit"));
+      await waitFor(() => expect(policy()?.dhcp).toBe(choice));
+      await waitFor(() => expect(says()).toContain(`${rule} This zone keeps its own choice if the profile changes.`));
+    }
+  });
+
   it("speaks Swedish", async () => {
     await setLocale("sv");
     withProfile("standard");
@@ -231,6 +261,8 @@ describe("the update section of a primary zone", () => {
     const section = within(form).getByTestId("zone-update");
     expect(within(section).getByRole("heading", { name: "Dynamiska uppdateringar" })).toBeTruthy();
     expect(within(section).getByTestId("update-allow-none").textContent).toContain("ingen får uppdatera den här zonen");
+    expect(within(section).getByLabelText("Låt Tenkos DHCP-server skriva namn här")).toBeTruthy();
+    expect(section.textContent).toContain("Med profilen Standard är det av från början. Zonen följer profilen tills du ändrar här.");
   });
 });
 
@@ -245,7 +277,7 @@ describe("where updates do not apply", () => {
     await signInWithRoles(["viewer"]);
     const { form } = await settings(PRIMARY);
     const section = within(form).getByTestId("zone-update");
-    for (const id of ["field-update-allow-add", "field-update.require_tsig", "field-update.may_replace_ipam", "field-update.protected_labels"]) {
+    for (const id of ["field-update-allow-add", "field-update.require_tsig", "field-update.may_replace_ipam", "field-update.dhcp", "field-update.protected_labels"]) {
       expect(input(section, id).disabled).toBe(true);
     }
   });

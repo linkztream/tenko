@@ -4,6 +4,7 @@
 // and TSIG keys. A fixed clock, a revision counter and a counter-based id stand in for the msw
 // caller.
 import { beforeEach, describe, expect, it } from "vitest";
+import type { RecordData } from "../../dns/types";
 import {
   DNS_IDS,
   DnsFailure,
@@ -331,6 +332,18 @@ describe("changeRecords", () => {
     const f = failure(() => changeRecords(state, ctx, EX, { changes: [{ name: "ftp.example.test", type: "A", op: "set", records: [a("192.0.2.5")] }] }, true));
     expect(f.code).toBe("dns.record.conflict");
   });
+  it("refuses other data than the DS and addresses beside the NS of a child zone", () => {
+    const add = (name: string, type: string, record: RecordData) => () => changeRecords(state, ctx, EX, { changes: [{ name, type, op: "add", records: [record] }] }, false);
+    const https: RecordData = { type: "HTTPS", priority: 1, target: ".", params: [] };
+    add("lab.example.test", "NS", { type: "NS", host: "ns1.lab.example.test" })();
+    add("lab.example.test", "DS", { type: "DS", key_tag: 1, algorithm: 13, digest_type: 2, digest: "ab".repeat(32) })();
+    add("lab.example.test", "A", a("192.0.2.5") as RecordData)();
+    const f = failure(add("lab.example.test", "HTTPS", https));
+    expect([f.status, f.code]).toEqual([409, "dns.record.conflict"]);
+    // The apex has its NS beside everything else.
+    add("example.test", "HTTPS", https)();
+    expect(find(EX, "example.test", "HTTPS")?.records).toEqual([https]);
+  });
   it("refuses a change of an IPAM RRset with 409 dns.record.origin", () => {
     const f = failure(() => changeRecords(state, ctx, EX, { changes: [{ name: "gw.example.test", type: "A", op: "set", records: [a("192.0.2.9")] }] }, false));
     expect([f.status, f.code, f.params.origin]).toEqual([409, "dns.record.origin", "ipam"]);
@@ -597,6 +610,15 @@ describe("exportZoneFile", () => {
     expect(exportZoneFile(state, EX).split("\n")).toContain(line);
     importZoneFile(state, ctx, EX, { zone_file: line }, true);
     expect(find(EX, "lab.example.test", "DS")?.records).toEqual([{ type: "DS", key_tag: 12345, algorithm: 13, digest_type: 2, digest: "ab".repeat(32) }]);
+  });
+  it("writes TLSA, SVCB and HTTPS as the server does, and reads them back", () => {
+    const file = `_25._tcp.mail 300 TLSA 3 1 1 ${"ab".repeat(32)}\n_dns 300 SVCB 1 dns alpn=dot\nwww 300 HTTPS 1 . alpn=h2 no-default-alpn\n`;
+    expect(importZoneFile(state, ctx, EX, { zone_file: file }, true).losses).toEqual([]);
+    const lines = exportZoneFile(state, EX).split("\n");
+    expect(lines).toContain(`_25._tcp.mail.example.test.\t300\tIN\tTLSA\t3 1 1 ${"AB".repeat(32)}`);
+    expect(lines).toContain("_dns.example.test.\t300\tIN\tSVCB\t1 dns.example.test. alpn=dot");
+    expect(lines).toContain("www.example.test.\t300\tIN\tHTTPS\t1 . alpn=h2 no-default-alpn");
+    expect(importZoneFile(state, ctx, EX, { zone_file: exportZoneFile(state, EX) }, false)).toMatchObject({ added: 0, replaced: 0 });
   });
   it("fails for an unknown zone", () => {
     expect(failure(() => exportZoneFile(state, "missing")).status).toBe(404);
