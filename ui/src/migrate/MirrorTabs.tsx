@@ -4,6 +4,7 @@
 // Every text of the source (names, details, values) is shown as text, never as markup; the page
 // offers no command line to run, since an administrator never runs text a node produced.
 import { createResource, createSignal, For, Show, untrack } from "solid-js";
+import { kept, latest } from "../api/live";
 import { copyText } from "../auth/account/shared";
 import { isAdmin } from "../auth/session";
 import { ConfirmDialog } from "../components/Dialog";
@@ -50,7 +51,7 @@ export function ScopesTab(props: { mirror: MirrorItem }) {
         </div>
       </Show>
       <ErrorNotice error={diff.error} />
-      <Show when={diff.latest}>
+      <Show when={latest(diff)}>
         {(d) => (
           <>
             <p data-testid="mirror-diff-summary">
@@ -103,6 +104,7 @@ export function ScopesTab(props: { mirror: MirrorItem }) {
 
 export function LossesTab(props: { mirror: MirrorItem; onChange: () => void }) {
   const [losses, { refetch }] = createResource(() => props.mirror.id, (id) => getLosses(id));
+  const shown = kept(losses);
   const [picked, setPicked] = createSignal<ReadonlySet<string>>(new Set());
   const action = useAction();
   const toggle = (key: string, on: boolean) => {
@@ -114,7 +116,7 @@ export function LossesTab(props: { mirror: MirrorItem; onChange: () => void }) {
   const acknowledge = () =>
     action.run(
       // eslint-disable-next-line solid/reactivity -- an action of a click, like an event handler
-      () => ackLosses(props.mirror.id, losses.latest?.sequence ?? 0, [...picked()]),
+      () => ackLosses(props.mirror.id, shown()?.sequence ?? 0, [...picked()]),
       // eslint-disable-next-line solid/reactivity -- an action of a click, like an event handler
       () => {
         setPicked(new Set<string>());
@@ -125,7 +127,7 @@ export function LossesTab(props: { mirror: MirrorItem; onChange: () => void }) {
   return (
     <section class="mirror-losses" data-testid="mirror-losses">
       <ErrorNotice error={losses.error ?? action.error()} />
-      <Show when={losses.latest}>
+      <Show when={shown()}>
         {(report) => (
           <Show when={report().entries.length > 0} fallback={<p class="muted">{t("migrate.losses.none")}</p>}>
             <div class="table-wrap">
@@ -200,7 +202,7 @@ export function SettingsTab(props: { mirror: MirrorItem; onChange: () => void; o
   const replaceToken = () => action.run(async () => setCreated(await replaceMirrorToken(props.mirror.id, sourceList(sources()))), props.onChange);
   return (
     <section class="mirror-settings" data-testid="mirror-settings">
-      <ErrorNotice error={action.error()} />
+      <ErrorNotice error={action.error() ?? others.error} />
       <form
         class="form-row"
         onSubmit={(e) => {
@@ -245,7 +247,7 @@ export function SettingsTab(props: { mirror: MirrorItem; onChange: () => void; o
           onChange={(e) => void save({ partner: e.currentTarget.value || null })}
         >
           <option value="">{t("migrate.settings.partner_none")}</option>
-          <For each={others.latest ?? []}>{(other) => <option value={other.id}>{`${other.name} (${shortId(other.id)})`}</option>}</For>
+          <For each={latest(others) ?? []}>{(other) => <option value={other.id}>{`${other.name} (${shortId(other.id)})`}</option>}</For>
         </select>
         <span class="help">{t("migrate.settings.partner_help")}</span>
       </div>

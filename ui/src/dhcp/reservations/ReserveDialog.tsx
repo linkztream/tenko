@@ -340,7 +340,8 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     () => (props.fromLease && committedIp() !== data.ip ? committedIp() : undefined),
     (value) => (parseIp(value) ? optional(findAddress(value, data.vrf)) : Promise.resolve(undefined)),
   );
-  const address = () => (props.fromLease && committedIp() !== data.ip ? typed.latest : data.address);
+  // While the next one is read, `latest` still holds the one typed before.
+  const address = () => (props.fromLease && committedIp() !== data.ip ? (typed.loading ? undefined : typed.latest) : data.address);
 
   // The interface the dialog starts with for a host: the one with the MAC address of the field, or of the device
   // when nothing is typed, else the address's on that host, else its only one, else a new one.

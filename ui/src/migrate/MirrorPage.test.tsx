@@ -5,7 +5,7 @@ import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../api/generated/schema";
-import { server } from "../api/mock/node";
+import { failing, server } from "../api/mock/node";
 import { seedMirror } from "../api/mock/routes-migrate";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
@@ -226,6 +226,29 @@ describe("the mirror page", () => {
     expect(screen.getByTestId("mirror-diff-summary").textContent).toContain("2 open losses");
     expect(screen.getByTestId("mirror-tab-scopes").getAttribute("aria-selected")).toBe("true");
     expect(await axeViolations(view.container)).toEqual([]);
+  });
+
+  it.each([
+    ["the mirror", "scopes", ""],
+    ["the diff of a scope", "scopes", "/:id/scopes/:cidr/diff"],
+    ["the losses", "losses", "/:id/losses"],
+    ["the other mirrors", "settings", ""],
+  ])("says that %s could not be read", async (what, tab, path) => {
+    seed();
+    failing(`/api/v1/migrate/mirrors${what === "the mirror" ? "/:id" : path}`);
+    open(tab);
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("sys.store.storage");
+    expect(screen.getByTestId("page-migrate-mirror").textContent).toContain(what === "the mirror" ? MIRROR : "dc1");
+  });
+
+  it("keeps the settings and what is typed when the mirror cannot be read again after a save", async () => {
+    seed();
+    open("settings");
+    fireEvent.input(await screen.findByTestId("mirror-sources"), { target: { value: "192.0.2.5/32" } });
+    failing("/api/v1/migrate/mirrors/:id");
+    fireEvent.click(screen.getByTestId("mirror-enabled"));
+    await screen.findByTestId("error-notice");
+    expect(screen.getByTestId<HTMLInputElement>("mirror-sources").value).toBe("192.0.2.5/32");
   });
 
   it("acknowledges the chosen losses and shows a source's text as text", async () => {

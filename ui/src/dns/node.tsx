@@ -2,6 +2,7 @@
 // role may be read, the node chosen, and the select that chooses it. The choice is held for the
 // session, outside the pages, so moving from the log to the cache (and back) keeps the node.
 import { createMemo, createResource, createSignal, For } from "solid-js";
+import { latest } from "../api/live";
 import { t } from "../i18n";
 import { logNodes } from "./log/api";
 
@@ -11,7 +12,7 @@ export function useDnsNode() {
   const [nodes] = createResource(() => logNodes());
   // A node no longer in the list gives way to the first one.
   const node = createMemo(() => {
-    const list = nodes.latest;
+    const list = latest(nodes);
     const id = chosen();
     return id !== undefined && list?.includes(id) ? id : list?.[0];
   });

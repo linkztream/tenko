@@ -7,6 +7,7 @@
 // (the kill switch). A node whose log is off shows an empty state that says where it is set.
 import { A } from "@solidjs/router";
 import { createMemo, createResource, createSignal, createUniqueId, For, Match, Show, Switch } from "solid-js";
+import { latest } from "../../api/live";
 import { ApiError, errorMessage } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { isAdmin } from "../../auth/session";
@@ -284,7 +285,7 @@ export default function LogPage() {
     setCursors([undefined]);
   };
   const older = () => {
-    const next = page.latest?.next;
+    const next = latest(page)?.next;
     if (next) setCursors([...cursors(), next]);
   };
   const newer = () => setCursors(cursors().slice(0, -1));
@@ -311,7 +312,7 @@ export default function LogPage() {
 
   const problem = (name: FilterProblem) => problems().includes(name);
   const short = () => {
-    const current = page.latest;
+    const current = latest(page);
     return !!current && !!current.next && current.items.length < PAGE_SIZE;
   };
 
@@ -352,13 +353,13 @@ export default function LogPage() {
         <Show when={nodes.error}>
           <ErrorNotice error={nodes.error} />
         </Show>
-        <Show when={nodes.latest && nodes.latest.length === 0}>
+        <Show when={latest(nodes)?.length === 0}>
           <Notice kind="info" role="status" testid="dns-log-no-node">
             {t("dns.log.no_node")}
           </Notice>
         </Show>
-        <Show when={(nodes.latest?.length ?? 0) > 0}>
-          <NodeSelect nodes={nodes.latest ?? []} node={node()} onChoose={choose} />
+        <Show when={(latest(nodes)?.length ?? 0) > 0}>
+          <NodeSelect nodes={latest(nodes) ?? []} node={node()} onChoose={choose} />
         </Show>
         <Switch>
           <Match when={status.error && unavailable(status.error)}>
@@ -523,7 +524,7 @@ export default function LogPage() {
                     {t("dns.log.newer")}
                   </button>
                   <span class="muted">{t("dns.log.page", { page: cursors().length })}</span>
-                  <button type="button" class="btn" data-testid="dns-log-older" disabled={!page.latest?.next || page.loading} onClick={older}>
+                  <button type="button" class="btn" data-testid="dns-log-older" disabled={!latest(page)?.next || page.loading} onClick={older}>
                     {t("dns.log.older")}
                   </button>
                 </div>

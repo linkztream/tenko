@@ -313,6 +313,17 @@ describe("an address that is not there", () => {
     await shown("192.0.2.99");
   });
 
+  it("says that the network of the claim could not be read, and opens the dialog after Try again", async () => {
+    const ranges = failing("/api/v1/prefixes/:id/ranges");
+    renderAddress("192.0.2.77");
+    fireEvent.click(await screen.findByTestId("address-claim"));
+    const again = await screen.findByTestId("claim-retry");
+    ranges.over();
+    fireEvent.click(again);
+    expect(await screen.findByTestId("dialog-next-free-address")).toBeTruthy();
+    expect(screen.queryByTestId("claim-retry")).toBeNull();
+  });
+
   it("offers nothing to claim outside the networks, even after a page that did", async () => {
     const { history } = renderAddress("192.0.2.99");
     const page = await screen.findByTestId("page-ipam-address");

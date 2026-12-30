@@ -10,7 +10,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { api } from "../../api/client";
 import { audit } from "../../api/mock/audit-store";
 import { ADDRESS_IDS, HOST_IDS, INTERFACE_IDS, ipamState } from "../../api/mock/ipam/api";
-import { server } from "../../api/mock/node";
+import { hold, server } from "../../api/mock/node";
 import { dhcpLeaseState, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import { paths } from "../../app/paths";
 import { axeViolations } from "../../app/testing/axe";
@@ -668,6 +668,27 @@ describe("from the lease list", () => {
     await confirmPlan();
     await within(d).findByTestId("reserve-done");
     expect(within(d).getByRole("heading", { name: "Reserve 192.0.2.88 in DHCP" })).toBeTruthy();
+  });
+
+  it("reserves the address that is typed last, also while IPAM has not answered for it yet", async () => {
+    const writes = recordWrites();
+    const d = await reserveLease("192.0.2.104");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
+    const type = (value: string) => {
+      fireEvent.input(field(d, "reserve-ip"), { target: { value } });
+      fireEvent.change(field(d, "reserve-ip"));
+    };
+    // An address that IPAM holds, then one that it does not.
+    type("192.0.2.30");
+    await waitFor(() => expect(sentence(d, "dhcp.reserve.will.address_bound")).toContain("192.0.2.30"));
+    const late = hold("get", "/api/v1/addresses", { when: (url) => url.searchParams.get("q") === "192.0.2.88" });
+    type("192.0.2.88");
+    await waitFor(() => expect(late.held()).toBe(1));
+    expect(sentence(d, "dhcp.reserve.will.address_new")).toContain("192.0.2.88");
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await waitFor(() => expect(writes()).not.toHaveLength(0));
+    expect(writes()[0]).toMatchObject({ url: expect.stringContaining("/api/v1/addresses/reserve"), body: { ip: "192.0.2.88" } });
+    late.release();
   });
 
   it("asks when the lease is of the same MAC address and the reservation by another client identifier", async () => {

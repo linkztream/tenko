@@ -6,7 +6,7 @@ import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { audit } from "../../api/mock/audit-store";
-import { server } from "../../api/mock/node";
+import { failing, server } from "../../api/mock/node";
 import { dnsLogState } from "../../api/mock/routes-dns";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
@@ -97,6 +97,17 @@ describe("the query log page", () => {
     fireEvent.click(screen.getByTestId("dns-log-newer"));
     await loaded();
     expect(names()[0]).toBe("time.example.org");
+  });
+
+  it("says that the queries could not be read, and shows them after a refresh", async () => {
+    const log = failing("/api/v1/nodes/:id/dns/log");
+    open();
+    await screen.findByTestId("error-notice");
+    expect((screen.getByTestId("dns-log-older") as HTMLButtonElement).disabled).toBe(true);
+    log.over();
+    fireEvent.click(screen.getByTestId("dns-log-refresh"));
+    await loaded();
+    expect(screen.queryByTestId("error-notice")).toBeNull();
   });
 
   it("filters by name, RCODE, client and time, and clears the filters", async () => {

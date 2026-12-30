@@ -6,6 +6,7 @@
 // needs and deletes the mirror.
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createResource, For, Match, Show, Switch } from "solid-js";
+import { kept } from "../api/live";
 import { decodeSegment, paths } from "../app/paths";
 import { currentInView } from "../components/currentInView";
 import { ErrorNotice } from "../components/Notice";
@@ -22,9 +23,11 @@ export default function MirrorPage() {
   const id = () => decodeSegment(params.id);
   const tab = (): MirrorTab => (MIRROR_TABS.includes(params.tab as MirrorTab) ? (params.tab as MirrorTab) : "scopes");
   const [mirror, { refetch }] = createResource(id, (key) => getMirror(key));
+  // The route starts the page over for another mirror (`objectParams` of app/router.ts).
+  const read = kept(mirror);
   return (
     <div class="page" data-testid="page-migrate-mirror" data-id={id()}>
-      <PageHead crumbs={<A href={paths.connectors()}>{t("shell.nav.connectors")}</A>} title={t("migrate.mirror.title")} sub={<span class="mono">{mirror.latest?.name ?? id()}</span>} />
+      <PageHead crumbs={<A href={paths.connectors()}>{t("shell.nav.connectors")}</A>} title={t("migrate.mirror.title")} sub={<span class="mono">{read()?.name ?? id()}</span>} />
       <ErrorNotice error={mirror.error} />
       <div ref={currentInView} class="tabs" role="tablist" aria-label={t("migrate.mirror.tabs")}>
         <For each={MIRROR_TABS}>
@@ -36,7 +39,7 @@ export default function MirrorPage() {
         </For>
       </div>
       <div role="tabpanel" data-testid="mirror-panel" data-tab={tab()}>
-        <Show when={mirror.latest}>
+        <Show when={read()}>
           {(m) => (
             <Switch>
               <Match when={tab() === "scopes"}>

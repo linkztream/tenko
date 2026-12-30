@@ -6,10 +6,11 @@
 import { createMemo, createResource, createSignal, For, lazy, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
 import type { components } from "../../api/generated/schema";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, kept } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import { isApiError } from "../../api/problem";
 import type { Address, AddressInput, AllocPolicy, NextFreeAddress, NextFreePrefix, Prefix, PrefixRole, Range, Status, WriteResponse } from "../../api/types";
+import { ReadAgain } from "../../components/Notice";
 import { mayWriteDhcp } from "../../dhcp/access";
 import { leaseHolder } from "../../dhcp/leases/api";
 import { t, tx, withPacks } from "../../i18n";
@@ -240,8 +241,9 @@ export function ClaimIn(props: { prefix: string; ip?: string; onClose: () => voi
       return { value: { prefix, ranges: ranges.items } };
     },
   });
+  const read = kept(live);
   return (
-    <Show when={live.value.latest}>
+    <Show when={read()} fallback={<ReadAgain error={live.value.error} busy={live.value.loading} testid="claim-retry" onRetry={live.refetch} />}>
       {(d) => <NextFreeAddressDialog prefix={d().prefix} ranges={d().ranges} ip={props.ip} onClose={props.onClose} onDone={props.onDone} />}
     </Show>
   );

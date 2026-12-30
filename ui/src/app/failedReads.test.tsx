@@ -17,6 +17,8 @@ import FiltersPage from "../dhcp/filters/FiltersPage";
 import PoliciesPage from "../dhcp/policies/PoliciesPage";
 import ScopesPage from "../dhcp/ScopesPage";
 import SharedNetworksPage from "../dhcp/SharedNetworksPage";
+import CachePage from "../dns/cache/CachePage";
+import LogPage from "../dns/log/LogPage";
 import ViewsPage from "../dns/views/ViewsPage";
 import ZonePage from "../dns/ZonePage";
 import ZonesPage from "../dns/ZonesPage";
@@ -301,6 +303,18 @@ describe("the DNS pages", () => {
     records.over();
     fireEvent.click(within(form).getByTestId("zone-ns-retry"));
     await waitFor(() => expect(within(form).getByTestId<HTMLInputElement>("field-name_servers").value).not.toBe(""));
+  });
+});
+
+describe("the node of the query log and of the cache", () => {
+  it.each([
+    ["the query log", LogPage, "/dns/log", "dns-log-no-node"],
+    ["the cache", CachePage, "/dns/cache", "dns-cache-no-node"],
+  ])("%s: the page says that the nodes could not be read, and not that there is none", async (_, page, url, none) => {
+    failing("/api/v1/system/status");
+    renderRoute(page, { url });
+    await error();
+    expect(screen.queryByTestId(none)).toBeNull();
   });
 });
 

@@ -16,6 +16,7 @@
 // on a "show more" shows more. A folder row of the right pane opens its folder on a double click
 // or Enter.
 import { createEffect, createMemo, createResource, createSignal, createUniqueId, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { latest } from "../../api/live";
 import { ApiError, errorMessage } from "../../api/problem";
 import { ConfirmDialog } from "../../components/Dialog";
 import { Icon } from "../../components/Icon";
@@ -635,13 +636,13 @@ export default function CachePage() {
         <Show when={nodes.error}>
           <ErrorNotice error={nodes.error} />
         </Show>
-        <Show when={nodes.latest && nodes.latest.length === 0}>
+        <Show when={latest(nodes)?.length === 0}>
           <Notice kind="info" role="status" testid="dns-cache-no-node">
             {t("dns.cache.no_node")}
           </Notice>
         </Show>
-        <Show when={(nodes.latest?.length ?? 0) > 0}>
-          <NodeSelect nodes={nodes.latest ?? []} node={node()} onChoose={choose} />
+        <Show when={(latest(nodes)?.length ?? 0) > 0}>
+          <NodeSelect nodes={latest(nodes) ?? []} node={node()} onChoose={choose} />
         </Show>
         <Switch>
           <Match when={status.error && unavailable(status.error)}>
