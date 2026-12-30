@@ -10056,7 +10056,7 @@ export interface components {
             listed: boolean;
             /**
              * @description The senders refused as relays since the role started, the most refused first (at
-             *     most 32).
+             *     most 32). One that was not trusted leaves when it is trusted.
              */
             refused?: components["schemas"]["DhcpRefusedRelay"][];
             /**

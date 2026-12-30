@@ -835,6 +835,10 @@ async fn an_upgraded_node_names_its_relays_before_it_refuses_and_serves_them_onc
     assert_eq!(offer.message_type().expect("53"), Some(MessageType::Offer));
     let report = node.status().relays;
     assert!(report.listed && report.relayed.is_empty());
+    assert!(
+        !report.untrusted(),
+        "the row went with the trust: {report:?}"
+    );
     role.stop().await;
 }
 

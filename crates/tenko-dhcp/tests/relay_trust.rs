@@ -4,11 +4,19 @@
 
 mod engine_world;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
+    sync::Arc,
+};
 
 use engine_world::{Ask, RELAY, SERVER, World, ip, mac, t0};
+use tenko_core::NodeId;
 use tenko_dhcp::{
     guard::DhcpProfile,
+    lease::LeaseIndex,
+    relay::UNTRUSTED,
+    server::{DhcpServer, ServerConfig},
+    store::{LeaseStore, MemLeaseStore},
     v4::{
         Message, MessageType,
         engine::{Action, Answer, Destination, DropReason, Scratch, Selector},
@@ -109,6 +117,67 @@ fn a_listed_relay_is_served_under_every_profile_and_an_empty_list_refuses_under_
     let mut scratch = Scratch::new();
     let answer = world.run(&relayed_discover(0x30), t0(), &mut scratch);
     assert_eq!(answer.action, Action::Drop(DropReason::UntrustedRelay));
+}
+
+/// The senders and the count of the row about relays that are not trusted.
+fn untrusted_row(world: &World) -> Option<(String, String)> {
+    let rows = world.guard.relay_report(Some(&world.image)).warnings();
+    let row = rows.iter().find(|row| row.code == UNTRUSTED)?;
+    Some((row.params["senders"].clone(), row.params["refused"].clone()))
+}
+
+#[test]
+fn a_relay_leaves_the_row_when_it_is_trusted_and_comes_back_with_its_next_packet() {
+    let list = |relays: &[&str]| World::trusting(DhcpProfile::Home, Some(relays)).image;
+    let row = |senders: &str, refused: &str| Some((senders.to_owned(), refused.to_owned()));
+    let mut world = World::trusting(DhcpProfile::Home, Some(&[]));
+    let mut scratch = Scratch::new();
+    let ask = relayed_discover(0x30);
+    for _ in 0..2 {
+        world.run(&ask, t0(), &mut scratch);
+    }
+    let other = SocketAddrV4::new(ip("192.0.2.9"), 67);
+    world.run_from(&ask, other, t0(), &mut scratch);
+    assert_eq!(untrusted_row(&world), row("192.0.2.1, 192.0.2.9", "3"));
+
+    world.image = list(&["192.0.2.1/32"]);
+    assert_eq!(untrusted_row(&world), row("192.0.2.9", "1"));
+    world.image = list(&["192.0.2.0/24"]);
+    assert_eq!(untrusted_row(&world), None);
+
+    world.image = list(&[]);
+    assert_eq!(untrusted_row(&world), None, "no packet since");
+    world.run(&ask, t0(), &mut scratch);
+    assert_eq!(untrusted_row(&world), row("192.0.2.1", "1"));
+
+    // Without a list, Lab trusts every sender.
+    world.image = World::trusting(DhcpProfile::Home, None).image;
+    assert_eq!(untrusted_row(&world), row("192.0.2.1", "1"));
+    world.guard.set_profile(DhcpProfile::Lab);
+    assert_eq!(untrusted_row(&world), None);
+}
+
+/// Also when nobody reads the status while the relay is trusted.
+#[test]
+fn a_new_image_of_the_server_forgets_the_refusals_of_the_relays_it_trusts() {
+    let image = |relays: &[&str]| World::trusting(DhcpProfile::Home, Some(relays)).image;
+    let config = ServerConfig {
+        listen: Vec::new(),
+        workers: 1,
+        ..ServerConfig::default()
+    };
+    let store: Arc<dyn LeaseStore> = Arc::new(MemLeaseStore::with_capacity(NodeId(1), 16));
+    let server = DhcpServer::start(&config, image(&[]), LeaseIndex::new(), store, None);
+    let server: DhcpServer<std::sync::RwLock<LeaseIndex>> = server.expect("the server starts");
+    for source in ["192.0.2.1", "192.0.2.9"] {
+        let source = IpAddr::V4(ip(source));
+        server.guard().refuse_relay(source, source, t0());
+    }
+    server.set_image(image(&["192.0.2.1/32"]));
+    let kept = server.guard().relays().report(true, false).refused;
+    let kept: Vec<_> = kept.iter().map(|refused| refused.source).collect();
+    assert_eq!(kept, [IpAddr::V4(ip("192.0.2.9"))]);
+    server.stop();
 }
 
 #[test]

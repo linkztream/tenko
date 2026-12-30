@@ -660,11 +660,13 @@ impl<H: TableHandle> DhcpServer<H> {
     }
 
     /// Gives `image` what the role saw of the moving clients (ADR 0027) and heard of the
-    /// scopes' networks, which outlive the image it replaces.
+    /// scopes' networks, which outlive the image it replaces; the refusals of relays that it
+    /// trusts do not.
     fn adopt(&self, image: &mut ConfigImage) {
         let previous = self.image();
         image.adopt_activity(&previous);
         image.adopt_heard(Some(&previous), Timestamp::now());
+        self.guard().forget_trusted_relays(image);
     }
 
     // E32: the fixed tables sized from the image.

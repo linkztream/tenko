@@ -342,8 +342,9 @@ pub fn relays_trusted(
         } else {
             open = false;
             if !inner.link_address().is_unspecified() {
+                let named = IpAddr::V6(inner.link_address());
                 ctx.guard
-                    .refuse_relay(IpAddr::V6(peer), IpAddr::V6(inner.link_address()), ctx.now);
+                    .refuse_inner_relay(IpAddr::V6(peer), named, ctx.now);
                 return Err(DropReason::UntrustedRelay);
             }
         }

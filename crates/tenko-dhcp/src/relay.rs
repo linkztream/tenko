@@ -245,6 +245,9 @@ pub struct RefusedRelay {
     /// For a trusted relay refused because its data selected a scope outside its links,
     /// and for a client: that scope's network. None for a sender that is not trusted.
     pub link: Option<IpNet>,
+    /// Whether it is an inner DHCPv6 relay, which [`RelayTrust::trusts`] judges and not
+    /// [`RelayTrust::trusts_sender`].
+    pub inner: bool,
     /// Refusals since the first.
     pub count: u64,
     /// The first refusal.
@@ -296,7 +299,8 @@ pub struct RelayReport {
     pub listed: bool,
     /// Whether every sender is trusted (no list, under Lab).
     pub trust_any: bool,
-    /// The senders refused since the start, the most refused first.
+    /// The senders refused, the most refused first; one that is not trusted leaves when it
+    /// becomes trusted ([`RelayLog::forget_trusted`]).
     pub refused: Vec<RefusedRelay>,
     /// Refusals not kept in [`RelayReport::refused`] (the log was full or busy).
     pub unlogged: u64,
@@ -668,7 +672,14 @@ impl Room {
         }
     }
 
-    fn note(&self, source: IpAddr, relay: IpAddr, link: Option<IpNet>, now: Timestamp) {
+    fn note(
+        &self,
+        source: IpAddr,
+        relay: IpAddr,
+        link: Option<IpNet>,
+        inner: bool,
+        now: Timestamp,
+    ) {
         let source = canonical(source);
         let Ok(mut refused) = self.entries.try_lock() else {
             self.unlogged.fetch_add(1, Ordering::Relaxed);
@@ -681,6 +692,7 @@ impl Room {
             entry.count = entry.count.saturating_add(1);
             entry.relay = relay;
             entry.link = link;
+            entry.inner = inner;
             entry.last = now;
             return;
         }
@@ -688,6 +700,7 @@ impl Room {
             source,
             relay,
             link,
+            inner,
             count: 1,
             first: now,
             last: now,
@@ -778,20 +791,33 @@ impl RelayLog {
 
     /// Notes a refusal of `source`, which named `relay`, as a relay that is not trusted.
     pub fn refuse(&self, source: IpAddr, relay: IpAddr, now: Timestamp) {
-        self.relays.note(source, relay, None, now);
+        self.relays.note(source, relay, None, false, now);
+    }
+
+    /// Notes a refusal of the inner DHCPv6 relay `peer`, which named `relay` and is not
+    /// trusted.
+    pub fn refuse_inner(&self, peer: IpAddr, relay: IpAddr, now: Timestamp) {
+        self.relays.note(peer, relay, None, true, now);
+    }
+
+    /// Drops the refusals of relays that were not trusted and that `trusted` says are now: a
+    /// relay that is untrusted again begins anew with its next packet.
+    pub fn forget_trusted(&self, trusted: impl Fn(&RefusedRelay) -> bool) {
+        let mut refused = (self.relays.entries.lock()).unwrap_or_else(PoisonError::into_inner);
+        refused.retain(|refused| refused.link.is_some() || !trusted(refused));
     }
 
     /// Notes a refusal of the trusted relay `source`, which named `relay` and selected a
     /// scope of `link`, outside its links.
     pub fn refuse_link(&self, source: IpAddr, relay: IpAddr, link: IpNet, now: Timestamp) {
-        self.relays.note(source, relay, Some(link), now);
+        self.relays.note(source, relay, Some(link), false, now);
     }
 
     /// Notes a request from `source` that was not relayed and was refused for `network`,
     /// another network than the one it came from; `named` is the address it named there
     /// (`ciaddr` or the requested address), unspecified when it named none.
     pub fn refuse_client(&self, source: IpAddr, named: IpAddr, network: IpNet, now: Timestamp) {
-        self.clients.note(source, named, Some(network), now);
+        self.clients.note(source, named, Some(network), false, now);
     }
 
     /// Replaces the relayed networks (the role reads them from the lease rows at each

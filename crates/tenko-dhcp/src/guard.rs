@@ -202,6 +202,23 @@ impl Guard {
         self.relays.refuse(sender, relay, now);
     }
 
+    /// Notes that the inner DHCPv6 relay at `peer`, which named `relay`, was refused.
+    pub fn refuse_inner_relay(&self, peer: IpAddr, relay: IpAddr, now: Timestamp) {
+        self.relays.refuse_inner(peer, relay, now);
+    }
+
+    /// Drops the refusals of relays that `image`'s list and the profile trust now, by the
+    /// rule that refused each.
+    pub fn forget_trusted_relays(&self, image: &ConfigImage) {
+        self.relays.forget_trusted(|refused| {
+            if refused.inner {
+                self.trusts_relay(image, refused.source)
+            } else {
+                self.trusts_sender(image, refused.source)
+            }
+        });
+    }
+
     /// Notes that the trusted relay `sender`, which named `relay`, selected a scope of
     /// `link` outside its links and was refused.
     pub fn refuse_relay_link(
@@ -319,6 +336,11 @@ impl Guard {
 
     /// What the node reports about relays under `image`.
     pub fn relay_report(&self, image: Option<&ConfigImage>) -> RelayReport {
+        // Here too: a profile change trusts without an image, and a worker may refuse under
+        // the image before.
+        if let Some(image) = image {
+            self.forget_trusted_relays(image);
+        }
         let listed = image.is_some_and(|image| image.relay_trust().is_set());
         let mut report = self
             .relays

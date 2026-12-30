@@ -1266,7 +1266,7 @@ pub struct DhcpRelayReport {
     /// Whether every sender is trusted (no list, under Lab).
     pub trust_any: bool,
     /// The senders refused as relays since the role started, the most refused first (at
-    /// most 32).
+    /// most 32). One that was not trusted leaves when it is trusted.
     #[serde(default)]
     pub refused: Vec<DhcpRefusedRelay>,
     /// Refusals not kept in `refused`.

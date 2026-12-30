@@ -158,6 +158,34 @@ fn a_lightweight_relay_s_data_counts_only_when_the_operator_trusts_lightweight_r
     assert_eq!(answer.action, Action6::Drop(DropReason::UntrustedRelay));
 }
 
+/// Each refused relay leaves the report by the rule that refused it: `fe80::/10` trusts the
+/// inner relays with a link-local address, never such a sender.
+#[test]
+fn an_inner_relay_leaves_the_report_when_a_link_local_prefix_trusts_it_and_a_sender_stays() {
+    let duid = duid_ll(mac(10));
+    let (inner, sender) = (addr("fe80::200:5eff:fe00:5310"), addr("fe80::9"));
+    let chain = relayed(
+        &solicit(&duid),
+        &[(LINK2, addr("fe80::1"), None), (LINK1, inner, None)],
+        None,
+    );
+    let mut world = World6::trusting(DhcpProfile::Home, Some(&["2001:db8:ff::1/128"]));
+    let _ = world.exchange(&chain);
+    let _ = world.handle_from(
+        &relay1(&solicit(&duid)),
+        SocketAddrV6::new(sender, 547, 0, 0),
+    );
+    let refused = |world: &World6| {
+        let report = world.guard.relay_report(Some(&world.image));
+        let sources = report.refused.iter().map(|refused| refused.source);
+        sources.collect::<Vec<_>>()
+    };
+    assert_eq!(refused(&world), [IpAddr::V6(sender), IpAddr::V6(inner)]);
+    let listed = Some(&["2001:db8:ff::1/128", "fe80::/10"][..]);
+    world.image = World6::trusting(DhcpProfile::Home, listed).image;
+    assert_eq!(refused(&world), [IpAddr::V6(sender)]);
+}
+
 fn net(text: &str) -> ipnet::IpNet {
     text.parse().expect("a prefix")
 }
