@@ -118,14 +118,16 @@ export default function AddressView() {
       </Show>
       <Show when={read()?.length === 0}>
         <div class="page-body">
-          <p class="muted">
-            {t("ipam.address.not_found", { ip: ip() })}{" "}
-            <Show when={claimIn()}>
-              <button type="button" class="btn sm primary" data-testid="address-claim" onClick={() => setDialog("claim")}>
-                {t("ipam.addresses.claim", { ip: ip() })}
-              </button>
-            </Show>
-          </p>
+          <Show when={!found.error}>
+            <p class="muted">
+              {t("ipam.address.not_found", { ip: ip() })}{" "}
+              <Show when={claimIn()}>
+                <button type="button" class="btn sm primary" data-testid="address-claim" onClick={() => setDialog("claim")}>
+                  {t("ipam.addresses.claim", { ip: ip() })}
+                </button>
+              </Show>
+            </p>
+          </Show>
           <Show when={dialog() === "claim" && claimIn()}>
             {(id) => (
               <ClaimIn

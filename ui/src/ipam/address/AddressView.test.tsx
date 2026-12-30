@@ -293,6 +293,26 @@ describe("an address that is not there", () => {
     expect(screen.queryByTestId("address-claim")).toBeNull();
   });
 
+  it("does not say that there is no address when it cannot be read again, and keeps the open claim dialog", async () => {
+    const { history } = renderAddress("192.0.2.99");
+    const page = await screen.findByTestId("page-ipam-address");
+    fireEvent.click(await within(page).findByTestId("address-claim"));
+    const dialog = await screen.findByTestId("dialog-next-free-address");
+    const addresses = failing("/api/v1/addresses");
+    history.set({ value: paths.address("192.0.2.99", IPAM_IDS.vrf.default) });
+    await within(page).findByTestId("address-retry");
+    expect(within(page).queryByText("No address 192.0.2.99 here.")).toBeNull();
+    expect(screen.getByTestId("dialog-next-free-address")).toBe(dialog);
+    // The claim is saved, and the address cannot be read yet.
+    submitForm();
+    await confirmPlan();
+    await waitFor(() => expect(screen.queryByTestId("dialog-next-free-address")).toBeNull());
+    expect(within(page).queryByText("No address 192.0.2.99 here.")).toBeNull();
+    addresses.over();
+    fireEvent.click(await within(page).findByTestId("address-retry"));
+    await shown("192.0.2.99");
+  });
+
   it("offers nothing to claim outside the networks, even after a page that did", async () => {
     const { history } = renderAddress("192.0.2.99");
     const page = await screen.findByTestId("page-ipam-address");
