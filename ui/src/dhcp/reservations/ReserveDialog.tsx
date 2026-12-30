@@ -50,6 +50,7 @@ import {
   reserveRequest,
   statusChoices,
   statusPrefill,
+  type Device,
   type HostChoice,
   type InterfaceChoice,
   type ReserveContext,
@@ -85,14 +86,13 @@ interface Loaded {
   scope: Scope | undefined;
   serving: boolean;
   hosts: HostChoice[];
-  leaseMac: string | undefined;
-  leaseClientId: string | undefined;
-  /** The host that IPAM knows the lease's client as, by its identifier. */
-  deviceHost: string | undefined;
+  /** The device the dialog was opened for: the lease's client, else what the observations saw at the address. */
+  device: Device;
+  /** The hosts that IPAM knows the device as, by its MAC address or its reservation; undefined when that is not known. */
+  deviceHosts: readonly string[] | undefined;
   /** Whether the lease's client identity is a guess of a takeover: it is not filled in as the device's own. */
   guessed: boolean;
   leaseHostname: string | undefined;
-  observedMac: string | undefined;
   observedName: string | undefined;
 }
 
@@ -153,6 +153,9 @@ async function load(source: ReserveSource): Promise<Loaded> {
   // The guess is 01 and what the old server stored, which is the MAC address when it is six octets.
   const stored = guessed ? /^01([0-9a-f]{12})$/i.exec(lease?.client?.client_id ?? "")?.[1] : undefined;
   const seen = lease || (!held && !address?.interface) ? observed?.summary : undefined;
+  const mac = macPrefill({ leaseMac: macOf(lease?.client), observedMac: seen?.macs[0] ?? (stored && colons(stored)) });
+  // The lease names a host only when the client has a reservation in the scope, so IPAM is asked for the MAC address.
+  const withMac = checkMac(mac) ? (await optional(hostsWithMac(mac)))?.map((h) => h.id) : undefined;
   return {
     ip,
     vrf,
@@ -160,12 +163,10 @@ async function load(source: ReserveSource): Promise<Loaded> {
     scope: scopes.items.find((s) => s.prefix === prefix),
     serving: serving ?? false,
     hosts,
-    leaseMac: macOf(lease?.client),
-    leaseClientId: guessed ? undefined : clientIdOf(lease?.client),
-    deviceHost: lease?.host ?? undefined,
+    device: { mac, clientId: (guessed ? undefined : clientIdOf(lease?.client)) ?? "" },
+    deviceHosts: lease?.host ? [lease.host, ...(withMac ?? [])] : withMac,
     guessed,
     leaseHostname: lease?.hostname ?? undefined,
-    observedMac: seen?.macs[0] ?? (stored && colons(stored)),
     observedName: seen?.names[0],
   };
 }
@@ -192,7 +193,7 @@ export default function ReserveDialog(props: { source: ReserveSource; onClose: (
                 <p class="muted">{t("dhcp.reserve.loading")}</p>
               </div>
             </Show>
-            <Show when={loaded()} keyed>
+            <Show when={latest(loaded)} keyed>
               {(data) => (
                 <ReserveForm
                   data={data}
@@ -255,7 +256,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   // eslint-disable-next-line solid/reactivity -- read once: the parent mounts the form anew (keyed) for new data
   const data = props.data;
   const opened = data.hosts[0]?.id ?? "new";
-  const device = { mac: macPrefill({ leaseMac: data.leaseMac, observedMac: data.observedMac }), clientId: data.leaseClientId ?? "" };
+  const device = data.device;
   /** What the person chose and typed; `iface` is empty until the interfaces of the host are read. */
   const [form, setForm] = createSignal<Omit<ReserveDraft, "mac" | "clientId"> & { mac: string | undefined; clientId: string | undefined }>({
     ip: data.ip,
@@ -286,9 +287,10 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   });
   const draft = createMemo((): ReserveDraft => {
     const f = form();
-    // Nothing is filled in for another host before its interfaces are read.
-    const from = f.iface === "" && f.host !== opened ? { mac: "", clientId: "" } : device;
-    return { ...f, ...identityFields(f, chosen(), from) };
+    // The device can be a new host, and the host that IPAM knows it as. When IPAM knows none, it can be the
+    // interface chosen, or the first one of its host. Else the person says which device it is.
+    const free = f.host === "new" || !!data.deviceHosts?.includes(f.host) || (data.deviceHosts?.length === 0 && (!!chosen() || (f.iface === "new" && choices().length === 0)));
+    return { ...f, ...identityFields(f, chosen(), device, free) };
   });
   const [checked, setChecked] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
@@ -311,20 +313,13 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     if (host) setKnown((list) => (list.some((h) => h.id === host.id) ? list : [...list, host]));
     setForm((f) => ({ ...f, host: host?.id ?? "new", iface: "", mac: withMac ?? (f.mac && checkMac(f.mac) !== device.mac ? f.mac : undefined), clientId: f.clientId || undefined }));
   };
-  /**
-   * Chooses an interface: its own values take the place of an empty field, and of a MAC address that is the same. A
-   * new one gets the device the dialog was opened for on that device's host and on a new host, and on a host without
-   * interfaces when IPAM knows no host of the device. Else the person says which device it is.
-   */
+  /** Chooses an interface: its own values take the place of an empty field, and of a MAC address that is the same. */
   const chooseInterface = (pick: InterfaceChoice | undefined) => {
-    const at = hostId();
-    const mayBeThere = at === "new" || at === data.deviceHost || (!data.deviceHost && choices().length === 0);
-    const unknown = pick || mayBeThere ? undefined : "";
     setForm((f) => ({
       ...f,
       iface: pick?.id ?? "new",
-      mac: pick?.mac && (!f.mac || checkMac(f.mac) === pick.mac) ? undefined : (f.mac ?? unknown),
-      clientId: pick?.client_id && !f.clientId ? undefined : (f.clientId ?? unknown),
+      mac: pick?.mac && (!f.mac || checkMac(f.mac) === pick.mac) ? undefined : f.mac,
+      clientId: pick?.client_id && !f.clientId ? undefined : f.clientId,
     }));
   };
   const chooseFound = (host: HostChoice, withMac?: string) => {
@@ -390,7 +385,9 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   const word = (key: string | undefined) => (key ? (tDynamic(key) ?? key) : undefined);
   const sentences = createMemo(() => {
     const c = ctx();
-    return c ? preview(draft(), c) : [];
+    const all = c ? preview(draft(), c) : [];
+    // Before IPAM has answered for the address typed, nobody knows whether the save creates it.
+    return typed.loading ? all.filter((s) => s.key !== "dhcp.reserve.will.address_new") : all;
   });
   const blocked = () => !ctx() || outside() || (draft().host !== "new" && (interfaces.loading || !!interfaces.error));
 

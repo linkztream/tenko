@@ -61,7 +61,15 @@ describe("the prefill", () => {
     ["what is typed counts", { mac: OTHER, clientId: "ff" }, nic({ mac: device.mac }), { mac: OTHER, clientId: "ff" }],
     ["an emptied field stays empty", { clientId: "" }, nic({ mac: device.mac }), { mac: device.mac, clientId: "" }],
   ])("fills in one device's identity: %s", (_what, typed, iface, expected) => {
-    expect(identityFields(typed, iface, device)).toEqual(expected);
+    expect(identityFields(typed, iface, device, true)).toEqual(expected);
+  });
+
+  it("fills in the device where nothing names one only when it is free to be there", () => {
+    const none = { mac: "", clientId: "" };
+    expect(identityFields({}, undefined, device, false)).toEqual(none);
+    expect(identityFields({}, nic({}), device, false)).toEqual(none);
+    expect(identityFields({}, nic({ mac: device.mac }), device, false)).toEqual(device);
+    expect(identityFields({ mac: OTHER }, nic({}), device, false)).toEqual({ mac: OTHER, clientId: "" });
   });
 
   it("takes the MAC address of the lease, else the observed one", () => {

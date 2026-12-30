@@ -9,7 +9,7 @@
 // reserved host with that identity in the scope (409 `dhcp.reservation.conflict`); the planner
 // warns of another device's lease at the address (ipam/plan-leases.ts). Operators and
 // administrators write; the lease list asks `leaseReservation` whether a lease is its client's
-// reservation and which host IPAM knows for the client.
+// reservation and which host has the client's reservation in the scope.
 import type { HttpHandler } from "msw";
 import { checkMac, parseHex } from "../../dhcp/model";
 import type { Lease } from "../../dhcp/leases/model";
@@ -281,24 +281,24 @@ export const reserveRoutes: HttpHandler[] = [
 ];
 
 /**
- * Whether a lease is its client's reservation, and the host IPAM knows for the client: the
- * reserved host whose interface on the lease's address presents the lease's identity, else the host
- * of an interface with the lease's MAC address. A DHCPv6 lease is its client's reservation when the
- * interface has its DUID, or, without a DUID, its MAC address.
+ * Whether a lease is its client's reservation, and the host of the client's reservation in the lease's scope, as the
+ * server says it (crates/tenko-dhcp/src/role.rs, `row_of`): a host without a reservation there is not named, also when
+ * it has the lease's MAC address. The client is found by its identity, else by its MAC address; a DHCPv6 one by its
+ * DUID, or, where the interface has none, by its MAC address. A reservation by Windows' key is not found here.
  */
-export function leaseReservation(lease: Pick<Lease, "addr" | "vrf" | "scope" | "client" | "duid" | "mac" | "family">): { reserved: boolean; host?: string } {
+export function leaseReservation(lease: Pick<Lease, "addr" | "scope" | "client" | "duid" | "mac" | "family">): { reserved: boolean; host?: string } {
+  if (!scopeServes(lease.scope)) return { reserved: false };
   const data = store.data;
-  const v6 = lease.family === "v6";
-  const key = v6 ? undefined : leaseIdentity(lease);
-  const address = [...data.address.values()].find((a) => !a.meta.deleted && sameAddr(a.ip, lease.addr) && a.vrf === lease.vrf);
-  const iface = address?.interface ? live(data.interface.get(address.interface)) : undefined;
-  const host = iface ? live(data.host.get(iface.host)) : undefined;
-  if (address && iface && host && host.mode === "reserved" && reserves(address.status) && scopeServes(address.prefix)) {
-    const held = v6 ? interfaceHoldsLease6(iface, lease) : key !== undefined && interfaceIdentity(iface) === key;
-    if (held) return { reserved: true, host: host.id };
-  }
-  const mac = lease.client ? lease.client.chaddr.toLowerCase() : digits(lease.mac);
-  if (mac === "") return { reserved: false };
-  const known = [...data.interface.values()].find((i) => !i.meta.deleted && i.mac && i.mac.replace(/[:-]/g, "").toLowerCase() === mac);
-  return known ? { reserved: false, host: known.host } : { reserved: false };
+  const held = [...data.address.values()].flatMap((a) => {
+    const iface = !a.meta.deleted && a.prefix === lease.scope && a.interface && reserves(a.status) ? live(data.interface.get(a.interface)) : undefined;
+    const host = iface && live(data.host.get(iface.host));
+    return host?.mode === "reserved" ? [{ ip: a.ip, iface: iface!, host: host.id }] : [];
+  });
+  const of = (isClient: (iface: Interface) => boolean) => {
+    const mine = held.filter((h) => isClient(h.iface));
+    return mine.find((h) => sameAddr(h.ip, lease.addr)) ?? mine[0];
+  };
+  const keyed = (key: string | undefined) => (key ? of((i) => interfaceIdentity(i) === key) : undefined);
+  const found = lease.family === "v6" ? of((i) => interfaceHoldsLease6(i, lease)) : (keyed(leaseIdentity(lease)) ?? keyed(leaseIdentity({ client: lease.client && { ...lease.client, client_id: null } })));
+  return found ? { reserved: sameAddr(found.ip, lease.addr), host: found.host } : { reserved: false };
 }

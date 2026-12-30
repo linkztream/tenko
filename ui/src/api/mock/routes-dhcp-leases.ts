@@ -143,7 +143,7 @@ function findLease(addr: string, vrf?: string | null): Lease {
   return found;
 }
 
-/** A lease as the list shows it: whether it is its client's reservation and the host IPAM knows for the client, from the IPAM rows. */
+/** A lease as the list shows it: whether it is its client's reservation and the host of the client's reservation in the scope, from the IPAM rows. */
 function shown(lease: Lease): Lease {
   const found = leaseReservation(lease);
   const host = found.host ?? lease.host;

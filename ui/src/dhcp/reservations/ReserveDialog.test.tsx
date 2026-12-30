@@ -4,13 +4,13 @@
 // record, the reservation shown afterwards, the address inside a pool, the box that asks when
 // another device has the address, a host that is registered already (found by its name, offered by
 // its MAC address), the lease that already is a reservation, and who is offered the action.
-import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { audit } from "../../api/mock/audit-store";
 import { ADDRESS_IDS, HOST_IDS, INTERFACE_IDS, ipamState } from "../../api/mock/ipam/api";
-import { hold, server } from "../../api/mock/node";
+import { failing, hold, server } from "../../api/mock/node";
 import { dhcpLeaseState, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import { paths } from "../../app/paths";
 import { axeViolations } from "../../app/testing/axe";
@@ -99,6 +99,13 @@ async function reserveLease(addr: string): Promise<HTMLElement> {
   await waitFor(async () => expect(await rowActions(row(LEASES, addr))).toContain("reserve"));
   await rowAction(row(LEASES, addr), "reserve");
   return dialog();
+}
+
+/** Makes the host a reserved one, by its address in the network: only then does the server name it for its client's leases there. */
+function reserved(name: string) {
+  const hosts = ipamState().data.host;
+  const id = HOST_IDS[name] as string;
+  hosts.set(id, { ...hosts.get(id)!, mode: "reserved" });
 }
 
 const unavailable = () => HttpResponse.json({ type: "about:blank", status: 503, code: "ipam.unavailable", title: "Unavailable", detail: "", params: {} }, { status: 503, headers: { "content-type": "application/problem+json" } });
@@ -358,6 +365,7 @@ describe("a host that is registered already", () => {
       },
     ],
   ])("gets the address that another device leases under its own identity, after the box asked: %s", async (_way, choose) => {
+    reserved("laptop-ak");
     const writes = recordWrites();
     // The lease of laptop-ak, which sends a client identifier.
     const d = await reserveLease("192.0.2.104");
@@ -377,6 +385,7 @@ describe("a host that is registered already", () => {
   });
 
   it("leaves the lease's identifier with the lease's MAC address, and gives both back with its host", async () => {
+    reserved("laptop-ak");
     const d = await reserveLease("192.0.2.104");
     await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
     chooseHost(d, "new");
@@ -411,6 +420,7 @@ describe("a host that is registered already", () => {
   });
 
   it("does not get the device of the lease as a new interface when it has several of its own", async () => {
+    reserved("laptop-ak");
     await api.post("/api/v1/hosts/{id}/interfaces", { path: { id: HOST_IDS[TV] as string }, body: { name: "eth9", mac: "02:00:5e:10:00:09" } as never });
     const d = await reserveLease("192.0.2.104");
     await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
@@ -430,6 +440,7 @@ describe("a host that is registered already", () => {
   });
 
   it("does not get the device of the lease as a new interface that is chosen by hand, but keeps what is typed", async () => {
+    reserved("laptop-ak");
     const d = await reserveLease("192.0.2.104");
     find(d, "tv");
     fireEvent.click(await within(d).findByTestId("reserve-found"));
@@ -451,32 +462,50 @@ describe("a host that is registered already", () => {
     expect(identity()).toEqual([LAPTOP_MAC, LAPTOP_ID]);
   });
 
-  it("gets the device of the lease on a new interface only where the device can be", async () => {
+  const UNKNOWN_MAC = "00:00:5e:00:53:77";
+  it.each<[string, string, () => unknown, string[]]>([
+    ["gets the device of the lease, which IPAM knows no host of", UNKNOWN_MAC, () => undefined, [UNKNOWN_MAC, `01:${UNKNOWN_MAC}`]],
+    ["does not get it when IPAM knows it as another host, which the lease does not name", LAPTOP_MAC, () => undefined, ["", ""]],
+    ["does not get it when the lease names another host", LAPTOP_MAC, () => reserved("laptop-ak"), ["", ""]],
+    ["does not get it when IPAM did not answer whose it is", UNKNOWN_MAC, () => server.use(http.get("/api/v1/search", unavailable)), ["", ""]],
+  ])("where nothing names a device: %s", async (_what, mac, given, expected) => {
+    // One host without interfaces, and one whose interface has no MAC address.
     await api.post("/api/v1/hosts", { body: { name: "bare-box", mode: "dynamic" } as never });
-    const identity = (d: HTMLElement) => [field(d, "reserve-mac").value, field(d, "reserve-client-id").value];
-    const bareBox = async (d: HTMLElement) => {
-      find(d, "bare-box");
-      fireEvent.click(await within(d).findByTestId("reserve-found"));
-      await waitFor(() => expect(field(d, "reserve-iface").value).toBe("new"));
+    await api.post("/api/v1/hosts", { body: { name: "blank-box", mode: "dynamic", interfaces: [{ name: "eth0", mac: null }] } as never });
+    given();
+    grantMockLease({ mac, addr: "192.0.2.88" });
+    const d = await reserveLease("192.0.2.88");
+    for (const [name, iface] of [["bare-box", "A new interface"], ["blank-box", "eth0"]] as const) {
+      find(d, name);
+      await waitFor(() => expect(found(d)).toEqual([name]));
+      fireEvent.click(within(d).getByTestId("reserve-found"));
+      await waitFor(() => expect(field(d, "reserve-iface").selectedOptions[0]?.textContent).toBe(iface));
       await waitFor(() => expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false));
-    };
-    // The lease is of laptop-ak, so its device is not the host without interfaces.
-    let d = await reserveLease("192.0.2.104");
-    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
-    await bareBox(d);
-    expect(identity(d)).toEqual(["", ""]);
-    cleanup();
-    // IPAM knows no host of this client: it can be the one that the person registered.
-    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.88" });
-    d = await reserveLease("192.0.2.88");
-    await bareBox(d);
-    expect(identity(d)).toEqual(["00:00:5e:00:53:77", "01:00:00:5e:00:53:77"]);
+      expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual(expected);
+    }
+    // A new host is the device's, whatever IPAM knows.
+    chooseHost(d, "new");
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual([mac, `01:${mac}`]);
+  });
+
+  it("does not get a device that discovery saw at the address when IPAM knows it as another host", async () => {
+    await api.post("/api/v1/hosts", { body: { name: "bare-box", mode: "dynamic" } as never });
+    await api.post("/api/v1/addresses", { body: { ip: "192.0.2.49" } as never });
+    await api.post("/api/v1/hosts/{id}/interfaces", { path: { id: HOST_IDS[TV] as string }, body: { name: "wlan0", mac: "00:00:5e:00:53:29" } as never });
+    const d = await open("192.0.2.49");
+    expect(field(d, "reserve-mac").value).toBe("00:00:5e:00:53:29");
+    find(d, "bare-box");
+    fireEvent.click(await within(d).findByTestId("reserve-found"));
+    // The save waits for the interfaces of the host.
+    await waitFor(() => expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false));
+    expect([field(d, "reserve-iface").value, field(d, "reserve-mac").value]).toEqual(["new", ""]);
   });
 
   it.each([
     ["a device that IPAM does not know", "00:00:5e:00:53:77"],
     ["the device of another host", TV_MAC],
   ])("does not get the lease of %s at its own address on a new interface", async (_whose, mac) => {
+    reserved(TV);
     grantMockLease({ mac, addr: "192.0.2.30" });
     const d = await reserveLease("192.0.2.30");
     await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
@@ -588,6 +617,15 @@ describe("from a reservation keyed by a Windows key", () => {
   });
 });
 
+it("says what could not be read when the dialog opens", async () => {
+  openAddress("192.0.2.30");
+  const page = await addressPage("192.0.2.30");
+  const reserve = await within(page).findByTestId("address-reserve", {}, { timeout: READ_TIMEOUT });
+  failing("/api/v1/dhcp/scopes");
+  fireEvent.click(reserve);
+  expect((await within(await screen.findByTestId("dialog-reserve")).findByTestId("error-notice")).dataset.code).toBe("sys.store.storage");
+});
+
 describe("from the address list", () => {
   it("opens the dialog from the row menu", async () => {
     renderRoute(AddressesView, { url: "/ipam/addresses", path: "/ipam/addresses" });
@@ -613,11 +651,13 @@ describe("from the lease list", () => {
   it("prefills the lease's client and reserves its address inside the pool", async () => {
     openLeases();
     await waitFor(() => expect(rows(LEASES).length).toBeGreaterThan(0));
-    // The lease of laptop-ak's MAC address: IPAM knows its host.
+    // The lease of laptop-ak's MAC address. The host has no reservation, so the lease does not name it, but IPAM finds it.
     await waitFor(async () => expect(await rowActions(row(LEASES, "192.0.2.104"))).toContain("reserve"));
     await rowAction(row(LEASES, "192.0.2.104"), "reserve");
     const d = await dialog();
     expect(field(d, "reserve-ip").value).toBe("192.0.2.104");
+    expect(field(d, "reserve-host").value).toBe("new");
+    fireEvent.click(within(await within(d).findByTestId("reserve-mac-host")).getByRole("button", { name: "Use laptop-ak" }));
     expect(field(d, "reserve-host").value).toBe(HOST_IDS["laptop-ak"]);
     expect(field(d, "reserve-mac").value).toBe("00:00:5e:00:53:14");
     expect(field(d, "reserve-client-id").value).toBe("01:00:00:5e:00:53:14");
@@ -712,6 +752,7 @@ describe("from the lease list", () => {
   });
 
   it("reserves the address that is typed last, also while IPAM has not answered for it yet", async () => {
+    reserved("laptop-ak");
     const writes = recordWrites();
     const d = await reserveLease("192.0.2.104");
     await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
@@ -725,11 +766,13 @@ describe("from the lease list", () => {
     const late = hold("get", "/api/v1/addresses", { when: (url) => url.searchParams.get("q") === "192.0.2.88" });
     type("192.0.2.88");
     await waitFor(() => expect(late.held()).toBe(1));
-    expect(sentence(d, "dhcp.reserve.will.address_new")).toContain("192.0.2.88");
+    // Nobody knows yet whether the save creates it.
+    expect(sentences(d).filter((key) => key.startsWith("dhcp.reserve.will.address"))).toEqual([]);
     fireEvent.click(within(d).getByTestId("form-submit"));
     await waitFor(() => expect(writes()).not.toHaveLength(0));
     expect(writes()[0]).toMatchObject({ url: expect.stringContaining("/api/v1/addresses/reserve"), body: { ip: "192.0.2.88" } });
     late.release();
+    await waitFor(() => expect(sentence(d, "dhcp.reserve.will.address_new")).toContain("192.0.2.88"));
   });
 
   it("asks when the lease is of the same MAC address and the reservation by another client identifier", async () => {

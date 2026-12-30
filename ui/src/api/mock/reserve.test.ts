@@ -108,4 +108,15 @@ describe("reserving an address", () => {
     expect(page.items[0]?.host).toBe(HOST_IDS["thermostat-1"]);
     expect(dhcpLeaseState().leases.find((l) => l.addr === "192.0.2.41")?.reserved).toBe(false);
   });
+
+  it("names a host on another lease of its client only when the host has a reservation in the scope", async () => {
+    // The lease of laptop-ak at an address of the pool; its host has 192.0.2.20.
+    const read = async () => (await api.get("/api/v1/dhcp/leases", { query: { addr: "192.0.2.104" } })).items[0]!;
+    expect(await read()).toMatchObject({ reserved: false });
+    expect((await read()).host).toBeUndefined();
+    const hosts = ipamState().data.host;
+    const id = HOST_IDS["laptop-ak"] as string;
+    hosts.set(id, { ...hosts.get(id)!, mode: "reserved" });
+    expect(await read()).toMatchObject({ reserved: false, host: id });
+  });
 });

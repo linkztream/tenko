@@ -91,21 +91,22 @@ export function macPrefill(sources: { leaseMac?: string | null; observedMac?: st
   return checkMac(mac) ?? mac;
 }
 
-/** Whether the device may stand on the interface: it is there already, or nothing says which device is. */
-function mayBe(device: Device, iface: InterfaceChoice): boolean {
-  const own = [iface.mac, iface.client_id, iface.windows_key].map((v) => hexDigits(v ?? "")).filter((v) => v !== "");
+/** Whether the device may stand on the interface: it is there already, or nothing says which device is and it is `free` to. */
+function mayBe(device: Device, iface: InterfaceChoice | undefined, free: boolean): boolean {
+  const own = [iface?.mac, iface?.client_id, iface?.windows_key].map((v) => hexDigits(v ?? "")).filter((v) => v !== "");
   const id = hexDigits(device.clientId);
   // A Windows key is the client identifier without its type octet, which is the MAC address of most clients.
-  return own.length === 0 || own.some((v) => v === hexDigits(device.mac) || v === id || v === id.slice(2));
+  return own.length === 0 ? free : own.some((v) => v === hexDigits(device.mac) || v === id || v === id.slice(2));
 }
 
 /**
  * The MAC address and the client identifier of the form. What the person typed counts. What the dialog
  * fills in belongs to one device: the interface's own values, and those of the device the dialog was opened
- * for only where it may stand on the interface. Its client identifier never goes with another MAC address.
+ * for only where it may stand on the interface; `free` says whether it can be on one that names no device, or a
+ * new one. Its client identifier never goes with another MAC address.
  */
-export function identityFields(typed: { mac?: string | undefined; clientId?: string | undefined }, iface: InterfaceChoice | undefined, device: Device): Device {
-  const from = !iface || mayBe(device, iface) ? device : undefined;
+export function identityFields(typed: { mac?: string | undefined; clientId?: string | undefined }, iface: InterfaceChoice | undefined, device: Device, free: boolean): Device {
+  const from = mayBe(device, iface, free) ? device : undefined;
   const mac = typed.mac ?? (from?.mac || iface?.mac || "");
   const same = !typed.mac?.trim() || checkMac(typed.mac) === device.mac;
   return { mac, clientId: typed.clientId ?? ((same && from?.clientId) || iface?.client_id || "") };
