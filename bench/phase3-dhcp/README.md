@@ -127,7 +127,7 @@ The rule, set on 2026-12-30 before the second run; its bound of 50 microseconds 
 
 A run after one that is FAIL or NOT SETTLED needs a stated reason: a quieter machine, more pairs (`PAIRS` in the script), a change to the code, or a change of the rule that the owner decided. `--reason` writes it into the file; without one the script makes no real run. The file of every run is kept, whatever its verdict: the time in the name keeps two runs of a day apart, and the exit tests read the newest.
 
-The first run, `results/2026-12-29-2018-m33-metrics-cost.md`, is FAIL by the rule that was set before it, which asked for an unchanged p99, and it is not judged again. The reason for the second run is the rule of 2026-12-30: no measurement can prove "unchanged", so OPS-21 now asks for a bound that is written before the run.
+The first run, `results/2026-12-29-2018-m33-metrics-cost.md`, is FAIL by the rule that was set before it, which asked for an unchanged p99, and it is not judged again. The reason for the second run is the rule of 2026-12-30: no measurement can prove "unchanged", so OPS-21 now asks for a bound that is written before the run. The second run, `results/2026-12-30-1634-m33-metrics-cost.md`, is PASS by that rule.
 
 With `--load USER@load --server-addr 198.51.100.34 --load-addr 198.51.100.35` the load clients run on a second machine and the servers on this one, with four processors each; the firewalls let UDP 6767 and 6768 in on this machine and 6868 and 6869 on the other. The header of the script has the method and what makes it stop without a result. It measures the engine alone: the metrics of the lease store and of the Raft store are not in it. `tenko serve` has no such switch; a node always counts.
 

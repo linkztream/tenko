@@ -4,7 +4,7 @@
 //! - E22: the newest perfdhcp result file under `bench/phase3-dhcp/results/` (M26 to M28
 //!   through the binary) is documented, over the link from the load VM and on loopback,
 //!   with every lease committed to the store before its ACK. The metrics half (M33, two
-//!   servers side by side with the metrics on and off) is ignored until a run of it passes.
+//!   servers side by side with the metrics on and off) passes with a bound for the p99.
 //! - E24: the newest crash result file (M32) passes the twenty kills, and the newest
 //!   power-off result file the five power-offs of the lab VM, both by the current check.
 //! - E31: the DHCPv4 and DHCPv6 fuzz targets are in the fuzz crate with their sources, and
@@ -13,8 +13,8 @@
 //!   M30 (the table of 100,000 leases below 50 MiB) and M34 on the workstation's Windows
 //!   release build (below 100 MB) pass since the role's tables were made compact and sized
 //!   from the configuration, and M34 on the musl binary passes under a memory limit of
-//!   96 MiB; M33 (below 2 percent, and a p99 that rises by less than 50 microseconds) is
-//!   an ignored test until a run of it passes.
+//!   96 MiB; M33 passes (below 2 percent, and a p99 that rises by less than 50
+//!   microseconds).
 //!
 //! A result file is found by the date prefix of its name and a part of its name; the newest
 //! by name wins, except that a file which names others in a `Supersedes:` line below its
@@ -186,7 +186,6 @@ fn e22_dhcp_17_the_perfdhcp_figures_over_the_link_and_on_loopback_are_documented
 
 /// E22 and OPS-21 (M33): the runs with the metrics on and off.
 #[test]
-#[ignore = "no run of M33 passes yet; runner: bench/phase3-dhcp/README.md"]
 fn e22_ops_21_the_perfdhcp_figures_with_and_without_metrics_pass() {
     assert_m33_passes("E22 (OPS-21), M33");
 }
@@ -342,7 +341,6 @@ fn e32_ops_15_the_memory_of_100000_leases_is_below_50_mib() {
 /// rises by less than 50 microseconds, by two servers side by side with the metrics on and
 /// off.
 #[test]
-#[ignore = "no run of M33 passes yet; runner: bench/phase3-dhcp/README.md"]
 fn e32_ops_21_the_metrics_cost_on_the_dora_path_is_below_2_percent() {
     assert_m33_passes("E32 (OPS-21), M33");
 }
