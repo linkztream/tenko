@@ -328,6 +328,15 @@ describe("a host that is registered already", () => {
     await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
     expect(within(d).queryByTestId("error-notice")).toBeNull();
     expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false);
+    // Or the interfaces of the same host are read again.
+    server.use(http.get("/api/v1/hosts/:id/interfaces", unavailable));
+    fireEvent.change(field(d, "reserve-host"), { target: { value: HOST_IDS[TV] } });
+    const again = await within(d).findByTestId("reserve-iface-retry");
+    server.resetHandlers();
+    fireEvent.click(again);
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS[TV]));
+    expect(within(d).queryByTestId("error-notice")).toBeNull();
+    expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("says when nothing matches, when there are more, and when the search failed", async () => {
@@ -626,18 +635,28 @@ describe("from a reservation keyed by a Windows key", () => {
   });
 });
 
-it("says what could not be read when the dialog opens", async () => {
+it.each(["/api/v1/dhcp/scopes", "/api/v1/nodes/:id/dhcp"])("says what could not be read when the dialog opens: %s", async (path) => {
   openAddress("192.0.2.30");
   const page = await addressPage("192.0.2.30");
   const reserve = await within(page).findByTestId("address-reserve", {}, { timeout: READ_TIMEOUT });
-  const scopes = failing("/api/v1/dhcp/scopes");
+  const read = failing(path);
   fireEvent.click(reserve);
   const opened = within(await screen.findByTestId("dialog-reserve"));
   expect((await opened.findByTestId("error-notice")).dataset.code).toBe("sys.store.storage");
-  scopes.over();
+  read.over();
   fireEvent.click(opened.getByTestId("reserve-retry"));
-  await dialog();
+  expect(sentences(await dialog())).toContain("dhcp.reserve.will.scope_served");
   expect(opened.queryByTestId("error-notice")).toBeNull();
+});
+
+it("opens for an account that may not read whether this server serves DHCP", async () => {
+  openAddress("192.0.2.30");
+  const page = await addressPage("192.0.2.30");
+  const reserve = await within(page).findByTestId("address-reserve", {}, { timeout: READ_TIMEOUT });
+  server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ type: "about:blank", status: 403, code: "auth.forbidden", title: "", detail: "", params: {} }, { status: 403 })));
+  fireEvent.click(reserve);
+  const d = await dialog();
+  await waitFor(() => expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false));
 });
 
 describe("from the address list", () => {

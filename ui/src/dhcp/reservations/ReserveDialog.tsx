@@ -130,6 +130,11 @@ async function findHosts(text: string): Promise<{ hosts: readonly HostChoice[]; 
   return { hosts: page.items, more: !!page.next_cursor };
 }
 
+/** What is gone, or what this account may not read, is left out; a read that failed goes through. */
+const unlessRefused = (err: unknown): undefined => {
+  if (!isRefusal(err)) throw err;
+};
+
 async function load(source: ReserveSource): Promise<Loaded> {
   const lease = source.lease;
   const { ip, vrf, ...place } = placeOf(source);
@@ -138,16 +143,11 @@ async function load(source: ReserveSource): Promise<Loaded> {
   const signal = new AbortController().signal;
   const [scopes, serving, held, observed, leaseHost] = await Promise.all([
     listScopes(),
-    optional(roleServes(signal)),
+    roleServes(signal).catch(unlessRefused),
     // A lease that could not be read may hold the address.
     lease ? true : api.get("/api/v1/dhcp/leases/{addr}", { path: { addr: ip }, query: { vrf } }).then(holds, (err: unknown) => !isApiError(err, "dhcp.lease.not_found")),
     optional(getSubject(ip)),
-    // A host that is gone, or that this account may not read, is not offered.
-    lease?.host
-      ? api.get("/api/v1/hosts/{id}", { path: { id: lease.host } }).catch((err: unknown) => {
-          if (!isRefusal(err)) throw err;
-        })
-      : undefined,
+    lease?.host ? api.get("/api/v1/hosts/{id}", { path: { id: lease.host } }).catch(unlessRefused) : undefined,
   ]);
   const hosts: HostChoice[] = [];
   const own = address?.host;
@@ -277,7 +277,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
 
   // A memo of the host alone, so that typing in the other fields keeps the interface options as they are.
   const hostId = createMemo(() => form().host);
-  const [interfaces] = createResource(
+  const [interfaces, { refetch: readInterfaces }] = createResource(
     () => (hostId() !== "new" ? hostId() : undefined),
     async (host) => (await fetchAll<Interface>("/api/v1/hosts/{id}/interfaces", { path: { id: host } })).items.filter((i) => !i.meta.deleted),
   );
@@ -550,7 +550,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
           </option>
         </select>
       </Field>
-      <ErrorNotice error={draft().host !== "new" && interfaces.error} />
+      <ReadAgain error={draft().host !== "new" && interfaces.error} busy={interfaces.loading} testid="reserve-iface-retry" onRetry={() => void readInterfaces()} />
       <Show when={draft().iface === "new" || draft().host === "new"}>
         <Field id="reserve-new-iface" label={t("dhcp.reserve.field.new_interface")} error={word(shown("interface_name"))}>
           <input
