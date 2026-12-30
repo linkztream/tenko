@@ -48,6 +48,11 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - `tenko dhcp reservation list` and `show` work. They always answered "not implemented".
 - The web UI can be read on a phone. The navigation lies along the bottom, tabs and tables scroll sideways while the page does not, and nothing in the top bar, the banner or the head of a page lies on anything else. On a phone the theme and the keyboard shortcuts are in the account menu, and in IPAM the tab **Networks** leads back to the tree. In a narrow window a list no longer loses a column, such as the name of a job. At 1024 pixels and wider only the banners change: each takes the whole width.
 - A controller with the Lab profile that is cut off from its cluster shows both banners, one under the other. The one about the cluster covered the warning about the Lab profile, at every width.
+- A page no longer says "0", "nothing" or "done" when Tenko gave no such answer. After a failed read it shows the error with **Try again**. The start page, IPAM, **Jobs**, the audit log and the DNS views also keep what they had read before. When there have been no live updates for over a minute, lists and the pages of networks and hosts say that they may be out of date. They are read again when the updates are back.
+- The start page says when the security events, the recent changes or the nodes could not be read. It left them out, or said "No cluster port". The DNS and DHCP panels show no figures when none have come for over a minute, and no zeros stand there right after IPAM is switched on.
+- **Jobs**, **Failed or rolled back**, finds a failed job that has 200 newer ones in front of it. A group of jobs says when it could not read some tasks, instead of "Nothing in this group waits for you".
+- An open dialog on the page of a host or of an address, and **Add a boot file**, stays with what you typed when the page behind it cannot be read again.
+- The **Settings** of a DHCP scope show the shared network that the scope is in. The field could say **None**, and then the scope could not be taken out of the network there. They no longer state or fill in lease times of the server that could not be read.
 
 ## [0.0.17] - 2026-12-30
 

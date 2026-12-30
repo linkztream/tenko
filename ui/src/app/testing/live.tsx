@@ -53,6 +53,9 @@ export const ROUTE = {
   connectors: "/connectors",
   tree: "/prefixes/tree",
   proposals: "/proposals",
+  audit: "/audit",
+  sites: "/sites",
+  tags: "/tags",
 } as const;
 type Route = (typeof ROUTE)[keyof typeof ROUTE];
 type Routes = readonly Route[] | "all";
@@ -200,10 +203,11 @@ class Source {
     if (this.closed) return;
     this.onopen?.(new Event("open"));
     if (!this.metrics) return;
-    for (const i of [0, 1, 2]) {
-      const metrics = mockMetricsSnapshot(1000 + i, { dns: true, dhcp: true, host: true }, new Date(Date.now() - (2 - i) * 1000));
-      this.send("metrics", { topic: "metrics", kind: "metrics.snapshot", metrics });
-    }
+    for (const i of [0, 1, 2]) this.sample(i);
+  }
+  sample(i: number) {
+    const metrics = mockMetricsSnapshot(1000 + i, { dns: true, dhcp: true, host: true }, new Date(Date.now() - (2 - i) * 1000));
+    this.send("metrics", { topic: "metrics", kind: "metrics.snapshot", metrics });
   }
   send(type: string, data: object) {
     for (const listener of this.listeners.get(type) ?? []) listener(new MessageEvent(type, { data: JSON.stringify(data) }));
@@ -231,7 +235,14 @@ export const stream = {
   /** What the session may read changed: the server ends the stream, and the page connects again. */
   accessChanged: () => tab().send("end", { reason: "access_changed" }),
   connections: () => Source.all.filter((s) => !s.metrics).length,
+  /** One more snapshot of the metrics, on the stream that the start page has of its own for them. */
+  sample: () => Source.all.filter((s) => s.metrics && !s.closed).forEach((s) => s.sample(2)),
 };
+
+/** The page's clock takes the time that a test has set: the jump to it is no time that passes on its page. */
+export function tickNow(): void {
+  for (const tick of ticks) tick();
+}
 
 /** The tests of the calling `describe` own the clock, the stream and the wire. */
 export function ownThePage(): void {
@@ -239,7 +250,7 @@ export function ownThePage(): void {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"], now: Date.now() });
     // The page's clock starts here too: the minutes of the test before are no time of this page, and
     // would bring its first beat forward.
-    for (const tick of ticks) tick();
+    tickNow();
     sent.length = 0;
     held = [];
     onTheWay = 0;

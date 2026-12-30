@@ -7,11 +7,12 @@
 // `reset`, reads the rows already loaded again (so a scrolled list keeps its length) and marks
 // those whose content changed, which the grid flashes once. An event that comes while the rows or
 // the next page are read does not end that read, but has one more after it: a reader is not held back by events.
-import { batch, createEffect, createSignal, on, onCleanup, type Accessor } from "solid-js";
+import { batch, createEffect, createSignal, on, onCleanup, untrack, type Accessor } from "solid-js";
 import type { PathsWith, Query } from "../api/client";
 import { events as defaultStream, type ApiEvent, type EventStream, type Topic } from "../api/events";
 import { fetchPage, MAX_LIMIT } from "../api/paginate";
 import type { Page } from "../api/types";
+import { clock, createOld } from "../shell/known";
 
 export interface ListSourceOptions<T> {
   path: PathsWith<"get">;
@@ -41,6 +42,13 @@ export interface ListSource<T> {
   /** The first page of the current query has not arrived yet. */
   initial: Accessor<boolean>;
   error: Accessor<unknown>;
+  /**
+   * Whether the rows can be believed: the last read of them was good, and events have told of every change since
+   * (shell/known.ts). A count, a zero or a calm word about the list stands only then.
+   */
+  known: Accessor<boolean>;
+  /** When the rows were asked for (`clock` of shell/known.ts); the next page makes them no younger. Endless before there is an answer. */
+  asked: Accessor<number>;
   hasMore: Accessor<boolean>;
   loadMore: () => void;
   reload: () => void;
@@ -67,6 +75,11 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
   const [loading, setLoading] = createSignal(false);
   const [initial, setInitial] = createSignal(true);
   const [error, setError] = createSignal<unknown>(undefined);
+  /** When the last read that ended was asked for, and whether it was good. */
+  const [ended, setEnded] = createSignal<{ asked: number; good: boolean }>();
+  // The grid reads an old list again when the stream is back.
+  const asked = () => ended()?.asked ?? Infinity;
+  const old = createOld(asked, stream);
   const [cursor, setCursor] = createSignal<string | null>(null);
   const [revision, setRevision] = createSignal<number | undefined>(undefined);
   const [flash, setFlash] = createSignal<ReadonlySet<string>>(new Set());
@@ -134,6 +147,7 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
     if (!enabled()) return;
     const wanted = loaded + pageSize;
     const { gen, signal } = begin();
+    const asked = untrack(clock);
     setLoading(true);
     try {
       const items: T[] = [];
@@ -164,6 +178,7 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
         setInitial(false);
         setLoading(false);
         setError(undefined);
+        setEnded({ asked, good: true });
         if (changed.size > 0) setFlash(changed);
       });
       if (changed.size > 0) {
@@ -176,6 +191,7 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
       // An abort with no read in its place too: nobody knows whether the rows are still good.
       batch(() => {
         setError(err);
+        setEnded({ asked, good: false });
         setInitial(false);
         setLoading(false);
       });
@@ -245,6 +261,8 @@ export function createListSource<T>(options: ListSourceOptions<T>): ListSource<T
     loading,
     initial,
     error,
+    known: () => !initial() && !error() && !!ended()?.good && !old(),
+    asked,
     hasMore: () => cursor() !== null,
     loadMore: () => void loadMore(),
     reload: () => void refresh(),

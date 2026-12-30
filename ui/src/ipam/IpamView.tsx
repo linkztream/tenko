@@ -4,16 +4,16 @@
 // (or the `vrf` of the link); when it exists in other VRFs only, the view switches to it, unless
 // the link names a VRF, and when several VRFs have it, it asks which one.
 import { useNavigate, useParams, useSearchParams } from "@solidjs/router";
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { api } from "../api/client";
 import { events } from "../api/events";
 import { may } from "../auth/gate";
-import { createLiveQuery, latest } from "../api/live";
+import { createLiveQuery, kept, latest } from "../api/live";
 import { fetchAll } from "../api/paginate";
 import type { Prefix, TreeNode, Vlan, Vrf } from "../api/types";
 import { decodeSegment, paths } from "../app/paths";
 import { Icon } from "../components/Icon";
-import { ErrorNotice } from "../components/Notice";
+import { ReadAgain } from "../components/Notice";
 import { t } from "../i18n";
 import { isTyping } from "../shell/keyboard";
 import { useCommands } from "../shell/commands";
@@ -37,11 +37,14 @@ export function useVlans() {
       return { value: all.items, revision: all.revision as number };
     },
   });
-  const list = () => (live.value.state === "ready" || live.value.state === "refreshing" ? live.value() : []);
+  const read = kept(live);
+  const list = () => read() ?? [];
   const styles = createVlanStyles(() => list().map((v) => v.vid));
   const byId = createMemo(() => new Map(list().map((v) => [v.id, v])));
   return {
     list,
+    error: () => live.value.error as unknown,
+    refetch: live.refetch,
     vlanOf: (id: string) => {
       const v = byId().get(id);
       return v ? { vid: v.vid, name: v.name, style: styles().get(v.vid) } : undefined;
@@ -98,8 +101,8 @@ export default function IpamView() {
     const f = latest(found) ?? last;
     return f?.cidr === cidr() && f?.vrf === wanted() ? f : undefined;
   });
-  /** Why the address in view could not be read. */
-  const failed = (): unknown => (found.state === "errored" ? found.error : cidr() && !vrfId() ? scope.error() : undefined);
+  /** Why the address in view, or the VRFs, could not be read. */
+  const failed = (): unknown => (found.state === "errored" ? found.error : scope.error());
 
   // Exactly one other VRF has it: show it there. A link that names its VRF names no other network.
   createEffect(() => {
@@ -113,6 +116,8 @@ export default function IpamView() {
     if (id && [...e.objects, ...e.deleted].some((o) => o.kind === "prefix" && o.id === id)) void refetch();
   });
   onCleanup(off);
+  // The network in view is as old as the tree, which says so for the page: it is read again after it.
+  createEffect(on(tree.old, (old, was) => void (was && !old && refetch())));
 
   const selected = () => answer()?.prefix ?? null;
   const node = () => tree.tree()?.nodes.find((n) => n.id === selected()?.id);
@@ -197,7 +202,13 @@ export default function IpamView() {
           </div>
           <PrefixTree
             tree={tree.tree()}
-            error={tree.error()}
+            known={tree.known()}
+            error={tree.error() ?? vlans.error()}
+            old={tree.old()}
+            onRetry={() => {
+              if (tree.error() || tree.old()) tree.refetch();
+              if (vlans.error()) vlans.refetch();
+            }}
             selectedId={selected()?.id}
             filter={filter()}
             onOpen={open}
@@ -213,14 +224,14 @@ export default function IpamView() {
         <section class="ipam-main" aria-label={cidr() ?? t("ipam.overview.label")}>
           <Show when={failed()}>
             <div class="page-body">
-              <ErrorNotice error={failed()} />
+              <ReadAgain error={failed()} busy={found.loading} onRetry={() => void (found.state === "errored" ? refetch() : scope.refetch())} />
             </div>
           </Show>
           <Show
             when={selected()?.id}
             keyed
             fallback={
-              <Show when={cidr()} fallback={<VrfOverview scope={scope} tree={tree.tree()} vlanOf={vlans.vlanOf} onOpen={open} />}>
+              <Show when={cidr()} fallback={<VrfOverview scope={scope} tree={tree.tree()} known={tree.known()} failed={!!tree.error()} vlanOf={vlans.vlanOf} onOpen={open} />}>
                 <div class="page-body">
                   <Show
                     when={(answer()?.elsewhere.length ?? 0) > 1}
@@ -277,6 +288,7 @@ export default function IpamView() {
                   prefix={prefix()}
                   node={node()}
                   tree={tree.tree()}
+                  treeKnown={tree.known()}
                   vrf={vrf()}
                   tenant={scope.tenantOf(vrf())?.name}
                   vlanOf={vlans.vlanOf}

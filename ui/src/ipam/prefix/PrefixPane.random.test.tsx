@@ -96,7 +96,7 @@ class Run {
     this.show = show;
     renderRoute(() => (
       <Show when={there()}>
-        <PrefixPane prefix={prefix.get(PREFIX)!} node={undefined} tree={undefined} vrf={undefined} vlanOf={() => undefined} onChanged={() => undefined} />
+        <PrefixPane prefix={prefix.get(PREFIX)!} node={undefined} tree={undefined} treeKnown={false} vrf={undefined} vlanOf={() => undefined} onChanged={() => undefined} />
       </Show>
     ));
   }

@@ -50,6 +50,10 @@
       <unit id="dashboard.attention.not_shown_text">
         <segment><source>Your account may not read all of them, or they are not available on this server.</source><target>Ditt konto får inte läsa alla, eller så är de inte tillgängliga på den här servern.</target></segment>
       </unit>
+      <unit id="dashboard.unread">
+        <notes><note category="description">The line of a panel of the start page (Security, Recent changes, System) whose newest answer could not be read; "Try again" stands beside it, and what was read before stands under it.</note></notes>
+        <segment><source>The latest could not be read, so something may be missing here.</source><target>Det senaste kunde inte läsas, så något kan saknas här.</target></segment>
+      </unit>
       <unit id="dashboard.attention.more">
         <segment><source>{count, plural, one {# more to act on} other {# more to act on}}</source><target>{count, plural, one {# till att åtgärda} other {# till att åtgärda}}</target></segment>
       </unit>
@@ -283,6 +287,10 @@
       </unit>
       <unit id="dashboard.panel.attention">
         <segment><source>{count, plural, one {# to act on} other {# to act on}}</source><target>{count, plural, one {# att åtgärda} other {# att åtgärda}}</target></segment>
+      </unit>
+      <unit id="dashboard.panel.silent">
+        <notes><note category="description">In place of the figures of the DNS and the DHCP panel when no measurement has reached the page for over a minute. The page connects again by itself.</note></notes>
+        <segment><source>No new figures for over a minute. They return by themselves.</source><target>Inga nya siffror på över en minut. De kommer tillbaka av sig själva.</target></segment>
       </unit>
       <unit id="dashboard.dns.title">
         <segment><source>DNS</source><target>DNS</target></segment>

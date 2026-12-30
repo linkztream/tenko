@@ -7,7 +7,7 @@ import { http, HttpResponse } from "msw";
 import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DHCP_IDS } from "../api/mock/dhcp-model";
-import { server } from "../api/mock/node";
+import { failing, server } from "../api/mock/node";
 import { dhcpState } from "../api/mock/routes-dhcp";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
@@ -154,6 +154,66 @@ describe("the settings tab", () => {
     fireEvent.click(screen.getByTestId("scope-save"));
     await waitFor(() => expect(screen.getAllByTestId("field-error").map((e) => e.dataset.field)).toEqual(["server_id"]));
     expect(writes()).toHaveLength(0);
+  });
+
+  it("shows the shared network that the scope is in before anything is chosen, and takes the scope out of it", async () => {
+    lan().shared_network = DHCP_IDS.sharedNetwork;
+    const writes = recordIfMatch();
+    open();
+    await loaded();
+    const select = screen.getByTestId<HTMLSelectElement>("field-shared_network");
+    // Before the names have come too: "None" would be another setting than the one that is stored.
+    expect(select.value).toBe(DHCP_IDS.sharedNetwork);
+    await waitFor(() => expect(select.selectedOptions[0]?.textContent).toBe(dhcpState().sharedNetworks[0]!.name));
+    expect([select.value, select.options.length]).toEqual([DHCP_IDS.sharedNetwork, 2]);
+    fireEvent.change(select, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("scope-save"));
+    await waitFor(() => expect(lan().shared_network).toBeUndefined());
+    expect(writes().map((w) => Object.keys(w.body ?? {}))).toEqual([["shared_network"]]);
+  });
+
+  it("shared networks and classes that cannot be read are not none: the stored network stays chosen, and Try again reads them", async () => {
+    lan().shared_network = DHCP_IDS.sharedNetwork;
+    const lists = [failing("/api/v1/dhcp/shared-networks"), failing("/api/v1/dhcp/classes")];
+    open();
+    await loaded();
+    const networks = await screen.findByTestId("scope-networks-retry");
+    const classes = await screen.findByTestId("scope-classes-retry");
+    const select = screen.getByTestId<HTMLSelectElement>("field-shared_network");
+    expect(select.value).toBe(DHCP_IDS.sharedNetwork);
+    expect(screen.getByTestId("scope-classes").textContent).not.toContain("There are no classes yet.");
+    change("field-description", "typed");
+    for (const list of lists) list.over();
+    fireEvent.click(networks);
+    fireEvent.click(classes);
+    await waitFor(() => expect(select.selectedOptions[0]?.textContent).toBe(dhcpState().sharedNetworks[0]!.name));
+    expect((await screen.findAllByTestId("scope-class")).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("error-notice")).toBeNull();
+    expect(screen.getByTestId<HTMLInputElement>("field-description").value).toBe("typed");
+  });
+
+  it("the lease times of the server that cannot be read are neither stated nor filled in, and Try again gives them", async () => {
+    dhcpState().settings.lease = { default_secs: 14_400, min_secs: 1800, max_secs: 28_800 };
+    lan().lease = undefined;
+    const settings = failing("/api/v1/dhcp/settings");
+    const writes = recordIfMatch();
+    open();
+    await loaded();
+    const again = await screen.findByTestId("scope-lease-retry");
+    const form = screen.getByTestId("scope-settings");
+    expect(form.textContent).not.toContain("The server grants");
+    const times = () => ["min", "default", "max"].map((f) => screen.getByTestId<HTMLInputElement>(`field-lease-${f}`).value);
+    const inherit = screen.getByTestId("field-lease-inherit");
+    fireEvent.click(inherit);
+    expect(times()).toEqual(["", "", ""]);
+    fireEvent.click(screen.getByTestId("scope-save"));
+    expect((await screen.findByTestId("field-error")).dataset.field).toBe("lease-min");
+    expect(writes()).toHaveLength(0);
+    settings.over();
+    fireEvent.click(again);
+    await waitFor(() => expect(form.textContent).toContain("The server grants default 4 hr, between 30 min and 8 hr."));
+    expect(screen.queryByTestId("error-notice")).toBeNull();
+    expect(times()).toEqual(["30", "4", "8"]);
   });
 
   it("joins a shared network and leaves it again", async () => {

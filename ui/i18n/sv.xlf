@@ -47,6 +47,10 @@
       <unit id="common.action.retry">
         <segment><source>Try again</source><target>Försök igen</target></segment>
       </unit>
+      <unit id="common.old">
+        <notes><note category="description">Above a page whose connection for live updates has been away for more than a minute, beside the button "Try again".</note></notes>
+        <segment><source>This page may be out of date: it has had no live updates for over a minute.</source><target>Sidan kan vara inaktuell: den har inte fått besked om ändringar på över en minut.</target></segment>
+      </unit>
       <unit id="common.action.copy">
         <segment><source>Copy</source><target>Kopiera</target></segment>
       </unit>
@@ -3402,6 +3406,10 @@
         <notes><note category="description">In the grid footer while a cell is edited and the list has changed behind it.</note></notes>
         <segment><source>Newer rows are shown when the edit ends.</source><target>Nyare rader visas när redigeringen är klar.</target></segment>
       </unit>
+      <unit id="grid.old">
+        <notes><note category="description">Under a list whose connection for live updates has been away for more than a minute, beside the button "Try again".</note></notes>
+        <segment><source>This list may be out of date: the page has had no live updates for over a minute.</source><target>Listan kan vara inaktuell: sidan har inte fått besked om ändringar på över en minut.</target></segment>
+      </unit>
     </group>
     <group id="ipam">
       <unit id="ipam.plan.heading">
@@ -5154,6 +5162,10 @@
       <unit id="jobs.empty.filtered">
         <segment><source>No jobs match the filter.</source><target>Inga jobb matchar filtret.</target></segment>
       </unit>
+      <unit id="jobs.empty.so_far">
+        <notes><note category="description">In an empty list of jobs with a filter while the server has older finished jobs that were not read; the button "Show older jobs" stands under it.</note></notes>
+        <segment><source>No match among the newest jobs. There are older ones that have not been searched.</source><target>Ingen träff bland de senaste jobben. Det finns äldre som inte har genomsökts.</target></segment>
+      </unit>
       <unit id="jobs.col.state">
         <segment><source>State</source><target>Status</target></segment>
       </unit>
@@ -5602,6 +5614,10 @@
       </unit>
       <unit id="jobs.checklist.empty">
         <segment><source>Nothing in this group waits for you.</source><target>Inget i gruppen väntar på dig.</target></segment>
+      </unit>
+      <unit id="jobs.checklist.unread">
+        <notes><note category="description">Above the tasks of a job group when the details of some of its jobs that wait could not be read; "Try again" stands beside it.</note></notes>
+        <segment><source>{count, plural, one {The task of # job could not be read.} other {The tasks of # jobs could not be read.}}</source><target>{count, plural, one {Uppgiften för # jobb kunde inte läsas.} other {Uppgifterna för # jobb kunde inte läsas.}}</target></segment>
       </unit>
       <unit id="jobs.checklist.loading">
         <segment><source>Reading the tasks of the group…</source><target>Läser gruppens uppgifter…</target></segment>

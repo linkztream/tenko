@@ -411,7 +411,7 @@ export class EventStream {
         if (rev <= sub.delivered || (since !== undefined && rev <= since)) continue;
         sub.delivered = rev;
       }
-      sub.handler(event);
+      this.tell(() => sub.handler(event));
     }
   }
 
@@ -430,7 +430,19 @@ export class EventStream {
   private reset(): void {
     // The views read again; the revisions after a reset need not continue the ones before it.
     this.forgetDelivered();
-    for (const set of [...this.resetHandlers.values()]) for (const h of [...set]) h();
+    for (const set of [...this.resetHandlers.values()]) for (const h of [...set]) this.tell(h);
+  }
+
+  /** Calls one subscriber. One that throws takes the event from none of the others. */
+  private tell(subscriber: () => void): void {
+    try {
+      subscriber();
+    } catch (err) {
+      // Still an uncaught error of the page, once this event has been told.
+      queueMicrotask(() => {
+        throw err;
+      });
+    }
   }
 }
 

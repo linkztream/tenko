@@ -7,7 +7,7 @@ import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DHCP_IDS } from "../../api/mock/dhcp-model";
-import { server } from "../../api/mock/node";
+import { failing, server } from "../../api/mock/node";
 import { dhcpState } from "../../api/mock/routes-dhcp";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
@@ -17,7 +17,7 @@ import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import { createClass, createPolicy, putOptionSet } from "../api";
 import ScopePage from "../ScopePage";
-import { givenValues, holdWrites, openFields, recordIfMatch } from "../testkit";
+import { dhcpChanges, givenValues, holdWrites, openFields, recordIfMatch } from "../testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -377,6 +377,28 @@ describe("adding a boot file", () => {
     release();
     await waitFor(() => expect(screen.queryByTestId("dialog-boot-add")).toBeNull());
     expect(dhcpState().optionSets.get(`policy:${policyOf("boot-bios")?.id}`)?.values).toHaveLength(1);
+  });
+
+  it("stays with what was typed, and says what its steps made, when the list behind it cannot be read again", async () => {
+    const changed = dhcpChanges();
+    const dialog = await openDialog();
+    choose(dialog, "bios", "undionly.kpxe");
+    const policies = failing("/api/v1/dhcp/policies");
+    changed();
+    await screen.findByTestId("boot-policies-retry");
+    expect(screen.getByTestId("dialog-boot-add")).toBe(dialog);
+    expect(within(dialog).getByTestId<HTMLInputElement>("field-boot-add-file").value).toBe("undionly.kpxe");
+    expect(screen.queryByTestId("boot-policies-empty")).toBeNull();
+    // The last step is refused: the dialog is there to say so.
+    const file = failing("/api/v1/dhcp/option-sets/:owner", "put");
+    fireEvent.click(within(dialog).getByTestId("form-submit"));
+    expect((await within(dialog).findByTestId("boot-add-partial")).textContent).toContain("The policy boot-bios was created");
+    file.over();
+    policies.over();
+    fireEvent.click(within(dialog).getByTestId("form-submit"));
+    await waitFor(() => expect(screen.queryByTestId("dialog-boot-add")).toBeNull());
+    expect((await screen.findByTestId("boot-policy")).dataset.file).toBe("undionly.kpxe");
+    expect(screen.queryByTestId("boot-policies-retry")).toBeNull();
   });
 
   it("reports a partial result as it is and goes on from there when tried again", async () => {

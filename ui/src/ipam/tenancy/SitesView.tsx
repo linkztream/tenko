@@ -1,6 +1,7 @@
 // Sites (/ipam/sites, IPAM-04): optionally nested, with the matching Active Directory site.
-import { createResource, createSignal, For, Show, untrack } from "solid-js";
+import { createResource, createSignal, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
+import { kept } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import type { Site, SiteInput, SitePatch, Tag } from "../../api/types";
 import { may } from "../../auth/gate";
@@ -10,6 +11,7 @@ import type { ListSource } from "../../grid/source";
 import type { Column } from "../../grid/types";
 import { t } from "../../i18n";
 import { TagsInput } from "../fields/CustomFieldsEditor";
+import { SelectInput, withCurrent } from "../formKit";
 import { IpamNav } from "../IpamNav";
 import { writeQuery } from "../plan/describe";
 import { CollectionPage } from "./CollectionPage";
@@ -95,12 +97,19 @@ function SiteForm(props: { site?: Site; sites: Site[]; onDone: () => void; onClo
       <TextField id="name" label={t("ipam.col.name")} value={name()} onInput={setName} error={errors().name} />
       <div class="field">
         <label for="site-parent">{t("ipam.site.parent")}</label>
-        <select id="site-parent" class="select" value={parent()} onChange={(e) => setParent(e.currentTarget.value)}>
-          <option value="">{t("ipam.tenancy.none")}</option>
-          <For each={props.sites.filter((s) => !excluded().has(s.id) && !s.meta.deleted)}>
-            {(s) => <option value={s.id}>{sitePath(props.sites, s)}</option>}
-          </For>
-        </select>
+        <SelectInput
+          id="site-parent"
+          value={parent()}
+          options={withCurrent(
+            [
+              { value: "", label: t("ipam.tenancy.none") },
+              ...props.sites.filter((s) => !excluded().has(s.id) && !s.meta.deleted).map((s) => ({ value: s.id, label: sitePath(props.sites, s) })),
+            ],
+            parent(),
+            (id) => id.slice(0, 8),
+          )}
+          onChange={setParent}
+        />
       </div>
       <TextField id="ad_site" label={t("ipam.site.ad_site")} value={adSite()} onInput={setAdSite} help={t("ipam.site.ad_site_help")} />
       <TextField id="description" label={t("ipam.col.description")} value={description()} onInput={setDescription} />
@@ -113,7 +122,8 @@ export default function SitesView() {
   const [all, { refetch }] = createResource(() => fetchAll<Site>("/api/v1/sites", { query: { deleted: "include" } }).then((r) => r.items));
   const [creating, setCreating] = createSignal(false);
   const [source, setSource] = createSignal<ListSource<Site>>();
-  const sites = () => all() ?? [];
+  const read = kept(all);
+  const sites = () => read() ?? [];
   const reload = () => {
     void refetch();
     source()?.reload();
@@ -153,6 +163,7 @@ export default function SitesView() {
         filterPlaceholder={t("ipam.site.filter_placeholder")}
         defaultSort={{ field: "name", desc: false }}
         columns={columns}
+        names={{ error: all.error, reread: () => void refetch() }}
         rowLabel={(s) => s.name}
         sourceRef={(s) => setSource(() => s)}
         mayWrite={(s) => may.site(s)}

@@ -2,7 +2,7 @@
 // as `tenko-ipam-vrf`; a `vrf` query parameter (a deep link) wins over it. Without a choice
 // the VRF `default` of the tenant `default` is used, like the API does.
 import { createMemo, createRoot, createSignal } from "solid-js";
-import { createLiveQuery } from "../api/live";
+import { createLiveQuery, kept } from "../api/live";
 import { fetchAll } from "../api/paginate";
 import type { Tenant, Vrf } from "../api/types";
 
@@ -65,7 +65,7 @@ export function useScope(): Scope {
       return { value: { tenants: tenants.items, vrfs: vrfs.items }, revision: tenants.revision as number };
     },
   });
-  const data = () => (live.value.state === "ready" || live.value.state === "refreshing" ? live.value() : undefined);
+  const data = kept(live);
   const vrf = createMemo(() => {
     const d = data();
     if (!d) return undefined;

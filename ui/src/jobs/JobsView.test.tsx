@@ -1,4 +1,4 @@
-import { allWell, answer, calm, hold, jobs, ownThePage, pass, problem, ROUTE, stream, webPage } from "../app/testing/live";
+import { allWell, answer, calm, hold, jobs, ownThePage, pass, problem, ROUTE, stream, tickNow, webPage } from "../app/testing/live";
 import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import { mockFindingCounts } from "../api/mock/findings-store";
 import { server } from "../api/mock/node";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
+import { scrollGridTo } from "../audit/testkit";
 import { alex, db, signInAlex } from "../auth/account/testkit";
 import { setSessionForTest } from "../auth/session";
 import { resetGroupStateForTest } from "../grid/groups";
@@ -25,6 +26,7 @@ const NOW = new Date(2026, 9, 29, 15, 0, 0);
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ["Date"], now: NOW });
+  tickNow();
   resetJobDetails();
   resetGroupStateForTest();
   await signInAlex();
@@ -553,6 +555,7 @@ describe("what the header, the chips and the calm line do not claim", () => {
 
   it("an outage after the read takes the zeros and the calm line away, and its end brings them back", async () => {
     nothingOpen();
+    events.start();
     await open();
     expect(sub()).toBe(CALM);
     expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
@@ -731,6 +734,199 @@ describe("200 finished jobs by one person", () => {
     const view = renderList();
     await listed(13);
     expect(await axeViolations(view.container)).toEqual([]);
+  });
+});
+
+describe("jobs behind the newest 200", () => {
+  /** 200 jobs that ended well, and one older one that failed. */
+  function oneFailedLongAgo(): string {
+    history({ today: 0, yesterday: 0, earlier: 201 });
+    const oldest = jobStore.jobs.at(-1)!;
+    oldest.job.state = "failed";
+    return oldest.job.id;
+  }
+
+  it("the view of the failed jobs asks for those, and shows the one behind 200 that ended well", async () => {
+    const id = oneFailedLongAgo();
+    const asked: string[] = [];
+    server.use(http.get("/api/v1/jobs", ({ request }) => void asked.push(new URL(request.url).searchParams.get("state") ?? "")));
+    renderList();
+    await waitFor(() => expect(within(groupOf("earlier")).getByTestId("group-count").textContent).toBe("200+"));
+    // Not every job of the group was read: that they are all done is not said.
+    expect(within(groupOf("earlier")).queryByTestId("group-note")).toBeNull();
+    asked.length = 0;
+    fireEvent.click(chip("Failed or rolled back"));
+    await waitFor(() => expect(within(groupOf("earlier")).getByTestId("group-count").textContent).toBe("1"));
+    expect(within(groupOf("earlier")).getByTestId("group-note").textContent).toBe("failed or rolled back");
+    fireEvent.click(within(groupOf("earlier")).getByRole("button", { name: /^Open Earlier/ }));
+    await listed(1);
+    expect(rows()[0]?.dataset.id).toBe(id);
+    expect(asked).toEqual(["failed,rolled_back"]);
+    // The header counts the finished jobs, which this view does not read.
+    expect(screen.getByTestId("page-sub").textContent).toBe("0 running · 0 waiting for you");
+  });
+
+  it("without a match among the jobs that were read, the list offers the older ones, and says that none matches after the last page", async () => {
+    history({ today: 0, yesterday: 0, earlier: 201 });
+    renderList();
+    await waitFor(() => expect(within(groupOf("earlier")).getByTestId("group-count").textContent).toBe("200+"));
+    fireEvent.input(screen.getByTestId("filter-input"), { target: { value: "no such job" } });
+    await waitFor(() => expect(screen.getByTestId("grid-empty").textContent).toContain("No match among the newest jobs. There are older ones that have not been searched."));
+    expect(screen.getByTestId("grid-empty").textContent).not.toContain("No jobs match the filter.");
+    fireEvent.click(within(screen.getByTestId("grid-empty")).getByRole("button", { name: "Show older jobs" }));
+    await waitFor(() => expect(screen.getByTestId("grid-empty").textContent).toBe("No jobs match the filter."));
+  });
+});
+
+describe("what the jobs do not claim while the event stream is away", () => {
+  ownThePage();
+
+  it("a day is not said to be done for longer than a minute, and says it again when the stream is back", async () => {
+    allWell();
+    history({ today: 2, yesterday: 0, earlier: 0 });
+    events.start();
+    renderList();
+    await pass(6);
+    const note = () => within(groupOf("today")).queryByTestId("group-note")?.textContent;
+    expect(note()).toBe("done");
+    stream.opensByItself(false);
+    stream.drop();
+    await pass(65);
+    expect(note()).toBeUndefined();
+    expect(screen.getByTestId("grid-old")).toBeTruthy();
+    // One of them has failed since, and no event told of it.
+    jobStore.jobs[0]!.job.state = "failed";
+    stream.opensByItself(true);
+    stream.open();
+    await pass(1);
+    expect(note()).toBe("finished, 1 failed or rolled back");
+  });
+
+  it("older jobs shown meanwhile make the newer ones no younger: the list still says that it may be old, and the header is whole when the stream is back", async () => {
+    allWell();
+    history({ today: 0, yesterday: 0, earlier: 250 });
+    events.start();
+    renderList();
+    await pass(6);
+    expect(screen.getByTestId("page-sub").textContent).toBe("0 running · 0 waiting for you · 200+ finished");
+    stream.opensByItself(false);
+    stream.drop();
+    await pass(90);
+    fireEvent.click(within(groupOf("earlier")).getByRole("button", { name: /^Open Earlier/ }));
+    fireEvent.click(screen.getByText("Show the rest of the earlier jobs (190 more)"));
+    scrollGridTo(screen.getByTestId("grid-jobs"), 200 * 28);
+    fireEvent.click(screen.getByText("Show older jobs"));
+    await pass(2);
+    expect(screen.getByTestId("grid-count").textContent).toBe("250 rows");
+    expect(screen.getByTestId("grid-old")).toBeTruthy();
+    stream.opensByItself(true);
+    stream.open();
+    await pass(5);
+    expect(screen.queryByTestId("grid-old")).toBeNull();
+    expect(screen.getByTestId("page-sub").textContent).toBe("0 running · 0 waiting for you · 250 finished");
+  });
+
+  it("a page of the open jobs that cannot be read is asked for once, and again by Try again", async () => {
+    allWell();
+    jobs(...Array<JobState>(250).fill("queued"));
+    let refused = 0;
+    let limited = true;
+    server.use(
+      http.get("/api/v1/jobs", ({ request }) => {
+        if (!limited || !new URL(request.url).searchParams.get("cursor")) return undefined;
+        refused += 1;
+        return problem(429, "sys.rate_limited")();
+      }),
+    );
+    renderList();
+    await pass(20);
+    expect(refused).toBe(1);
+    expect(screen.getAllByTestId("error-notice")).toHaveLength(1);
+    limited = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await pass(1);
+    expect(screen.queryByTestId("error-notice")).toBeNull();
+    expect(within(groupOf("active")).getByTestId("group-count").textContent).toBe("250");
+  });
+});
+
+describe("a group whose tasks cannot be read", () => {
+  const url = `/jobs?group=${MOCK_MOVE_GROUP}`;
+  const checklist = () => screen.getByTestId("job-group-checklist");
+  const NOTHING = "Nothing in this group waits for you.";
+  const unread = () => screen.findByTestId("job-group-unread");
+
+  /** `count` jobs of the group that each wait for a person. */
+  function manyWait(count: number) {
+    const seed = findJob(MOCK_JOB_IDS.moveWaiting)!;
+    jobStore.jobs = Array.from({ length: count }, (_, i) => {
+      const rec = structuredClone(seed);
+      rec.job.id = `0190d1c2-0000-7000-8000-${String(i).padStart(12, "0")}`;
+      return rec;
+    });
+  }
+
+  /** From now on the server answers `limit` details of jobs and refuses the rest, until the returned function is called. */
+  function detailsUpTo(limit: number) {
+    const got = { asked: 0, refused: 0 };
+    let on = true;
+    server.use(
+      http.get("/api/v1/jobs/:id", () => {
+        got.asked += 1;
+        if (!on || got.asked <= limit) return undefined;
+        got.refused += 1;
+        return problem(429, "sys.rate_limited")();
+      }),
+    );
+    return Object.assign(() => void (on = false), { got });
+  }
+
+  it("does not say that nothing waits when the one task that waits could not be read", async () => {
+    const over = detailsUpTo(0);
+    renderList(url);
+    expect((await unread()).textContent).toContain("The task of 1 job could not be read.");
+    await waitFor(() => expect(screen.getByTestId("job-group-summary").textContent).toContain("3 jobs in this group"));
+    expect(checklist().textContent).not.toContain(NOTHING);
+    expect(checklist().textContent).not.toContain("0 tasks open");
+    over();
+    fireEvent.click(within(await unread()).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(within(checklist()).getByText("1 task open")).toBeTruthy());
+    expect(screen.queryByTestId("job-group-unread")).toBeNull();
+  });
+
+  it("200 jobs that wait and a limit of 100 details: the tasks that were read, how many were not, and Try again reads those alone", async () => {
+    manyWait(200);
+    const over = detailsUpTo(100);
+    renderList(url);
+    await unread();
+    const missing = over.got.refused;
+    expect(missing).toBeGreaterThanOrEqual(100);
+    await waitFor(() => expect(screen.getByTestId("job-group-unread").textContent).toMatch(/^The tasks of \d+ jobs could not be read\./));
+    const named = Number(/\d+/.exec(screen.getByTestId("job-group-unread").textContent ?? "")?.[0]);
+    expect(screen.getAllByTestId("job-group-task")).toHaveLength(200 - named);
+    expect(checklist().textContent).not.toContain("tasks open");
+    over();
+    const before = over.got.asked;
+    fireEvent.click(within(await unread()).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(within(checklist()).getByText("200 tasks open")).toBeTruthy());
+    expect(over.got.asked - before).toBe(named);
+    expect(screen.queryByTestId("job-group-unread")).toBeNull();
+  });
+
+  it("does not say that nothing waits, nor count the jobs, while the list of the group cannot be read", async () => {
+    server.use(http.get("/api/v1/jobs", () => problem(500, "sys.store.storage")()));
+    renderList(url);
+    await screen.findByTestId("error-notice");
+    expect(checklist().textContent).not.toContain(NOTHING);
+    expect(checklist().textContent).not.toContain("tasks open");
+    expect(screen.getByTestId("job-group-summary").textContent).toBe("");
+  });
+
+  it("says that nothing waits when no job of the group does", async () => {
+    jobStore.jobs = jobStore.jobs.filter((rec) => rec.job.id !== MOCK_JOB_IDS.moveWaiting);
+    renderList(url);
+    await waitFor(() => expect(checklist().textContent).toContain(NOTHING));
+    expect(within(checklist()).getByText("0 tasks open")).toBeTruthy();
   });
 });
 

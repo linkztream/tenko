@@ -5,7 +5,7 @@
 // own write already has the event's change, and a second load would rebuild its rows under
 // the user's hands); a reset refetches at once. Rows never jump under the cursor because
 // the view decides how to apply the new value (see design/README.md, "Live updates via SSE").
-import { createResource, onCleanup, type Resource } from "solid-js";
+import { createMemo, createResource, onCleanup, type Accessor, type Resource } from "solid-js";
 import { events as defaultStream, type ApiEvent, type EventStream, type Topic } from "./events";
 
 export interface LiveQueryOptions<T> {
@@ -41,6 +41,15 @@ export interface LiveQuery<T> {
 export function latest<T>(query: LiveQuery<T> | Resource<T>): T | undefined {
   const resource = typeof query === "function" ? query : query.value;
   return resource.error ? undefined : resource.latest;
+}
+
+/**
+ * The last good value of a live query or a resource: a read that runs or fails later takes nothing off the page, so
+ * an open dialog keeps what was typed in it. The error stands on the resource. Must be called inside a component; only
+ * for one object or list, since that of the object before would be kept for the next one.
+ */
+export function kept<T>(query: LiveQuery<T> | Resource<T>): Accessor<T | undefined> {
+  return createMemo<T | undefined>((last) => latest(query) ?? last);
 }
 
 /** Must be called inside a component or another reactive owner. */

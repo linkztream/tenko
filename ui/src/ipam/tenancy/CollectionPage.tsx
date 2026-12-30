@@ -40,6 +40,8 @@ export interface CollectionPageProps<T extends CollectionRow> {
   /** The edit form of a row; the page closes it on done or cancel. */
   edit: (row: T, close: (changed: boolean) => void) => JSX.Element;
   empty: JSX.Element;
+  /** The list beside this one that columns and forms take names from: why it cannot be read, and reading it again. */
+  names?: { error: unknown; reread: () => void };
   /** Receives the source, for a view that refreshes after its own create form. */
   sourceRef?: (source: ListSource<T>) => void;
   /** Row actions of the view, after the built-in ones (edit, history, restore, delete). */
@@ -139,8 +141,11 @@ export function CollectionPage<T extends CollectionRow>(props: CollectionPagePro
           initial={source.initial()}
           hasMore={source.hasMore()}
           onLoadMore={source.loadMore}
-          error={source.error()}
-          onRetry={source.reload}
+          error={source.error() ?? props.names?.error}
+          onRetry={() => {
+            source.reload();
+            if (props.names?.error) props.names.reread();
+          }}
           flashed={source.flashed}
           onOpen={(r) => setDialog({ kind: r.meta.deleted || !mayRow(r) ? "history" : "edit", row: r })}
           rowActions={actions}

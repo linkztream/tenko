@@ -28,7 +28,7 @@ function nextFrame(ms: number): void {
 function mountChart() {
   const at = Date.now() / 1000;
   const held = heldOf(testHistory({ at, figures: ["dns-queries"] }));
-  const live: LiveMetrics = { history: () => emptyHistory(), state: () => "live", tiers: () => held, clock: () => Date.now() / 1000 };
+  const live: LiveMetrics = { history: () => emptyHistory(), silent: () => false, state: () => "live", tiers: () => held, clock: () => Date.now() / 1000 };
   return render(() => <HistoryChart name="dns-queries" title="DNS queries" unit="/s" value={1} live={live} />);
 }
 

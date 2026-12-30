@@ -14,12 +14,14 @@
 // DECLINEs, DDNS written and removed. While no scope with a pool serves clients (there is none, or
 // it is switched off) the panel is one empty state instead of eight zeros.
 //
+// Without a sample for over a minute a panel says that instead of the old figures.
+//
 // A panel is drawn while the newest sample has its part (a controller runs the role); otherwise the
 // Hidden line names it.
 //
 // Test ids: `dashboard-dns` and `dashboard-dhcp` (`data-status` healthy, attention or unknown), the figures
 // `dashboard-dns-<name>` and `dashboard-dhcp-<name>` with `data-value`, `dashboard-dns-rcode` per
-// code (`data-rcode`, `data-rate`), `dashboard-dhcp-empty`.
+// code (`data-rcode`, `data-rate`), `dashboard-dhcp-empty`, `<panel>-silent`.
 import { A } from "@solidjs/router";
 import { createMemo, createUniqueId, For, Match, Show, Switch, type JSX } from "solid-js";
 import { paths } from "../app/paths";
@@ -93,7 +95,7 @@ function Figure(props: { label: string; value: string; note?: string; testid: st
   );
 }
 
-function Panel(props: { title: string; act: number | undefined; href: string; link: string; testid: string; wide?: boolean; children: JSX.Element }) {
+function Panel(props: { title: string; act: number | undefined; href: string; link: string; testid: string; wide?: boolean; silent: boolean; children: JSX.Element }) {
   const id = createUniqueId();
   const state = (): PanelState => (props.act === undefined ? "unknown" : props.act > 0 ? "attention" : "healthy");
   return (
@@ -111,7 +113,16 @@ function Panel(props: { title: string; act: number | undefined; href: string; li
           {props.link}
         </A>
       </div>
-      {props.children}
+      <Show
+        when={!props.silent}
+        fallback={
+          <p class="muted" role="status" data-testid={`${props.testid}-silent`}>
+            {t("dashboard.panel.silent")}
+          </p>
+        }
+      >
+        {props.children}
+      </Show>
     </article>
   );
 }
@@ -129,7 +140,7 @@ export function DnsPanel(props: { live: LiveMetrics; act: number | undefined }) 
   return (
     <Show when={dns()}>
       {(d) => (
-        <Panel title={t("dashboard.dns.title")} act={props.act} href={paths.dns()} link={t("dashboard.dns.open")} testid="dashboard-dns" wide>
+        <Panel title={t("dashboard.dns.title")} act={props.act} href={paths.dns()} link={t("dashboard.dns.open")} testid="dashboard-dns" wide silent={props.live.silent()}>
           <div class="dash-dns">
             <div class="dash-dns-chart">
               <div class="dash-headline" data-testid="dashboard-dns-qps" data-value={mean((x) => x.queries_per_second) ?? undefined}>
@@ -234,7 +245,7 @@ export function DhcpPanel(props: { live: LiveMetrics; act: number | undefined })
   return (
     <Show when={dhcp()}>
       {(d) => (
-        <Panel title={t("dashboard.dhcp.title")} act={props.act} href={paths.dhcp()} link={t("dashboard.dhcp.open")} testid="dashboard-dhcp">
+        <Panel title={t("dashboard.dhcp.title")} act={props.act} href={paths.dhcp()} link={t("dashboard.dhcp.open")} testid="dashboard-dhcp" silent={props.live.silent()}>
           <Show
             when={d().scopes > 0}
             fallback={

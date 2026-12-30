@@ -3,10 +3,14 @@
 // without MAC or DUID (IPAM-18), remote access hand-off (API-11), its jobs and its history.
 // Observations: what connectors and probes report about its MACs, addresses and name, with the
 // open ports and the operating system (SCAN-08) and the open proposals about it (WP2.9).
+// A read that fails later shows its error above what was read last, which stays, and so does an open
+// dialog. That the host has no interface, no address or no job is said while that is known, and that it has
+// no identifier of an answer only.
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createMemo, createResource, createSignal, For, lazy, onCleanup, onMount, Show } from "solid-js";
 import { ANY_REVISION, api } from "../api/client";
 import { events } from "../api/events";
+import { kept } from "../api/live";
 import { fetchAll } from "../api/paginate";
 import { errorMessage } from "../api/problem";
 import type { Address, AssignmentMode, Host, Interface, JobSummary, PlanWarning, Site, Tenant } from "../api/types";
@@ -16,7 +20,7 @@ import { may } from "../auth/gate";
 import { Addr, Mac } from "../components/Addr";
 import { Icon } from "../components/Icon";
 import { Kbd } from "../components/Kbd";
-import { ErrorNotice, Notice } from "../components/Notice";
+import { Notice, ReadAgain } from "../components/Notice";
 import { toast } from "../components/toast";
 import { DeletedTag, LockFlag, ModeBadge, StatusBadge, Tags, TimeAgo } from "../grid/cells";
 import { DataGrid } from "../grid/DataGrid";
@@ -39,6 +43,7 @@ import { HostOsBlock } from "../ipam/reconcile/HostOsBlock";
 import { JobStateChip } from "../jobs/StateChip";
 import { cancelRolledBack, jobTitle } from "../jobs/words";
 import { isTyping } from "../shell/keyboard";
+import { createAsked, createOld } from "../shell/known";
 import { ScanNowLazy } from "../scans/ScanNowLazy";
 // WP8.6: the DHCP reservations block of a reserved host, loaded with the dhcp words.
 import { moduleRunning } from "../updates/modules";
@@ -93,30 +98,49 @@ export default function HostView() {
     const page = await api.get("/api/v1/hosts", { query: { q: n, deleted: "include", lifecycle: "all", limit: 50 } });
     return page.items.filter((h) => h.name.toLowerCase() === n.toLowerCase()) as Host[];
   });
+  const hosts = kept(found);
   const [chosen, setChosen] = createSignal<string | null>(null);
   const host = () => {
-    const list = found() ?? [];
+    const list = hosts() ?? [];
     return list.find((h) => h.id === chosen()) ?? (list.length === 1 ? list[0] : list.find((h) => !h.meta.deleted && list.filter((x) => !x.meta.deleted).length === 1));
   };
 
-  const [data, details] = createResource(
+  const [read, details] = createResource(
     () => host()?.id ?? false,
-    async (id): Promise<Omit<HostData, "host">> => {
+    async (id, { value }): Promise<Omit<HostData, "host"> & { id: string }> => {
       const [interfaces, addresses, jobs] = await Promise.all([
         fetchAll<Interface>("/api/v1/hosts/{id}/interfaces", { path: { id }, query: { deleted: "include" } }),
         fetchAll<Address>("/api/v1/addresses", { query: { host: id } }),
         api
           .get("/api/v1/jobs", { query: { target: `host/${id}`, limit: 10 } })
           .then((page) => ({ items: page.items, error: undefined as unknown }))
-          .catch((error: unknown) => ({ items: [] as JobSummary[], error })),
+          .catch((error: unknown) => ({ items: value?.id === id ? value.jobs : [], error })),
       ]);
-      return { interfaces: interfaces.items, addresses: addresses.items, jobs: jobs.items, jobsError: jobs.error };
+      return { id, interfaces: interfaces.items, addresses: addresses.items, jobs: jobs.items, jobsError: jobs.error };
     },
   );
-  const [lists] = createResource(async () => {
+  const last = kept(read);
+  const data = () => (last()?.id === host()?.id ? last() : undefined);
+  const [listsRead, { refetch: readLists }] = createResource(async () => {
     const [sites, tenants] = await Promise.all([fetchAll<Site>("/api/v1/sites"), fetchAll<Tenant>("/api/v1/tenants")]);
     return { sites: sites.items, tenants: tenants.items };
   });
+  const lists = kept(listsRead);
+  const readHost = () => {
+    void refetch();
+    void details.refetch();
+  };
+  const askedHost = createAsked(() => found.loading);
+  const askedDetails = createAsked(() => read.loading);
+  /** The page may be out of date: no event has come for too long. */
+  const old = createOld(() => (host() ? Math.min(askedHost(), askedDetails()) : askedHost()), undefined, readHost);
+  /** That there is no such host, or that it has nothing, may be said. */
+  const known = () => !old() && !found.error && !read.error && !!(host() ? data() : hosts());
+  const readAgain = () => {
+    if (old() || found.error) void refetch();
+    if (old() || read.error) void details.refetch();
+    if (listsRead.error) void readLists();
+  };
 
   // Keep the page current: events about the host, its interfaces or addresses read it again.
   // eslint-disable-next-line solid/reactivity -- an event callback, like an event handler
@@ -161,9 +185,9 @@ export default function HostView() {
   const addresses = () => data()?.addresses ?? [];
   const missing = createMemo(() => {
     const h = host();
-    return h ? missingIdentifiers(h, interfaces(), addresses()) : { mac: false, duid: false };
+    return h && data() ? missingIdentifiers(h, interfaces(), addresses()) : { mac: false, duid: false };
   });
-  const siteName = (id?: string | null) => (id ? lists()?.sites.find((s) => s.id === id)?.name : undefined);
+  const siteName = (id?: string | null) => (id ? (lists()?.sites.find((s) => s.id === id)?.name ?? id) : undefined);
   const tenantName = (id: string) => lists()?.tenants.find((tn) => tn.id === id)?.name ?? id;
 
   const toggleLock = async () => {
@@ -209,21 +233,26 @@ export default function HostView() {
   });
 
   const addressesOf = (iface: Interface) => addresses().filter((a) => a.interface === iface.id);
+  const error = (): unknown => found.error ?? read.error ?? listsRead.error;
 
   return (
     <div class="page" data-testid="page-host">
       <IpamNav />
-      <ErrorNotice error={found.error} />
-      <Show when={found() && found()!.length === 0}>
+      <Show when={error() || old()}>
+        <div class="page-body">
+          <ReadAgain error={error()} old={old()} busy={found.loading || read.loading || listsRead.loading} testid="host-retry" onRetry={readAgain} />
+        </div>
+      </Show>
+      <Show when={known() && hosts()?.length === 0}>
         <div class="page-body">
           <p class="muted">{t("hosts.not_found", { name: name() })}</p>
         </div>
       </Show>
-      <Show when={(found()?.length ?? 0) > 1 && !host()}>
+      <Show when={(hosts()?.length ?? 0) > 1 && !host()}>
         <div class="page-body">
           <p>{t("hosts.in_several", { name: name() })}</p>
           <ul class="list">
-            <For each={found() ?? []}>
+            <For each={hosts() ?? []}>
               {(h) => (
                 <li>
                   <button type="button" class="btn sm" onClick={() => setChosen(h.id)}>
@@ -356,8 +385,8 @@ export default function HostView() {
                     rows={interfaces()}
                     rowId={(i) => i.id}
                     rowKey={(i) => i.name}
-                    loading={data.loading}
-                    initial={!data()}
+                    loading={read.loading}
+                    initial={!known()}
                     columns={[
                       { id: "name", header: () => t("hosts.col.interface"), width: 110, fixed: true, text: (i: Interface) => i.name, render: (i) => <span class="mono">{i.name}</span> },
                       { id: "mac", header: () => t("ipam.col.mac"), width: 170, render: (i) => <Show when={i.mac}>{(m) => <Mac value={m()} />}</Show> },
@@ -395,7 +424,7 @@ export default function HostView() {
 
               <section class="page-section" aria-labelledby="host-addresses-title">
                 <h2 id="host-addresses-title">{t("hosts.addresses.title")}</h2>
-                <Show when={addresses().length > 0} fallback={<p class="muted">{t("hosts.addresses.none")}</p>}>
+                <Show when={addresses().length > 0} fallback={<Show when={known()}><p class="muted">{t("hosts.addresses.none")}</p></Show>}>
                   <ul class="plain-list">
                     <For each={addresses()}>
                       {(a) => (
@@ -420,7 +449,7 @@ export default function HostView() {
 
               <section class="page-section" aria-labelledby="host-connect-title">
                 <h2 id="host-connect-title">{t("hosts.connect.title")}</h2>
-                <Connect host={h()} addresses={addresses()} loading={!data()} />
+                <Connect host={h()} addresses={addresses()} loading={!data()} failed={!data() && !!read.error} />
                 <HostCredentialsSection host={h()} />
               </section>
 
@@ -447,7 +476,7 @@ export default function HostView() {
 
               <section class="page-section" aria-labelledby="host-obs-title" data-testid="host-observations">
                 <h2 id="host-obs-title">{t("hosts.observations.title")}</h2>
-                <Show when={data()} fallback={<p class="muted">{t("common.loading")}</p>}>
+                <Show when={data()} fallback={<Show when={!read.error}><p class="muted">{t("common.loading")}</p></Show>}>
                   {(d) => <HostObservations host={h()} interfaces={d().interfaces} addresses={d().addresses} />}
                 </Show>
                 {/* WP8.2: the OS field and the vendors of the reconciliation view. */}
@@ -461,13 +490,10 @@ export default function HostView() {
                     {t("hosts.jobs.all")}
                   </A>
                 </h2>
+                <ReadAgain error={data()?.jobsError} busy={read.loading} onRetry={() => void details.refetch()} />
                 <Show
                   when={(data()?.jobs.length ?? 0) > 0}
-                  fallback={
-                    <Show when={data()?.jobsError} fallback={<p class="muted">{t("hosts.jobs.none")}</p>}>
-                      <ErrorNotice error={data()?.jobsError} />
-                    </Show>
-                  }
+                  fallback={<Show when={known() && !data()?.jobsError}><p class="muted">{t("hosts.jobs.none")}</p></Show>}
                 >
                   <ul class="plain-list">
                     <For each={data()?.jobs ?? []}>

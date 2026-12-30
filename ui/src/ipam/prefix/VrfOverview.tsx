@@ -13,7 +13,12 @@ import { allocationWords, prefixRoleWord } from "../words";
 
 export function VrfOverview(props: {
   scope: Scope;
+  /** Undefined while it was not read, which is no VRF without a prefix. */
   tree: TreeResponse | undefined;
+  /** The tree is the one of now (`useTree`): the counts, and that there is no alarm and no prefix, rest on it. */
+  known: boolean;
+  /** The tree cannot be read; the tree beside this table says why. */
+  failed: boolean;
   vlanOf: (id: string) => { vid: number; name: string; style?: VlanStyle | undefined } | undefined;
   onOpen: (node: TreeNode) => void;
 }) {
@@ -24,9 +29,9 @@ export function VrfOverview(props: {
       <div class="page-head">
         <div>
           <h1 tabIndex={-1}>
-            {props.scope.vrf()?.name ?? ""}
+            {props.scope.vrf()?.name ?? t("ipam.overview.label")}
             <span class="sub">
-              {t("ipam.overview.sub", { tenant: props.scope.tenant()?.name ?? "", count: nodes().length, alarms: alarms() })}
+              {props.known ? t("ipam.overview.sub", { tenant: props.scope.tenant()?.name ?? "", count: nodes().length, alarms: alarms() }) : props.scope.tenant()?.name}
             </span>
           </h1>
         </div>
@@ -38,8 +43,8 @@ export function VrfOverview(props: {
         rows={nodes()}
         rowId={(n) => n.id}
         rowKey={(n) => n.cidr}
-        initial={!props.tree}
-        loading={!props.tree}
+        initial={!props.known}
+        loading={!props.tree && !props.failed}
         onOpen={props.onOpen}
         columns={[
           {

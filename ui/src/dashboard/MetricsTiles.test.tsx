@@ -741,7 +741,7 @@ describe("host tiles", () => {
 describe("the tiles' stream and groups", () => {
   it("draw a stream they are given without opening one of their own", async () => {
     const shared = pushSnapshot(emptyHistory(), mockMetricsSnapshot(1, { dns: true }));
-    render(() => <MetricsTiles live={{ history: () => shared, state: () => "live", tiers: () => null, clock: () => null }} />);
+    render(() => <MetricsTiles live={{ history: () => shared, silent: () => false, state: () => "live", tiers: () => null, clock: () => null }} />);
     await screen.findByTestId("metrics-tile-dns-queries");
     expect(FakeSource.all).toHaveLength(0);
     expect(screen.getByTestId("metrics-tiles").dataset.state).toBe("live");
@@ -749,7 +749,7 @@ describe("the tiles' stream and groups", () => {
 
   it("draw the controller's tiles alone with only=controller, whatever roles the sample has", async () => {
     const shared = pushSnapshot(emptyHistory(), mockMetricsSnapshot(1, { dns: true, dhcp: true, host: true }));
-    render(() => <MetricsTiles only="controller" live={{ history: () => shared, state: () => "live", tiers: () => null, clock: () => null }} />);
+    render(() => <MetricsTiles only="controller" live={{ history: () => shared, silent: () => false, state: () => "live", tiers: () => null, clock: () => null }} />);
     await screen.findByTestId("metrics-group-controller");
     expect(screen.getAllByTestId(/^metrics-tile-/)).toHaveLength(8);
     expect(screen.queryByTestId("metrics-group-dns")).toBeNull();

@@ -451,7 +451,7 @@ export function PreviewStep(props: {
                   hasMore={more() > 0}
                   onLoadMore={() => props.onMoreRows?.()}
                   error={props.rowsError ?? null}
-                  onRetry={() => props.onMoreRows?.()}
+                  onRetry={props.rowsError ? () => props.onMoreRows?.() : undefined}
                   empty={<p class="muted">{t("import.rows.none")}</p>}
                 />
               </div>

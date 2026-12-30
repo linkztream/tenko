@@ -12,9 +12,10 @@
 // whether updates may replace what IPAM manages, and the profile's rule beside them.
 import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, Index, onCleanup, onMount, Show, untrack } from "solid-js";
+import { kept, latest } from "../api/live";
 import { ApiError, errorMessage, isApiError } from "../api/problem";
 import { Icon } from "../components/Icon";
-import { ErrorNotice, Notice } from "../components/Notice";
+import { ErrorNotice, Notice, ReadAgain } from "../components/Notice";
 import { toast } from "../components/toast";
 import { TimeAgo } from "../grid/cells";
 import { profileOpensZones } from "../dhcp/ddns/model";
@@ -335,8 +336,9 @@ function PrimaryRows(props: { draft: TransferDraft; errors: Record<string, strin
 
 /** The access lists that may transfer the zone, as chips by name, and a select that adds one. */
 function AllowChips(props: { draft: TransferDraft; disabled: boolean }) {
-  const [acls] = createResource(() => listAcls().then((all) => all.items));
-  const known = (): Acl[] => (acls.state === "ready" ? acls() ?? [] : []);
+  const [acls, { refetch }] = createResource(() => listAcls().then((all) => all.items));
+  const read = kept(acls);
+  const known = (): Acl[] => read() ?? [];
   const nameOf = (id: string) => known().find((a) => a.id === id)?.name ?? id;
   const free = () => known().filter((a) => !props.draft.allow().includes(a.id));
   return (
@@ -372,7 +374,7 @@ function AllowChips(props: { draft: TransferDraft; disabled: boolean }) {
           </For>
         </ul>
       </Show>
-      <ErrorNotice error={acls.error} />
+      <ReadAgain error={acls.error} busy={acls.loading} onRetry={() => void refetch()} />
       <select
         class="select"
         aria-label={t("dns.transfer.allow_add")}
@@ -713,8 +715,9 @@ type UpdateDraft = ReturnType<typeof createUpdateDraft>;
 
 /** The update section of a primary zone. */
 function UpdateSection(props: { draft: UpdateDraft; errors: Record<string, string>; disabled: boolean }) {
-  const [acls] = createResource(() => listAcls().then((all) => all.items));
-  const known = (): Acl[] => (acls.state === "ready" ? acls() ?? [] : []);
+  const [acls, { refetch }] = createResource(() => listAcls().then((all) => all.items));
+  const read = kept(acls);
+  const known = (): Acl[] => read() ?? [];
   const nameOf = (id: string) => known().find((a) => a.id === id)?.name ?? id;
   const free = () => known().filter((a) => !props.draft.allowed().includes(a.id));
   const profile = profileInForce;
@@ -761,7 +764,7 @@ function UpdateSection(props: { draft: UpdateDraft; errors: Record<string, strin
             </For>
           </ul>
         </Show>
-        <ErrorNotice error={acls.error} />
+        <ReadAgain error={acls.error} busy={acls.loading} onRetry={() => void refetch()} />
         <select
           class="select"
           aria-label={t("dns.update.allow_add")}
@@ -861,9 +864,12 @@ export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }
 
   // The NS RRset of the apex as the form shows it, edited as a list of host names. A write of records does
   // not move the zone's revision, so a save sends the one of this set too, and shows the set that it wrote.
-  const [apexNs, { mutate: showNs }] = createResource(() => listRecords(zone.id, { name: zone.name, type: "NS" }).then((sets) => sets.find((s) => s.name === zone.name && s.type === "NS")));
+  const [apexNs, { mutate: showNs, refetch: readNs }] = createResource(() => listRecords(zone.id, { name: zone.name, type: "NS" }).then((sets) => sets.find((s) => s.name === zone.name && s.type === "NS")));
   const [servers, setServers] = createSignal<string | null>(null);
-  const serverText = createMemo(() => servers() ?? (apexNs.latest?.records ?? []).map((r) => (r.type === "NS" ? absoluteName(r.host) : "")).join(", "));
+  const serverText = createMemo(() => servers() ?? (latest(apexNs)?.records ?? []).map((r) => (r.type === "NS" ? absoluteName(r.host) : "")).join(", "));
+
+  /** The name servers cannot be read and nobody typed others: a save leaves them as they are. */
+  const nsUnread = () => !!apexNs.error && servers() === null;
 
   const save = async (event: Event) => {
     event.preventDefault();
@@ -874,7 +880,7 @@ export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }
       if (!validName(canonical(mname()))) e["soa.mname"] = t("dns.check.name");
       if (!validName(canonical(rname()))) e["soa.rname"] = t("dns.check.name");
       for (const key of SOA_NUMBERS) if (parseTtl(numbers()[key]) === null) e[`soa.${key}`] = t("dns.check.number");
-      if (hosts.length === 0 || hosts.some((h) => !validName(h))) e.name_servers = t("dns.settings.ns_required");
+      if (!nsUnread() && (hosts.length === 0 || hosts.some((h) => !validName(h)))) e.name_servers = t("dns.settings.ns_required");
     }
     const servers = textSource ? sourceServers(source(), shown().source?.primaries ?? []) : [];
     if (textSource && servers === null) e.source = t("dns.settings.source_invalid");
@@ -905,11 +911,11 @@ export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }
       setShown(saved);
       draft.rebase(saved);
       updateDraft.rebase(saved);
-      const before = (apexNs.latest?.records ?? []).map((r) => (r.type === "NS" ? r.host : "")).sort().join(",");
-      if (!secondary && [...hosts].sort().join(",") !== before) {
+      const before = (latest(apexNs)?.records ?? []).map((r) => (r.type === "NS" ? r.host : "")).sort().join(",");
+      if (!secondary && !nsUnread() && [...hosts].sort().join(",") !== before) {
         const result = await changeRecords(
           zone.id,
-          [{ op: "set", name: zone.name, type: "NS", ttl: apexNs.latest?.ttl ?? soa.ttl ?? null, records: hosts.map((host) => ({ type: "NS", host })), expect_revision: apexNs.latest?.revision ?? 0 }],
+          [{ op: "set", name: zone.name, type: "NS", ttl: latest(apexNs)?.ttl ?? soa.ttl ?? null, records: hosts.map((host) => ({ type: "NS", host })), expect_revision: latest(apexNs)?.revision ?? 0 }],
           false,
         ).catch((err: unknown) => {
           throw isApiError(err, "dns.record.changed") ? new ApiError({ status: 409, code: "dns.record.changed.name_servers", title: "", detail: "" }) : err;
@@ -988,6 +994,7 @@ export function SettingsTab(props: { zone: Zone; onSaved: (zone: Zone) => void }
       </Show>
       <section class="page-section" aria-labelledby="dns-ns-title">
         <h2 id="dns-ns-title">{t("dns.settings.ns")}</h2>
+        <ReadAgain error={apexNs.error} busy={apexNs.loading} testid="zone-ns-retry" onRetry={() => void readNs()} />
         {input("name_servers", t("dns.zone.field.name_servers"), serverText, setServers, t("dns.zone.field.name_servers_help"), secondary)}
       </section>
       <section class="page-section" aria-labelledby="dns-serial-title">

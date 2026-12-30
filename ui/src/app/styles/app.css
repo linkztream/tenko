@@ -168,6 +168,7 @@ textarea.input { height: auto; padding: var(--sp-3) var(--sp-4); line-height: va
 .note.bad { background: var(--danger-wash); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); color: var(--ink); }
 .note.bad > svg.i, .note.bad strong { color: var(--danger-ink); }
 .note.ok > svg.i { color: var(--ok-ink); }
+.read-again { display: grid; justify-items: start; gap: var(--sp-4); }
 
 /* One-time secrets (recovery codes, tokens): selectable, never truncated. */
 .secret { font-family: var(--font-data); font-variant-ligatures: none; user-select: all; overflow-wrap: anywhere; padding: var(--sp-4) var(--sp-5); border: 1px solid var(--line); border-radius: var(--r-2); background: var(--surface-2); }

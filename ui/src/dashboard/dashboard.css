@@ -30,6 +30,8 @@
 
 /* Panels: a hairline, 8 px radius, the title 14/600, a status as glyph and word, one link. */
 .dpanel { display: flex; flex-direction: column; gap: var(--sp-5); min-inline-size: 0; padding: var(--sp-5) var(--sp-6); border: 1px solid var(--line); border-radius: var(--r-3); background: var(--surface); }
+.dash-unread { display: flex; align-items: center; gap: var(--sp-4); margin: 0; }
+.dash-unread > svg, .dash-unread > button { flex: none; }
 .dpanel-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-5); }
 .dpanel-head > h2 { font-size: var(--fs-14); font-weight: var(--fw-semibold); }
 .dpanel-head .dpanel-link { margin-inline-start: auto; font-size: var(--fs-12); }

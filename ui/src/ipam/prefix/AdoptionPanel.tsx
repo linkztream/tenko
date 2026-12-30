@@ -13,7 +13,7 @@ import { ASSIGNMENT_MODES } from "../../api/types";
 import { paths } from "../../app/paths";
 import { may } from "../../auth/gate";
 import { Icon } from "../../components/Icon";
-import { ErrorNotice, Notice } from "../../components/Notice";
+import { ErrorNotice, Notice, ReadAgain } from "../../components/Notice";
 import { PrincipalLabel } from "../../components/Principal";
 import { toast } from "../../components/toast";
 import { TimeAgo } from "../../grid/cells";
@@ -196,9 +196,7 @@ export function AdoptionPanel(props: { prefix: Prefix }) {
       <h3 id="adoption-title" class="sr-only">
         {t("ipam.adoption.title")}
       </h3>
-      <Show when={live.value.error}>
-        <ErrorNotice error={live.value.error} />
-      </Show>
+      <ReadAgain error={live.value.error} busy={live.value.loading} onRetry={live.refetch} />
       <Show when={view()} fallback={<Show when={!live.value.error}><p class="muted" role="status">{t("common.loading")}</p></Show>}>
         {(v) => (
           <>

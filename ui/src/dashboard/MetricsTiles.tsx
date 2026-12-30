@@ -113,23 +113,24 @@ function Tile(props: {
   low?: boolean;
 }) {
   const live = useContext(Live)!;
+  const value = () => (live.silent() ? null : (props.value ?? null));
   return (
     <section
       class="card tile metrics-tile"
       classList={{ "metrics-low": props.low }}
       data-testid={`metrics-tile-${props.name}`}
-      data-value={props.value ?? undefined}
+      data-value={value() ?? undefined}
       data-state={props.low ? "low" : undefined}
     >
       <h4>{props.title}</h4>
       <div class="tile-value">
-        <Si value={props.value ?? null} />
-        <Show when={props.unit && props.value != null}>
+        <Si value={value()} />
+        <Show when={props.unit && value() !== null}>
           <span class="metrics-unit">{props.unit}</span>
         </Show>
       </div>
       <div class="metrics-chart">
-        <HistoryChart name={props.name} title={props.title} unit={props.unit ?? ""} value={props.value ?? null} live={live} />
+        <HistoryChart name={props.name} title={props.title} unit={props.unit ?? ""} value={value()} live={live} />
         {props.children}
       </div>
       <div class="metrics-foot">

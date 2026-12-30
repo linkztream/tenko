@@ -16,7 +16,8 @@
 // opens the proposal and its decisions, any other row its four truths, the rule and its default
 // action. The row of the panel is in the URL (`row`, the row's key). Each kind is read page by
 // page; a group whose kind has more rows ends with "Show more". Filters live in the URL: `prefix`
-// and `host` take ids, `kind` narrows the page to one kind.
+// and `host` take ids, `kind` narrows the page to one kind. A number, and "Nothing found", need a good
+// answer for every kind shown; a kind or the findings that cannot be read have an error with "Try again".
 import { useSearchParams } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, on, Show } from "solid-js";
 import { api } from "../../api/client";
@@ -24,7 +25,7 @@ import { fetchAll } from "../../api/paginate";
 import { errorMessage } from "../../api/problem";
 import type { Host, Prefix } from "../../api/types";
 import { Icon } from "../../components/Icon";
-import { ErrorNotice } from "../../components/Notice";
+import { ReadAgain } from "../../components/Notice";
 import { PageHeader } from "../../components/PageHeader";
 import { toast } from "../../components/toast";
 import { DecisionPanel, type PanelTarget } from "../../discovery/FindingPanel";
@@ -219,14 +220,14 @@ export default function ReconcileView() {
 
   // The rows each kind has read, for the count on its chip; kept from before for a kind the page
   // no longer shows, dropped when the filters change.
-  const [counts, setCounts] = createSignal<Partial<Record<ReconcileKind, { count: number; more: boolean }>>>({});
+  const [counts, setCounts] = createSignal<Partial<Record<ReconcileKind, { count: number; more: boolean } | undefined>>>({});
   createEffect(on([prefix, host], () => setCounts({}), { defer: true }));
   createEffect(() => {
     for (const k of KINDS) {
       const source = sources[k];
-      if (shown(k) && !source.initial() && !source.error()) {
-        const next = { count: source.rows().length, more: source.hasMore() };
-        setCounts((c) => (c[k]?.count === next.count && c[k]?.more === next.more ? c : { ...c, [k]: next }));
+      if (shown(k) && !source.initial()) {
+        const next = source.known() ? { count: source.rows().length, more: source.hasMore() } : undefined;
+        setCounts((c) => (c[k]?.count === next?.count && c[k]?.more === next?.more ? c : { ...c, [k]: next }));
       }
     }
   });
@@ -236,9 +237,11 @@ export default function ReconcileView() {
     for (const row of allRows()) out[levelOf(row)] += 1;
     return out;
   });
+  const known = () => findings.known() && KINDS.every((k) => !shown(k) || sources[k].known());
   const anyMore = () => KINDS.some((k) => shown(k) && sources[k].hasMore());
   const facts = () => {
     const scope = prefix() ? (scopePrefix()?.cidr ?? prefix()!.slice(0, 8)) : host() ? t("ipam.reconcile.filter.host_chip", { host: hostInfo()?.name ?? host()!.slice(0, 8) }) : t("ipam.reconcile.filter.all_prefixes");
+    if (!known()) return scope;
     const l = levels();
     return t("ipam.reconcile.facts", { scope, act: l.act, review: l.review, info: l.info, more: anyMore() ? "yes" : "no" });
   };
@@ -288,7 +291,8 @@ export default function ReconcileView() {
   const columnState = createColumnState("reconcile", () => columns);
   const errors = () => KINDS.filter((k) => shown(k) && sources[k].error());
   const loading = () => KINDS.some((k) => shown(k) && sources[k].loading());
-  const initial = () => KINDS.some((k) => shown(k) && sources[k].initial());
+  /** A kind has no answer yet, or none that was good. */
+  const initial = () => KINDS.some((k) => shown(k) && (sources[k].initial() || sources[k].error()));
 
   // A click anywhere in a row opens it; links, buttons and group rows do their own thing.
   const onGridClick = (e: MouseEvent) => {
@@ -326,6 +330,12 @@ export default function ReconcileView() {
           <option value="" selected={!prefix()}>
             {t("ipam.reconcile.filter.all_prefixes")}
           </option>
+          {/* The network of the URL while the list has not been read, and when it cannot be. */}
+          <Show when={prefix() && !scopePrefix()}>
+            <option value={prefix()} selected>
+              {prefix()!.slice(0, 8)}
+            </option>
+          </Show>
           <For each={prefixOptions()}>
             {(p) => (
               <option value={p.id} selected={prefix() === p.id}>
@@ -390,13 +400,15 @@ export default function ReconcileView() {
       <For each={errors()}>
         {(k) => (
           <div class="reconcile-error" data-testid={`reconcile-error-${k}`}>
-            <ErrorNotice error={sources[k].error()} />
-            <button type="button" class="btn" data-testid="reconcile-retry" onClick={() => sources[k].reload()}>
-              {t("ipam.reconcile.retry")}
-            </button>
+            <ReadAgain error={sources[k].error()} busy={sources[k].loading()} testid="reconcile-retry" onRetry={() => sources[k].reload()} />
           </div>
         )}
       </For>
+      <Show when={findings.error()}>
+        <div class="reconcile-error" data-testid="reconcile-error-findings">
+          <ReadAgain error={findings.error()} busy={findings.loading()} onRetry={findings.reload} />
+        </div>
+      </Show>
       <div class="discovery-split reconcile-split" classList={{ "with-panel": !!panelTarget() }}>
         <div class="discovery-grid" onClick={onGridClick}>
           <GroupedGrid
@@ -411,7 +423,9 @@ export default function ReconcileView() {
             rowClass={(r) => [r.kind === "conflict" ? "conflict" : undefined, r.key === selected() ? "current" : undefined].filter(Boolean).join(" ") || undefined}
             noSelection
             loading={loading()}
+            asked={Math.min(findings.asked(), ...KINDS.filter(shown).map((k) => sources[k].asked()))}
             initial={initial()}
+            onRetry={reload}
             onOpen={open}
             onDetails={open}
             empty={

@@ -342,7 +342,6 @@
     {"rule":"read-guard","file":"ui/src/dns/recursion/StatusBlock.tsx","scope":"","text":".error ? undefined : node.latest"},
     {"rule":"read-guard","file":"ui/src/dns/recursion/StatusBlock.tsx","scope":"","text":".error ? undefined : status.latest"},
     {"rule":"list-type","file":"ui/src/dns/recursion/anchors.ts","scope":"fetchAll","text":"fetchAll<","count":2},
-    {"rule":"read-guard","file":"ui/src/dns/views/ViewsPage.tsx","scope":"","text":".error ? undefined : refs.latest"},
     {"rule":"list-type","file":"ui/src/dns/views/api.ts","scope":"fetchAll","text":"fetchAll<"},
     {"rule":"paging","file":"ui/src/grid/source.ts","scope":"","text":"next = page.next_cursor"},
     {"rule":"paging","file":"ui/src/grid/source.ts","scope":"","text":"setCursor(page.next_cursor"},

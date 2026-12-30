@@ -10,7 +10,7 @@ import { useNavigate } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, lazy, Match, on, onCleanup, onMount, Show, Switch, untrack } from "solid-js";
 import { api, outcomeUnknown, withOutcomeUnknown } from "../../api/client";
 import type { components } from "../../api/generated/schema";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, kept } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import { ApiError, isApiError } from "../../api/problem";
 import type { Address, AddressRow, Prefix, Range, Site, TreeNode, TreeResponse, Vrf } from "../../api/types";
@@ -36,6 +36,7 @@ import type { RowAction } from "../../grid/types";
 import { createScopeIndex, mayReserve } from "../../dhcp/reservations/gate";
 import { formatDuration, t, tDynamic, tx, withPacks } from "../../i18n";
 import { isTyping } from "../../shell/keyboard";
+import { createOldQuery } from "../../shell/known";
 import { normalizeDnsName } from "../address/AddressForm";
 import { addressColumns, addressRowId, addressRowKey, rowAddress, type PrefixRow } from "../address/columns";
 import { addressesCsv } from "../address/csv";
@@ -67,6 +68,8 @@ export interface PrefixPaneProps {
   prefix: Prefix;
   node: TreeNode | undefined;
   tree: TreeResponse | undefined;
+  /** Whether a zero may rest on the tree (`useTree`). */
+  treeKnown: boolean;
   vrf: Vrf | undefined;
   /** The tenant of the VRF, by name. */
   tenant?: string | undefined;
@@ -92,7 +95,12 @@ function usePrefixFindings(prefixId: () => string) {
     },
   });
   createEffect(on(prefixId, () => live.refetch(), { defer: true }));
-  return () => (live.value.state === "ready" || live.value.state === "refreshing" ? live.value() : undefined);
+  const old = createOldQuery(live);
+  return () => {
+    const found = live.value.state === "ready" || live.value.state === "refreshing" ? live.value() : undefined;
+    // That there is none is not said of an answer that may be old.
+    return found?.length === 0 && old() ? undefined : found;
+  };
 }
 
 export function PrefixPane(props: PrefixPaneProps) {
@@ -125,22 +133,12 @@ export function PrefixPane(props: PrefixPaneProps) {
   // ---------------------------------------------------------------------------
   // Ranges (for the summary facts, the next free dialog and the ranges tab)
 
-  const [ranges, setRanges] = createSignal<Range[]>([]);
-  const loadRanges = async () => {
-    if (!isNetwork()) return setRanges([]);
-    try {
-      const all = await fetchAll<Range>("/api/v1/prefixes/{id}/ranges", { path: { id: props.prefix.id } });
-      setRanges(all.items);
-    } catch {
-      setRanges([]);
-    }
-  };
-  createEffect(
-    on(
-      () => [props.prefix.id, props.prefix.meta.revision],
-      () => void loadRanges(),
-    ),
+  const [rangesRead, { refetch: loadRanges }] = createResource(
+    () => isNetwork() && `${props.prefix.id}@${props.prefix.meta.revision}`,
+    async () => (await fetchAll<Range>("/api/v1/prefixes/{id}/ranges", { path: { id: props.prefix.id } })).items,
   );
+  const rangesKept = kept(rangesRead);
+  const ranges = () => rangesKept() ?? [];
 
   // ---------------------------------------------------------------------------
   // Addresses
@@ -360,11 +358,11 @@ export function PrefixPane(props: PrefixPaneProps) {
             </Show>
             <span class="fact">{prefixRoleWord(props.prefix.role)}</span>
             <span class="fact">
-              <Show when={vlan()} fallback={<span class="muted">{t("ipam.prefix.fact.no_vlan")}</span>}>
+              <Show when={vlan()} fallback={<span class="muted">{props.prefix.vlan ? "–" : t("ipam.prefix.fact.no_vlan")}</span>}>
                 {(v) => <VlanChip vid={v().vid} name={v().name} style={v().style} />}
               </Show>
             </span>
-            <span class="fact">{siteName() ?? <span class="muted">{t("ipam.prefix.fact.no_site")}</span>}</span>
+            <span class="fact">{siteName() ?? <span class="muted">{props.prefix.site ? "–" : t("ipam.prefix.fact.no_site")}</span>}</span>
             <Show when={props.vrf}>
               {(v) => <span class="fact">{t("ipam.prefix.fact.scope", { tenant: props.tenant ?? "", vrf: v().name })}</span>}
             </Show>
@@ -602,7 +600,7 @@ export function PrefixPane(props: PrefixPaneProps) {
             </ActionBar>
           </Match>
           <Match when={tab() === "children"}>
-            <ChildrenTable supernet={props.prefix} rows={children()} vlanOf={props.vlanOf} />
+            <ChildrenTable supernet={props.prefix} rows={children()} known={props.treeKnown} vlanOf={props.vlanOf} />
           </Match>
           <Match when={tab() === "ranges"}>
             <Show when={writable() && may.create("range")}>
@@ -649,6 +647,10 @@ export function PrefixPane(props: PrefixPaneProps) {
                 { id: "description", header: () => t("ipam.col.description"), render: (r) => r.meta.description ?? "" },
               ]}
               rows={ranges()}
+              loading={rangesRead.loading}
+              initial={!rangesKept()}
+              error={rangesRead.error}
+              onRetry={() => void loadRanges()}
               rowId={(r) => r.id}
               rowKey={(r) => `${r.first}-${r.last}`}
               onOpen={(r) => may.inPrefix(r.prefix) && setDialog({ kind: "range", range: r })}

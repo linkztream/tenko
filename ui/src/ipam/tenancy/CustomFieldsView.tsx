@@ -2,7 +2,7 @@
 // object it applies to and whether it is required. The key cannot change after creation.
 import { createMemo, createSignal, For, Show, untrack } from "solid-js";
 import { api, ANY_REVISION } from "../../api/client";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, kept } from "../../api/live";
 import type { CustomFieldDef, CustomFieldInput, CustomFieldPatch, CustomKind, ObjectKind } from "../../api/types";
 import { writesAll } from "../../auth/gate";
 import { isAdmin } from "../../auth/session";
@@ -126,7 +126,8 @@ export default function CustomFieldsView() {
       return { value: list.items as CustomFieldDef[], revision: list.revision };
     },
   });
-  const rows = createMemo(() => [...(live.latest() ?? [])].sort((a, b) => a.key.localeCompare(b.key)));
+  const read = kept(live);
+  const rows = createMemo(() => [...(read() ?? [])].sort((a, b) => a.key.localeCompare(b.key)));
   const [dialog, setDialog] = createSignal<{ kind: "create" } | { kind: "edit" | "delete"; def: CustomFieldDef } | null>(null);
   const close = (changed: boolean) => {
     setDialog(null);
@@ -172,7 +173,7 @@ export default function CustomFieldsView() {
           rowId={(d) => d.id}
           rowKey={(d) => d.key}
           loading={live.value.loading}
-          initial={live.latest() === undefined}
+          initial={read() === undefined}
           error={live.value.error}
           onRetry={live.refetch}
           onOpen={(d) => {

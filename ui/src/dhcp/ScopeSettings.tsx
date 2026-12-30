@@ -6,9 +6,9 @@
 // Only what changed is sent. The server cannot take back an authoritative setting or a server
 // identifier once the scope has one, so the form does not offer to.
 import { A } from "@solidjs/router";
-import { createResource, createSignal, For, Show, untrack } from "solid-js";
-import { createLiveQuery, latest } from "../api/live";
-import { ErrorNotice } from "../components/Notice";
+import { createEffect, createResource, createSignal, For, Show, untrack } from "solid-js";
+import { createLiveQuery, kept } from "../api/live";
+import { ErrorNotice, ReadAgain } from "../components/Notice";
 import { toast } from "../components/toast";
 import { formatDateTime, formatNumber, t } from "../i18n";
 import { parseIp } from "../ipam/ip";
@@ -24,18 +24,20 @@ import { NIL_ID } from "./types";
 import { V4Only } from "./v6/V4Only";
 import { leaseWords, poolCountWords } from "./words";
 
-const SERVER_LEASE = { default_secs: 86_400, min_secs: 3600, max_secs: 604_800 };
+/** The fields until the lease times of the server are read or something is typed: a time that nobody gave is not filled in, since a save would store it. */
+const NO_LEASE: LeaseDraft = { default: { value: "", unit: "hours" }, min: { value: "", unit: "hours" }, max: { value: "", unit: "hours" } };
 
 function Utilization(props: { prefix: string }) {
   const query = createLiveQuery({
     topics: ["dhcp"],
     fetch: async (signal) => ({ value: await getUtilization(props.prefix, signal) }),
   });
-  const figures = () => latest(query);
+  const figures = kept(query);
   return (
     <section class="page-section" aria-labelledby="dhcp-util-title" data-testid="scope-utilization">
       <h2 id="dhcp-util-title">{t("dhcp.util.title")}</h2>
-      <Show when={figures()} fallback={<ErrorNotice error={query.value.error} />}>
+      <ReadAgain error={query.value.error} busy={query.value.loading} onRetry={query.refetch} />
+      <Show when={figures()}>
         {(u) => (
           <>
             <dl class="kv dhcp-kv">
@@ -77,14 +79,22 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
   const [shown, setShown] = createShownScope(() => props.scope);
   const initial = untrack(shown);
   const writable = () => mayWriteDhcp();
-  const [shared] = createResource(() => listSharedNetworks());
-  const [classes] = createResource(() => listClasses());
-  const [settings] = createResource(() => getSettings());
-  const serverLease = () => (settings.error ? SERVER_LEASE : (settings.latest?.lease ?? SERVER_LEASE));
+  const [shared, { refetch: readShared }] = createResource(() => listSharedNetworks());
+  const [classes, { refetch: readClasses }] = createResource(() => listClasses());
+  const networks = kept(shared);
+  const classList = kept(classes);
+  const [settings, { refetch: readSettings }] = createResource(() => getSettings());
+  const serverSettings = kept(settings);
+  /** The lease times of the server, undefined until they are read. */
+  const serverLease = () => serverSettings()?.lease;
 
   const [enabled, setEnabled] = createSignal(initial.enabled ?? true);
   const [inherit, setInherit] = createSignal(!initial.lease);
-  const [lease, setLease] = createSignal<LeaseDraft>(draftOfLease(initial.lease ?? serverLease()));
+  const [lease, setLease] = createSignal<LeaseDraft>(initial.lease ? draftOfLease(initial.lease) : NO_LEASE);
+  createEffect(() => {
+    const base = serverLease();
+    if (base && untrack(lease) === NO_LEASE) setLease(draftOfLease(base));
+  });
   const [authoritative, setAuthoritative] = createSignal<Tri>(triOf(initial.authoritative));
   const [serverId, setServerId] = createSignal(initial.server_id ?? "");
   const [network, setNetwork] = createSignal(initial.shared_network ?? "");
@@ -98,7 +108,8 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
 
   const toggleInherit = (on: boolean) => {
     setInherit(on);
-    if (!on && !shown().lease) setLease(draftOfLease(serverLease()));
+    const base = serverLease();
+    if (!on && !shown().lease && base) setLease(draftOfLease(base));
   };
   const toggleClass = (id: string, on: boolean) => setAdmitted((list) => (on ? [...list, id] : list.filter((x) => x !== id)));
 
@@ -170,9 +181,10 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
             keep={shown().lease}
             disabled={!writable()}
             errors={{ ...leaseErrors(), ...(errorFor(errors(), "lease") && !leaseErrors().default ? { default: errorFor(errors(), "lease") } : {}) }}
-            serverWords={t("dhcp.lease.server_now", { lease: leaseWords(serverLease()) })}
+            serverWords={serverLease() && t("dhcp.lease.server_now", { lease: leaseWords(serverLease()!) })}
           />
-          <PreferredCut preferred={props.scope.v6?.preferred_secs} valid={inherit() ? latest(settings)?.lease?.default_secs : secsOf(lease().default)} />
+          <ReadAgain error={settings.error} busy={settings.loading} testid="scope-lease-retry" onRetry={() => void readSettings()} />
+          <PreferredCut preferred={props.scope.v6?.preferred_secs} valid={inherit() ? serverLease()?.default_secs : secsOf(lease().default)} />
           <Show when={isV6(props.scope)}>
             <p class="muted" data-testid="scope-v6-lease-note">
               {t("dhcp.v6.lease_note")}{" "}
@@ -207,17 +219,33 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
             </Field>
           </Show>
           <Field id="shared_network" label={t("dhcp.scope.field.shared_network")} error={errorFor(errors(), "shared_network")}>
-            <select id="dhcp-f-shared_network" class="select" value={network()} disabled={!writable()} data-testid="field-shared_network" onChange={(ev) => setNetwork(ev.currentTarget.value)}>
-              <option value="">{t("dhcp.scope.shared_none")}</option>
-              <For each={shared.error ? [] : (shared.latest?.items ?? [])}>{(n) => <option value={n.id}>{n.name}</option>}</For>
+            <select id="dhcp-f-shared_network" class="select" disabled={!writable()} data-testid="field-shared_network" onChange={(ev) => setNetwork(ev.currentTarget.value)}>
+              <option value="" selected={network() === ""}>
+                {t("dhcp.scope.shared_none")}
+              </option>
+              {/* The network that the scope is in, also while its name is not known: the select would show "none". */}
+              <Show when={network() !== "" && !networks()?.items.some((n) => n.id === network())}>
+                <option value={network()} selected>
+                  {network().slice(0, 8)}
+                </option>
+              </Show>
+              <For each={networks()?.items ?? []}>
+                {(n) => (
+                  <option value={n.id} selected={n.id === network()}>
+                    {n.name}
+                  </option>
+                )}
+              </For>
             </select>
+            <ReadAgain error={shared.error} busy={shared.loading} testid="scope-networks-retry" onRetry={() => void readShared()} />
           </Field>
           <Check id="restricted" label={t("dhcp.scope.field.restricted")} checked={restricted()} onChange={setRestricted} disabled={!writable()} help={t("dhcp.scope.field.restricted_help")} />
           <Show when={!isV6(props.scope)} fallback={<V4Only part="classes" />}>
             <fieldset class="dhcp-classes" data-testid="scope-classes">
               <legend>{t("dhcp.scope.field.classes")}</legend>
-              <Show when={(classes.latest?.items ?? []).length > 0 && !classes.error} fallback={<p class="muted">{t("dhcp.scope.no_classes")}</p>}>
-                <For each={classes.latest?.items ?? []}>
+              <ReadAgain error={classes.error} busy={classes.loading} testid="scope-classes-retry" onRetry={() => void readClasses()} />
+              <Show when={(classList()?.items.length ?? 0) > 0} fallback={<Show when={classList()}><p class="muted">{t("dhcp.scope.no_classes")}</p></Show>}>
+                <For each={classList()?.items ?? []}>
                   {(c) => (
                     <label class="choice">
                       <input

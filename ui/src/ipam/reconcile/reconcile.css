@@ -17,7 +17,7 @@
 }
 .reconcile-page .chip-x:hover { background: var(--surface-3); color: var(--ink); }
 .reconcile-note { padding: var(--sp-3) var(--sp-5); }
-.reconcile-error { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); padding: var(--sp-3) var(--sp-5); }
+.reconcile-error { padding: var(--sp-3) var(--sp-5); }
 .reconcile-help { grid-template-columns: 140px minmax(0, 1fr); margin-block-start: var(--sp-4); }
 .reconcile-outcome { color: var(--ink-2); }
 .reconcile-outcome.conflict { color: var(--conflict); font-weight: var(--fw-medium); }

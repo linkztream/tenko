@@ -2,6 +2,7 @@
 // private networks of separate customers or labs can coexist. Two grids on one page.
 import { createMemo, createResource, createSignal, For, Show, untrack, type Accessor } from "solid-js";
 import { api } from "../../api/client";
+import { kept } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import type { Tag, Tenant, TenantInput, TenantPatch, Vrf, VrfInput, VrfPatch, WriteResponse } from "../../api/types";
 import { writesAll } from "../../auth/gate";
@@ -191,7 +192,8 @@ function VrfForm(props: { vrf?: Vrf; tenants: Tenant[]; onDone: () => void; onCl
 }
 
 export default function TenancyView() {
-  const [tenants, { refetch }] = createResource(() => fetchAll<Tenant>("/api/v1/tenants", { query: { deleted: "include" } }).then((r) => r.items));
+  const [all, { refetch }] = createResource(() => fetchAll<Tenant>("/api/v1/tenants", { query: { deleted: "include" } }).then((r) => r.items));
+  const tenants = kept(all);
   const [creating, setCreating] = createSignal<"tenant" | "vrf" | null>(null);
   const [tenantSource, setTenantSource] = createSignal<ListSource<Tenant>>();
   const [vrfSource, setVrfSource] = createSignal<ListSource<Vrf>>();
@@ -271,6 +273,7 @@ export default function TenancyView() {
             filterPlaceholder={t("ipam.tenancy.filter_placeholder")}
             defaultSort={{ field: "name", desc: false }}
             columns={vrfColumns}
+            names={{ error: all.error, reread: () => void refetch() }}
             rowLabel={(v) => v.name}
             sourceRef={(s) => setVrfSource(() => s)}
             edit={(v, close) => <VrfForm vrf={v} tenants={tenants() ?? []} onDone={() => close(true)} onClose={() => close(false)} />}

@@ -174,6 +174,7 @@ export function GroupedGrid<T>(props: GroupedGridProps<T>) {
       sort={props.sort}
       onSort={props.onSort}
       loading={props.loading}
+      asked={props.asked}
       initial={props.initial}
       hasMore={props.hasMore}
       onLoadMore={props.onLoadMore}

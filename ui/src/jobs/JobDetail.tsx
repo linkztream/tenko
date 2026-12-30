@@ -6,14 +6,14 @@
 // The detail follows the `jobs` topic, filtered to events that name this job, so a step that
 // finishes elsewhere shows up here without a reload.
 import { A, useParams } from "@solidjs/router";
-import { createEffect, createSignal, For, Show, type JSX } from "solid-js";
+import { createSignal, For, Show, type JSX } from "solid-js";
 import { api } from "../api/client";
-import { createLiveQuery } from "../api/live";
+import { createLiveQuery, kept } from "../api/live";
 import type { JobDetail as JobDetailData } from "../api/types";
 import { decodeSegment, paths } from "../app/paths";
 import { Icon } from "../components/Icon";
 import { ConfirmDialog } from "../components/Dialog";
-import { Notice } from "../components/Notice";
+import { Notice, ReadAgain } from "../components/Notice";
 import { PageHeader } from "../components/PageHeader";
 import { PrincipalLabel, shortId } from "../components/Principal";
 import { toast } from "../components/toast";
@@ -266,12 +266,8 @@ function JobPage(props: { id: string }) {
     },
   });
 
-  // The job on screen: the last answer of the server. A failed refresh keeps showing it.
-  const [current, setCurrent] = createSignal<JobDetailData>();
-  createEffect(() => {
-    const state = live.value.state;
-    if (state === "ready" || state === "refreshing") setCurrent(live.value());
-  });
+  // The job on screen: the last answer of the server. A failed refresh keeps showing it, under the error.
+  const current = kept(live);
 
   return (
     <div class="page job-page" data-testid="page-job">
@@ -300,7 +296,16 @@ function JobPage(props: { id: string }) {
           </div>
         }
       >
-        {(detail) => <JobBody detail={detail()} onChanged={() => live.refetch()} />}
+        {(detail) => (
+          <>
+            <Show when={live.value.error}>
+              <div class="page-body">
+                <ReadAgain error={live.value.error} busy={live.value.loading} testid="job-retry" onRetry={live.refetch} />
+              </div>
+            </Show>
+            <JobBody detail={detail()} onChanged={() => live.refetch()} />
+          </>
+        )}
       </Show>
     </div>
   );

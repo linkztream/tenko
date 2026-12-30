@@ -1,10 +1,13 @@
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { recordEvent } from "../api/mock/db";
 import { createJob, findJob, MOCK_HOST_IDS, MOCK_JOB_IDS, MOCK_MOVE_GROUP, moveJobInput } from "../api/mock/job-store";
+import { failing } from "../api/mock/node";
 import { encodeMoveL2Output, encodeMoveNudgeOutput, type MoveL2Output } from "../api/moves";
 import type { CodedError } from "../api/types";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
+import { bridgeMockEvents } from "../audit/testkit";
 import { alex, signInAlex } from "../auth/account/testkit";
 import { signInWithRoles } from "../auth/scope-testkit";
 import { setSessionForTest } from "../auth/session";
@@ -450,6 +453,27 @@ describe("an account that may not change jobs", () => {
     expect((within(step(1)).getByTestId("job-step-complete") as HTMLButtonElement).disabled).toBe(true);
     expect(note(1).disabled).toBe(true);
     expect(within(step(1)).getByText(/You can read jobs but not change them/)).toBeTruthy();
+  });
+});
+
+describe("a job that cannot be read again", () => {
+  it("stays on the page under the error, and Try again reads it", async () => {
+    const stop = bridgeMockEvents();
+    try {
+      await openJob(MOCK_JOB_IDS.moveWaiting);
+      const page = screen.getByTestId("page-job");
+      const facts = screen.getByTestId("job-facts");
+      const job = failing("/api/v1/jobs/:id");
+      recordEvent("jobs", { objects: [{ kind: "job", id: MOCK_JOB_IDS.moveWaiting }] });
+      await within(page).findByTestId("error-notice");
+      expect(screen.getByTestId("job-facts")).toBe(facts);
+      job.over();
+      fireEvent.click(screen.getByTestId("job-retry"));
+      await waitFor(() => expect(within(page).queryByTestId("error-notice")).toBeNull());
+      expect(job.asked()).toBe(2);
+    } finally {
+      stop();
+    }
   });
 });
 

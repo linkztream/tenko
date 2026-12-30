@@ -1,6 +1,6 @@
 // The mock API for tests: the same handlers as the browser, without latency.
 // `src/app/testing/setup.ts` starts it for every test file.
-import { http } from "msw";
+import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { handlers } from "./handlers";
 
@@ -27,4 +27,17 @@ export function hold(
     }),
   );
   return { release: () => release(), held: () => count };
+}
+
+/** From now on a request of `path` answers 500, a read unless told otherwise, until `over` is called; `asked` counts them all. */
+export function failing(path: string, method: "get" | "put" = "get"): { over: () => void; asked: () => number } {
+  let on = true;
+  let count = 0;
+  server.use(
+    http[method](path, () => {
+      count += 1;
+      return on ? HttpResponse.json({ type: "about:blank", status: 500, code: "sys.store.storage", title: "", detail: "", params: {} }, { status: 500 }) : undefined;
+    }),
+  );
+  return { over: () => void (on = false), asked: () => count };
 }

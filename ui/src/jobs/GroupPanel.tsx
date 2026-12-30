@@ -6,7 +6,9 @@
 //
 // The group's jobs come from the list (the API has no group filter, so the list filters on the
 // client). The manual tasks are not on the list, so the detail of each job that waits is read
-// once per revision (data.ts); a job that changes brings a new revision and is read again.
+// once per revision (data.ts); a job that changes brings a new revision and is read again. A detail that
+// cannot be read is named with "Try again", which reads those alone; the count of the open tasks and
+// "Nothing waits" need every one, and every job of the group.
 import { A } from "@solidjs/router";
 import { createMemo, createResource, For, Show } from "solid-js";
 import { latest } from "../api/live";
@@ -15,6 +17,7 @@ import type { JobState, JobSummary, ObjectRef } from "../api/types";
 import { JOB_STATES } from "../api/types";
 import { paths } from "../app/paths";
 import { Icon } from "../components/Icon";
+import { Notice } from "../components/Notice";
 import { shortId } from "../components/Principal";
 import { toast } from "../components/toast";
 import { formatNumber, t } from "../i18n";
@@ -68,7 +71,9 @@ export function GroupPanel(props: {
   group: string;
   /** Every loaded job of the group, newest first. */
   jobs: readonly JobSummary[];
-  /** More pages of the list are still on their way, so the group may not be complete. */
+  /** Every job of the group is listed, as it is now. */
+  known: boolean;
+  /** The list is being read. */
   loading: boolean;
   /** A task was completed: the list reads again. */
   onChanged: () => void;
@@ -78,10 +83,15 @@ export function GroupPanel(props: {
   // The jobs that wait for a person, read again when one of them gets a new revision.
   const waiting = createMemo(() => props.jobs.filter(needsPerson));
   const signature = createMemo(() => waiting().map((j) => `${j.id}@${j.revision}:${j.state}:${j.steps_done}`).join(","));
-  const [details] = createResource(signature, async () => {
+  const [details, { refetch }] = createResource(signature, async () => {
     const read = await mapLimit(waiting(), PARALLEL_READS, readJobDetail);
-    return read.flatMap((d) => (d ? [d] : []));
+    const found = read.flatMap((d) => (d ? [d] : []));
+    return { found, unread: read.length - found.length };
   });
+  /** The details of the jobs that wait; a resource without a source keeps its last ones. */
+  const read = () => (waiting().length === 0 ? { found: [], unread: 0 } : latest(details));
+  /** Every task that waits is listed. */
+  const whole = () => props.known && !details.loading && read()?.unread === 0;
 
   // The limit is on the spec of the jobs, not on the list; any job of the group has it.
   const sample = createMemo(() => props.jobs[0]);
@@ -106,7 +116,7 @@ export function GroupPanel(props: {
   });
 
   const tasks = createMemo<ChecklistTask[]>(() =>
-    (latest(details) ?? []).flatMap((detail) =>
+    (read()?.found ?? []).flatMap((detail) =>
       detail.job.steps.flatMap((step) => {
         const manual = manualOf(step);
         if (!manual) return [];
@@ -159,7 +169,9 @@ export function GroupPanel(props: {
       <div class="job-group-head">
         <h2 id="job-group-title">{t("jobs.group.heading", { group: groupLabel(props.group) })}</h2>
         <p class="job-group-summary" data-testid="job-group-summary">
-          <span>{t("jobs.group.summary", { count: props.jobs.length })}</span>
+          <Show when={props.known}>
+            <span>{t("jobs.group.summary", { count: props.jobs.length })}</span>
+          </Show>
           <For each={counts()}>
             {([state, count]) => (
               <span class={`jstate ${jobStateClass(state)}`} data-state={state} data-testid="job-group-state" data-key={state}>
@@ -176,14 +188,26 @@ export function GroupPanel(props: {
       <div class="job-group-tasks" data-testid="job-group-checklist" aria-busy={details.loading || props.loading}>
         <div class="job-group-tasks-head">
           <h3>{t("jobs.checklist.heading")}</h3>
-          <span class="muted">{t("jobs.checklist.open", { count: tasks().length })}</span>
+          <Show when={whole()}>
+            <span class="muted">{t("jobs.checklist.open", { count: tasks().length })}</span>
+          </Show>
         </div>
         <p class="muted">{t("jobs.checklist.hint")}</p>
+        <Show when={read()?.unread}>
+          {(count) => (
+            <Notice kind="bad" role="alert" testid="job-group-unread">
+              {t("jobs.checklist.unread", { count: count() })}{" "}
+              <button type="button" class="btn sm" disabled={details.loading} onClick={() => void refetch()}>
+                {t("common.action.retry")}
+              </button>
+            </Notice>
+          )}
+        </Show>
         <Show
           when={groups().length > 0}
           fallback={
             <p class="muted" role="status">
-              {details.loading || props.loading ? t("jobs.checklist.loading") : t("jobs.checklist.empty")}
+              {details.loading || props.loading ? t("jobs.checklist.loading") : whole() && waiting().length === 0 ? t("jobs.checklist.empty") : ""}
             </p>
           }
         >

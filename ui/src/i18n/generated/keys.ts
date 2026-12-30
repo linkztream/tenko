@@ -1402,6 +1402,7 @@ export type MessageKey =
   | "common.never"
   | "common.no"
   | "common.none"
+  | "common.old"
   | "common.optional"
   | "common.recommended"
   | "common.required"
@@ -1758,6 +1759,7 @@ export type MessageKey =
   | "dashboard.modules.restart_title"
   | "dashboard.panel.attention"
   | "dashboard.panel.healthy"
+  | "dashboard.panel.silent"
   | "dashboard.prefixes.alarm_at"
   | "dashboard.prefixes.all"
   | "dashboard.prefixes.all_vrfs"
@@ -1803,6 +1805,7 @@ export type MessageKey =
   | "dashboard.system.replication"
   | "dashboard.system.replication_context"
   | "dashboard.system.title"
+  | "dashboard.unread"
   | "dashboard.update.action"
   | "dashboard.update.body"
   | "dashboard.update.open"
@@ -5120,6 +5123,7 @@ export type MessageKey =
   | "grid.more"
   | "grid.newer"
   | "grid.not_saved"
+  | "grid.old"
   | "grid.resize.handle"
   | "grid.resize.reset"
   | "grid.row_actions"
@@ -6070,7 +6074,6 @@ export type MessageKey =
   | "ipam.reconcile.os_guess"
   | "ipam.reconcile.os_source"
   | "ipam.reconcile.ptr_line"
-  | "ipam.reconcile.retry"
   | "ipam.reconcile.row"
   | "ipam.reconcile.rule.forward_record"
   | "ipam.reconcile.rule.intent_managed"
@@ -6264,6 +6267,7 @@ export type MessageKey =
   | "jobs.checklist.loading"
   | "jobs.checklist.mark_done"
   | "jobs.checklist.open"
+  | "jobs.checklist.unread"
   | "jobs.col.by"
   | "jobs.col.created"
   | "jobs.col.finished"
@@ -6293,6 +6297,7 @@ export type MessageKey =
   | "jobs.duration.took"
   | "jobs.duration.under_s"
   | "jobs.empty.filtered"
+  | "jobs.empty.so_far"
   | "jobs.error.canceled"
   | "jobs.error.invalid_transition"
   | "jobs.error.not_found"
@@ -10212,6 +10217,7 @@ export interface MessageArgs {
   "jobs.checklist.group": { count: number; name: string | number };
   "jobs.checklist.mark_done": { task: string | number };
   "jobs.checklist.open": { count: number };
+  "jobs.checklist.unread": { count: number };
   "jobs.complete.done": { n: number };
   "jobs.day.note": { failed: number; outcome: string };
   "jobs.day.rest.earlier": { count: number };
@@ -12180,6 +12186,7 @@ export const messageKeys: readonly MessageKey[] = [
   "common.never",
   "common.no",
   "common.none",
+  "common.old",
   "common.optional",
   "common.recommended",
   "common.required",
@@ -12536,6 +12543,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.modules.restart_title",
   "dashboard.panel.attention",
   "dashboard.panel.healthy",
+  "dashboard.panel.silent",
   "dashboard.prefixes.alarm_at",
   "dashboard.prefixes.all",
   "dashboard.prefixes.all_vrfs",
@@ -12581,6 +12589,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.system.replication",
   "dashboard.system.replication_context",
   "dashboard.system.title",
+  "dashboard.unread",
   "dashboard.update.action",
   "dashboard.update.body",
   "dashboard.update.open",
@@ -15898,6 +15907,7 @@ export const messageKeys: readonly MessageKey[] = [
   "grid.more",
   "grid.newer",
   "grid.not_saved",
+  "grid.old",
   "grid.resize.handle",
   "grid.resize.reset",
   "grid.row_actions",
@@ -16848,7 +16858,6 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.reconcile.os_guess",
   "ipam.reconcile.os_source",
   "ipam.reconcile.ptr_line",
-  "ipam.reconcile.retry",
   "ipam.reconcile.row",
   "ipam.reconcile.rule.forward_record",
   "ipam.reconcile.rule.intent_managed",
@@ -17042,6 +17051,7 @@ export const messageKeys: readonly MessageKey[] = [
   "jobs.checklist.loading",
   "jobs.checklist.mark_done",
   "jobs.checklist.open",
+  "jobs.checklist.unread",
   "jobs.col.by",
   "jobs.col.created",
   "jobs.col.finished",
@@ -17071,6 +17081,7 @@ export const messageKeys: readonly MessageKey[] = [
   "jobs.duration.took",
   "jobs.duration.under_s",
   "jobs.empty.filtered",
+  "jobs.empty.so_far",
   "jobs.error.canceled",
   "jobs.error.invalid_transition",
   "jobs.error.not_found",

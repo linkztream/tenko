@@ -6,10 +6,10 @@
 // a policy and its option 67).
 import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, Show } from "solid-js";
-import { createLiveQuery, latest } from "../../api/live";
+import { createLiveQuery, kept, latest } from "../../api/live";
 import { ApiError, errorMessage } from "../../api/problem";
 import { Icon } from "../../components/Icon";
-import { ErrorNotice } from "../../components/Notice";
+import { ErrorNotice, ReadAgain } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { t } from "../../i18n";
 import { mayWriteDhcp } from "../access";
@@ -37,20 +37,6 @@ function fieldOfError(err: unknown): BootField | undefined {
   if (!(err instanceof ApiError) || (err.params.space ?? "dhcp4") !== "dhcp4") return undefined;
   const code = Number(err.params.code);
   return Number.isInteger(code) ? fieldOfCode(code) : undefined;
-}
-
-/** A read that failed, with the button that reads again. */
-function ReadAgain(props: { error: unknown; busy: boolean; testid: string; onRetry: () => void }) {
-  return (
-    <Show when={props.error}>
-      <ErrorNotice error={props.error} />
-      <div>
-        <button type="button" class="btn sm" disabled={props.busy} data-testid={props.testid} onClick={() => props.onRetry()}>
-          {t("common.action.retry")}
-        </button>
-      </div>
-    </Show>
-  );
 }
 
 /** One input of the form: its label, what it is for, and where its value comes from while it is empty. */
@@ -226,7 +212,8 @@ function BootPolicies(props: { scope: Scope }) {
       return { value: { policies: policies.items, classes: classes.items, sets }, revision: policies.revision };
     },
   });
-  const data = () => latest(query);
+  // A later read that fails takes nothing off the page: the dialog that adds a boot file causes events itself.
+  const data = kept(query);
   const className = (id: string) => data()?.classes.find((c) => c.id === id)?.name ?? id;
   const rows = () => {
     const d = data();
@@ -241,9 +228,11 @@ function BootPolicies(props: { scope: Scope }) {
         <Show
           when={rows().length > 0}
           fallback={
-            <p class="muted" data-testid="boot-policies-empty">
-              {t("dhcp.boot.policies_empty")}
-            </p>
+            <Show when={!query.value.error}>
+              <p class="muted" data-testid="boot-policies-empty">
+                {t("dhcp.boot.policies_empty")}
+              </p>
+            </Show>
           }
         >
           <div class="table-wrap">

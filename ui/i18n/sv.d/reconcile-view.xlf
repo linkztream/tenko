@@ -88,9 +88,6 @@
       <unit id="ipam.reconcile.more">
         <segment><source>Show more</source><target>Visa fler</target></segment>
       </unit>
-      <unit id="ipam.reconcile.retry">
-        <segment><source>Try again</source><target>Försök igen</target></segment>
-      </unit>
       <unit id="ipam.reconcile.col.address">
         <segment><source>Address</source><target>Adress</target></segment>
       </unit>

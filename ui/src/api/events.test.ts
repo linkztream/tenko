@@ -96,6 +96,31 @@ describe("EventStream", () => {
     expect(s.state()).toBe("idle");
   });
 
+  it("a subscriber that throws takes an event and a reset from none of the others, and its error is still one of the page", () => {
+    const later: (() => void)[] = [];
+    vi.stubGlobal("queueMicrotask", (task: () => void) => later.push(task));
+    try {
+      const s = stream();
+      const got: string[] = [];
+      const broken = () => {
+        throw new Error("a view that broke");
+      };
+      s.subscribe("ipam", broken);
+      s.subscribe("ipam", () => got.push("event"));
+      s.onReset("ipam", broken);
+      s.onReset("ipam", () => got.push("reset"));
+      s.start();
+      FakeSource.last().emit("ipam", { topic: "ipam", objects: [], deleted: [] }, "7");
+      FakeSource.last().emit("reset", { reason: "gap" });
+      expect(got).toEqual(["event", "reset"]);
+      expect(later).toHaveLength(2);
+      for (const task of later) expect(task).toThrow("a view that broke");
+      s.stop();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("names only its subscribed topics without base topics, and delivers metrics snapshots without a revision", () => {
     const s = new EventStream({ baseTopics: [], createEventSource: (url) => new FakeSource(url) as unknown as EventSource });
     const got: ApiEvent[] = [];

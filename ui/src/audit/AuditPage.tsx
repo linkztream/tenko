@@ -194,7 +194,7 @@ export default function AuditPage() {
     <div class="page audit-page" data-testid="page-audit">
       <PageHeader
         title={t("audit.title")}
-        sub={list.initial() ? undefined : t("audit.sub_count", { count: list.rows().length, more: list.hasMore() ? "yes" : "no" })}
+        sub={list.known() ? t("audit.sub_count", { count: list.rows().length, more: list.hasMore() ? "yes" : "no" }) : undefined}
         info={
           <>
             <p>{t("audit.sub")}</p>

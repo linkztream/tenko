@@ -55,6 +55,8 @@ export function sortChildren(rows: readonly TreeNode[], sort: SortState | null):
 export function ChildrenTable(props: {
   supernet: { id: string; cidr: string };
   rows: readonly TreeNode[];
+  /** The tree is the one of now (`useTree`): the counts, and that there is no network, rest on it. */
+  known: boolean;
   vlanOf: (id: string) => { vid: number; name: string; style?: VlanStyle | undefined } | undefined;
 }) {
   const navigate = useNavigate();
@@ -106,7 +108,7 @@ export function ChildrenTable(props: {
     return true;
   };
   const rows = createMemo(() => sortChildren(props.rows.filter(matches), sort()));
-  const countOf = (keep: (n: TreeNode) => boolean) => props.rows.filter(keep).length;
+  const countOf = (keep: (n: TreeNode) => boolean) => (props.known ? props.rows.filter(keep).length : undefined);
 
   return (
     <div class="children-table" data-testid="children-table">
@@ -137,6 +139,7 @@ export function ChildrenTable(props: {
         columns={columns}
         columnState={columnState}
         rows={rows()}
+        initial={!props.known}
         count={{ value: rows().length, noun: t("ipam.children.count", { count: rows().length }) }}
         rowId={(n) => n.id}
         rowKey={(n) => n.cidr}

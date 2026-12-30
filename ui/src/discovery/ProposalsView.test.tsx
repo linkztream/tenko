@@ -404,6 +404,7 @@ describe("what the header and the empty list of the proposals do not claim", () 
     ["the proposals of a filter", FILTERED, "0 proposals", "No proposal matches the filter"],
   ])("%s: none is said while the findings are known, goes with them and comes back", async (_, url, header, text) => {
     allWell();
+    events.start();
     await open(url);
     expect(sub()).toBe(header);
     expect(empty()).toContain(text);

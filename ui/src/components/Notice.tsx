@@ -1,5 +1,6 @@
 import { Show, type JSX } from "solid-js";
 import { ApiError, errorMessage } from "../api/problem";
+import { t } from "../i18n";
 import { Icon, type IconName } from "./Icon";
 
 /** A note inside a page or card: neutral, warning or error, never color alone. */
@@ -37,6 +38,32 @@ export function ErrorNotice(props: { error: unknown }) {
       <Notice kind="bad" role="alert" testid="error-notice" code={props.error instanceof ApiError ? props.error.code : undefined}>
         {errorMessage(props.error)}
       </Notice>
+    </Show>
+  );
+}
+
+/**
+ * A read that failed, or a page that may be out of date (`old`, from `createOld` of shell/known.ts), with the button
+ * that reads again. It stands above what was read before.
+ */
+export function ReadAgain(props: { error: unknown; old?: boolean; busy: boolean; testid?: string; onRetry: () => void }) {
+  return (
+    <Show when={props.error || props.old}>
+      <div class="read-again">
+        <Show
+          when={props.error}
+          fallback={
+            <Notice kind="warn" role="status" testid="page-old">
+              {t("common.old")}
+            </Notice>
+          }
+        >
+          <ErrorNotice error={props.error} />
+        </Show>
+        <button type="button" class="btn sm" disabled={props.busy} data-testid={props.testid} onClick={() => props.onRetry()}>
+          {t("common.action.retry")}
+        </button>
+      </div>
     </Show>
   );
 }

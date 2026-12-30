@@ -3,7 +3,7 @@
 import { A } from "@solidjs/router";
 import { createMemo, For } from "solid-js";
 import { api } from "../../api/client";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, kept } from "../../api/live";
 import type { TagCount } from "../../api/types";
 import { paths } from "../../app/paths";
 import { Count } from "../../grid/cells";
@@ -22,7 +22,8 @@ export default function TagsView() {
       return { value: list.items as TagCount[], revision: list.revision };
     },
   });
-  const rows = createMemo(() => [...(live.latest() ?? [])].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag)));
+  const read = kept(live);
+  const rows = createMemo(() => [...(read() ?? [])].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag)));
 
   const columns: Column<TagCount>[] = [
     { id: "tag", header: () => t("ipam.col.tag"), width: 220, fixed: true, text: (r) => r.tag, render: (r) => <span class="tag">{r.tag}</span> },
@@ -79,7 +80,7 @@ export default function TagsView() {
           rowId={(r) => r.tag}
           rowKey={(r) => r.tag}
           loading={live.value.loading}
-          initial={live.latest() === undefined}
+          initial={read() === undefined}
           error={live.value.error}
           onRetry={live.refetch}
           empty={

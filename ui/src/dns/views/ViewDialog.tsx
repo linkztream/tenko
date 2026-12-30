@@ -89,8 +89,9 @@ export function ViewDialog(props: {
   view?: ViewItem;
   /** The number of views, for the position of a new one. */
   count: number;
-  zones: readonly Zone[];
-  acls: readonly Acl[];
+  /** Undefined while they were not read, which is not "none". */
+  zones: readonly Zone[] | undefined;
+  acls: readonly Acl[] | undefined;
   onClose: () => void;
   onDone: () => void;
 }) {
@@ -107,12 +108,13 @@ export function ViewDialog(props: {
   const [error, setError] = createSignal<unknown>();
   const [busy, setBusy] = createSignal(false);
 
-  const zoneOf = (id: string) => props.zones.find((z) => z.id === id);
+  const zones = () => props.zones ?? [];
+  const zoneOf = (id: string) => zones().find((z) => z.id === id);
   const zoneScopes = (id: string) => zoneOf(id)?.scopes?.map((s) => s.name) ?? ["default"];
   const editRule = (index: number, change: Partial<RuleDraft>) => setRules((list) => list.map((r, i) => (i === index ? { ...r, ...change } : r)));
   const editScope = (index: number, change: Partial<ScopeDraft>) => setScopes((list) => list.map((s, i) => (i === index ? { ...s, ...change } : s)));
   const addScope = () => {
-    const zone = props.zones[0];
+    const zone = zones()[0];
     setScopes((list) => [...list, { zone: zone?.id ?? "", scope: zone ? (zoneScopes(zone.id)[0] ?? "default") : "", weight: "1" }]);
   };
   /** The shares of the weights typed so far (a weight that is not a number counts 0). */
@@ -321,7 +323,13 @@ export function ViewDialog(props: {
                     editScope(i, { zone, scope: zoneScopes(zone)[0] ?? "default" });
                   }}
                 >
-                  <For each={props.zones}>
+                  {/* What the view stores, also while its name is not known: the select would show another one. */}
+                  <Show when={!zoneOf(entry().zone)}>
+                    <option value={entry().zone} selected>
+                      {entry().zone.slice(0, 8)}
+                    </option>
+                  </Show>
+                  <For each={zones()}>
                     {(z) => (
                       <option value={z.id} selected={z.id === entry().zone}>
                         {z.name}
@@ -330,7 +338,7 @@ export function ViewDialog(props: {
                   </For>
                 </select>
                 <select class="select mono" aria-label={t("dns.view.field.scope", { n: i + 1 })} data-testid="field-scope-scope" onChange={(ev) => editScope(i, { scope: ev.currentTarget.value })}>
-                  <For each={zoneScopes(entry().zone)}>
+                  <For each={zoneOf(entry().zone) ? zoneScopes(entry().zone) : [entry().scope]}>
                     {(s) => (
                       <option value={s} selected={s === entry().scope}>
                         {s}
@@ -367,11 +375,11 @@ export function ViewDialog(props: {
             </span>
           </Show>
           <div class="dns-view-add">
-            <button type="button" class="btn sm" disabled={props.zones.length === 0 || scopes().length >= MAX_SCOPES} data-testid="view-scope-add" onClick={addScope}>
+            <button type="button" class="btn sm" disabled={zones().length === 0 || scopes().length >= MAX_SCOPES} data-testid="view-scope-add" onClick={addScope}>
               <Icon name="plus" size="sm" />
               {t("dns.view.scope.add")}
             </button>
-            <Show when={props.zones.length === 0}>
+            <Show when={props.zones?.length === 0}>
               <span class="help">{t("dns.view.scope.no_zones")}</span>
             </Show>
           </div>
@@ -389,7 +397,12 @@ export function ViewDialog(props: {
             <option value="" selected={recursion() === ""}>
               {t("dns.view.recursion.default")}
             </option>
-            <For each={props.acls}>
+            <Show when={recursion() !== "" && !props.acls?.some((acl) => acl.id === recursion())}>
+              <option value={recursion()} selected>
+                {recursion().slice(0, 8)}
+              </option>
+            </Show>
+            <For each={props.acls ?? []}>
               {(acl) => (
                 <option value={acl.id} selected={acl.id === recursion()}>
                   {acl.name}

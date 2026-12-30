@@ -289,7 +289,9 @@ describe("the tree of the networks, whose page stays", () => {
     let refused = 0;
     server.use(http.get("/api/v1/vrfs", () => (++refused, unavailable())));
     await api.patch("/api/v1/vrfs/{id}", { path: { id: IPAM_IDS.vrf.isolated }, body: { name: "bench" }, ifMatch: ANY_REVISION });
-    await waitFor(() => expect(screen.queryByTestId("ipam-scope")).toBeNull());
+    // The error stands on the page, and the VRFs that were read before stay.
+    await screen.findByTestId("error-notice");
+    expect(screen.queryByTestId("ipam-scope")).not.toBeNull();
     expect(refused).toBeGreaterThan(0);
     expect(input("field-min_sightings").value).toBe("7");
     fireEvent.click(screen.getByTestId("prefix-edit"));
@@ -305,7 +307,9 @@ describe("the tree of the networks, whose page stays", () => {
     typeInto("field-cidr", "203.0.113.224/28");
     server.use(http.get("/api/v1/vrfs", unavailable));
     await api.patch("/api/v1/vrfs/{id}", { path: { id: IPAM_IDS.vrf.isolated }, body: { name: "bench" }, ifMatch: ANY_REVISION });
-    await waitFor(() => expect(screen.queryByTestId("ipam-scope")).toBeNull());
+    // The error stands on the page, and the VRFs that were read before stay.
+    await screen.findByTestId("error-notice");
+    expect(screen.queryByTestId("ipam-scope")).not.toBeNull();
     expect(input("field-cidr").value).toBe("203.0.113.224/28");
   });
 
@@ -394,7 +398,9 @@ describe("the tree of the networks, whose page stays", () => {
     await pane(LAN);
     server.use(http.get("/api/v1/vrfs", unavailable));
     await api.patch("/api/v1/vrfs/{id}", { path: { id: IPAM_IDS.vrf.isolated }, body: { name: "bench" }, ifMatch: ANY_REVISION });
-    await waitFor(() => expect(screen.queryByTestId("ipam-scope")).toBeNull());
+    // The error stands on the page, and the VRFs that were read before stay.
+    await screen.findByTestId("error-notice");
+    expect(screen.queryByTestId("ipam-scope")).not.toBeNull();
     goTo(app, isolatedLan);
     await waitFor(() => expect(vrfOf()).toBe(IPAM_IDS.vrf.isolated));
     fireEvent.click(screen.getByTestId("prefix-delete"));

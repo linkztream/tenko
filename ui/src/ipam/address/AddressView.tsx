@@ -3,17 +3,19 @@
 // move, delete or restore, and its history. In a prefix with a DHCP scope, a principal who may
 // write IPAM there and DHCP reserves the address in DHCP from here; the address of a reserved host
 // shows its reservation as the host page does. An address that does not exist, inside a network
-// where the principal may claim, is offered to be claimed.
+// where the principal may claim, is offered to be claimed. A read that fails later shows its error above
+// what was read last, which stays, and so does an open dialog.
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createMemo, createResource, createSignal, For, lazy, onCleanup, Show } from "solid-js";
 import { api } from "../../api/client";
 import { events } from "../../api/events";
+import { kept } from "../../api/live";
 import type { AddressRow as Address, Host, Interface } from "../../api/types";
 import { decodeSegment, paths } from "../../app/paths";
 import { may } from "../../auth/gate";
 import { Addr, Mac } from "../../components/Addr";
 import { Icon } from "../../components/Icon";
-import { ErrorNotice } from "../../components/Notice";
+import { ReadAgain } from "../../components/Notice";
 import { DeletedTag, DnsName, LockFlag, ModeBadge, StatusBadge, Tags, TimeAgo } from "../../grid/cells";
 import { createScopeIndex, mayReserve } from "../../dhcp/reservations/gate";
 import { AddressDormantNote } from "../../discovery/AddressDormantNote";
@@ -36,19 +38,28 @@ const HostReservations = lazy(withPacks(["dhcp"], () => import("../../dhcp/reser
 
 /** The reservation of an address of a reserved host, as the host page shows it. */
 function AddressReservation(props: { address: Address }) {
-  const [rows] = createResource(
-    () => {
-      const a = props.address;
-      return a.host?.mode === "reserved" && a.interface && !a.meta.deleted ? { host: a.host.id, iface: a.interface, revision: a.meta.revision } : undefined;
-    },
+  const reserved = () => {
+    const a = props.address;
+    return a.host?.mode === "reserved" && a.interface && !a.meta.deleted ? { host: a.host.id, iface: a.interface, revision: a.meta.revision } : undefined;
+  };
+  const [rows, { refetch }] = createResource(
+    reserved,
     async ({ host, iface }) => {
       const [h, i] = await Promise.all([api.get("/api/v1/hosts/{id}", { path: { id: host } }), api.get("/api/v1/interfaces/{id}", { path: { id: iface } })]);
       return { host: h as Host, iface: i as Interface };
     },
   );
+  const read = kept(rows);
+  /** What was read last, while it is about the host and the interface that the address has now. */
+  const shown = () => {
+    const r = read();
+    const now = reserved();
+    return r && r.host.id === now?.host && r.iface.id === now.iface ? r : undefined;
+  };
   return (
-    <Show when={!rows.error && rows.latest}>
-      {(r) => <HostReservations host={r().host} interfaces={[r().iface]} addresses={[props.address]} />}
+    <Show when={reserved()}>
+      <ReadAgain error={rows.error} busy={rows.loading} testid="address-reservation-retry" onRetry={() => void refetch()} />
+      <Show when={shown()}>{(r) => <HostReservations host={r().host} interfaces={[r().iface]} addresses={[props.address]} />}</Show>
     </Show>
   );
 }
@@ -70,8 +81,9 @@ export default function AddressView() {
       return page.items.filter((a) => a.ip === address) as Address[];
     },
   );
+  const read = kept(found);
   const address = () => {
-    const list = found() ?? [];
+    const list = read() ?? [];
     if (list.length <= 1) return list[0];
     return list.find((a) => a.vrf === scope.vrf()?.id) ?? (list.find((a) => !a.meta.deleted) ? undefined : list[0]);
   };
@@ -80,7 +92,7 @@ export default function AddressView() {
   // An address that does not exist: the most specific prefix of the tree that holds it, when it is
   // a network and the principal may claim there.
   const claimIn = createMemo(() => {
-    const target = found.state === "ready" && found().length === 0 ? parseIp(ip()) : null;
+    const target = read()?.length === 0 ? parseIp(ip()) : null;
     if (!target) return undefined;
     let best: { id: string; role: string; length: number } | undefined;
     for (const n of tree.tree()?.nodes ?? []) {
@@ -101,10 +113,10 @@ export default function AddressView() {
       <IpamNav />
       <Show when={found.error}>
         <div class="page-body">
-          <ErrorNotice error={found.error} />
+          <ReadAgain error={found.error} busy={found.loading} testid="address-retry" onRetry={() => void refetch()} />
         </div>
       </Show>
-      <Show when={found() && found()!.length === 0}>
+      <Show when={read()?.length === 0}>
         <div class="page-body">
           <p class="muted">
             {t("ipam.address.not_found", { ip: ip() })}{" "}
@@ -130,11 +142,11 @@ export default function AddressView() {
           </Show>
         </div>
       </Show>
-      <Show when={(found()?.length ?? 0) > 1 && !address()}>
+      <Show when={(read()?.length ?? 0) > 1 && !address()}>
         <div class="page-body">
           <p>{t("ipam.address.in_several", { ip: ip() })}</p>
           <ul class="list">
-            <For each={found() ?? []}>
+            <For each={read() ?? []}>
               {(a) => (
                 <li>
                   <A href={paths.address(a.ip, a.vrf)}>{scope.vrfById(a.vrf)?.name ?? a.vrf}</A>

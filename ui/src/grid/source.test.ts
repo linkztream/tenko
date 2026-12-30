@@ -55,6 +55,7 @@ function open(options: Partial<ListSourceOptions<Item>> = {}) {
       return () => undefined;
     },
     resumeFrom: () => undefined,
+    state: () => "live",
   } as unknown as EventStream;
   const list = createRoot((end) => {
     dispose = end;

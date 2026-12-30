@@ -26,6 +26,7 @@ import {
 } from "../secrets/api";
 import { secretsPath } from "../secrets/paths";
 import { RevealDialog, type RevealTarget } from "../secrets/RevealDialog";
+import { createOldQuery } from "../shell/known";
 
 type Loaded = { state: "ok"; value: HostCredentials } | { state: "hidden" };
 
@@ -42,6 +43,7 @@ export function HostCredentialsSection(props: { host: Host }) {
       }
     },
   });
+  const old = createOldQuery(live);
   const [reveal, setReveal] = createSignal<RevealTarget | null>(null);
   const [binding, setBinding] = createSignal(false);
   const [unbinding, setUnbinding] = createSignal<HostCredentialItem | null>(null);
@@ -106,9 +108,11 @@ export function HostCredentialsSection(props: { host: Host }) {
             <Show
               when={credentials().items.length > 0}
               fallback={
-                <p class="muted" data-testid="credentials-empty">
-                  {t("hosts.credentials.empty")}
-                </p>
+                <Show when={!old()}>
+                  <p class="muted" data-testid="credentials-empty">
+                    {t("hosts.credentials.empty")}
+                  </p>
+                </Show>
               }
             >
               <table class="plain" aria-label={t("hosts.credentials.title")}>

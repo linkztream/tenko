@@ -2,8 +2,9 @@ import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ANY_REVISION } from "../api/client";
+import { recordEvent } from "../api/mock/db";
 import { HOST_IDS, INTERFACE_IDS, IPAM_IDS, ipamState } from "../api/mock/ipam/api";
-import { server } from "../api/mock/node";
+import { failing, server } from "../api/mock/node";
 import { putServices } from "../api/mock/reconcile-store";
 import { grantMockLease } from "../api/mock/routes-dhcp-leases";
 import { SEED_SECRET_VALUES } from "../api/mock/secrets-store";
@@ -11,6 +12,7 @@ import type { Address, Host, HostInput } from "../api/types";
 import { paths } from "../app/paths";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
+import { bridgeMockEvents } from "../audit/testkit";
 import { signInAlex } from "../auth/account/testkit";
 import { applied, confirmPlan, recordWrites } from "../ipam/testkit";
 import { resetModules, setModulesForTest } from "../updates/modules"; // WP8.6
@@ -880,6 +882,90 @@ describe("the connect section", () => {
     await openHost("nas");
     await within(screen.getByTestId("host-credentials")).findByTestId("credential");
     expect(await axeViolations(section())).toEqual([]);
+  });
+});
+
+describe("a later read that fails", () => {
+  let stopBridge: (() => void) | undefined;
+  afterEach(() => {
+    stopBridge?.();
+    stopBridge = undefined;
+  });
+  const changed = () => recordEvent("ipam", { objects: [{ kind: "host", id: HOST_IDS.nas as string }] });
+
+  it.each([
+    ["the host", "/api/v1/hosts"],
+    ["its interfaces", "/api/v1/hosts/:id/interfaces"],
+  ])("%s: the open dialog stays with what is typed, the error stands above the page, and the next event has it read again", async (_, path) => {
+    stopBridge = bridgeMockEvents();
+    await openHost("nas");
+    const interfaces = interfaceRows().length;
+    fireEvent.click(screen.getByTestId("host-edit"));
+    const dialog = await screen.findByTestId("dialog-host-form");
+    fireEvent.input(within(dialog).getByTestId("field-description"), { target: { value: "typed" } });
+    const read = failing(path);
+    changed();
+    await screen.findByTestId("host-retry");
+    expect(screen.getByTestId("dialog-host-form")).toBe(dialog);
+    expect(within(dialog).getByTestId<HTMLInputElement>("field-description").value).toBe("typed");
+    expect(interfaceRows()).toHaveLength(interfaces);
+    read.over();
+    stored("nas")!.meta.description = "of the server";
+    changed();
+    await waitFor(() => expect(screen.getByTestId("host-description").textContent).toBe("of the server"));
+    await waitFor(() => expect(screen.queryByTestId("host-retry")).toBeNull());
+    expect(within(dialog).getByTestId<HTMLInputElement>("field-description").value).toBe("typed");
+  });
+
+  it("of a host with nothing on it: no none stands beside the error, and Try again says them again", async () => {
+    stopBridge = bridgeMockEvents();
+    const { id } = await createHost({ name: "bare.example.test", mode: "static" });
+    // Its own creation is a job.
+    server.use(http.get("/api/v1/jobs", () => HttpResponse.json({ items: [], next_cursor: null, revision: 1 })));
+    await openHost("bare.example.test", 0);
+    const NONE = ["No interfaces yet.", "0 rows", "No address is assigned to this host.", "No jobs have changed this host yet."];
+    const said = () => NONE.filter((words) => screen.getByTestId("page-host").textContent?.includes(words));
+    await waitFor(() => expect(said()).toEqual(NONE));
+    const read = failing("/api/v1/hosts/:id/interfaces");
+    recordEvent("ipam", { objects: [{ kind: "host", id }] });
+    const again = await screen.findByTestId<HTMLButtonElement>("host-retry");
+    expect(said()).toEqual([]);
+    expect(screen.getAllByTestId("error-notice")).toHaveLength(1);
+    read.over();
+    // The host itself is read by the same event.
+    await waitFor(() => expect(again.disabled).toBe(false));
+    fireEvent.click(again);
+    await waitFor(() => expect(said()).toEqual(NONE));
+  });
+
+  it("the jobs alone: those that were read stay under the error", async () => {
+    stopBridge = bridgeMockEvents();
+    await createHost({ name: "bare.example.test", mode: "static" });
+    await openHost("bare.example.test", 0);
+    const section = (await screen.findByText("Jobs", { selector: "h2" })).closest("section") as HTMLElement;
+    const jobs = () => within(section).queryAllByRole("listitem").length;
+    await waitFor(() => expect(jobs()).toBeGreaterThan(0));
+    const before = jobs();
+    failing("/api/v1/jobs");
+    recordEvent("jobs", { objects: [] });
+    await within(section).findByTestId("error-notice");
+    expect(jobs()).toBe(before);
+  });
+
+  it("a first read of the details that fails says nothing of the addresses, the jobs and the identifiers, and Try again reads them", async () => {
+    const details = failing("/api/v1/hosts/:id/interfaces");
+    renderHost("thermostat-1");
+    const again = await screen.findByTestId("host-retry");
+    const page = screen.getByTestId("page-host");
+    expect(warning()).toBeNull();
+    expect(page.textContent).not.toMatch(/No address is assigned|No jobs have changed|No port scan has reached/);
+    // Nothing is being read any more.
+    expect(screen.getByTestId("host-observations").textContent).not.toContain("Loading…");
+    expect([screen.queryByTestId("connect-loading"), screen.queryByTestId("connect-unknown")].map(Boolean)).toEqual([false, true]);
+    details.over();
+    fireEvent.click(again);
+    await waitFor(() => expect(interfaceRows()).toHaveLength(1));
+    expect(screen.queryByTestId("host-retry")).toBeNull();
   });
 });
 

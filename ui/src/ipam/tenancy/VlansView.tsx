@@ -2,6 +2,7 @@
 // its color from the generated palette (decision 11) and the id as the redundant cue.
 import { createMemo, createResource, createSignal, For, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
+import { kept } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import type { Site, Status, Tag, Vlan, VlanInput, VlanPatch } from "../../api/types";
 import { STATUSES } from "../../api/types";
@@ -12,6 +13,7 @@ import type { ListSource } from "../../grid/source";
 import type { Column, RowAction } from "../../grid/types";
 import { t } from "../../i18n";
 import { TagsInput } from "../fields/CustomFieldsEditor";
+import { SelectInput, withCurrent } from "../formKit";
 import { IpamNav } from "../IpamNav";
 import { writeQuery } from "../plan/describe";
 import { createVlanStyles } from "../vlan/palette";
@@ -87,10 +89,12 @@ function VlanForm(props: { vlan?: Vlan; sites: Site[]; onDone: () => void; onClo
       <div class="field-row">
         <div class="field">
           <label for="vlan-site">{t("ipam.col.site")}</label>
-          <select id="vlan-site" class="select" value={site()} onChange={(e) => setSite(e.currentTarget.value)}>
-            <option value="">{t("ipam.tenancy.none")}</option>
-            <For each={props.sites}>{(s) => <option value={s.id}>{s.name}</option>}</For>
-          </select>
+          <SelectInput
+            id="vlan-site"
+            value={site()}
+            options={withCurrent([{ value: "", label: t("ipam.tenancy.none") }, ...props.sites.map((s) => ({ value: s.id, label: s.name }))], site(), (id) => id.slice(0, 8))}
+            onChange={setSite}
+          />
         </div>
         <div class="field">
           <label for="vlan-status">{t("ipam.col.status")}</label>
@@ -107,7 +111,8 @@ function VlanForm(props: { vlan?: Vlan; sites: Site[]; onDone: () => void; onClo
 }
 
 export default function VlansView() {
-  const [sites] = createResource(() => fetchAll<Site>("/api/v1/sites").then((r) => r.items));
+  const [all, { refetch }] = createResource(() => fetchAll<Site>("/api/v1/sites").then((r) => r.items));
+  const sites = kept(all);
   const [source, setSource] = createSignal<ListSource<Vlan>>();
   const styles = createVlanStyles(() => source()?.rows().map((v) => v.vid) ?? []);
   const siteName = (id?: string | null) => (id ? sites()?.find((s) => s.id === id)?.name : undefined);
@@ -173,6 +178,7 @@ export default function VlansView() {
         fields={[{ name: "status", values: STATUSES }]}
         defaultSort={{ field: "vid", desc: false }}
         columns={columns()}
+        names={{ error: all.error, reread: () => void refetch() }}
         rowLabel={(v) => `${v.vid} ${v.name}`}
         sourceRef={(s) => setSource(() => s)}
         actions={rowActions}

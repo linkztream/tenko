@@ -6,10 +6,10 @@
 // forwarding rule names the view comes with the names. Below the list, what a query no view
 // matches gets: the implicit default view, which is no row.
 import { createResource, createSignal, For, Show } from "solid-js";
-import { createLiveQuery, latest } from "../../api/live";
+import { createLiveQuery, kept } from "../../api/live";
 import { session } from "../../auth/session";
 import { Icon } from "../../components/Icon";
-import { ErrorNotice } from "../../components/Notice";
+import { ErrorNotice, ReadAgain } from "../../components/Notice";
 import { PageHead } from "../../components/PageHead";
 import { toast } from "../../components/toast";
 import { DataGrid } from "../../grid/DataGrid";
@@ -64,10 +64,10 @@ export default function ViewsPage() {
     },
   });
   const [refs, { refetch: refetchRefs }] = createResource(references);
-  // A failed read of the names leaves them out; the error is shown beside the views, which stay readable.
-  const refsRead = () => (refs.error ? undefined : refs.latest);
+  // A first read of the names that fails leaves them out; the error is shown beside the views, which stay readable.
+  const refsRead = kept(refs);
   const blocked = () => unavailable(query.value.error);
-  const views = () => latest(query);
+  const views = kept(query);
   const zoneName = (id: string) => refsRead()?.zones.find((z) => z.id === id)?.name ?? id;
   const aclName = (id: string) => refsRead()?.acls.find((a) => a.id === id)?.name;
 
@@ -227,7 +227,7 @@ export default function ViewsPage() {
         <Show when={v.recursion} fallback={<span class="muted" data-testid="view-recursion" data-state="default">{t("dns.view.recursion.default")}</span>}>
           {(id) => (
             <Show
-              when={aclName(id())}
+              when={refsRead() ? aclName(id()) : id()}
               fallback={
                 <span class="tag warn" data-testid="view-recursion" data-state="missing">
                   {t("dns.view.recursion.missing")}
@@ -235,7 +235,7 @@ export default function ViewsPage() {
               }
             >
               {(name) => (
-                <span class="tag" data-testid="view-recursion" data-state="list" data-key={name()}>
+                <span class="tag" data-testid="view-recursion" data-state={refsRead() ? "list" : "unread"} data-key={name()}>
                   {name()}
                 </span>
               )}
@@ -282,7 +282,7 @@ export default function ViewsPage() {
       <Show when={!blocked()} fallback={<div class="page-body"><DnsProblem error={query.value.error} /></div>}>
         <Show when={refs.error}>
           <div class="dns-view-notes">
-            <ErrorNotice error={refs.error} />
+            <ReadAgain error={refs.error} busy={refs.loading} testid="dns-views-names-retry" onRetry={() => void refetchRefs()} />
           </div>
         </Show>
         <Show when={moveError()}>
@@ -322,8 +322,8 @@ export default function ViewsPage() {
             <ViewDialog
               view={d.view}
               count={(views() ?? []).length}
-              zones={refsRead()?.zones ?? []}
-              acls={refsRead()?.acls ?? []}
+              zones={refsRead()?.zones}
+              acls={refsRead()?.acls}
               onClose={() => close(false)}
               onDone={() => close(true)}
             />

@@ -17,6 +17,9 @@
 //   height. More pages load as the end comes into view.
 // - Loading never flashes: the loading row appears only after 300 ms, and a reload keeps the
 //   rows it replaces until the new ones arrive.
+// - An empty list says so only on a good answer that no change can have passed by (shell/known.ts):
+//   after a failed read there is the error alone, and no "0 rows". A list whose events stopped coming says
+//   that it may be old, and is read again when they are back.
 // - Rows that arrive while an editor is open, or right after a press on a row, wait: the rows a
 //   person works on stay. The footer says so. An editor that saves stays until its answer, and
 //   the keys work on in the grid; they can open the next one meanwhile.
@@ -44,9 +47,10 @@ import {
   type JSX,
 } from "solid-js";
 import { density } from "../app/prefs";
-import { ErrorNotice } from "../components/Notice";
+import { ErrorNotice, Notice } from "../components/Notice";
 import { Icon } from "../components/Icon";
 import { formatNumber, t } from "../i18n";
+import { createAsked, createOld } from "../shell/known";
 import { setSelectionStatus } from "../shell/status";
 import { isTyping } from "../shell/keyboard";
 import { ColumnResize, createResizer } from "./ColumnResize";
@@ -120,6 +124,8 @@ export interface DataGridProps<T> {
   onSort?: (sort: SortState | null) => void;
   /** A request is in flight. */
   loading?: boolean;
+  /** When the oldest rows were asked for (`ListSource.asked`), for a list of several sources: `loading` does not tell which of them is read. */
+  asked?: number;
   /** The first page has not arrived yet. */
   initial?: boolean;
   hasMore?: boolean;
@@ -222,6 +228,19 @@ export function DataGrid<T>(props: DataGridProps<T>) {
   // eslint-disable-next-line solid/reactivity -- delayed() reads it inside an effect
   const slowLoading = delayed(() => !!props.loading);
 
+  /** The next page is read, which makes the rows before it no younger. */
+  const [paging, setPaging] = createSignal(false);
+  const readAgain = () => {
+    setPaging(false);
+    props.onRetry?.();
+  };
+  const loadedAt = createAsked(() => !!props.loading && !paging());
+  const aged = createOld(() => props.asked ?? loadedAt(), undefined, readAgain);
+  /** The rows may be old; a list that nothing reads again has no events to miss. */
+  const old = () => !!props.onRetry && aged();
+  /** The last read that ended was good. */
+  const answered = createMemo<boolean>((last) => !props.initial && !props.error && (!props.loading || last), false);
+
   const ids = createMemo(() => rows().map((r) => props.rowId(r)));
   /** The value a column says once in its header, by column id (majority.ts). */
   const majorities = createMemo(() => {
@@ -289,9 +308,10 @@ export function DataGrid<T>(props: DataGridProps<T>) {
 
   // Load the next page when the end of the loaded rows comes into view.
   createEffect(() => {
-    if (props.hasMore && !props.loading && !props.error && window().end >= props.rows.length - LOAD_AHEAD) {
-      props.onLoadMore?.();
-    }
+    if (props.loading) return;
+    const next = !!props.hasMore && !props.error && window().end >= props.rows.length - LOAD_AHEAD;
+    setPaging(next);
+    if (next) props.onLoadMore?.();
   });
 
   // The selection count in the status bar.
@@ -809,7 +829,7 @@ export function DataGrid<T>(props: DataGridProps<T>) {
             </Show>
           </tbody>
         </table>
-        <Show when={!props.initial && !props.loading && !props.error && rows().length === 0}>
+        <Show when={answered() && !props.loading && !old() && rows().length === 0}>
           <div class="grid-empty" data-testid="grid-empty">
             {props.empty ?? (
               <div class="empty">
@@ -820,15 +840,24 @@ export function DataGrid<T>(props: DataGridProps<T>) {
         </Show>
       </div>
       {/* Outside the scroller: below the last row of a long list nobody sees it. */}
-      <Show when={props.error}>
+      <Show when={props.error || old()}>
         <div class="grid-error">
-          <ErrorNotice error={props.error} />
+          <Show
+            when={props.error}
+            fallback={
+              <Notice kind="warn" role="status" testid="grid-old">
+                {t("grid.old")}
+              </Notice>
+            }
+          >
+            <ErrorNotice error={props.error} />
+          </Show>
           <Show when={props.onRetry}>
             <button
               type="button"
               class="btn"
               onClick={() => {
-                props.onRetry?.();
+                readAgain();
                 table.focus({ preventScroll: true });
               }}
             >
@@ -839,12 +868,15 @@ export function DataGrid<T>(props: DataGridProps<T>) {
       </Show>
       <div class="grid-foot" data-testid="grid-foot">
         <span title={props.count?.title} data-testid="grid-count">
-          <Show when={props.count} fallback={<><span class="num">{counted(rows().length)}</span> {t("grid.rows", { count: rows().length })}</>}>
-            {(count) => (
-              <>
-                <span class="num">{counted(count().value)}</span> {count().noun}
-              </>
-            )}
+          {/* A zero is a number of the last answer, or none at all. */}
+          <Show when={(props.count?.value ?? rows().length) > 0 || (answered() && !old())}>
+            <Show when={props.count} fallback={<><span class="num">{counted(rows().length)}</span> {t("grid.rows", { count: rows().length })}</>}>
+              {(count) => (
+                <>
+                  <span class="num">{counted(count().value)}</span> {count().noun}
+                </>
+              )}
+            </Show>
           </Show>
           <Show when={props.hasMore}>
             <span class="muted"> {t("grid.more")}</span>

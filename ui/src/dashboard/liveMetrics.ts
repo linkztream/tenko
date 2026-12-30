@@ -6,8 +6,9 @@
 // opens one and hands it to its DNS and DHCP panels, its controller blocks and, behind "Show all
 // metrics", the tiles (U3), so one page never listens twice; the tiles open their own where they
 // stand alone (the cluster page).
-import { createSignal, onCleanup, onMount, type Accessor } from "solid-js";
+import { createMemo, createSignal, onCleanup, onMount, untrack, type Accessor } from "solid-js";
 import { EventStream, type EventStreamOptions } from "../api/events";
+import { aged, clock } from "../shell/known";
 import { heldOf, HISTORY_KIND, withClosed, type HeldHistory, type HistoryFrame } from "./history";
 import { emptyHistory, HISTORY, pushSnapshot, snapshotOf, type MetricsHistory } from "./metrics";
 
@@ -23,6 +24,8 @@ const REOPEN_MAX_MS = 60_000;
 
 export interface LiveMetrics {
   history: Accessor<MetricsHistory>;
+  /** No sample has come for so long that the figures of the newest one are not those of now (shell/known.ts). */
+  silent: Accessor<boolean>;
   /** The stream's connection state (`idle` before it started). */
   state: Accessor<string>;
   /** The tiles' history; null until the stream's first `metrics.history`. */
@@ -43,6 +46,8 @@ export function createLiveMetrics(options?: EventStreamOptions, clusterLimit = H
   const [history, setHistory] = createSignal<MetricsHistory>(emptyHistory());
   const [tiers, setTiers] = createSignal<HeldHistory | null>(null);
   const [stream, setStream] = createSignal<EventStream>();
+  const [heard, setHeard] = createSignal(untrack(clock));
+  const silent = createMemo(() => aged(heard()));
   let sampleAt: number | null = null;
   let arrived = 0;
   let shown = -Infinity;
@@ -97,6 +102,7 @@ export function createLiveMetrics(options?: EventStreamOptions, clusterLimit = H
       const snapshot = snapshotOf(event.data);
       if (!snapshot) return;
       setHistory((h) => pushSnapshot(h, snapshot, clusterLimit));
+      setHeard(untrack(clock));
       mark(snapshot.cluster.at, false);
       const held = tiers();
       if (held && !stale && snapshot.closed) {
@@ -118,6 +124,7 @@ export function createLiveMetrics(options?: EventStreamOptions, clusterLimit = H
 
   return {
     history,
+    silent,
     state: () => stream()?.state() ?? "idle",
     tiers,
     clock: () => {

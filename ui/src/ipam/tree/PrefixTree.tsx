@@ -17,16 +17,17 @@
 // opens the move preview. Nothing changes until the preview is confirmed.
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { api } from "../../api/client";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, latest } from "../../api/live";
 import type { TreeNode, TreeResponse } from "../../api/types";
 import { may } from "../../auth/gate";
 import { Addr } from "../../components/Addr";
 import { Icon } from "../../components/Icon";
-import { ErrorNotice } from "../../components/Notice";
+import { ReadAgain } from "../../components/Notice";
 import { AlarmFlag, StatusBadge, UtilizationMeter } from "../../grid/cells";
 import { dragged, type DragItem } from "../../grid/dnd";
 import { logicalArrow } from "../../grid/focus";
 import { t } from "../../i18n";
+import { createOldQuery } from "../../shell/known";
 import { VlanChip } from "../vlan/VlanChip";
 import type { VlanStyle } from "../vlan/palette";
 import { allocationWords } from "../words";
@@ -35,7 +36,12 @@ import "./tree.css";
 export interface PrefixTreeProps {
   /** The tree of the VRF in view (see useTree), undefined while it loads. */
   tree: TreeResponse | undefined;
+  /** The tree is the one of now (`useTree`): that it has no prefix is said then only. */
+  known?: boolean;
   error?: unknown;
+  /** The tree may be out of date. */
+  old?: boolean;
+  onRetry?: () => void;
   selectedId?: string | null | undefined;
   onOpen: (node: TreeNode) => void;
   /** Hosts or addresses dropped on a network. */
@@ -91,8 +97,14 @@ export function useTree(vrfId: () => string | undefined) {
     },
   });
   createEffect(on(vrfId, () => live.refetch(), { defer: true }));
+  /** The tree last read; one that cannot be read again stays, except for another VRF. */
+  const tree = createMemo<TreeResponse | undefined>((last) => latest(live) ?? (last?.vrf === vrfId() ? last : undefined));
+  const old = createOldQuery(live);
   return {
-    tree: () => (live.value.state === "ready" || live.value.state === "refreshing" ? live.value() : undefined),
+    tree,
+    /** Whether a zero or a calm word may rest on the tree: it was read well, for the VRF in view, and no change can have passed by. */
+    known: () => !!tree() && tree()!.vrf === vrfId() && !live.value.error && !old(),
+    old,
     error: () => live.value.error,
     refetch: live.refetch,
   };
@@ -258,12 +270,12 @@ export function PrefixTree(props: PrefixTreeProps) {
 
   return (
     <div class="tree-scroll" data-testid="ipam-tree">
-      <Show when={props.error}>
+      <Show when={props.error || props.old}>
         <div class="tree-msg">
-          <ErrorNotice error={props.error} />
+          <ReadAgain error={props.error} old={props.old} busy={false} onRetry={() => props.onRetry?.()} />
         </div>
       </Show>
-      <Show when={props.tree && nodes().length === 0}>
+      <Show when={props.known && nodes().length === 0}>
         <p class="tree-msg muted">{t("ipam.tree.empty")}</p>
       </Show>
       <ul

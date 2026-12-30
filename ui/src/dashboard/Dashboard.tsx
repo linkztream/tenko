@@ -48,7 +48,7 @@ import { dashboardSet, hiddenKeys, profileOf, type HiddenKey } from "./model";
 import { Prefixes } from "./Prefixes";
 import { SecurityPanel } from "./SecurityPanel";
 import { DhcpPanel, DnsPanel } from "./Services";
-import { SystemPanel, useClusterSummary } from "./SystemPanel";
+import { followCluster, SystemPanel } from "./SystemPanel";
 import { useUtilization } from "./utilization";
 import "./dashboard.css";
 
@@ -94,7 +94,7 @@ function MetricsSource(props: { onLive: (live: LiveMetrics | undefined) => void 
 
 export default function Dashboard() {
   const navigate = useNavigate();
-  const [, s] = useSystemStatus();
+  const [status, s] = useSystemStatus();
   const [jobs] = useOpenJobs();
   const scope = useScope();
   const [findings, counts] = useFindings();
@@ -106,7 +106,8 @@ export default function Dashboard() {
   const [live, setLive] = createSignal<LiveMetrics>();
   const [showAll, setShowAll] = createSignal(readShowAll());
   // More than one node: a second controller, or an enrolled node (followed on the `cluster` topic).
-  const clusterNodes = useClusterSummary(s);
+  followCluster(status);
+  const clusterNodes = () => s()?.cluster ?? null;
   const multiNode = () => isCluster(s()) || (clusterNodes()?.nodes ?? 0) > 0;
   const set = createMemo(() => dashboardSet(profile(), multiNode(), showAll()));
   const sample = () => live()?.history().latest?.cluster ?? null;
@@ -212,7 +213,7 @@ export default function Dashboard() {
           )}
         </Show>
 
-        <SystemPanel live={live()} nodes={clusterNodes()} controller={set().controller} cluster={set().cluster} />
+        <SystemPanel live={live()} status={status} nodes={clusterNodes()} controller={set().controller} cluster={set().cluster} />
 
         <Show when={set().security}>
           <SecurityPanel />

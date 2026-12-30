@@ -97,7 +97,8 @@ describe("the views", () => {
     await waitFor(() => expect(names()).toEqual(["office", "encrypted clients", "rest"]));
     const rest = row("dns-views", "rest");
     expect(within(rest).getByTestId("view-every")).toBeTruthy();
-    expect(within(rest).getByTestId("view-recursion").dataset.state).toBe("missing");
+    // Missing is said of the lists that were read, not before.
+    await waitFor(() => expect(within(rest).getByTestId("view-recursion").dataset.state).toBe("missing"));
   });
 });
 

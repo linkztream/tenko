@@ -6,7 +6,9 @@
 //
 // Two reads: the jobs that are not over (every page, there are few) and the finished ones, page by
 // page; the last day group offers the next page instead of the grid reading on by itself, so a
-// closed Earlier never pulls the whole history in. The number of jobs waiting for a person in the
+// closed Earlier never pulls the whole history in. The view "Failed or rolled back" asks the server for
+// those alone, so one behind two hundred newer jobs is there. That no job matches is said when the last
+// page is in; before that the empty list offers the older jobs. The number of jobs waiting for a person in the
 // header is the one of the findings store, the number of the rail badge.
 //
 // Filters: the chips, the query field over title, kind and id (on the client), and `kind` and
@@ -25,14 +27,14 @@ import { PrincipalLabel, shortId } from "../components/Principal";
 import { FilterBar, ToggleChip } from "../grid/FilterBar";
 import { GroupedGrid, type RowGroup } from "../grid/GroupedGrid";
 import { createColumnState, type ColumnState } from "../grid/prefs";
-import { createListSource, type ListSource } from "../grid/source";
+import { createListSource } from "../grid/source";
 import { formatNumber, t, tx } from "../i18n";
 import { useFindings } from "../shell/findings";
 import { now, useOpenJobs } from "../shell/status";
 import { jobColumns } from "./columns";
 import { GroupPanel } from "./GroupPanel";
 import { DAY_ROWS, dayBuckets, leadRows, sharedStarter, startOfDay, waitingCount, type Day } from "./layout";
-import { ACTIVE_STATES, FINAL_STATES, groupLabel, isFinal, leadsWithActive, matchesView, needsPerson, parseView, VIEWS, type JobView } from "./model";
+import { ACTIVE_STATES, FAILED_STATES, FINAL_STATES, groupLabel, isFinal, leadsWithActive, matchesView, needsPerson, parseView, VIEWS, type JobView } from "./model";
 import { kindText } from "./Target";
 import { jobTitle } from "./words";
 import "./jobs.css";
@@ -129,6 +131,8 @@ export default function JobsView() {
   const kind = () => one(params.kind);
   const target = () => one(params.target);
   const group = () => one(params.group);
+  /** Only failed jobs are read; a group is summarized whole whatever the view. */
+  const failedOnly = createMemo(() => view() === "failed" && !group());
 
   const active = createListSource<JobSummary>({
     path: PATH,
@@ -138,17 +142,18 @@ export default function JobsView() {
   });
   const finished = createListSource<JobSummary>({
     path: PATH,
-    query: () => ({ kind: kind(), target: target(), state: [...FINAL_STATES] }),
+    query: () => ({ kind: kind(), target: target(), state: [...(failedOnly() ? FAILED_STATES : FINAL_STATES)] }),
     rowId: (job) => job.id,
     topics: ["jobs"],
   });
 
-  // Every job that is not over is listed, and a group is only complete when every page is in.
+  // Every job that is not over is listed, and a group is only complete when every page is in. A page
+  // that cannot be read waits for "Try again".
   createEffect(() => {
-    if (active.hasMore() && !active.loading()) active.loadMore();
+    if (active.hasMore() && !active.loading() && !active.error()) active.loadMore();
   });
   createEffect(() => {
-    if (group() && finished.hasMore() && !finished.loading()) finished.loadMore();
+    if (group() && finished.hasMore() && !finished.loading() && !finished.error()) finished.loadMore();
   });
 
   const inGroup = (job: JobSummary) => {
@@ -208,7 +213,8 @@ export default function JobsView() {
         text: word,
         count: bucket.rows.length,
         more,
-        note: t("jobs.day.note", { outcome: bucket.outcome, failed: bucket.failed }),
+        // That none of them failed rests on every job of the day, as they are now.
+        note: bucket.failed > 0 || (finished.known() && !more) ? t("jobs.day.note", { outcome: bucket.outcome, failed: bucket.failed }) : undefined,
         rows,
         collapsed: bucket.day === "earlier",
         tail,
@@ -235,9 +241,7 @@ export default function JobsView() {
     visible: () => columnState.visible().filter((c) => !autoHidden().has(c.id)),
   };
 
-  // A list has a revision once it was read: a first read that failed and runs again has none.
-  const read = (list: ListSource<JobSummary>) => !list.initial() && !list.error() && list.revision() !== undefined;
-  const loaded = () => read(active) && read(finished);
+  const loaded = () => active.known() && finished.known();
   const idle = () => openJobs.known()?.items.length === 0 && openRows().length === 0;
   // The counts may tell of a job that waits before the open jobs do: the line never contradicts the header.
   const calm = () => leadsWithActive(view()) && loaded() && idle() && !waiting() && text().trim() === "" && listedDone().length > 0;
@@ -252,9 +256,9 @@ export default function JobsView() {
     const waits = waiting();
     const done = doneRows().length;
     const parts: string[] = [];
-    if (read(active) && !active.hasMore() && (running > 0 || openJobs.known()?.items.every(needsPerson))) parts.push(t("jobs.facts.running", { count: running }));
+    if (active.known() && !active.hasMore() && (running > 0 || openJobs.known()?.items.every(needsPerson))) parts.push(t("jobs.facts.running", { count: running }));
     if (waits !== undefined) parts.push(t("jobs.facts.waiting", { count: waits }));
-    if (read(finished) && done > 0) parts.push(t("jobs.facts.finished", { count: countText(done, finished.hasMore()) }));
+    if (finished.known() && !failedOnly() && done > 0) parts.push(t("jobs.facts.finished", { count: countText(done, finished.hasMore()) }));
     return parts.join(" · ") || undefined;
   };
 
@@ -319,7 +323,8 @@ export default function JobsView() {
           <GroupPanel
             group={g}
             jobs={[...openRows(), ...doneRows()]}
-            loading={active.hasMore() || active.loading() || finished.hasMore() || finished.loading()}
+            known={loaded() && !active.hasMore() && !finished.hasMore()}
+            loading={active.loading() || finished.loading()}
             onChanged={reload}
           />
         )}
@@ -405,6 +410,7 @@ export default function JobsView() {
           rowClass={(job) => (needsPerson(job) && !isFinal(job.state) ? "needs" : undefined)}
           noSelection
           loading={active.loading() || finished.loading()}
+          asked={Math.min(active.asked(), finished.asked())}
           initial={active.initial() || finished.initial()}
           error={active.error() ?? finished.error()}
           onRetry={reload}
@@ -414,7 +420,12 @@ export default function JobsView() {
           count={{ value: listed().length, noun: t("grid.rows", { count: listed().length }), more: finished.hasMore() }}
           empty={
             <div class="empty">
-              <h3>{filtered() && openJobs.known() ? t("jobs.empty.filtered") : t("grid.empty.title")}</h3>
+              <h3>{!filtered() || !openJobs.known() ? t("grid.empty.title") : finished.hasMore() ? t("jobs.empty.so_far") : t("jobs.empty.filtered")}</h3>
+              <Show when={finished.hasMore()}>
+                <button type="button" class="btn" data-testid="jobs-older" onClick={() => finished.loadMore()}>
+                  {t("jobs.day.older")}
+                </button>
+              </Show>
             </div>
           }
         />

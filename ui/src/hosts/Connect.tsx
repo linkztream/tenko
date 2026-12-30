@@ -21,6 +21,7 @@ import { toast } from "../components/toast";
 import { getSubject } from "../discovery/api";
 import { formatDateTime, formatRelative, t } from "../i18n";
 import { parseIp } from "../ipam/ip";
+import { createOldQuery } from "../shell/known";
 import { remoteRdp, remoteSsh } from "../secrets/api";
 import { isValidPort, RDP_MIME, rdpFileName, saveTextFile } from "./handoff";
 import { defaultPort, RDP_ALTERNATIVES, RDP_PORT, type Scanned, type Services, servicesOf, SSH_ALTERNATIVES, SSH_PORT, type WebLink, webLinks } from "./ports";
@@ -125,7 +126,14 @@ function WebAnchor(props: { link: WebLink; class?: string; testid: string; child
   );
 }
 
-export function Connect(props: { host: Host; addresses: readonly Address[]; loading?: boolean }) {
+export function Connect(props: {
+  host: Host;
+  addresses: readonly Address[];
+  /** The addresses are not there yet. */
+  loading?: boolean;
+  /** They could not be read. */
+  failed?: boolean;
+}) {
   const saved = untrack(() => read(props.host.id));
   const [rdpPort, setRdpPort] = createSignal(saved.rdpPort ?? RDP_PORT);
   const [sshPort, setSshPort] = createSignal(saved.sshPort ?? SSH_PORT);
@@ -151,8 +159,10 @@ export function Connect(props: { host: Host; addresses: readonly Address[]; load
   createEffect(on(ips, () => live.refetch(), { defer: true }));
 
   const known = () => live.latest();
+  const old = createOldQuery(live);
+  const failed = () => props.failed || !!live.value.error;
   // Reading until the open ports of every address are in (a new address is read when it appears).
-  const reading = () => props.loading === true || (!live.value.error && !ips().every((ip) => known()?.has(ip)));
+  const reading = () => !failed() && (props.loading === true || !ips().every((ip) => known()?.has(ip)));
   const entries = createMemo((): Scanned[] => targets().map((target) => ({ target, services: (target.ip ? known()?.get(target.ip) : null) ?? null })));
   const anyScanned = () => entries().some((entry) => entry.services !== null);
   const web = createMemo(() => webLinks(entries()));
@@ -213,12 +223,12 @@ export function Connect(props: { host: Host; addresses: readonly Address[]; load
           {t("hosts.connect.loading")}
         </p>
       </Show>
-      <Show when={!reading() && live.value.error}>
+      <Show when={failed()}>
         <p class="muted" data-testid="connect-unknown">
           {t("hosts.connect.unknown")}
         </p>
       </Show>
-      <Show when={!reading() && !live.value.error && !anyScanned()}>
+      <Show when={!reading() && !failed() && !old() && !anyScanned()}>
         <p class="muted" data-testid="connect-no-scan">
           {t("hosts.connect.no_scan")}{" "}
           <A href={paths.nodes()} data-testid="connect-scan-link">

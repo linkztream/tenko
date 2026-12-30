@@ -20,6 +20,8 @@ export function noteBytes(note: string): number {
 
 /** Final states: the job does not change any more. */
 export const FINAL_STATES: readonly JobState[] = ["succeeded", "failed", "rolled_back", "canceled"];
+/** Final states without the change that the job was for: the view "Failed or rolled back". */
+export const FAILED_STATES: readonly JobState[] = ["failed", "rolled_back"];
 /** Everything that is not final: the job still holds, or waits for, work. */
 export const ACTIVE_STATES: readonly JobState[] = ["queued", "running", "waiting", "rolling_back"];
 
@@ -76,7 +78,7 @@ export function matchesView(view: JobView, job: Pick<JobSummary, "state">): bool
     case "all":
       return true;
     case "failed":
-      return job.state === "failed" || job.state === "rolled_back";
+      return FAILED_STATES.includes(job.state);
     case "finished":
       return isFinal(job.state);
   }

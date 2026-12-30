@@ -1,11 +1,14 @@
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ANY_REVISION } from "../../api/client";
+import { recordEvent } from "../../api/mock/db";
 import { ADDRESS_IDS, IPAM_IDS, ipamState } from "../../api/mock/ipam/api";
+import { failing } from "../../api/mock/node";
 import type { Vrf } from "../../api/types";
 import { paths } from "../../app/paths";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
+import { bridgeMockEvents } from "../../audit/testkit";
 import { signInAlex } from "../../auth/account/testkit";
 import { chooseVrf } from "../scope";
 import { signInWithRoles } from "../../auth/scope-testkit";
@@ -66,6 +69,55 @@ const stored = (ip: string) => ipamState().data.address.get(ADDRESS_IDS[ip] as s
 
 // ---------------------------------------------------------------------------------
 // A bound address
+
+describe("the address page while a later read fails", () => {
+  let stopBridge: (() => void) | undefined;
+  afterEach(() => {
+    stopBridge?.();
+    stopBridge = undefined;
+  });
+  /** Something about the address changed, and the page is told. */
+  const changed = (ip: string) => recordEvent("ipam", { objects: [{ kind: "address", id: ADDRESS_IDS[ip] as string }] });
+
+  it("keeps the open dialog with what is typed and the facts, says the error, and follows the address again afterwards", async () => {
+    stopBridge = bridgeMockEvents();
+    renderAddress("192.0.2.11");
+    const page = await shown("192.0.2.11");
+    fireEvent.click(within(page).getByTestId("address-edit"));
+    const dialog = await screen.findByTestId("dialog-address-form");
+    fireEvent.input(within(dialog).getByTestId("field-description"), { target: { value: "typed" } });
+    const addresses = failing("/api/v1/addresses");
+    changed("192.0.2.11");
+    await screen.findByTestId("address-retry");
+    expect(screen.getByTestId("dialog-address-form")).toBe(dialog);
+    expect(within(dialog).getByTestId<HTMLInputElement>("field-description").value).toBe("typed");
+    expect(fact(page, "Status").textContent).toBe("Active");
+    addresses.over();
+    stored("192.0.2.11").status = "reserved";
+    // The page did not stop listening: the next event has it read again.
+    changed("192.0.2.11");
+    await waitFor(() => expect(fact(page, "Status").textContent).toBe("Reserved"));
+    expect(screen.queryByTestId("address-retry")).toBeNull();
+    expect(within(dialog).getByTestId<HTMLInputElement>("field-description").value).toBe("typed");
+  });
+
+  it("keeps the reservation of the address", async () => {
+    stopBridge = bridgeMockEvents();
+    renderAddress("192.0.2.41");
+    await shown("192.0.2.41");
+    const block = await screen.findByTestId("host-reservations");
+    const hosts = failing("/api/v1/hosts/:id");
+    const meta = stored("192.0.2.41").meta;
+    meta.revision = (meta.revision ?? 0) + 1;
+    changed("192.0.2.41");
+    const again = await screen.findByTestId("address-reservation-retry");
+    expect(screen.getByTestId("host-reservations")).toBe(block);
+    hosts.over();
+    fireEvent.click(again);
+    await waitFor(() => expect(screen.queryByTestId("address-reservation-retry")).toBeNull());
+    expect(screen.getByTestId("host-reservations")).toBe(block);
+  });
+});
 
 describe("the address page", () => {
   it("shows the address, its DNS name and where it lies", async () => {
