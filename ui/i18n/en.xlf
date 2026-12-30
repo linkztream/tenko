@@ -1170,7 +1170,7 @@
         <segment><source>{cidr} is a network and becomes a supernet so that the imported networks inside it can be created; its addresses move to them.</source></segment>
       </unit>
       <unit id="errors.ipam.host.reservation_identifier">
-        <segment><source>The host is reserved but has no MAC address (IPv4) or DUID (IPv6), so no DHCP reservation can be made.</source></segment>
+        <segment><source>{host} is reserved, but a MAC address (IPv4) or a DUID (IPv6) is missing. Enter it on the interface that has, or will have, the reserved address. Without it, DHCP can give the device another address.</source></segment>
       </unit>
       <unit id="errors.ipam.address.in_supernet">
         <segment><source>The address lies directly in a supernet, not in a network.</source></segment>

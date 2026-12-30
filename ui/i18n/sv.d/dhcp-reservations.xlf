@@ -54,6 +54,14 @@
         <notes><note category="description">The scope of the address is disabled.</note></notes>
         <segment><source>The scope is disabled</source><target>Omfånget är inaktivt</target></segment>
       </unit>
+      <unit id="dhcp.reservations.state_duplicate">
+        <notes><note category="description">Another address in the network is reserved for the same device, and the device gets that one, {ip}.</note></notes>
+        <segment><source>Not given out. The device gets {ip}.</source><target>Delas inte ut. Enheten får {ip}.</target></segment>
+      </unit>
+      <unit id="dhcp.reservations.state_unknown">
+        <notes><note category="description">The device's other addresses could not be read, so whether it gets this one is not known.</note></notes>
+        <segment><source>Unknown: the other addresses of the device could not be read. Reload the page.</source><target>Okänt: enhetens övriga adresser kunde inte läsas. Ladda om sidan.</target></segment>
+      </unit>
       <unit id="dhcp.reservations.state_not_serving">
         <notes><note category="description">The dhcp role does not run on this server.</note></notes>
         <segment><source>The dhcp role does not run on this server</source><target>DHCP-rollen körs inte på servern</target></segment>

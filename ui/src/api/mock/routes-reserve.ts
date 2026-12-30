@@ -44,7 +44,7 @@ function live<T extends { meta: { deleted?: unknown } }>(found: T | undefined): 
   return found && !found.meta.deleted ? found : undefined;
 }
 
-function scopeServes(prefix: string): boolean {
+export function scopeServes(prefix: string): boolean {
   return mockUpdates.modules.running.includes("dhcp") && dhcpState().scopes.some((s) => s.prefix === prefix);
 }
 

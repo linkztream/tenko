@@ -420,6 +420,35 @@ async fn a_tenko_scope_makes_the_dhcp_step_automatic_and_sets_the_timeout() {
     );
 }
 
+/// Issue 236: a move writes the new address beside the old one, each in its own network, and warns
+/// of nothing. An address that the device has in the target already is another matter: it stays
+/// after the move, and DHCP gives the device one of the two.
+#[tokio::test]
+async fn a_move_warns_only_of_an_address_the_device_has_in_the_target_already() {
+    let moving = Moving::new(true, Duration::from_secs(5)).await;
+    moving.scope(moving.source, true).await;
+    let camera = moving
+        .host("camera", AssignmentMode::Reserved, Some(MAC), "192.0.2.40")
+        .await;
+    let warnings = async || {
+        let (request, cx) = (moving.request(camera), person());
+        let preview = moving.world.service.move_preview(&request, &cx, None);
+        let warnings = preview.await.expect("preview").warnings;
+        warnings.into_iter().map(|w| w.code).collect::<Vec<_>>()
+    };
+    assert_eq!(warnings().await, Vec::<String>::new());
+
+    let mut stays = address(None, "198.51.100.50");
+    let old = moving.address_at("192.0.2.40").await.expect("the old");
+    stays.interface = old.interface;
+    run(
+        &moving.world.service,
+        vec![IpamCommand::CreateAddress(stays)],
+    )
+    .await;
+    assert_eq!(warnings().await, ["dhcp.reservation.duplicate"]);
+}
+
 #[tokio::test]
 async fn the_step_waits_for_the_image_and_the_cleanup_releases_the_old_lease() {
     let moving = Moving::new(true, Duration::from_secs(10)).await;

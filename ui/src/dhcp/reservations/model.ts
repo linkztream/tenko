@@ -5,8 +5,9 @@
 // Windows DHCP server stored for an imported reservation (`windows_key`); a DHCPv6 one by
 // its DUID, else its MAC address (the server matches that against the client's link-layer address,
 // WP9.4). These helpers say, for each such address, what identity the reservation is keyed by,
-// which scope the address falls in, whether it is served, and whether the lease on it is held by
-// the client the reservation is for. No DOM, no i18n.
+// which scope the address falls in, whether it is served, which address the device gets when several
+// are reserved for it in one network, and whether the lease on it is held by the client the
+// reservation is for. No DOM, no i18n.
 import type { Address, Interface } from "../../api/types";
 import { containsIp, parseCidr, parseIp } from "../../ipam/ip";
 import type { ClientKey, Lease } from "../leases/model";
@@ -19,7 +20,7 @@ export interface Identity {
   value: string;
 }
 
-export type ReservationState = "served" | "scope_disabled" | "no_scope" | "no_identity" | "not_serving";
+export type ReservationState = "served" | "scope_disabled" | "no_scope" | "no_identity" | "not_serving" | "duplicate" | "unknown";
 
 /** The octets of a hexadecimal text, lowercase and without separators (`00:00:5E` is `00005e`). */
 export function hexDigits(text: string): string {
@@ -68,13 +69,17 @@ export interface ReservationRow {
   identity: Identity | undefined;
   scope: Scope | undefined;
   state: ReservationState;
+  /** The address that the device gets instead of this one (state `duplicate`). */
+  gets?: string;
 }
 
 /**
  * The reservation of each live address of a host on a live interface, by family and address: IPv4
  * ones first. `serving` says whether the `dhcp` role of this server answers. An address whose
  * network no scope serves is a row too (state `no_scope`), as is one on an interface without
- * identity.
+ * identity. Of several addresses of one client in a scope DHCP gives the first, by interface and
+ * address id (crates/tenko-ipam/src/plan/planner/leases.rs); the others are `duplicate` where it
+ * gives any.
  */
 export function reservationRows(
   interfaces: readonly Interface[],
@@ -94,6 +99,14 @@ export function reservationRows(
     const identity = family === "v6" ? identity6Of(iface) : identityOf(iface);
     const scope = scopeFor(address, scopes);
     rows.push({ address, iface, family, identity, scope, state: stateOf(identity, scope, serving) });
+  }
+  const first = new Map<string, ReservationRow>();
+  const order = (row: ReservationRow) => `${row.iface.id} ${row.address.id}`;
+  for (const row of rows.filter((r) => r.identity && r.scope).sort((a, b) => (order(a) < order(b) ? -1 : 1))) {
+    const client = `${row.scope!.prefix} ${row.identity!.kind} ${hexDigits(row.identity!.value)}`;
+    const given = first.get(client);
+    if (!given) first.set(client, row);
+    else if (row.state === "served") Object.assign(row, { state: "duplicate", gets: given.address.ip });
   }
   rows.sort((a, b) => {
     if (a.family !== b.family) return a.family === "v4" ? -1 : 1;
@@ -124,9 +137,9 @@ export function stateOf(identity: Identity | undefined, scope: Scope | undefined
   return serving ? "served" : "not_serving";
 }
 
-/** Whether a row has a lease to look up: the address is in a scope and the reservation is made. */
+/** Whether a row has a lease to look up: the address is in a scope, on an interface with an identity. */
 export function hasLeaseToRead(state: ReservationState): boolean {
-  return state === "served" || state === "scope_disabled" || state === "not_serving";
+  return state !== "no_scope" && state !== "no_identity";
 }
 
 /**

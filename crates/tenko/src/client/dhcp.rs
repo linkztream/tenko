@@ -41,6 +41,7 @@ use tenko_core::{
     net::MacAddr,
     serde_util::{from_hex, to_hex},
 };
+use tenko_ipam::net::Family;
 use uuid::Uuid;
 
 use super::{ClientOpts, Failure, Output, Target, table};
@@ -104,7 +105,7 @@ pub enum DhcpCommand {
         #[command(subcommand)]
         action: FilterCommand,
     },
-    /// Reservations: IPAM hosts of mode reserved.
+    /// Reservations: the addresses that DHCP keeps for a device (IPAM hosts of mode reserved).
     Reservation {
         /// The `reservation` subcommand to run.
         #[command(subcommand)]
@@ -259,7 +260,7 @@ pub enum FilterCommand {
 pub enum ReservationCommand {
     /// List the reservations.
     List(ScopeFilterArgs),
-    /// Show the reservation of an interface.
+    /// Show the reservations of an interface: one for each of its addresses.
     Show(InterfaceArg),
 }
 
@@ -1181,6 +1182,9 @@ pub enum Present {
     Done(String),
     /// The export: the answer to standard output, or its files into a directory.
     Export(Option<PathBuf>),
+    /// The reservations among the addresses that the request lists: as a table, or those of one
+    /// interface as `name value` lines.
+    Reservations(Option<String>),
 }
 
 /// What a command sends to the API.
@@ -1295,7 +1299,7 @@ const FILTER_COLUMNS: Columns = &[
 const RESERVATION_COLUMNS: Columns = &[
     ("INTERFACE", "interface"),
     ("HOST", "host_name"),
-    ("MAC", "mac"),
+    ("DEVICE", "device"),
     ("ADDRESS", "address"),
     ("SCOPE", "scope"),
 ];
@@ -1797,17 +1801,17 @@ fn filter(action: &FilterCommand) -> Result<Request, Failure> {
 }
 
 fn reservation(action: &ReservationCommand) -> Result<Request, Failure> {
-    match action {
-        ReservationCommand::List(args) => Ok(Request::get(
-            "/dhcp/reservations",
-            Present::All(RESERVATION_COLUMNS),
-        )
-        .with_query("scope", optional_id("scope", args.scope.as_deref())?)),
-        ReservationCommand::Show(args) => Ok(Request::get(
-            format!("/dhcp/reservations/{}", id("interface", &args.interface)?),
-            Present::Item,
-        )),
-    }
+    let (scope, interface) = match action {
+        ReservationCommand::List(args) => (optional_id("scope", args.scope.as_deref())?, None),
+        ReservationCommand::Show(args) => (None, Some(id("interface", &args.interface)?)),
+    };
+    Ok(
+        Request::get("/addresses", Present::Reservations(interface.clone()))
+            .with_query("prefix", scope)
+            .with_query("interface", interface)
+            .with_query("status", Some("active,planned".to_owned()))
+            .with_query("expand", Some("host".to_owned())),
+    )
 }
 
 fn lease(action: &LeaseCommand) -> Result<Request, Failure> {
@@ -2120,7 +2124,76 @@ async fn execute(target: &Target, client: &Client, request: &Request) -> Result<
             text.push('\n');
             Ok(Output::text(text))
         }
+        Present::Reservations(interface) => {
+            let mut items = reservations(client, request, interface.as_deref()).await?;
+            if interface.is_some() && items.is_empty() {
+                return Err(Failure::other("the interface has no reservation"));
+            }
+            if target.json {
+                return Ok(Output::json(&json!({ "items": items })));
+            }
+            if interface.is_some() {
+                let shown: Vec<_> = items.iter().map(render_item).collect();
+                return Ok(Output::text(shown.join("\n")));
+            }
+            for item in &mut items {
+                let known = |name: &&str| Some(format!("{name} {}", item[*name].as_str()?));
+                let device = ["mac", "client_id", "duid", "windows_key"];
+                item["device"] = device.iter().find_map(known).into();
+            }
+            Ok(Output::text(render_table(RESERVATION_COLUMNS, &items)))
+        }
     }
+}
+
+/// The reservations among the addresses of `request`: the active and planned ones of reserved
+/// hosts, in a network with a scope, on an interface that has an identity for the address's family
+/// ([`tenko_ipam::reserve::identity`]). With `shown`, those of that interface. An item has all that
+/// the server knows its device by, but in the list the MAC address alone when there is one.
+async fn reservations(
+    client: &Client,
+    request: &Request,
+    shown: Option<&str>,
+) -> Result<Vec<Value>, Failure> {
+    let whole = async |id: &str| client.get::<Value>(&format!("/interfaces/{id}")).await;
+    let shown = match shown {
+        Some(id) => Some(whole(id).await?),
+        None => None,
+    };
+    let scopes = list_all(client, "/dhcp/scopes", &[]).await?;
+    let mut items = Vec::new();
+    for address in list_all(client, &request.path, &request.query).await? {
+        let (host, prefix) = (&address["host"], &address["prefix"]);
+        if host["mode"] != "reserved" || !scopes.iter().any(|scope| scope["prefix"] == *prefix) {
+            continue;
+        }
+        // The list of addresses has the MAC address of an interface, and not every identity.
+        let on = &address["interface_detail"];
+        let mut known = shown.clone();
+        if on["mac"].is_null() {
+            let interface = match known {
+                Some(interface) => interface,
+                None => whole(on["id"].as_str().unwrap_or_default()).await?,
+            };
+            known = Some(interface.clone());
+            let interface = serde_json::from_value(interface).map_err(Failure::other)?;
+            let ip = serde_json::from_value(address["ip"].clone()).map_err(Failure::other)?;
+            if tenko_ipam::reserve::identity(&interface, Family::of(ip)).is_none() {
+                continue;
+            }
+        }
+        let mut item = json!({
+            "address": address["ip"], "host": host["id"], "host_name": host["name"],
+            "interface": on["id"], "mac": on["mac"], "scope": prefix,
+        });
+        for name in ["client_id", "duid", "windows_key"] {
+            if let Some(value) = known.as_ref().and_then(|interface| interface.get(name)) {
+                item[name] = value.clone();
+            }
+        }
+        items.push(item);
+    }
+    Ok(items)
 }
 
 // WP9.3: the files of `tenko dhcp export --out <dir>`.
@@ -3165,19 +3238,17 @@ mod tests {
 
     #[test]
     fn reservations() {
-        let list = check(
-            &["reservation", "list", "--scope", PREFIX],
-            Method::Get,
-            "/dhcp/reservations",
-            None,
-        );
-        assert_eq!(query(&list), [("scope", PREFIX)]);
-        check(
-            &["reservation", "show", OTHER],
-            Method::Get,
-            &format!("/dhcp/reservations/{OTHER}"),
-            None,
-        );
+        let rest = [("status", "active,planned"), ("expand", "host")];
+        for (args, asked) in [
+            (&["list"][..], None),
+            (&["list", "--scope", PREFIX], Some(("prefix", PREFIX))),
+            (&["show", OTHER], Some(("interface", OTHER))),
+        ] {
+            let args = [&["reservation"], args].concat();
+            let sent = check(&args, Method::Get, "/addresses", None);
+            let asked: Vec<_> = asked.into_iter().chain(rest).collect();
+            assert_eq!(query(&sent), asked, "{args:?}");
+        }
         assert_eq!(
             refused(&["reservation", "show", "192.0.2.5"]).status,
             exit::USAGE

@@ -7,7 +7,7 @@
 import { api } from "../api/client";
 import { fetchAll } from "../api/paginate";
 import type { NetworkFacts, Profile } from "../api/types";
-import { createScope, getOptionSet, putOptionSet } from "../dhcp/api";
+import { createScope, getOptionSet, putOptionSet, updateScope, type Scope } from "../dhcp/api";
 import { valueOf, type SentValue } from "../dhcp/model";
 import { MAX_LEASE_SECS, type Prefix } from "../dhcp/types";
 import { compareIp, containsIp, formatCidr, formatIp, lastOf, parseCidr, parseIp, sizeOf, type Cidr, type Ip } from "../ipam/ip";
@@ -222,7 +222,7 @@ export function generateDhcpConfig(plan: DhcpPlan | null): string {
 }
 
 /** Where the writes at the end of setup stopped. */
-export type DhcpSaveStep = "prefix" | "pool" | "scope" | "options";
+export type DhcpSaveStep = "prefix" | "pool" | "scope" | "options" | "enable";
 
 export type DhcpOutcome =
   | { status: "none" }
@@ -243,9 +243,10 @@ function addresses(code: number, values: readonly string[]): SentValue {
 
 /**
  * Writes the scope of the plan with the new session: the IPAM network (found or created), the
- * pool as an IPAM range of role `dhcp_pool`, the scope with the lease time, and the scope's
- * options 3 (router) and 6 (DNS servers). Each step answers where it stopped; nothing is undone,
- * since what was written is what the DHCP pages show and change.
+ * pool as an IPAM range of role `dhcp_pool`, the scope with the lease time, switched off, the
+ * scope's options 3 (router) and 6 (DNS servers), and last the switch: no client gets an address
+ * without a gateway. Each step answers where it stopped; nothing is undone, since what was written
+ * is what the DHCP pages show and change.
  */
 export async function saveDhcpScope(plan: DhcpPlan): Promise<DhcpOutcome> {
   let prefixId: string;
@@ -269,8 +270,9 @@ export async function saveDhcpScope(plan: DhcpPlan): Promise<DhcpOutcome> {
   } catch (error) {
     return { status: "failed", step: "pool", error, prefix: prefixId };
   }
+  let scope: Scope;
   try {
-    await createScope({ prefix: prefixId, lease: scopeLease(plan.leaseSecs) });
+    scope = await createScope({ prefix: prefixId, enabled: false, lease: scopeLease(plan.leaseSecs) });
   } catch (error) {
     return { status: "failed", step: "scope", error, prefix: prefixId };
   }
@@ -279,6 +281,11 @@ export async function saveDhcpScope(plan: DhcpPlan): Promise<DhcpOutcome> {
     await putOptionSet(set, [addresses(3, [plan.router]), addresses(6, plan.dns)]);
   } catch (error) {
     return { status: "failed", step: "options", error, prefix: prefixId };
+  }
+  try {
+    await updateScope(scope, { enabled: true });
+  } catch (error) {
+    return { status: "failed", step: "enable", error, prefix: prefixId };
   }
   return { status: "saved", prefix: prefixId };
 }

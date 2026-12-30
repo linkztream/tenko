@@ -1168,7 +1168,7 @@
         <segment><source>{cidr} is a network and becomes a supernet so that the imported networks inside it can be created; its addresses move to them.</source><target>{cidr} är ett nätverk och blir ett supernät så att de importerade nätverken i det kan skapas; adresserna flyttas till dem.</target></segment>
       </unit>
       <unit id="errors.ipam.host.reservation_identifier">
-        <segment><source>The host is reserved but has no MAC address (IPv4) or DUID (IPv6), so no DHCP reservation can be made.</source><target>Värden är reserverad men saknar MAC-adress (IPv4) eller DUID (IPv6), så ingen DHCP-reservation kan skapas.</target></segment>
+        <segment><source>{host} is reserved, but a MAC address (IPv4) or a DUID (IPv6) is missing. Enter it on the interface that has, or will have, the reserved address. Without it, DHCP can give the device another address.</source><target>{host} är reserverad, men en MAC-adress (IPv4) eller ett DUID (IPv6) saknas. Ange den på gränssnittet som har, eller ska få, den reserverade adressen. Utan den kan DHCP ge enheten en annan adress.</target></segment>
       </unit>
       <unit id="errors.ipam.address.in_supernet">
         <segment><source>The address lies directly in a supernet, not in a network.</source><target>Adressen ligger direkt i ett supernät, inte i ett nät.</target></segment>

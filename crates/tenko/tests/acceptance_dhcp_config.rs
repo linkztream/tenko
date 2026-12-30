@@ -10,6 +10,7 @@
 //! - IPAM refuses to delete the prefix while the scope exists; after `scope delete` it
 //!   goes.
 //! - The errors of the API come back as the exit status of a server problem with the code.
+//! - The reservations made with `tenko ipam address reserve` are listed and shown (issue 228).
 
 mod serve_support;
 
@@ -245,5 +246,117 @@ fn the_dhcp_configuration_round_trips_through_the_command_line() {
     node.client(&["dhcp", "lease", "list"])
         .assert_code(5)
         .assert_stderr_contains("dhcp.node.not_dhcp");
+    server.stop().assert_graceful_shutdown();
+}
+
+/// Issue 228: `tenko dhcp reservation list` has each address that DHCP keeps for a device and no
+/// other one, `--scope` those of one network, and `show` those of one interface with what the
+/// server knows the device by.
+#[test]
+fn the_reservations_are_listed_and_shown() {
+    let mut node = Node::new();
+    let mut server = node.start();
+    let token = wait_for_setup_token(&server);
+    let mut api = Api::new(&node);
+    api.setup(&token);
+    node.login().assert_code(0);
+
+    let [lan, lan6, bare] = ["192.0.2.0/24", "2001:db8:1::/64", "198.51.100.0/24"].map(|cidr| {
+        let made = api.post("/prefixes", &json!({ "cidr": cidr })).expect(201);
+        made["item"]["id"].as_str().expect("an id").to_owned()
+    });
+    for scope in [&lan, &lan6] {
+        node.client(&["dhcp", "scope", "create", scope, "--disabled"])
+            .assert_code(0);
+    }
+    let reserve = |rest: &[&str]| {
+        let args = [&["ipam", "address", "reserve"], rest, &["--json"]].concat();
+        let made = node.client(&args);
+        made.assert_code(0);
+        made.json()["interface"]["id"]
+            .as_str()
+            .expect("an id")
+            .to_owned()
+    };
+    let mac = "00:00:5e:00:53:01";
+    let printer = reserve(&["192.0.2.20", "--new-host", "printer", "--mac", mac]);
+    reserve(&["2001:db8:1::20", "--host", "printer"]);
+    let camera = reserve(&[
+        "192.0.2.21",
+        "--new-host",
+        "camera",
+        "--client-id",
+        "ff00aa",
+    ]);
+    // What DHCP keeps for nobody: an address of a host that is not reserved, one in a network
+    // without a scope, one that is no longer used and one on an interface without an identity.
+    let other = |name: &str, mode: &str, mac: Option<&str>, address: Value| {
+        let interface = json!({ "name": "eth0", "mac": mac });
+        let host = json!({ "name": name, "mode": mode, "interfaces": [interface] });
+        let host = api.post("/hosts", &host).expect(201)["item"]["id"].clone();
+        let path = format!("/hosts/{}/interfaces", host.as_str().expect("an id"));
+        let interface = api.get(&path).expect(200)["items"][0]["id"].clone();
+        let mut address = address;
+        address["interface"] = interface.clone();
+        api.post("/addresses", &address).expect(201);
+        interface.as_str().expect("an id").to_owned()
+    };
+    other(
+        "nas",
+        "static",
+        Some("00:00:5e:00:53:02"),
+        json!({ "ip": "192.0.2.22" }),
+    );
+    other(
+        "tv",
+        "reserved",
+        Some("00:00:5e:00:53:03"),
+        json!({ "ip": "198.51.100.23" }),
+    );
+    let old = json!({ "ip": "192.0.2.24", "status": "deprecated" });
+    other("old", "reserved", Some("00:00:5e:00:53:04"), old);
+    let nameless = other("nameless", "reserved", None, json!({ "ip": "192.0.2.25" }));
+
+    let addresses = |args: &[&str]| {
+        let listed = node.client(&[&["dhcp", "reservation"], args, &["--json"]].concat());
+        listed.assert_code(0);
+        let items = listed.json()["items"].as_array().expect("items").clone();
+        let ips = items
+            .iter()
+            .map(|item| item["address"].as_str().expect("an ip").to_owned());
+        ips.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        addresses(&["list"]),
+        ["192.0.2.20", "192.0.2.21", "2001:db8:1::20"]
+    );
+    assert_eq!(
+        addresses(&["list", "--scope", &lan]),
+        ["192.0.2.20", "192.0.2.21"]
+    );
+    assert_eq!(addresses(&["list", "--scope", &bare]), Vec::<String>::new());
+    assert_eq!(
+        addresses(&["show", &printer]),
+        ["192.0.2.20", "2001:db8:1::20"]
+    );
+
+    let table = node.client(&["dhcp", "reservation", "list"]);
+    table.assert_code(0);
+    let cells: Vec<_> = table.stdout.split_whitespace().skip(5).collect();
+    let rows = [
+        [&printer, "printer", "mac", mac, "192.0.2.20", &lan],
+        [&camera, "camera", "client_id", "ff00aa", "192.0.2.21", &lan],
+    ];
+    assert_eq!(cells[..12], rows.concat());
+    node.client(&["dhcp", "reservation", "show", &camera])
+        .assert_code(0)
+        .assert_stdout_contains("address    192.0.2.21")
+        .assert_stdout_contains("client_id  ff00aa");
+    node.client(&["dhcp", "reservation", "show", &nameless])
+        .assert_code(1)
+        .assert_stderr_contains("the interface has no reservation");
+    node.client(&["dhcp", "reservation", "show", &lan])
+        .assert_code(5)
+        .assert_stderr_contains("ipam.not_found");
     server.stop().assert_graceful_shutdown();
 }

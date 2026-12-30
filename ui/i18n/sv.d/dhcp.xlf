@@ -1613,6 +1613,9 @@
       <unit id="errors.dhcp.reservation.leased">
         <segment><source>{ip} is in use by another device, until {until} at the latest. {family, select, v6 {The other device leaves at its next renewal. The new device gets {ip} at its first renewal after {until}.} other {Once it is reserved, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to {ip} at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.}}</source><target>{ip} används av en annan enhet, längst till {until}. {family, select, v6 {Den andra enheten lämnar adressen vid sin nästa förnyelse. Den nya enheten får {ip} vid sin första förnyelse efter {until}.} other {När den är reserverad kan den andra enheten inte förnya den. Den nya enheten behåller eller får en annan adress så länge. Den flyttar till {ip} vid sin nästa förnyelse efter att den andra enheten har lämnat adressen. I ett omfång som inte är auktoritativt behåller båda enheterna det de har tills deras egna lån går ut, så det kan ta en lånetid till.}}</target></segment>
       </unit>
+      <unit id="errors.dhcp.reservation.duplicate">
+        <segment><source>{host} has both {gets} and {ip} reserved in this network, but DHCP gives a device only one of them. It gets {gets}, never {ip}. Remove the address that you do not want.</source><target>{host} har både {gets} och {ip} reserverade i det här nätet, men DHCP ger en enhet bara en av dem. Den får {gets}, aldrig {ip}. Ta bort den adress som du inte vill ha.</target></segment>
+      </unit>
       <unit id="errors.dhcp.store_refused">
         <segment><source>The store refused the lease write. Try again shortly.</source><target>Lagret nekade skrivningen av lånet. Försök igen om en stund.</target></segment>
       </unit>

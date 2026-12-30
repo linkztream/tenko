@@ -256,7 +256,11 @@
       </unit>
       <unit id="setup.result.dhcp.failed.options">
         <notes><note category="description">Setup result: the router and DNS options of the scope could not be set.</note></notes>
-        <segment><source>The scope exists, but its router and DNS servers could not be set: {reason}. Set them on the scope's options tab.</source></segment>
+        <segment><source>The scope exists but is switched off, because its router and DNS servers could not be set: {reason}. Set them on the scope's options tab, then switch the scope on.</source></segment>
+      </unit>
+      <unit id="setup.result.dhcp.failed.enable">
+        <notes><note category="description">Setup result: the finished DHCP scope could not be switched on.</note></notes>
+        <segment><source>The scope exists with its router and DNS servers, but it could not be switched on: {reason}. Switch it on in the scope's settings.</source></segment>
       </unit>
       <unit id="setup.result.dhcp.none">
         <notes><note category="description">Setup result when no DHCP scope was set up during setup.</note></notes>

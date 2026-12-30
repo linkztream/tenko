@@ -5,18 +5,19 @@
 //! - A `reserved` host needs a MAC (for IPv4) or a DUID (for IPv6) on an interface before
 //!   a reservation can be created; the plan warns when one is missing (IPAM-18).
 
-use std::{collections::BTreeSet, net::IpAddr};
+use std::collections::BTreeSet;
 
 use tenko_core::{
     HostId, InterfaceId, ObjectRef, Revision,
     codec::encode_key,
-    dhcp::lease::MAX_CLIENT_ID,
+    dhcp::{lease::MAX_CLIENT_ID, tables::SCOPES},
     ipam::{Address, AssignmentMode, Host, Interface, Site, Tenant},
 };
 use tenko_store::{KeyRange, format};
 
 use super::{
     Planner, clean_name,
+    reserve::reserves,
     tenancy::{name_taken, require_deleted},
 };
 use crate::{
@@ -560,7 +561,9 @@ impl Planner<'_> {
     // ----- IPAM-18 ----------------------------------------------------------------------
 
     /// Warns for every touched `reserved` host that lacks the identifier a reservation
-    /// needs: a MAC (or client identifier) for IPv4, a DUID for IPv6.
+    /// needs: a MAC (or client identifier) for IPv4, a DUID for IPv6. In a network with a DHCP
+    /// scope the interface that holds the address needs it, since DHCP looks at no other one;
+    /// elsewhere one on any interface of the host will do.
     pub(super) fn check_reservations(&mut self) -> IpamResult<()> {
         let hosts: BTreeSet<HostId> = std::mem::take(&mut self.reservation_checks);
         for id in hosts {
@@ -570,9 +573,9 @@ impl Planner<'_> {
             if host.meta.is_deleted() || host.mode != AssignmentMode::Reserved {
                 continue;
             }
-            let mut has_mac = false;
-            let mut has_duid = false;
-            let mut families = BTreeSet::new();
+            // Whether an interface has the identifier for IPv4 and for IPv6, and of each address
+            // the family, whether its own interface has it and whether DHCP looks for it there.
+            let (mut has, mut held) = ([false; 2], Vec::new());
             let keys = self
                 .ws
                 .scan_keys(&HOST_INTERFACES, &KeyRange::prefix(encode_key(&id)))?;
@@ -586,8 +589,11 @@ impl Planner<'_> {
                 if interface.meta.is_deleted() {
                     continue;
                 }
-                has_mac |= identity(&interface, Family::V4).is_some();
-                has_duid |= interface.duid.is_some();
+                let own = [
+                    identity(&interface, Family::V4).is_some(),
+                    interface.duid.is_some(),
+                ];
+                has = [has[0] || own[0], has[1] || own[1]];
                 let addresses = self.ws.scan_keys(
                     &INTERFACE_ADDRESSES,
                     &KeyRange::prefix(encode_key(&interface_id)),
@@ -599,13 +605,18 @@ impl Planner<'_> {
                         && !address.meta.is_deleted()
                         && address.interface == Some(interface_id)
                     {
-                        families.insert(matches!(address.ip, IpAddr::V6(_)));
+                        let family = usize::from(address.ip.is_ipv6());
+                        let scoped = reserves(address.status)
+                            && self.ws.exists(&SCOPES, &address.prefix, false)?;
+                        held.push((family, own[family], scoped));
                     }
                 }
             }
-            let needs_mac = families.contains(&false) && !has_mac;
-            let needs_duid = families.contains(&true) && !has_duid;
-            let needs_any = families.is_empty() && !has_mac && !has_duid;
+            let [needs_mac, needs_duid] = [0, 1].map(|six| {
+                (held.iter())
+                    .any(|(family, own, scoped)| *family == six && !own && (*scoped || !has[six]))
+            });
+            let needs_any = held.is_empty() && has == [false; 2];
             if needs_mac || needs_duid || needs_any {
                 let missing = match (needs_mac, needs_duid) {
                     (true, true) => "MAC address and DUID",

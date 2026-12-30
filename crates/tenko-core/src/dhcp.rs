@@ -222,6 +222,9 @@ pub mod codes {
     /// latest; the reserved client is served from the pool until then (IPAM-23). Params:
     /// `ip`, `until`.
     pub const RESERVATION_LEASED: &str = "dhcp.reservation.leased";
+    /// A warning: the device has two addresses reserved in one network. DHCP gives it `gets`,
+    /// and never `ip`. Params: `ip`, `gets`, `host`.
+    pub const RESERVATION_DUPLICATE: &str = "dhcp.reservation.duplicate";
     /// The store refused the lease write (503, P3-Q14): the client is not answered with a
     /// promise that is not durable. Params: `reason`.
     pub const STORE_REFUSED: &str = "dhcp.store_refused";
@@ -233,7 +236,7 @@ pub mod codes {
     pub const EXPORT_FORMAT: &str = "dhcp.export.format";
 
     /// Every code of the namespace, for the contracts document and its test.
-    pub const ALL: [&str; 40] = [
+    pub const ALL: [&str; 41] = [
         SCOPE_NOT_FOUND,
         SCOPE_EXISTS,
         SCOPE_NOT_NETWORK,
@@ -270,6 +273,7 @@ pub mod codes {
         RESERVATION_NO_IDENTITY,
         RESERVATION_CONFLICT,
         RESERVATION_LEASED,
+        RESERVATION_DUPLICATE,
         STORE_REFUSED,
         NODE_NOT_DHCP,
         MODULE_DISABLED,

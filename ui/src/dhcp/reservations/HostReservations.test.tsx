@@ -50,7 +50,13 @@ const host = { id: "host-1", name: "thermostat-1", mode: "reserved", lock: false
 const eth0 = (extra: Partial<Interface> = {}) => ({ id: "if-1", host: "host-1", name: "eth0", mac: MAC, meta: META, ...extra }) as unknown as Interface;
 const addr = (ip: string, extra: Partial<Address> = {}) => ({ id: `ad-${ip}`, ip, vrf: VRF, status: "active", interface: "if-1", prefix: "p", meta: META, ...extra }) as unknown as Address;
 
-function show(interfaces: Interface[], addresses: Address[]) {
+const page = (items: unknown[]) => HttpResponse.json({ items, next_cursor: null, revision: 1 });
+/** Shows the block; `known` is what IPAM answers for the host: its interfaces and its addresses (left out: the read fails). */
+function show(interfaces: Interface[], addresses: Address[], known: { interfaces?: Interface[]; addresses?: Address[] } = { interfaces, addresses }) {
+  server.use(
+    http.get("/api/v1/hosts/host-1/interfaces", () => (known.interfaces ? page(known.interfaces) : problem(500, "sys.internal"))),
+    http.get("/api/v1/addresses", ({ request }) => (known.addresses && new URL(request.url).searchParams.get("host") === host.id ? page(known.addresses) : problem(500, "sys.internal"))),
+  );
   return renderRoute(() => <HostReservations host={host} interfaces={interfaces} addresses={addresses} />, { url: "/ipam/hosts/thermostat-1", path: "/ipam/hosts/:fqdn" });
 }
 const rows = () => screen.queryAllByTestId("host-reservation");
@@ -319,6 +325,47 @@ describe("a reservation that is not served", () => {
     expect(row.dataset.lease).toBe("active");
   });
 
+  it("says of two addresses of one device in a network which one it gets, also on the page of one of them", async () => {
+    const both = [addr("192.0.2.41"), addr("192.0.2.42")];
+    show([eth0()], both);
+    await loaded(2);
+    expect(rowOf("192.0.2.41").dataset.state).toBe("served");
+    expect(rowOf("192.0.2.42").dataset.state).toBe("duplicate");
+    const said = "Not given out. The device gets 192.0.2.41.";
+    expect(within(rowOf("192.0.2.42")).getByTestId("host-reservation-state-tag").textContent).toBe(said);
+    cleanup();
+    // The page of one address hands over that address and its interface alone.
+    const subscribe = vi.spyOn(events, "subscribe");
+    const known = { interfaces: [eth0()], addresses: both };
+    show([eth0()], [both[1]!], known);
+    await loaded(1);
+    expect(within(rowOf("192.0.2.42")).getByTestId("host-reservation-state-tag").textContent).toBe(said);
+    // It follows the other address and its interface, which only IPAM tells of.
+    let revision = db.revision + 100_000;
+    const tell = (kind: string) => {
+      const event: ApiEvent = { topic: "ipam", type: "ipam", objects: [{ kind, id: "other" }], deleted: [], revision: ++revision, data: {} };
+      subscribe.mock.calls.filter(([topic]) => topic === "ipam").forEach(([, handler]) => handler(event));
+    };
+    known.addresses = [both[1]!];
+    tell("address");
+    await waitFor(() => expect(rowOf("192.0.2.42").dataset.state).toBe("served"));
+    known.addresses = both;
+    tell("interface");
+    await waitFor(() => expect(rowOf("192.0.2.42").dataset.state).toBe("duplicate"));
+  });
+
+  it.each([
+    ["addresses", { interfaces: [eth0()] }],
+    ["interfaces", { addresses: [addr("192.0.2.41"), addr("192.0.2.42")] }],
+  ])("does not say what the device gets when the %s of its host cannot be read", async (_, known) => {
+    show([eth0()], [addr("192.0.2.42")], known);
+    await loaded();
+    await settled("192.0.2.42");
+    expect(rowOf("192.0.2.42").dataset.state).toBe("unknown");
+    expect(within(rowOf("192.0.2.42")).getByTestId("host-reservation-state-tag").textContent).toBe("Unknown: the other addresses of the device could not be read. Reload the page.");
+    expect(within(rowOf("192.0.2.42")).getByTestId("host-reservation-no-lease")).toBeTruthy();
+  });
+
   it("says so when the dhcp role does not run on this server", async () => {
     server.use(http.get("/api/v1/nodes/:id/dhcp", () => problem(409, "dhcp.node.not_dhcp")));
     show([eth0()], [addr("192.0.2.41")]);
@@ -542,14 +589,9 @@ describe("the options of a reservation", () => {
     const stamp = (delegation?: string) => ({ at: STAMPED.at, by: { kind: "user", id: "u", session: "s", strength: "password", ...(delegation ? { delegation } : {}) } });
     return eth0({ meta: { ...META, created: stamp(created), updated: stamp(updated) } as unknown as Interface["meta"] });
   };
-  /** Opens the options from the row of `ip`; `known` is what IPAM answers for the addresses of the host (null: it refuses). */
+  /** Opens the options from the row of `ip`; `known` is what IPAM answers for the addresses of the host (null: the read fails). */
   const openOptions = async (interfaces: Interface[], addresses: Address[], ip = V4, known: Address[] | null = addresses) => {
-    server.use(
-      http.get("/api/v1/addresses", ({ request }) =>
-        known && new URL(request.url).searchParams.get("host") === host.id ? HttpResponse.json({ items: known, next_cursor: null, revision: 1 }) : problem(400, "sys.invalid_query"),
-      ),
-    );
-    show(interfaces, addresses);
+    show(interfaces, addresses, { interfaces, ...(known && { addresses: known }) });
     await loaded(addresses.length);
     fireEvent.click(within(rowOf(ip)).getByTestId("host-reservation-options"));
     const dialog = await screen.findByTestId("dialog-options");

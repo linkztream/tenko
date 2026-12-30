@@ -13,6 +13,9 @@
 //! gives that address outside the pools too, where nothing is left of it for a later plan to see.
 //! A reservation that gets another client needs no such write, since the lease rows let one
 //! client at a time have the address.
+//!
+//! A new reservation is judged against the other reservations of its host too: a device with two
+//! addresses reserved in one network gets one of them, and the plan says which.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,7 +30,7 @@ use tenko_core::{
         lease::{reserved_key, windows_key},
         tables::{LEASES, LEASES6, SCOPES},
     },
-    ipam::{Address, AssignmentMode, Interface, Prefix, RangeRole},
+    ipam::{Address, AssignmentMode, Host, Interface, Prefix, RangeRole},
 };
 
 use super::{Planner, reserve::reserves};
@@ -96,7 +99,12 @@ impl Planner<'_> {
         let (mut refused, mut latest) = (Vec::new(), Timestamp::UNIX_EPOCH);
         let mut taken = BTreeMap::<PrefixId, Vec<(IpAddr, bool)>>::new();
         let mut ended = BTreeSet::<PrefixId>::new();
-        for id in self.addresses_in_changes()? {
+        let mut devices = BTreeSet::<(HostId, PrefixId, Vec<u8>)>::new();
+        // A reservation that is asked for is judged also when it is in place.
+        let asked: BTreeSet<_> = (self.options.reservation.iter())
+            .map(|check| check.address)
+            .collect();
+        for id in &self.addresses_in_changes()? | &asked {
             let (before, after) = (old.placed(id)?, self.placed(id)?);
             if let Some((was, _, Use::Reserved(_))) = &before
                 && !matches!(&after, Some((is, _, Use::Reserved(_))) if is.ip == was.ip)
@@ -111,8 +119,11 @@ impl Planner<'_> {
                 let there = !fixed || before.interface == address.interface;
                 before.ip == ip && (address.interface.is_none() || (was == now && there))
             });
-            if kept || now == Use::Dynamic {
+            if (kept && !asked.contains(&id)) || now == Use::Dynamic {
                 continue;
+            }
+            if let (Use::Reserved(key), Some(on)) = (&now, &interface) {
+                devices.insert((on.host, address.prefix, key.clone()));
             }
             // DHCP keys a reservation by the client identifier or the DUID when there is one: a
             // row of the MAC address alone keeps the address from it.
@@ -150,6 +161,9 @@ impl Planner<'_> {
         if !refused.is_empty() {
             return Err(leased(refused, latest));
         }
+        for (host, prefix, key) in devices {
+            self.check_duplicate(host, prefix, &key)?;
+        }
         for prefix in ended {
             // Freeing an address is never refused, so a takeover's hold is not asked. A scope that is
             // off has no lease under way, and the takeover that prepares it expects its row.
@@ -169,6 +183,45 @@ impl Planner<'_> {
                 let (prefix, _) = self.load::<Prefix>(prefix)?;
                 self.rewrite_dhcp_scope(&prefix)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Warns of the addresses of the network that are reserved for the client `key` of the host and
+    /// that it never gets: DHCP gives it the first one, by interface and address id (`tenko-dhcp`,
+    /// `config/image.rs`). The old and the new address of a move lie in different networks.
+    fn check_duplicate(&mut self, host: HostId, prefix: PrefixId, key: &[u8]) -> IpamResult<()> {
+        if !self.ws.exists(&SCOPES, &prefix, false)? {
+            return Ok(());
+        }
+        let mut same = Vec::new();
+        for on in self.interfaces_of(host, false)? {
+            for address in self.addresses_of(on.id, false)? {
+                let own = identity(&on, Family::of(address.ip));
+                if address.prefix == prefix
+                    && reserves(address.status)
+                    && own.as_deref() == Some(key)
+                {
+                    same.push(address);
+                }
+            }
+        }
+        let Some((first, others)) = same.split_first() else {
+            return Ok(());
+        };
+        let name = self.load::<Host>(host)?.0.name;
+        for other in others {
+            let (ip, gets) = (other.ip, first.ip);
+            let message = format!(
+                "host {name} has {gets} and {ip} reserved in one network: DHCP gives it {gets}, and never {ip}"
+            );
+            let params = [
+                ("ip", ip.to_string()),
+                ("gets", gets.to_string()),
+                ("host", name.to_string()),
+            ];
+            let code = dhcp_codes::RESERVATION_DUPLICATE;
+            self.warn(code, message, Some(other.id.into()), &params, false);
         }
         Ok(())
     }

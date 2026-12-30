@@ -263,6 +263,8 @@ describe("a host that is registered already", () => {
     expect(field(d, "reserve-mac").value).toBe(TV_MAC);
     expect(sentences(d)).toContain("dhcp.reserve.will.interface_mac_kept");
     fireEvent.click(within(d).getByTestId("form-submit"));
+    // The host has a reserved address in the network already.
+    await confirmPlan();
     await within(d).findByTestId("reserve-done");
     expect(applied(writes()).map((w) => w.body)).toMatchObject([{ host: HOST_IDS[TV], interface: INTERFACE_IDS[TV], mac: TV_MAC }]);
   });
@@ -289,6 +291,7 @@ describe("a host that is registered already", () => {
     await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS[TV]));
     expect(within(d).queryByTestId("reserve-mac-host")).toBeNull();
     fireEvent.click(within(d).getByTestId("form-submit"));
+    await confirmPlan();
     await within(d).findByTestId("reserve-done");
     expect(applied(writes()).map((w) => w.body)).toMatchObject([{ host: HOST_IDS[TV], interface: INTERFACE_IDS[TV] }]);
     expect(ipamState().data.host.size).toBe(hosts);
@@ -561,9 +564,10 @@ describe("from the lease list", () => {
     expect(sentence(d, "dhcp.reserve.will.host_mode")).toBe("Host laptop-ak becomes reserved (it is dynamic now).");
     expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(within(d).getByTestId("form-submit"));
+    // The lease is the client's own: nothing to warn of but the other address of the host, 192.0.2.20.
+    await confirmPlan();
     const done = await within(d).findByTestId("reserve-done");
-    // The lease is the client's own: nothing to warn of.
-    expect(within(done).queryByTestId("reserve-warning")).toBeNull();
+    expect(within(done).getAllByTestId("reserve-warning").map((w) => w.textContent)).toEqual([expect.stringContaining("reserved in this network, but DHCP gives a device only one of them")]);
     const created = [...ipamState().data.address.values()].find((a) => a.ip === "192.0.2.104" && !a.meta.deleted);
     expect(created?.interface).toBe(INTERFACE_IDS["laptop-ak"]);
   });
@@ -671,6 +675,37 @@ describe("from the lease list", () => {
     );
     expect(within(box).queryByTestId("reserve-holder")).toBeNull();
     expect(printerMode()).toBe("static");
+  });
+
+  it("asks when the device has a reserved address in the network already, and shows which one it gets", async () => {
+    const reserve = (o: object, ip: string) => api.post("/api/v1/addresses/reserve", { query: o as never, body: { ip, host: HOST_IDS["printer-1"] } as never });
+    await reserve({}, "192.0.2.30");
+    await api.post("/api/v1/addresses", { body: { ip: "192.0.2.77", interface: null } as never });
+    // Its own lease: the box names no other device.
+    grantMockLease({ mac: "00:00:5e:00:53:1e", addr: "192.0.2.77" });
+    const writes = recordWrites();
+    openAddress("192.0.2.77");
+    const page = await addressPage("192.0.2.77");
+    fireEvent.click(await within(page).findByTestId("address-reserve", {}, { timeout: READ_TIMEOUT }));
+    const d = await dialog();
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "00:00:5e:00:53:1e" } });
+    fireEvent.click(await within(d).findByRole("button", { name: "Use printer-1" }));
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    fireEvent.click(within(d).getByTestId("form-submit"));
+
+    const ids = new Map([...ipamState().data.address.values()].filter((a) => ["192.0.2.30", "192.0.2.77"].includes(a.ip)).map((a) => [a.id, a.ip]));
+    const [gets, never] = [...ids.keys()].sort().map((id) => ids.get(id)!);
+    const said = `printer-1 has both ${gets} and ${never} reserved in this network, but DHCP gives a device only one of them. It gets ${gets}, never ${never}. Remove the address that you do not want.`;
+    const box = await screen.findByTestId("dialog-plan");
+    expect((await within(box).findByTestId("plan-warnings")).textContent).toBe(said);
+    expect(within(box).queryByTestId("reserve-holder")).toBeNull();
+    expect(applied(writes())).toEqual([]);
+    await confirmPlan();
+    const done = await within(d).findByTestId("reserve-done");
+    expect(within(done).getByTestId("reserve-warning").textContent).toBe(said);
+    const shown = await within(done).findByTestId("host-reservation");
+    expect(shown.dataset.key).toBe("192.0.2.77");
+    expect(shown.dataset.state).toBe(never === "192.0.2.77" ? "duplicate" : "served");
   });
 
   it("fills in no device that has the address now", async () => {

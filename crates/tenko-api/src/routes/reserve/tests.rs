@@ -539,6 +539,28 @@ async fn t2_both_routes_warn_of_a_row_that_keeps_the_address_from_its_new_device
     }
 }
 
+/// Issues 236 and 249: a second address reserved for one device in one network warns, in the dry
+/// run, in the write and when the same request finds it in place.
+#[tokio::test]
+async fn a_second_address_for_a_device_in_a_network_warns_every_time_it_is_asked_for() {
+    let (api, _) = network(true).await;
+    let mac = "02:00:5e:10:00:50";
+    let first = json!({ "ip": "192.0.2.50", "new_host": "nas50", "mac": mac });
+    let first = api.post("/addresses/reserve", &first).await;
+    first.assert_json(200);
+    assert_eq!(first.body["warnings"], json!([]));
+    let second = json!({ "ip": "192.0.2.51", "host": first.body["host"]["id"], "mac": mac });
+    for (query, unchanged) in [("?dry_run=true", false), ("", false), ("", true)] {
+        let path = format!("/addresses/reserve{query}");
+        let reply = api.post(&path, &second).await;
+        reply.assert_json(200);
+        assert_eq!(reply.body["unchanged"], unchanged, "{path}");
+        let warnings = reply.body["warnings"].as_array().expect("warnings");
+        let codes: Vec<_> = warnings.iter().map(|w| &w["code"]).collect();
+        assert_eq!(codes, ["dhcp.reservation.duplicate"], "{path}: {unchanged}");
+    }
+}
+
 /// T1 over HTTP: the dry run and the write answer the same 409 with the field, and nothing is
 /// written.
 #[tokio::test]

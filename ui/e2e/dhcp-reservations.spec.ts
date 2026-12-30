@@ -5,7 +5,8 @@
 // no lease yet; once a relay agent of the test (support/dhcp-client.ts) took the lease for the
 // host's MAC, the block shows the reserved address leased and active, without a reload. The second
 // host shows the IPAM-18 case: no identity, so no reservation. A leased address is reserved for a
-// registered host, which the dialog finds and offers. Swedish rendering of the block.
+// registered host, which the dialog finds and offers. A second address reserved for one device: the
+// dialog asks, and the device gets the one that the host page names. Swedish rendering of the block.
 //
 // NO FAKES: the IPAM, scope and lease routes, the DHCP engine and its feed from the store are the
 // real ones. Documentation values only: 192.0.2.0/24, MAC 00:00:5e:00:53:xx.
@@ -137,6 +138,34 @@ test("a leased address is reserved for a host that is registered: found by its n
   expect(await hosts()).toBe(before);
   const interfaces = await api.get<Items<Schemas["Interface"]>>(`/hosts/${tablet.id}/interfaces`);
   expect(interfaces.items.map((i) => [i.name, i.mac, i.client_id ?? null])).toEqual([["wlan0", TABLET_MAC, null]]);
+});
+
+test("a second reserved address of a device: the dialog asks, and the device gets the address that the host page names", async ({ page, api, signedIn, relay }) => {
+  void signedIn;
+  await arrange(api);
+  const second = "192.0.2.22";
+  await api.post("/addresses", { ip: second });
+
+  await page.goto(`/ipam/addresses/${second}`);
+  await page.getByTestId("address-reserve").click();
+  const dialog = page.getByTestId("dialog-reserve");
+  await dialog.getByTestId("field-reserve-mac").fill(PRINTER_MAC);
+  await dialog.getByTestId("reserve-mac-host").getByRole("button").click();
+  await expect(dialog.getByTestId("field-reserve-iface").locator("option:checked")).toContainText("eth0");
+  await dialog.getByTestId("form-submit").click();
+  const warning = page.getByTestId("plan-warnings");
+  await expect(warning).toContainText(PRINTER_IP);
+  await expect(warning).toContainText(second);
+  await expect(page.getByTestId("reserve-holder")).toHaveCount(0);
+  await page.getByTestId("plan-confirm").click();
+  await expect(dialog.getByTestId("reserve-done")).toBeVisible();
+
+  await page.goto(`/ipam/hosts/${PRINTER}`);
+  const rows = page.getByTestId("host-reservations").getByTestId("host-reservation");
+  await expect(rows).toHaveCount(2);
+  const served = page.locator('[data-testid="host-reservation"][data-state="served"]');
+  await expect(page.locator('[data-testid="host-reservation"][data-state="duplicate"]')).toHaveCount(1);
+  await expect(served).toHaveAttribute("data-key", await relay.dora({ mac: PRINTER_MAC, hostname: "printer", network: NETWORK }));
 });
 
 test.describe("in Swedish", () => {

@@ -7,6 +7,7 @@
 import type { AssignmentMode, Host, Interface, ObjectRef } from "../../types";
 import { ASSIGNMENT_MODES } from "../../types";
 import { Problem, fieldError } from "../reply";
+import { reserves, scopeServes } from "../routes-reserve";
 import {
   Body,
   hexDigits,
@@ -406,7 +407,8 @@ export function restoreHost(ws: Workspace, id: string, expected: number | null):
 
 /**
  * Warns for every touched `reserved` host that lacks the identifier a reservation needs: a
- * MAC (or client identifier) for IPv4, a DUID for IPv6.
+ * MAC (or client identifier) for IPv4, a DUID for IPv6. In a network with a DHCP scope the
+ * interface that holds the address needs it, elsewhere one on any interface of the host will do.
  */
 export function checkReservations(ws: Workspace): void {
   const hosts = [...ws.reservationChecks];
@@ -414,17 +416,20 @@ export function checkReservations(ws: Workspace): void {
   for (const id of hosts) {
     const host = ws.get("host", id);
     if (!host || host.meta.deleted || host.mode !== "reserved") continue;
-    let hasMac = false;
-    let hasDuid = false;
-    const families = new Set<4 | 6>();
+    let [hasMac, hasDuid] = [false, false];
+    const held: { v6: boolean; own: boolean; scoped: boolean }[] = [];
     for (const iface of ws.interfacesOf(id)) {
-      hasMac ||= iface.mac != null || iface.client_id != null;
-      hasDuid ||= iface.duid != null;
-      for (const address of ws.addressesOfInterface(iface.id)) families.add(ipOf(address.ip).version);
+      const [mac, duid] = [iface.mac != null || iface.client_id != null, iface.duid != null];
+      hasMac ||= mac;
+      hasDuid ||= duid;
+      for (const address of ws.addressesOfInterface(iface.id)) {
+        const v6 = ipOf(address.ip).version === 6;
+        held.push({ v6, own: v6 ? duid : mac, scoped: reserves(address.status) && scopeServes(address.prefix) });
+      }
     }
-    const needsMac = families.has(4) && !hasMac;
-    const needsDuid = families.has(6) && !hasDuid;
-    const needsAny = families.size === 0 && !hasMac && !hasDuid;
+    const needs = (v6: boolean, has: boolean) => held.some((a) => a.v6 === v6 && !a.own && (a.scoped || !has));
+    const [needsMac, needsDuid] = [needs(false, hasMac), needs(true, hasDuid)];
+    const needsAny = held.length === 0 && !hasMac && !hasDuid;
     if (!needsMac && !needsDuid && !needsAny) continue;
     const missing =
       needsMac && needsDuid ? "MAC address and DUID" : needsMac ? "MAC address" : needsDuid ? "DUID" : "MAC address or DUID";

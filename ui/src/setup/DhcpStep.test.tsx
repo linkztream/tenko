@@ -224,6 +224,7 @@ describe("the DHCP step of the wizard", () => {
     expect(scope.lease).toMatchObject({ default_secs: 172_800, min_secs: 3600, max_secs: 604_800 });
     const options = state.optionSets.get(`scope:${scope.prefix}`)?.values ?? [];
     expect(options.map((o) => [o.code, o.data])).toEqual([[3, "c0000201"], [6, "c000020d"]]);
+    expect(scope.enabled).toBe(true);
     expect(screen.getByTestId("setup-dhcp-scope-link").getAttribute("href")).toContain(`/dhcp/scopes/${scope.prefix}`);
   });
 
@@ -260,6 +261,31 @@ describe("the DHCP step of the wizard", () => {
     const failed = await screen.findByTestId("setup-dhcp-failed");
     expect(failed.textContent).toContain("The network and its pool exist, but the scope could not be created");
     expect(screen.getByTestId("setup-result-dhcp").dataset.state).toBe("failed");
+  });
+
+  it.each([
+    ["put", "/api/v1/dhcp/option-sets/:owner", "The scope exists but is switched off, because its router and DNS servers could not be set", 0],
+    ["patch", "/api/v1/dhcp/scopes/:prefix", "The scope exists with its router and DNS servers, but it could not be switched on", 2],
+  ] as const)("leaves the scope off when its %s request fails, and says so", async (method, path, text, written) => {
+    server.use(
+      http[method](path, () =>
+        HttpResponse.json(
+          { type: "about:blank", status: 503, code: "sys.unavailable", title: "Unavailable", detail: "no answer", params: {} },
+          { status: 503, headers: { "content-type": "application/problem+json" } },
+        ),
+      ),
+    );
+    await toDhcp();
+    const before = new Set(dhcpState().scopes.map((s) => s.prefix));
+    completeScope();
+    next();
+    await heading("Review and finish");
+    next();
+    await heading("Setup complete");
+    expect((await screen.findByTestId("setup-dhcp-failed")).textContent).toContain(text);
+    const added = dhcpState().scopes.filter((s) => !before.has(s.prefix));
+    expect(added.map((s) => s.enabled)).toEqual([false]);
+    expect(dhcpState().optionSets.get(`scope:${added[0]!.prefix}`)?.values ?? []).toHaveLength(written);
   });
 
   it("says it has nothing to set when the node does not take the dhcp role", async () => {

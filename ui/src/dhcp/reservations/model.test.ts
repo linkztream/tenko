@@ -89,7 +89,7 @@ describe("the rows of a host", () => {
     expect(rows.map((r) => [r.address.ip, r.family, r.state])).toEqual([
       ["192.0.2.41", "v4", "served"],
       ["192.0.2.47", "v4", "no_identity"],
-      ["192.0.2.50", "v4", "served"],
+      ["192.0.2.50", "v4", "duplicate"],
       ["2001:db8:0:10::41", "v6", "no_scope"],
       ["2001:db8:0:10::42", "v6", "no_scope"],
     ]);
@@ -113,6 +113,45 @@ describe("the rows of a host", () => {
   it("keys the reservation by the client identifier when the interface has one", () => {
     const { rows } = reservationRows([iface("eth0", { mac: MAC, client_id: "010203" })], [address("192.0.2.41", "eth0")], [LAN], true);
     expect(rows[0]?.identity).toEqual({ kind: "client_id", value: "010203" });
+  });
+
+  it("says which address a device gets when it has several reserved in one network: the first by interface and id", () => {
+    const off = scope("off", "198.51.100.0/24", { enabled: false });
+    const lan6 = scope("lan6", "2001:db8:0:10::/64");
+    const { rows } = reservationRows(
+      [eth0, iface("eth1", { mac: "00-00-5E-00-53-29" }), iface("eth2", { mac: "00:00:5e:00:53:2a" }), iface("eth3", { mac: MAC, client_id: "ff00aa" })],
+      [
+        address("192.0.2.41", "eth0", { id: "b" }),
+        address("192.0.2.50", "eth0", { id: "a" }),
+        address("192.0.2.51", "eth1", { id: "0" }),
+        address("192.0.2.52", "eth2"),
+        address("192.0.2.53", "eth3"),
+        address("198.51.100.7", "eth0", { id: "c" }),
+        address("198.51.100.8", "eth0", { id: "d" }),
+        address("203.0.113.9", "eth0"),
+        address("203.0.113.10", "eth0"),
+        address("2001:db8:0:10::1", "eth0", { id: "e" }),
+        address("2001:db8:0:10::2", "eth0", { id: "f" }),
+      ],
+      [LAN, off, lan6],
+      true,
+    );
+    expect(rows.map((r) => [r.address.ip, r.state, r.gets])).toEqual([
+      ["192.0.2.41", "duplicate", "192.0.2.50"],
+      ["192.0.2.50", "served", undefined],
+      ["192.0.2.51", "duplicate", "192.0.2.50"],
+      ["192.0.2.52", "served", undefined],
+      ["192.0.2.53", "served", undefined],
+      ["198.51.100.7", "scope_disabled", undefined],
+      ["198.51.100.8", "scope_disabled", undefined],
+      ["203.0.113.9", "no_scope", undefined],
+      ["203.0.113.10", "no_scope", undefined],
+      ["2001:db8:0:10::1", "served", undefined],
+      ["2001:db8:0:10::2", "duplicate", "2001:db8:0:10::1"],
+    ]);
+    // A server without the role gives out neither.
+    const idle = reservationRows([eth0], [address("192.0.2.41", "eth0"), address("192.0.2.50", "eth0")], [LAN], false);
+    expect(idle.rows.map((r) => [r.state, r.gets])).toEqual([["not_serving", undefined], ["not_serving", undefined]]);
   });
 
   it("marks an address outside every scope and a disabled scope", () => {

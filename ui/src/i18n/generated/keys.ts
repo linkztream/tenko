@@ -2489,9 +2489,11 @@ export type MessageKey =
   | "dhcp.reservations.options_takeover"
   | "dhcp.reservations.scope_none"
   | "dhcp.reservations.scope_setup"
+  | "dhcp.reservations.state_duplicate"
   | "dhcp.reservations.state_not_serving"
   | "dhcp.reservations.state_scope_disabled"
   | "dhcp.reservations.state_served"
+  | "dhcp.reservations.state_unknown"
   | "dhcp.reservations.title"
   | "dhcp.reservations.windows_hint"
   | "dhcp.reservations.windows_mirrored"
@@ -4769,6 +4771,7 @@ export type MessageKey =
   | "errors.dhcp.pool.not_pool"
   | "errors.dhcp.pool.outside"
   | "errors.dhcp.reservation.conflict"
+  | "errors.dhcp.reservation.duplicate"
   | "errors.dhcp.reservation.leased"
   | "errors.dhcp.reservation.no_identity"
   | "errors.dhcp.scope.attached"
@@ -8249,6 +8252,7 @@ export type MessageKey =
   | "setup.result.dhcp.config_help"
   | "setup.result.dhcp.copied"
   | "setup.result.dhcp.copy"
+  | "setup.result.dhcp.failed.enable"
   | "setup.result.dhcp.failed.options"
   | "setup.result.dhcp.failed.pool"
   | "setup.result.dhcp.failed.prefix"
@@ -9410,6 +9414,7 @@ export interface MessageArgs {
   "dhcp.ra.state.unavailable": { reason: string | number };
   "dhcp.reservations.lease_ends": { when: string | number };
   "dhcp.reservations.lease_other": { client: string | number };
+  "dhcp.reservations.state_duplicate": { ip: string | number };
   "dhcp.reserve.find_retired": { host: string | number };
   "dhcp.reserve.holder": { device: string | number };
   "dhcp.reserve.host_option": { mode: string | number; name: string | number };
@@ -9856,6 +9861,7 @@ export interface MessageArgs {
   "errors.dhcp.lease_times.invalid": { field: string | number };
   "errors.dhcp.option_def.in_use": { by: string | number };
   "errors.dhcp.policy.invalid": { field: string | number };
+  "errors.dhcp.reservation.duplicate": { gets: string | number; host: string | number; ip: string | number };
   "errors.dhcp.reservation.leased": { family: string; ip: string | number; until: string | number };
   "errors.dhcp.scope.invalid": { field: string | number };
   "errors.dhcp.settings.invalid": { field: string | number };
@@ -9881,6 +9887,7 @@ export interface MessageArgs {
   "errors.ipam.bulk.wrong_collection": { index: string | number };
   "errors.ipam.host.locked": { host: string | number };
   "errors.ipam.host.reinstate_skipped": { cause: string; ip: string | number };
+  "errors.ipam.host.reservation_identifier": { host: string | number };
   "errors.ipam.immutable": { field: string | number };
   "errors.ipam.in_use": { kind: string | number };
   "errors.ipam.interface.duplicate_mac": { mac: string | number };
@@ -10627,6 +10634,7 @@ export interface MessageArgs {
   "setup.profile.table.aside": { shown: string | number; total: string | number };
   "setup.profile.table.title": { profile: string | number };
   "setup.result.codes.lede": { user: string | number };
+  "setup.result.dhcp.failed.enable": { reason: string | number };
   "setup.result.dhcp.failed.options": { reason: string | number };
   "setup.result.dhcp.failed.pool": { reason: string | number };
   "setup.result.dhcp.failed.prefix": { reason: string | number };
@@ -13259,9 +13267,11 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reservations.options_takeover",
   "dhcp.reservations.scope_none",
   "dhcp.reservations.scope_setup",
+  "dhcp.reservations.state_duplicate",
   "dhcp.reservations.state_not_serving",
   "dhcp.reservations.state_scope_disabled",
   "dhcp.reservations.state_served",
+  "dhcp.reservations.state_unknown",
   "dhcp.reservations.title",
   "dhcp.reservations.windows_hint",
   "dhcp.reservations.windows_mirrored",
@@ -15539,6 +15549,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dhcp.pool.not_pool",
   "errors.dhcp.pool.outside",
   "errors.dhcp.reservation.conflict",
+  "errors.dhcp.reservation.duplicate",
   "errors.dhcp.reservation.leased",
   "errors.dhcp.reservation.no_identity",
   "errors.dhcp.scope.attached",
@@ -19019,6 +19030,7 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.result.dhcp.config_help",
   "setup.result.dhcp.copied",
   "setup.result.dhcp.copy",
+  "setup.result.dhcp.failed.enable",
   "setup.result.dhcp.failed.options",
   "setup.result.dhcp.failed.pool",
   "setup.result.dhcp.failed.prefix",

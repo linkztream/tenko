@@ -20,6 +20,7 @@ use std::{
 };
 
 use engine_world::{Ask, SERVER, at, ip, mac, source_of};
+use serde_json::{Value, json};
 use tenko_core::{
     AddressId, HostId, InterfaceId, NodeId, PrefixId, Principal, RequestCtx, SessionId, Timestamp,
     UserId, VrfId,
@@ -68,6 +69,23 @@ fn person() -> RequestCtx {
 /// The MAC address of client `k`, as IPAM writes it.
 fn mac_text(k: u8) -> tenko_core::MacAddr {
     tenko_core::MacAddr::new(engine_world::mac(k))
+}
+
+/// An authoritative scope with one-hour leases, switched on.
+fn new_scope(prefix: PrefixId) -> NewScope {
+    NewScope {
+        prefix,
+        enabled: Some(true),
+        lease: Some(LeaseTimes::fixed(3_600)),
+        authoritative: Some(true),
+        server_id: None,
+        ddns: None,
+        shared_network: None,
+        restricted: false,
+        classes: Vec::new(),
+        description: None,
+        v6: None,
+    }
 }
 
 /// The rows: `192.0.2.0/24` with the four-address pool .100 to .103, an authoritative scope
@@ -131,17 +149,8 @@ impl Rows {
                 .create_scope(
                     &person(),
                     NewScope {
-                        prefix,
-                        enabled: Some(true),
-                        lease: Some(LeaseTimes::fixed(3_600)),
-                        authoritative: Some(true),
-                        server_id: None,
-                        ddns: None,
                         shared_network: network,
-                        restricted: false,
-                        classes: Vec::new(),
-                        description: None,
-                        v6: None,
+                        ..new_scope(prefix)
                     },
                     true,
                 )
@@ -830,6 +839,74 @@ async fn t17_in_a_scope_that_is_not_authoritative_the_new_device_waits_for_its_o
     assert_eq!(server.ends(own), at(900 + 3_600), "its own lease runs out");
     let next = dora(&mut server, 0x21, None, at(4_501), &mut scratch);
     assert_eq!(next, Some(held));
+}
+
+/// Issue 236: a device has two addresses reserved in one network. DHCP gives it the one that the
+/// warning of IPAM names, whichever was saved first, and the other one once that one is removed.
+#[tokio::test]
+async fn the_device_gets_the_address_that_the_warning_of_a_second_one_names() {
+    let mut scratch = Scratch::new();
+    for (six, newer_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (rows, _) = Rows::new(false).await;
+        let config = ConfigService::with_direct_jobs(Arc::clone(&rows.store));
+        let commands =
+            |list: Value| -> Vec<IpamCommand> { serde_json::from_value(list).expect("commands") };
+        let mut ips = ["192.0.2.102", "192.0.2.103"];
+        if six {
+            ips = ["2001:db8:1::102", "2001:db8:1::103"];
+            let prefix = PrefixId::generate();
+            let network = json!([{ "op": "create_prefix", "args": { "id": prefix, "cidr": "2001:db8:1::/64" } }]);
+            rows.write(commands(network)).await;
+            let (cx, scope) = (person(), new_scope(prefix));
+            let made = config.create_scope(&cx, scope, true).await;
+            made.expect("the scope");
+        }
+        let interface = InterfaceId::generate();
+        let mut ids = [(); 2].map(|()| AddressId::generate());
+        ids.sort_unstable();
+        if newer_first {
+            ids.reverse();
+        }
+        let address = |n: usize| {
+            json!({ "op": "create_address",
+                "args": { "id": ids[n], "ip": ips[n], "interface": interface } })
+        };
+        let first = json!([
+            { "op": "create_host", "args": { "name": "camera", "mode": "reserved",
+                "interfaces": [{ "id": interface, "name": "eth0", "mac": mac_text(0x21) }] } },
+            address(0),
+        ]);
+        rows.write(commands(first)).await;
+        let second = commands(json!([address(1)]));
+        let options = PlanOptions::default();
+        let saved = rows.ipam.execute(&second, &person(), &options).await;
+        let told = saved.expect("saved").warnings;
+        let told = told.iter().find(|w| w.code == "dhcp.reservation.duplicate");
+        let told = &told.expect("the warning").params;
+
+        let mut server = Server::new(rows.image().await);
+        let given = |server: &mut Server, now, scratch: &mut Scratch| {
+            if six {
+                let mut kept = server.image.v6().reservations().iter();
+                return kept.next().map(|kept| kept.addr.to_string());
+            }
+            dora(server, 0x21, None, at(now), scratch).map(|addr| addr.to_string())
+        };
+        let first = given(&mut server, 0, &mut scratch);
+        assert_eq!(first.as_ref(), Some(&told["gets"]));
+        let n = usize::from(told["gets"] == ips[1]);
+        let remove = json!([{ "op": "delete",
+            "args": { "object": { "kind": "address", "id": ids[n] }, "cascade": false } }]);
+        rows.write(commands(remove)).await;
+        server.image = rows.image().await;
+        if !six {
+            let renewal = server.run(&renew(0x21, ip(&told["gets"])), at(1_800), &mut scratch);
+            let refused = reply(&renewal, &scratch).map(|reply| reply.0);
+            assert_eq!(refused, Some(MessageType::Nak));
+        }
+        let then = given(&mut server, 1_800, &mut scratch);
+        assert_eq!(then.as_ref(), Some(&told["ip"]));
+    }
 }
 
 /// T17, DHCPv6: the old device leaves at its renewal, with another address and lifetime 0 on

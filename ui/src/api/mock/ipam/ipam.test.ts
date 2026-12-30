@@ -1630,7 +1630,9 @@ describe("addresses", () => {
 
   it("admits the reservation of a host inside a DHCP pool without a warning", async () => {
     // IPAM-23: the pool keeps a reserved address for its client.
-    const reserved = await post<Write<Address>>(`${V}/addresses`, { ip: "192.0.2.150", interface: INTERFACE_IDS.nas });
+    const scanner = await post<Write<Host>>(`${V}/hosts`, { name: "scanner", mode: "reserved", interfaces: [{ name: "eth0", mac: "00:00:5e:00:53:72" }] });
+    const [eth0] = (await get<Page<Interface>>(`${V}/hosts/${scanner.body.item!.id}/interfaces`)).body.items;
+    const reserved = await post<Write<Address>>(`${V}/addresses`, { ip: "192.0.2.150", interface: eth0!.id });
     expect(reserved.status).toBe(201);
     expect(reserved.body.warnings).toEqual([]);
     const fixed = await post<Write<Address>>(`${V}/addresses`, { ip: "192.0.2.151", interface: INTERFACE_IDS.gw });
@@ -1718,6 +1720,15 @@ describe("hosts and interfaces", () => {
     ]);
     const mac = await patch<Write<Interface>>(`${V}/interfaces/${INTERFACE_IDS.doorbell}`, { mac: "00:00:5e:00:53:3c" });
     expect(mac.body.warnings).toEqual([]);
+    // DHCP looks at the interface that holds the address: the MAC address of another one does not count.
+    await post(`${V}/hosts/${HOST_IDS.doorbell}/interfaces`, { name: "eth1", mac: "00:00:5e:00:53:3d" });
+    const bare = await patch<Write<Interface>>(`${V}/interfaces/${INTERFACE_IDS.doorbell}`, { mac: null });
+    expect(bare.body.warnings.map((w) => w.params?.missing)).toEqual(["MAC address"]);
+    // An address that is no longer used gets no reservation.
+    const [used] = (await get<Page<Address>>(`${V}/addresses?interface=${INTERFACE_IDS.doorbell}`)).body.items;
+    await patch(`${V}/addresses/${used!.id}`, { status: "deprecated" });
+    const unused = await patch<Write<Host>>(`${V}/hosts/${HOST_IDS.doorbell}`, { description: "Back door" });
+    expect(unused.body.warnings).toEqual([]);
     const quiet = await patch<Write<Host>>(`${V}/hosts/${HOST_IDS.doorbell}`, { mode: "static" });
     expect(quiet.body.warnings).toEqual([]);
   });

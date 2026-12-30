@@ -4,7 +4,7 @@
 table.host-reservations { position: relative; }
 .host-reservations td { vertical-align: top; }
 .tag.reservation-state.served { background: var(--ok-wash); color: var(--ok-ink); }
-.tag.reservation-state.scope_disabled, .tag.reservation-state.not_serving { background: var(--discrepancy-wash); color: var(--discrepancy); }
+.tag.reservation-state.scope_disabled, .tag.reservation-state.not_serving, .tag.reservation-state.duplicate { background: var(--discrepancy-wash); color: var(--discrepancy); }
 .host-reservations .note { margin-block-start: var(--sp-2); }
 
 /* The reserve dialog: the sentences of what the save changes, and the status choice. */

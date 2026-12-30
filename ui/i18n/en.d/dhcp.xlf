@@ -1613,6 +1613,9 @@
       <unit id="errors.dhcp.reservation.leased">
         <segment><source>{ip} is in use by another device, until {until} at the latest. {family, select, v6 {The other device leaves at its next renewal. The new device gets {ip} at its first renewal after {until}.} other {Once it is reserved, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to {ip} at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.}}</source></segment>
       </unit>
+      <unit id="errors.dhcp.reservation.duplicate">
+        <segment><source>{host} has both {gets} and {ip} reserved in this network, but DHCP gives a device only one of them. It gets {gets}, never {ip}. Remove the address that you do not want.</source></segment>
+      </unit>
       <unit id="errors.dhcp.store_refused">
         <segment><source>The store refused the lease write. Try again shortly.</source></segment>
       </unit>

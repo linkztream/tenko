@@ -2,16 +2,17 @@
 // 12.1): one row per live address of the host on a live interface, with what the reservation is
 // keyed by (DHCPv4: the interface's client identifier, else its MAC address, else the key a Windows
 // DHCP server stored for an imported reservation; DHCPv6, WP9.4: its DUID, else its MAC address),
-// the scope the address falls in, whether the reservation is served (the scope is enabled and the
-// dhcp role of this server answers) and the lease on the address with its end, and a warning when
-// another client holds it. A Windows key with the active lease of its client offers to reserve by
-// the lease's own identifier instead, except while a mirror covers the scope: a takeover compares
-// the reservation with the Windows server's until the cut-over. Each row opens the options of its
-// interface, which all its reservations share. The block loads lazily with the
-// dhcp words; it follows the `dhcp` topic, and it hides itself for a principal who may not read
-// DHCP and where the DHCP routes are not there.
+// the scope the address falls in, whether the reservation is served (the scope is enabled, the dhcp
+// role of this server answers and the device has no other address there that it gets instead) and
+// the lease on the address with its end, and a warning when another client holds it. A Windows key
+// with the active lease of its client offers to reserve by the lease's own identifier instead,
+// except while a mirror covers the scope: a takeover compares the reservation with the Windows
+// server's until the cut-over. Each row opens the options of its interface, which all its
+// reservations share. The block loads lazily with the dhcp words; it follows the `dhcp` topic and
+// the addresses and interfaces of IPAM, and it hides itself for a principal who may not read DHCP
+// and where the DHCP routes are not there.
 import { A } from "@solidjs/router";
-import { createEffect, createMemo, createResource, createSignal, For, lazy, on, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, lazy, on, Show } from "solid-js";
 import { api } from "../../api/client";
 import type { components } from "../../api/generated/schema";
 import { createLiveQuery } from "../../api/live";
@@ -45,6 +46,9 @@ interface Loaded {
   scopes: Scope[];
   /** Whether the dhcp role of this server answers. */
   serving: boolean;
+  /** All interfaces and all addresses of the host; undefined when they could not be read. */
+  interfaces: readonly Interface[] | undefined;
+  addresses: readonly Address[] | undefined;
   /** By `<vrf>/<address>`. */
   leases: Map<string, LeaseResult>;
   /** The networks of the mirrors' latest snapshots, read only for a Windows key; undefined when they could not be read. */
@@ -63,6 +67,9 @@ export async function roleServes(signal: AbortSignal): Promise<boolean> {
     throw err;
   }
 }
+
+/** The items of both lists; one that both have is taken from the second. */
+const merged = <T extends { id: string }>(a: readonly T[] | undefined, b: readonly T[]) => [...new Map([...(a ?? []), ...b].map((x) => [x.id, x])).values()];
 
 async function readLease(address: Address, signal: AbortSignal): Promise<LeaseResult> {
   try {
@@ -182,10 +189,14 @@ function ScopeCell(props: { row: ReservationRow }) {
 }
 
 /** The word for a state that is read from the server: whether the reservation is served. */
-function stateWord(state: ReservationRow["state"]): string {
+function stateWord({ state, gets }: ReservationRow): string {
   switch (state) {
+    case "duplicate":
+      return t("dhcp.reservations.state_duplicate", { ip: gets ?? "" });
     case "served":
       return t("dhcp.reservations.state_served");
+    case "unknown":
+      return t("dhcp.reservations.state_unknown");
     case "scope_disabled":
       return t("dhcp.reservations.state_scope_disabled");
     case "not_serving":
@@ -199,7 +210,7 @@ function ServedCell(props: { row: ReservationRow }) {
   return (
     <Show when={hasLeaseToRead(props.row.state)} fallback={<span class="muted">–</span>}>
       <span class={`tag reservation-state ${props.row.state}`} data-testid="host-reservation-state-tag">
-        {stateWord(props.row.state)}
+        {stateWord(props.row)}
       </span>
     </Show>
   );
@@ -246,14 +257,12 @@ function LeaseCell(props: { row: ReservationRow; result: LeaseResult | undefined
 }
 
 /** The options of an interface. They outlive its reservations, and the server checks the right on the interface, an IPAM one. */
-function InterfaceOptions(props: { host: Host; iface: Interface; addresses: readonly Address[]; onClose: () => void }) {
-  // The page of one address gives the block that address alone; the codes on offer follow all of the interface's.
-  const [all] = createResource(async () => (await fetchAll<components["schemas"]["Address"]>("/api/v1/addresses", { query: { host: props.host.id } })).items);
+function InterfaceOptions(props: { host: Host; iface: Interface; addresses: readonly Address[] | undefined; onClose: () => void }) {
   return (
     <OptionSetDialog
       owner={`host:${props.iface.id}`}
       name={`${props.host.name} (${props.iface.name})`}
-      space={all.error ? "both" : optionSpaceOf(props.iface, [...props.addresses, ...(all.latest ?? [])])}
+      space={props.addresses ? optionSpaceOf(props.iface, props.addresses) : "both"}
       canWrite={mayWriteDhcp() && may.host(props.host)}
       onClose={props.onClose}
     >
@@ -270,18 +279,36 @@ function InterfaceOptions(props: { host: Host; iface: Interface; addresses: read
 }
 
 export default function HostReservations(props: { host: Host; interfaces: readonly Interface[]; addresses: readonly Address[] }) {
+  // The page of one address gives the block that address alone, and its device can get another one of the host's.
+  const shownRows = (d: Omit<Loaded, "leases" | "mirrored">) => {
+    const shown = new Set(props.addresses.map((a) => a.id));
+    const { rows } = reservationRows(merged(d.interfaces, props.interfaces), merged(d.addresses, props.addresses), d.scopes, d.serving);
+    // Which address the device gets hangs on all the addresses of the host.
+    if (!d.interfaces || !d.addresses) {
+      for (const row of rows) if (row.state === "served" || row.state === "duplicate") row.state = "unknown";
+    }
+    return { rows: rows.filter((row) => shown.has(row.address.id)) };
+  };
   const live = createLiveQuery<Loaded>({
-    topics: ["dhcp"],
+    topics: ["dhcp", "ipam"],
+    relevant: (e) => e.topic === "dhcp" || [...e.objects, ...e.deleted].some((o) => o.kind === "address" || o.kind === "interface"),
     fetch: async (signal) => {
-      const [scopes, serving] = await Promise.all([listScopes(signal), roleServes(signal)]);
-      const { rows } = reservationRows(props.interfaces, props.addresses, scopes.items, serving);
+      const id = props.host.id;
+      const [scopes, serving, interfaces, addresses] = await Promise.all([
+        listScopes(signal),
+        roleServes(signal),
+        optional(fetchAll<components["schemas"]["Interface"]>("/api/v1/hosts/{id}/interfaces", { path: { id }, signal })),
+        optional(fetchAll<components["schemas"]["Address"]>("/api/v1/addresses", { query: { host: id }, signal })),
+      ]);
+      const read = { scopes: scopes.items, serving, interfaces: interfaces?.items, addresses: addresses?.items };
+      const { rows } = shownRows(read);
       const wanted = rows.filter((r) => hasLeaseToRead(r.state));
       const results = await Promise.all(wanted.map((r) => readLease(r.address, signal)));
       const leases = new Map<string, LeaseResult>();
       wanted.forEach((r, i) => leases.set(keyOf(r.address), results[i] ?? { kind: "failed" }));
       // Only a principal who may reserve is offered the replace, so only such a one reads the mirrors.
       const mirrored = mayWriteDhcp() && rows.some((r) => r.identity?.kind === "windows") ? await optional(mirroredNetworks(signal)) : null;
-      return { value: { scopes: scopes.items, serving, leases, mirrored }, revision: scopes.revision };
+      return { value: { ...read, leases, mirrored }, revision: scopes.revision };
     },
   });
 
@@ -301,7 +328,7 @@ export default function HostReservations(props: { host: Host; interfaces: readon
   };
   const view = createMemo(() => {
     const d = data();
-    return d ? reservationRows(props.interfaces, props.addresses, d.scopes, d.serving) : undefined;
+    return d ? shownRows(d) : undefined;
   });
   const scopeIndex = createMemo(() => new Map((data()?.scopes ?? []).map((s) => [s.prefix, s] as const)));
   // Mirrors not read (`null`: no Windows row or no right to reserve when the data was read) offer nothing yet.
@@ -437,7 +464,7 @@ export default function HostReservations(props: { host: Host; interfaces: readon
             </>
           )}
         </Show>
-        <Show when={optionsOf()}>{(iface) => <InterfaceOptions host={props.host} iface={iface()} addresses={props.addresses} onClose={() => setOptionsOf(undefined)} />}</Show>
+        <Show when={optionsOf()}>{(iface) => <InterfaceOptions host={props.host} iface={iface()} addresses={data()?.addresses && merged(data()?.addresses, props.addresses)} onClose={() => setOptionsOf(undefined)} />}</Show>
         <Show when={replacing()}>{(source) => <ReserveDialog source={source()} onClose={() => setReplacing(undefined)} />}</Show>
       </section>
     </Show>

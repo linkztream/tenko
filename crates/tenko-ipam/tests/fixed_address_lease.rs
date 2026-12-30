@@ -1,7 +1,8 @@
 //! A fixed address is never written over another device's lease: the refusal
 //! `ipam.address.leased`, the warnings `ipam.address.abandoned` and `dhcp.reservation.leased`,
 //! next free and a host's reinstatement, through `IpamService` over the real tables. Judged from
-//! the rule's own tables, which stand here as text: one line, one case.
+//! the rule's own tables, which stand here as text: one line, one case. And
+//! `dhcp.reservation.duplicate`: a device with two addresses reserved in a network gets one.
 //!
 //! Device 1 is the one IPAM registers, device 9 another one. The time is the request's own, so no
 //! case depends on the machine's clock. Documentation addresses (RFC 5737, RFC 3849) and MACs
@@ -26,12 +27,15 @@ use tenko_core::{
     },
     ipam::{Address, Host, Prefix, Stamp},
 };
-use tenko_ipam::{Applied, IpamCommand, IpamError, IpamService, PlanOptions};
+use tenko_ipam::{
+    Applied, IpamCommand, IpamError, IpamService, PlanOptions, reserve::ReservationCheck,
+};
 use tenko_store::{MemStore, ReadViewExt as _, Store as _, StoreError, WriteBatch};
 
 const LEASED: &str = "ipam.address.leased";
 const ABANDONED: &str = "ipam.address.abandoned";
 const RESERVED_OVER: &str = "dhcp.reservation.leased";
+const DUPLICATE: &str = "dhcp.reservation.duplicate";
 
 /// `secs` from the time of every request.
 fn at(secs: i64) -> Timestamp {
@@ -65,7 +69,9 @@ const VERBS: &str = r#"
     second-host   create_host        {"name": "nas02", "mode": "$WORD", "interfaces": [{"id": "$OTHER", "name": "eth0", $IDENTITY}]}
     unbound       create_address     {"id": "$ADDRESS", "ip": "$IP"}
     bound         create_address     {"id": "$ADDRESS", "ip": "$IP", "interface": "$INTERFACE"}
-    second        create_address     {"ip": "$IP", "interface": "$INTERFACE"}
+    second        create_address     {"id": "$SECOND", "ip": "$IP", "interface": "$INTERFACE"}
+    port          create_interface   {"id": "$OTHER", "host": "$HOST", "name": "eth1", $IDENTITY}
+    on-port       create_address     {"id": "$SECOND", "ip": "$IP", "interface": "$OTHER"}
     move          update_address     {"id": "$ADDRESS", "patch": {"ip": "$IP"}}
     bind          update_address     {"id": "$ADDRESS", "patch": {"interface": "$INTERFACE"}}
     rebind        update_address     {"id": "$ADDRESS", "patch": {"interface": "$OTHER"}}
@@ -97,14 +103,20 @@ struct World {
     apart: PrefixId,
     host: HostId,
     interface: InterfaceId,
-    /// The interface of the second host.
+    /// The interface of the second host, or the second one of the first; its id is the later one.
     other: InterfaceId,
     address: AddressId,
+    /// The later id.
+    second: AddressId,
 }
 
 impl World {
     async fn new(six: bool) -> Self {
         let (service, store) = service();
+        let mut interfaces = [(); 2].map(|()| InterfaceId::generate());
+        let mut addresses = [(); 2].map(|()| AddressId::generate());
+        interfaces.sort_unstable();
+        addresses.sort_unstable();
         let mut world = Self {
             six,
             service,
@@ -114,9 +126,10 @@ impl World {
             pool: RangeId::generate(),
             apart: PrefixId::generate(),
             host: HostId::generate(),
-            interface: InterfaceId::generate(),
-            other: InterfaceId::generate(),
-            address: AddressId::generate(),
+            interface: interfaces[0],
+            other: interfaces[1],
+            address: addresses[0],
+            second: addresses[1],
         };
         let prefix = world.prefix;
         let bits = if six { 64 } else { 24 };
@@ -166,6 +179,7 @@ impl World {
         let identity = identity(rest).to_string();
         let args = [
             ("$ADDRESS", self.address.to_string()),
+            ("$SECOND", self.second.to_string()),
             ("$INTERFACE", self.interface.to_string()),
             ("$OTHER", self.other.to_string()),
             ("$HOST", self.host.to_string()),
@@ -638,4 +652,120 @@ async fn the_end_of_a_reservation_writes_the_scope_row_again() {
         }
     }
     assert!(wrong.is_empty(), "against the rule: {wrong:?}");
+}
+
+/// What stands, the write, and how it ends: `served/never`, the last parts of the address that the
+/// device gets and of the one that the write tells it never gets, or `silent`. The ids decide, not
+/// the order in time.
+const TWICE: &str = "
+    v4 | host reserved mac=1; bound 50                               | second 102       | 50/102
+    v4 | host reserved mac=1; second 102                             | bound 50         | 50/102
+    v4 | host reserved id=ff00aa mac=1; bound 50                     | second 102       | 50/102
+    v6 | host reserved duid=1; bound 50                              | second 102       | 50/102
+    v6 | host reserved mac=1; second 102                             | bound 50         | 50/102
+    v4 | host static mac=1; bound 50; second 102                     | mode reserved    | 50/102
+    v4 | host reserved mac=1; bound 50; status deprecated; second 102 | status active   | 50/102
+    v4 | host reserved mac=1; port mac=1; bound 50                   | on-port 102      | 50/102
+    v4 | host reserved mac=2; port mac=1; bound 50; on-port 102      | identity mac=1   | 50/102
+    v4 | host reserved mac=1; port mac=2; bound 50                   | on-port 102      | silent
+    v4 | host reserved mac=1; bound 50; status deprecated            | second 102       | silent
+    v4 | host static mac=1; bound 50                                 | second 102       | silent
+    v4 | host dynamic mac=1; bound 50                                | second 102       | silent
+    v4 | host reserved mac=1; bound 50                               | second apart102  | silent
+    v4 | host reserved mac=1; bound apart50                          | second apart102  | silent
+    v4 | host reserved mac=1; bound 50                               | move 51          | silent
+    v4 | host reserved mac=1; bound 50; second 102                   | describe rack-2  | silent
+    v4 | host reserved mac=1; bound 50; second 102                   | delete address   | silent
+";
+
+/// Issue 236: a second address reserved for the same device in one network is saved, and the
+/// answer, a dry run's too, says which of the two DHCP gives it.
+#[tokio::test]
+async fn a_second_reserved_address_of_a_device_in_a_network_is_saved_and_warns() {
+    let mut wrong = Vec::new();
+    for line in TWICE.lines().filter(|line| line.contains('|')) {
+        let cells: Vec<_> = line.split('|').map(str::trim).collect();
+        let [family, setup, act, expected] = cells[..] else {
+            panic!("four cells: {line}");
+        };
+        let world = World::new(family == "v6").await;
+        world.run(setup).await;
+        let act = [world.command(act)];
+        let (cx, options) = (cx(), PlanOptions::default());
+        let dry = world.service.preview(&act, &cx, &options, None).await;
+        let dry = dry.expect(line).warnings;
+        let real = world.execute(&act).await.expect(line).warnings;
+        assert_eq!(dry, real, "{line}");
+        let told: Vec<_> = real.iter().filter(|w| w.code == DUPLICATE).collect();
+        let end = match (expected.split_once('/'), &told[..]) {
+            (None, []) => true,
+            (Some((gets, never)), [w]) => {
+                let params = [
+                    ("gets", world.ip(gets)),
+                    ("host", "nas01".to_owned()),
+                    ("ip", world.ip(never)),
+                ];
+                let params = params.map(|(name, value)| (name.to_owned(), value));
+                w.params == BTreeMap::from(params) && !w.requires_ack
+            }
+            _ => false,
+        };
+        if !end {
+            wrong.push(format!("{}: {told:?}", line.trim()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue 249: a reservation asked for again writes nothing, and says again why the device does not
+/// get the address.
+#[tokio::test]
+async fn a_reservation_that_is_in_place_warns_again() {
+    let world = World::new(false).await;
+    let setup = "host reserved mac=1; bound 50; second 102";
+    world.run(setup).await;
+    world.row(&world.ip("102"), "active mac=9", 3_600).await;
+    let options = PlanOptions {
+        reservation: vec![ReservationCheck {
+            address: world.second,
+        }],
+        ..PlanOptions::default()
+    };
+    let applied = world.service.execute(&[], &cx(), &options).await;
+    let applied = applied.expect("nothing to write");
+    assert_eq!(applied.job_id, None);
+    let codes: Vec<_> = applied.warnings.iter().map(|w| w.code.as_str()).collect();
+    assert_eq!(codes, [RESERVED_OVER, DUPLICATE]);
+}
+
+/// Issue 241: DHCP looks at the interface that holds the address, so a MAC address or a DUID on
+/// another interface of the host makes no reservation. In a network without a scope there is none
+/// to make, and a second port of a reserved host warns of nothing.
+#[tokio::test]
+async fn an_identity_on_another_interface_reserves_nothing() {
+    let cases = "
+        v4 | host reserved; port mac=1      | bound 50     | MAC address
+        v4 | host reserved mac=1; port      | bound 50     | silent
+        v4 | host reserved mac=1; bound 50  | port         | silent
+        v4 | host reserved mac=1; port      | on-port 50   | MAC address
+        v4 | host reserved mac=1; port      | on-port apart50 | silent
+        v4 | host reserved mac=1; port; bound 50; rebind; status deprecated | rename nas01 | silent
+        v4 | host reserved; bound 50; status deprecated | rename nas01 | MAC address
+        v4 | host reserved                  | bound apart50 | MAC address
+        v6 | host reserved; port duid=1     | bound 50     | DUID
+        v6 | host reserved duid=1; port     | bound 50     | silent
+        v4 | host reserved                  | rename nas01 | MAC address or DUID
+        v4 | host reserved; port mac=1      | rename nas01 | silent
+    ";
+    for line in cases.lines().filter(|line| line.contains('|')) {
+        let cells: Vec<_> = line.split('|').map(str::trim).collect();
+        let world = World::new(cells[0] == "v6").await;
+        world.run(cells[1]).await;
+        let warnings = world.run(cells[2]).await.expect(line).warnings;
+        let told = (warnings.iter())
+            .filter(|w| w.code == "ipam.host.reservation_identifier")
+            .map(|w| w.params["missing"].as_str());
+        let told = told.collect::<Vec<_>>().join(", ");
+        assert_eq!(told, cells[3].replace("silent", ""), "{line}");
+    }
 }

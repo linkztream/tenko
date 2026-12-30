@@ -42,6 +42,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - **Reserve this address** on such a guessed lease fills in the MAC address, not the guessed client identifier. A device that identifies itself in another way could lose the reserved address when the lease ended.
 - The web UI says where a DS record belongs when the server refuses it: at the name of the child zone, not at the zone itself. It also says that the name of a child zone holds only NS, DS, A and AAAA records, when another type is refused there.
 - Names of some domains no longer fail in Tenko for an hour or more while they work elsewhere. With the built-in recursion every name of such a domain could get SERVFAIL, again and again: after about three seconds, or at once. Three faults are mended. Tenko went on sending a cookie that the domain's servers no longer took. It did not ask the parent zone again when the addresses of the domain's servers ran out first. And one failed DNSSEC check threw away a good answer it already had. When a check fails now and Tenko has such an answer, with signatures that are still valid, clients get it, also with forwarding. The query log shows it as `stale` with the extended error of the check (`docs/dns-resolver.md` sections 3.3, 10.2 and 10.5).
+- Tenko warns when a fixed address will not work, because the device has another reserved address in the same network: DHCP gives a device only one of them. The warning names the one that the device gets. The web UI shows it before it saves, and the host page says which address is not given out. **Worth a look:** hosts with two reserved addresses in one network.
+- A reserved host gets the warning about a missing MAC address or DUID also when another interface of the host has one, but not the interface with the reserved address.
+- The first-run wizard switches the DHCP scope on after its router and DNS servers are saved. When that fails, the scope stays off and the wizard says so.
+- `tenko dhcp reservation list` and `show` work. They always answered "not implemented".
 
 ## [0.0.17] - 2026-12-30
 
