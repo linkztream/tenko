@@ -264,6 +264,25 @@ describe("the mirror page", () => {
     await waitFor(() => expect(screen.getAllByTestId("mirror-loss")[0]?.dataset.acked).toBe("true"));
   });
 
+  it("keeps the losses on the page when they cannot be read again after an acknowledgment", async () => {
+    seed();
+    open("losses");
+    fireEvent.click(within((await screen.findAllByTestId("mirror-loss"))[0] as HTMLElement).getByRole("checkbox"));
+    failing("/api/v1/migrate/mirrors/:id/losses");
+    fireEvent.click(screen.getByTestId("mirror-ack"));
+    await screen.findByTestId("error-notice");
+    expect(screen.getAllByTestId("mirror-loss")).toHaveLength(2);
+  });
+
+  it("shows the partner of a paired mirror in its settings", async () => {
+    seed({ partner: PARTNER });
+    seedMirror({ item: item({ id: PARTNER, name: "dc2" }) });
+    open("settings");
+    const partner = await screen.findByTestId<HTMLSelectElement>("mirror-partner");
+    await waitFor(() => expect(partner.options).toHaveLength(2));
+    expect(partner.selectedOptions[0]?.textContent).toContain("dc2");
+  });
+
   it("shows the diff's partner column for a paired mirror", async () => {
     seedMirror({ item: item({ partner: PARTNER }), diffs: { [SCOPE]: PAIRED_DIFF } });
     open();

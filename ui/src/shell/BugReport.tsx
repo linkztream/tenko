@@ -7,6 +7,7 @@
 // action.
 import { createResource, Show } from "solid-js";
 import { api } from "../api/client";
+import { latest } from "../api/live";
 import type { SystemDiagnostics } from "../api/types";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
@@ -98,7 +99,7 @@ export function BugReportDialog(props: { onClose: () => void }) {
             </p>
           )}
         </Show>
-        <Show when={document()}>
+        <Show when={latest(document)}>
           {(d) => (
             <>
               <pre class="report-text mono" data-testid="report-text" tabIndex={0}>
@@ -124,7 +125,7 @@ export function BugReportDialog(props: { onClose: () => void }) {
         <button type="button" class="btn" onClick={() => props.onClose()} data-testid="report-close">
           {t("common.action.close")}
         </button>
-        <Show when={document()}>
+        <Show when={latest(document)}>
           {(d) => (
             <>
               <button

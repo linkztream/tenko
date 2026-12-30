@@ -224,8 +224,8 @@ export function NameAuthority() {
   const storedSites = () => view()?.sites ?? [];
   const ruleSiteIds = createMemo(() => [...storedSites().map((s) => s.site as string), ...added().map((a) => a.id)].filter((id, i, all) => all.indexOf(id) === i));
   const siteName = (id: string): string =>
-    storedSites().find((s) => s.site === id)?.site_name ?? added().find((a) => a.id === id)?.name ?? siteList()?.find((s) => s.id === id)?.name ?? id;
-  const siteChoices = () => (siteList() ?? []).filter((s) => !ruleSiteIds().includes(s.id));
+    storedSites().find((s) => s.site === id)?.site_name ?? added().find((a) => a.id === id)?.name ?? latest(siteList)?.find((s) => s.id === id)?.name ?? id;
+  const siteChoices = () => (latest(siteList) ?? []).filter((s) => !ruleSiteIds().includes(s.id));
 
   const globalOrder = () => view()?.global?.order ?? view()?.default_order ?? [];
 
@@ -271,7 +271,7 @@ export function NameAuthority() {
     <section class="rc-names" aria-labelledby="rc-names-title" data-testid="name-authority">
       <h2 id="rc-names-title">{t("reconciler.names.title")}</h2>
       <p class="muted">{t("reconciler.names.lede")}</p>
-      <ErrorNotice error={loaded.error} />
+      <ErrorNotice error={loaded.error ?? siteList.error} />
       <Show when={view()} fallback={<Show when={!loaded.error}><p class="muted" role="status">{t("common.loading")}</p></Show>}>
         {(current) => (
           <>
@@ -309,7 +309,7 @@ export function NameAuthority() {
                   />
                 )}
               </For>
-              <Show when={siteChoices().length > 0} fallback={<Show when={siteList() && ruleSiteIds().length > 0}><p class="help">{t("reconciler.names.site_none_left")}</p></Show>}>
+              <Show when={siteChoices().length > 0} fallback={<Show when={latest(siteList) && ruleSiteIds().length > 0}><p class="help">{t("reconciler.names.site_none_left")}</p></Show>}>
                 <div class="form-row">
                   <label class="sr-only" for="name-site-pick">
                     {t("reconciler.names.site_add_label")}

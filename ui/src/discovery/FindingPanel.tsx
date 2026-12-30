@@ -11,6 +11,7 @@
 import { A } from "@solidjs/router";
 import { createResource, createSignal, Show } from "solid-js";
 import { api } from "../api/client";
+import { latest } from "../api/live";
 import { fetchAll } from "../api/paginate";
 import { Icon } from "../components/Icon";
 import { ErrorNotice, Notice } from "../components/Notice";
@@ -157,7 +158,7 @@ export function DecisionPanel(props: { target: PanelTarget; names: SourceNames; 
       </Show>
       <Show when={byId()}>
         <Show
-          when={read()}
+          when={latest(read)}
           keyed
           fallback={
             <aside class="panel proposal-panel finding-panel" aria-label={t("discovery.panel.label")} data-testid="finding-panel">

@@ -4,6 +4,7 @@
 import { createResource, createSignal, For, Show, untrack } from "solid-js";
 import { api } from "../api/client";
 import type { components } from "../api/generated/schema";
+import { latest } from "../api/live";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { ErrorNotice } from "../components/Notice";
 import { toast } from "../components/toast";
@@ -137,14 +138,14 @@ export function ReleaseZoneDialog(props: { zone: Zone; onClose: () => void; onDo
       title={t("dns.zone.release.title", { name: props.zone.name })}
       testid="dialog-zone-release"
       danger={remove()}
-      busy={busy() || !listed()}
+      busy={busy() || !latest(listed)}
       confirmLabel={t("dns.zone.release.confirm")}
       cancelLabel={t("common.action.cancel")}
       onConfirm={() => void confirm()}
       onClose={props.onClose}
       body={
         <>
-          <Show when={listed()?.names} fallback={<ErrorNotice error={listed.error} />}>
+          <Show when={latest(listed)?.names} fallback={<ErrorNotice error={listed.error} />}>
             {(names) => (
               <>
                 <p data-testid="release-count">{t("dns.zone.release.body", { count: names().length, names: formatNumber(names().length) })}</p>

@@ -35,6 +35,15 @@ beforeEach(async () => {
   await signInAlex();
 });
 
+it("shows the site that the host has", async () => {
+  const garage = [...ipamState().data.site.values()].find((s) => s.name === "Garage")!;
+  expect(host("ap-garage").site).toBe(garage.id);
+  await edit("ap-garage");
+  const site = document.getElementById("host-site") as HTMLSelectElement;
+  await waitFor(() => expect(site.options.length).toBeGreaterThan(1));
+  expect(site.selectedOptions[0]?.textContent).toBe("Garage");
+});
+
 describe("host form custom values", () => {
   it("removes a cleared value by sending it as null", async () => {
     // The seeded nas carries asset_tag A-0042.

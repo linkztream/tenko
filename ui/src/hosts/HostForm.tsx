@@ -4,10 +4,12 @@
 // IPAM-18 warning (a reserved host without MAC or DUID) shows before anything changes.
 import { createResource, createSignal, For, Show, untrack } from "solid-js";
 import { api } from "../api/client";
+import { latest } from "../api/live";
 import { fetchAll } from "../api/paginate";
 import type { AssignmentMode, CustomValue, Host, HostInput, HostPatch, Interface, InterfacePatch, Site, Tenant } from "../api/types";
 import { ASSIGNMENT_MODES } from "../api/types";
 import { Dialog } from "../components/Dialog";
+import { ErrorNotice } from "../components/Notice";
 import { parseHex } from "../dhcp/model";
 import { t } from "../i18n";
 import { CustomFieldsEditor, customPatch, TagsInput } from "../ipam/fields/CustomFieldsEditor";
@@ -169,12 +171,13 @@ export function HostForm(props: { host?: Host; onDone: (host: Host) => void; onC
               <input type="checkbox" class="cb" checked={lock()} onChange={(e) => setLock(e.currentTarget.checked)} />
               {t("hosts.form.lock")}
             </label>
+            <ErrorNotice error={lists.error} />
             <div class="form-cols">
               <div class="field">
                 <label for="host-site">{t("ipam.col.site")}</label>
                 <select id="host-site" class="select" value={site()} onChange={(e) => setSite(e.currentTarget.value)}>
                   <option value="">{t("hosts.form.none")}</option>
-                  <For each={lists()?.sites ?? []}>{(s) => <option value={s.id}>{s.name}</option>}</For>
+                  <For each={latest(lists)?.sites ?? []}>{(s) => <option value={s.id} selected={site() === s.id}>{s.name}</option>}</For>
                 </select>
               </div>
               <Show when={!host}>
@@ -182,7 +185,7 @@ export function HostForm(props: { host?: Host; onDone: (host: Host) => void; onC
                   <label for="host-tenant">{t("ipam.col.tenant")}</label>
                   <select id="host-tenant" class="select" value={tenant()} onChange={(e) => setTenant(e.currentTarget.value)}>
                     <option value="">{t("hosts.form.default_tenant")}</option>
-                    <For each={lists()?.tenants ?? []}>{(tn) => <option value={tn.id}>{tn.name}</option>}</For>
+                    <For each={latest(lists)?.tenants ?? []}>{(tn) => <option value={tn.id}>{tn.name}</option>}</For>
                   </select>
                 </div>
               </Show>

@@ -3,6 +3,7 @@
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
+import type { JSX } from "solid-js";
 import { DNS_IDS } from "../api/mock/dns-model";
 import { recordEvent } from "../api/mock/db";
 import { IPAM_IDS } from "../api/mock/ipam/api";
@@ -21,7 +22,10 @@ import CachePage from "../dns/cache/CachePage";
 import LogPage from "../dns/log/LogPage";
 import ViewsPage from "../dns/views/ViewsPage";
 import ZonePage from "../dns/ZonePage";
+import { ReleaseZoneDialog } from "../dns/ZoneFlip";
 import ZonesPage from "../dns/ZonesPage";
+import { DecisionPanel } from "../discovery/FindingPanel";
+import { HostForm } from "../hosts/HostForm";
 import IpamView from "../ipam/IpamView";
 import ReconcileView from "../ipam/reconcile/ReconcileView";
 import { chooseVrf } from "../ipam/scope";
@@ -29,6 +33,8 @@ import SitesView from "../ipam/tenancy/SitesView";
 import TenancyView from "../ipam/tenancy/TenancyView";
 import VlansView from "../ipam/tenancy/VlansView";
 import { applied, recordWrites } from "../ipam/testkit";
+import { NameAuthority } from "../settings/reconciler/NameAuthority";
+import { BugReportDialog } from "../shell/BugReport";
 import { paths } from "./paths";
 import { renderRoute } from "./testing/render";
 
@@ -334,6 +340,28 @@ describe("a dialog that takes its choices from a list", () => {
     await waitFor(() => expect(prefix.options.length).toBeGreaterThan(2));
     expect(within(dialog).queryByTestId("error-notice")).toBeNull();
     expect(within(dialog).getByTestId<HTMLInputElement>("field-description").value).toBe("typed");
+  });
+});
+
+describe("a dialog or a block that reads by itself", () => {
+  const done = () => undefined;
+  const zone = () => dnsState().zones.find((z) => z.kind === "primary")!;
+  it.each<[string, string, "get" | "post", string, () => JSX.Element]>([
+    ["the diagnostics of a bug report", "/api/v1/system/diagnostics", "get", "report-failed", () => <BugReportDialog onClose={done} />],
+    ["a finding that is opened by its address", "/api/v1/findings/:id", "get", "error-notice", () => <DecisionPanel target={{ findingId: "reconcile:abc" }} names={new Map() as never} onClose={done} />],
+    ["the names that a zone releases", "/api/v1/dns/zones/:id/release", "post", "error-notice", () => <ReleaseZoneDialog zone={zone()} onClose={done} onDone={done} />],
+    ["the sites of the host form", "/api/v1/sites", "get", "error-notice", () => <HostForm onClose={done} onDone={done} />],
+  ])("says that %s could not be read", async (_, path, method, notice, view) => {
+    failing(path, method);
+    renderRoute(view);
+    expect(await screen.findByTestId(notice)).toBeTruthy();
+  });
+
+  it("the rules for names stay, with the error, when the sites cannot be read", async () => {
+    failing("/api/v1/sites");
+    renderRoute(NameAuthority);
+    await error();
+    expect(await screen.findByTestId("name-sites")).toBeTruthy();
   });
 });
 

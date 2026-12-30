@@ -30,7 +30,7 @@ export function hold(
 }
 
 /** From now on a request of `path` answers 500, a read unless told otherwise, until `over` is called; `asked` counts them all. */
-export function failing(path: string, method: "get" | "put" = "get"): { over: () => void; asked: () => number } {
+export function failing(path: string, method: "get" | "post" | "put" = "get"): { over: () => void; asked: () => number } {
   let on = true;
   let count = 0;
   server.use(

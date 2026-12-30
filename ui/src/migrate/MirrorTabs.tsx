@@ -247,7 +247,7 @@ export function SettingsTab(props: { mirror: MirrorItem; onChange: () => void; o
           onChange={(e) => void save({ partner: e.currentTarget.value || null })}
         >
           <option value="">{t("migrate.settings.partner_none")}</option>
-          <For each={latest(others) ?? []}>{(other) => <option value={other.id}>{`${other.name} (${shortId(other.id)})`}</option>}</For>
+          <For each={latest(others) ?? []}>{(other) => <option value={other.id} selected={other.id === props.mirror.partner}>{`${other.name} (${shortId(other.id)})`}</option>}</For>
         </select>
         <span class="help">{t("migrate.settings.partner_help")}</span>
       </div>
