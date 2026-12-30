@@ -4,59 +4,32 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+## [0.0.18] - 2026-12-30
+
 ### Added
 
-- **Replace the app** on the account page, for a new or lost phone. Where the authenticator app is the only second factor, it leads through a change of the password, which also ends your other sessions and tokens. After a sign-in with a recovery code, a message says where the button is.
-- **Reserve in DHCP** finds a host that you have registered, by its name or its MAC address. When a host has the MAC address you type already, the dialog offers that host, so that one device does not become two hosts.
-- The lease list marks a lease that Tenko took over from the DHCP server before it, and a device whose identity is a guess, and says what that means.
-- TLSA, SVCB and HTTPS records can be added and changed in the web UI and with `tenko dns record`, and DS records with `tenko dns record` too. In the web UI these four types have a field for each part, with a line of help, and a line that you paste into the first of them fills in all of them, with its name and TTL. A digest that was cut when it was copied is refused.
-- A zone's **Settings** have a switch that lets Tenko's DHCP server write names in the zone, and `tenko dns zone update` has `--dhcp-updates true` or `false`. Both leave the zone's access lists, protected names and Kerberos settings as they are. A change through the API that sends `dhcp` alone still resets those (`docs/dns.md` section 13.2).
-- Before you switch a DHCP scope on, its page shows whether the network's requests reach Tenko: when the last one came, and through which relay agent or directly. The DHCP settings page shows it for every scope. Renewals do not count, the times begin again when Tenko restarts, and no request on a quiet network proves nothing (`docs/dhcp.md` section 9.9). A listed relay agent that names a scope which is off outside its links is now reported, so you can add the link first.
-- The start page and `GET /api/v1/system/status` say when a part of the DHCP role has stopped (`dhcp.role.worker_ended`) and when no relay agent or listener reaches any active scope (`dhcp.role.scope_unreachable`). Before, only the readiness probe said so.
+- Before you switch a DHCP scope on, its page shows whether the network's requests reach Tenko: when the last one came, and through which relay agent or directly.
+- **Reserve in DHCP** finds a host that you have registered, by its name or its MAC address, so that one device does not become two hosts.
+- DS, TLSA, SVCB and HTTPS records have fields of their own in the web UI and work in `tenko dns record`. A zone's **Settings**, and `tenko dns zone update --dhcp-updates`, say whether Tenko's DHCP server may write names in the zone.
+- **Replace the app** on the account page, for a new or lost phone.
 
 ### Changed
 
-- **Updates** says from when its release list is beside "You are running the newest release", and claims nothing before a list was read. After a restart, **Last checked** says "Not since Tenko started" instead of "Not checked yet".
-- **Backup** says where the backup file is and how to copy it off the machine.
-- `docs/backup.md` section 6 says before the commands why a restore on a node that has already started is refused, and what to do.
-- `tenko dns record list` writes DS, TLSA, SVCB, HTTPS and the other special types as a zone file does. It wrote them as JSON. A script should read them with `--json`, which is as before.
+- The web UI works on a phone, with the navigation along the bottom.
+- `tenko dns record list` writes DS, TLSA, SVCB, HTTPS and other special types as a zone file does. Scripts should use `--json`.
+- The data format is the one of 0.0.17.
 
 ### Fixed
 
-- **Add user** says that an account without a password cannot sign in.
-- The first sign-in asks for a new password only, in your language, and no longer says that the first password broke the rules.
-- **Generate new codes** says why it is refused without a passkey or an authenticator app. It said "Bad Request". Where a sign-in is too old for a change on the account page, the page has the button **Sign in again**.
-- The account page no longer says that a sign-in method is the only one you have when its removal failed because the account was changed at the same moment.
-- An account that is not an administrator no longer sees a removed authenticator app as set up when it comes back to the account page.
-- The page of a user showed names such as `account.devices.forget` instead of the words in its list of known devices. So did the message when the browser cannot copy.
-- A DHCPv6 scope or pool says it when a new lease time is shorter than the scope's stored preferred lifetime. Tenko then uses the lease time for both.
-- The preview of a changed address range shows the lease time as `12 hr`, not as `43200`.
-- The DHCPv6 tab of a scope saves again when the scope has a relay Interface-Id of more than 64 characters. The limit is now the one of the server, 128 octets, and only a changed Interface-Id is checked.
-- The network boot tab has **Try again** when its values cannot be read, and says it when a stored value holds a space or a line break that the field does not show.
-- A DHCP scope tab no longer says that someone else changed the scope when only an exclusion was added or removed.
-- **Reserve in DHCP** no longer keeps the client identifier of the old device when you reserve its address for another one. The old device could then keep the address, although the dialog said that the address was reserved for the new one.
-- **Reserve in DHCP** names the other device also when you type another address than the one you opened the dialog from, and **Claim** names it when it refuses an address.
-- **Reserve in DHCP** fills in the MAC address that discovery saw also when the address has an old lease that has ended.
-- A discovered device that Tenko could not add by itself, because another device leases its address, says so in words. Tenko does not try again by itself: approve it when the other device has left. Other failures no longer show a code there.
-- The jobs list shows a plus sign after its count while older jobs can load.
-- **Reserve this address** on such a guessed lease fills in the MAC address, not the guessed client identifier. A device that identifies itself in another way could lose the reserved address when the lease ended.
-- The web UI says where a DS record belongs when the server refuses it: at the name of the child zone, not at the zone itself. It also says that the name of a child zone holds only NS, DS, A and AAAA records, when another type is refused there.
-- Names of some domains no longer fail in Tenko for an hour or more while they work elsewhere. With the built-in recursion every name of such a domain could get SERVFAIL, again and again: after about three seconds, or at once. Three faults are mended. Tenko went on sending a cookie that the domain's servers no longer took. It did not ask the parent zone again when the addresses of the domain's servers ran out first. And one failed DNSSEC check threw away a good answer it already had. When a check fails now and Tenko has such an answer, with signatures that are still valid, clients get it, also with forwarding. The query log shows it as `stale` with the extended error of the check (`docs/dns-resolver.md` sections 3.3, 10.2 and 10.5).
-- Tenko warns when a fixed address will not work, because the device has another reserved address in the same network: DHCP gives a device only one of them. The warning names the one that the device gets. The web UI shows it before it saves, and the host page says which address is not given out. **Worth a look:** hosts with two reserved addresses in one network.
-- A reserved host gets the warning about a missing MAC address or DUID also when another interface of the host has one, but not the interface with the reserved address.
-- The first-run wizard switches the DHCP scope on after its router and DNS servers are saved. When that fails, the scope stays off and the wizard says so.
-- `tenko dhcp reservation list` and `show` work. They always answered "not implemented".
-- The web UI can be read on a phone. The navigation lies along the bottom, tabs and tables scroll sideways while the page does not, and nothing in the top bar, the banner or the head of a page lies on anything else. On a phone the theme and the keyboard shortcuts are in the account menu, and in IPAM the tab **Networks** leads back to the tree. In a narrow window a list no longer loses a column, such as the name of a job. At 1024 pixels and wider only the banners change: each takes the whole width.
-- A controller with the Lab profile that is cut off from its cluster shows both banners, one under the other. The one about the cluster covered the warning about the Lab profile, at every width.
-- A page no longer says "0", "nothing" or "done" when Tenko gave no such answer. After a failed read it shows the error with **Try again**. The start page, IPAM, **Jobs**, the audit log and the DNS views also keep what they had read before. When there have been no live updates for over a minute, lists and the pages of networks and hosts say that they may be out of date. They are read again when the updates are back.
-- The start page says when the security events, the recent changes or the nodes could not be read. It left them out, or said "No cluster port". The DNS and DHCP panels show no figures when none have come for over a minute, and no zeros stand there right after IPAM is switched on.
-- **Jobs**, **Failed or rolled back**, finds a failed job that has 200 newer ones in front of it. A group of jobs says when it could not read some tasks, instead of "Nothing in this group waits for you".
-- An open dialog on the page of a host or of an address, and **Add a boot file**, stays with what you typed when the page behind it cannot be read again.
-- The **Settings** of a DHCP scope show the shared network that the scope is in. The field could say **None**, and then the scope could not be taken out of the network there. They no longer state or fill in lease times of the server that could not be read, and neither do the DHCPv6 tab, a new scope, a pool and a policy.
-- The page of a reserved host no longer says **No reservation possible** when its interface has a client identifier in place of a MAC address, as a reservation taken over from Windows has.
-- The lists of DHCP scopes, shared networks, classes, filters and policies and of DNS zones keep their rows when they cannot be read again. They went empty beside the error.
-- A new installation checks DNSSEC from its first answer. Until now it did so only after a minute, and a restart in that minute began it again. If you use Tenko to forward to a server that removes DNSSEC signatures, names now fail from the start and not after a minute (`docs/dns-resolver.md` section 10.1). A clock that is years behind at the first start no longer makes Tenko keep old keys of the root.
-- Names of a domain no longer fail about once an hour because one of its name servers is silent. With the built-in recursion Tenko could ask that server three times, for up to six seconds, before it looked for another one, and many devices give up after five. When every address it knows has been asked once, it now looks for another server before it asks any of them again.
+- Names of some domains no longer fail for an hour or more, or once an hour, while they work elsewhere (built-in recursion). **Worth knowing:** when a DNSSEC check fails and Tenko holds an earlier answer whose signatures are still valid, clients get that answer for up to a day, also with forwarding. The query log shows it as `stale`, with the reason.
+- **Reserve in DHCP** no longer keeps the client identifier of the old device when you give its address to another one. The old device could then keep the address.
+- Tenko warns before it saves a fixed address that the device will never get, because it has another one in the same network. **Worth a look:** hosts with two reserved addresses in one network.
+- A page no longer says "0", "nothing" or "done" when Tenko gave no such answer. It shows the error with **Try again**, and an open dialog keeps what you typed.
+- A new installation checks DNSSEC from its first answer, not after a minute.
+- The first-run wizard switches the DHCP scope on last.
+- `tenko dhcp reservation list` and `show` work.
+- Many smaller faults on the pages for accounts, recovery codes, updates, backups and DHCP.
+- The text of 0.0.17 about a key file in clear: delete the file only when the rotation is done on every controller.
 
 ## [0.0.17] - 2026-12-30
 
