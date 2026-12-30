@@ -363,6 +363,16 @@ describe("the VRF in view", () => {
     expect(view.location()).toContain(`vrf=${IPAM_IDS.vrf.isolated}`);
   });
 
+  it("says that there is no prefix when there is no VRF at all", async () => {
+    server.use(
+      http.get("/api/v1/vrfs", () => HttpResponse.json({ items: [], next_cursor: null, revision: 1 })),
+      http.get("/api/v1/prefixes/tree", () => HttpResponse.json({ vrf: null, nodes: [], context: [], revision: 1 })),
+    );
+    renderIpam();
+    const tree = await screen.findByTestId("ipam-tree");
+    await waitFor(() => expect(tree.textContent).toContain("No prefixes in this VRF yet."), { timeout: 3000 });
+  });
+
   it("says so when no VRF has the prefix", async () => {
     renderIpam(paths.prefix("192.0.2.128/25"));
     expect(await screen.findByText("No prefix 192.0.2.128/25 in this VRF.")).toBeTruthy();

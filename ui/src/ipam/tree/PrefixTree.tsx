@@ -97,13 +97,15 @@ export function useTree(vrfId: () => string | undefined) {
     },
   });
   createEffect(on(vrfId, () => live.refetch(), { defer: true }));
+  /** Whether the tree is the one of the VRF in view; while there is no VRF at all, the server's tree has `null`. */
+  const inView = (read: TreeResponse | undefined) => read?.vrf === (vrfId() ?? null);
   /** The tree last read; one that cannot be read again stays, except for another VRF. */
-  const tree = createMemo<TreeResponse | undefined>((last) => latest(live) ?? (last?.vrf === vrfId() ? last : undefined));
+  const tree = createMemo<TreeResponse | undefined>((last) => latest(live) ?? (inView(last) ? last : undefined));
   const old = createOldQuery(live);
   return {
     tree,
     /** Whether a zero or a calm word may rest on the tree: it was read well, for the VRF in view, and no change can have passed by. */
-    known: () => !!tree() && tree()!.vrf === vrfId() && !live.value.error && !old(),
+    known: () => inView(tree()) && !live.value.error && !old(),
     old,
     error: () => live.value.error,
     refetch: live.refetch,
