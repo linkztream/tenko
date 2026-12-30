@@ -533,6 +533,8 @@ mod tests {
         assert_eq!(config.engine.client_port, 68);
         assert_eq!(config.engine.offer_secs, 10);
         assert_eq!(config.node, NodeId(4));
+        // No key of the section reaches the switch of M33: a node always counts.
+        assert!(config.metrics);
     }
 
     // WP9.1: the IPv6 entries are the DHCPv6 listeners, on the DHCPv6 port.

@@ -5,7 +5,8 @@ scripts: this directory is outside the Cargo workspace and builds nothing.
 
 ## M9: idle memory (OPS-15)
 
-OPS-15 asks for an idle resident set below 100 MB for the controller role after an import. The
+M9 asks for an idle resident set below 100 MB for the controller role after an import (E11; also
+the target of OPS-15 until 2026-12-12, which now sets a memory limit for all roles: M34). The
 scripts start a fresh single-node controller, complete first-run setup and sign in with the CLI,
 create a small IPAM data set with `tenko prefix create` (the import command is not available
 yet, so the data set is CLI-created prefixes), leave the server idle and sample the memory of
@@ -100,7 +101,7 @@ files in `results/`.
   executable.
 - Run the scripts from a build of the commit you want to describe, and record the commit in the
   result file. When the working tree has uncommitted changes, say so.
-- The verdict line reads OPS-15's 100 MB as 100,000,000 bytes (95.37 MiB) and compares the
+- The verdict line reads the 100 MB as 100,000,000 bytes (95.37 MiB) and compares the
   largest idle sample with it.
 - On a machine where other jobs clean up stray `tenko` processes by name, run the Windows script
   on a copy of the binary with another file name; the script finds the server process by the

@@ -299,7 +299,7 @@ STATS=$(sort -n "$IDLE_FILE" | awk '{ v[NR] = $1 } END {
 MAX_RSS=$(sort -n "$IDLE_FILE" | tail -n 1)
 note "idle VmRSS MiB: $STATS final $FINAL_RSS"
 note "peak at the end of the run: VmHWM $END_HWM MiB; start-up and data creation peak: VmHWM $LOAD_HWM MiB"
-# OPS-15 says 100 MB; read as 100,000,000 bytes (95.37 MiB), the stricter reading.
+# E11 says 100 MB; read as 100,000,000 bytes (95.37 MiB), the stricter reading.
 if awk -v m="$MAX_RSS" 'BEGIN { exit !(m * 1048576 < 100000000) }'; then VERDICT=PASS; else VERDICT=FAIL; fi
 note "verdict against 100 MB = 100,000,000 bytes = 95.37 MiB (largest idle VmRSS $MAX_RSS MiB = $(awk -v m="$MAX_RSS" 'BEGIN { printf "%.1f", m * 1.048576 }') MB): $VERDICT"
 

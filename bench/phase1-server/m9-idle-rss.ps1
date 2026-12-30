@@ -274,7 +274,7 @@ try {
     Add-Summary ("idle private bytes MiB: min {0} median {1} max {2} final {3}" -f $prStats.Min, $prStats.Median, $prStats.Max, $final.private_mib)
     Add-Summary ("peak at the end of the run: working set {0} MiB, private {1} MiB" -f $peakWsEnd, $peakPrivEnd)
     Add-Summary ("start-up and data creation peak: working set {0} MiB, private {1} MiB" -f $loadPeakWs, $loadPeakPriv)
-    # OPS-15 says 100 MB; read as 100,000,000 bytes (95.37 MiB), the stricter reading.
+    # E11 says 100 MB; read as 100,000,000 bytes (95.37 MiB), the stricter reading.
     $limitMiB = 100000000 / $MiB
     $verdict = if ($wsStats.Max -lt $limitMiB) { 'PASS' } else { 'FAIL' }
     Add-Summary ("verdict against 100 MB = 100,000,000 bytes = {0:N2} MiB (largest idle working set {1} MiB = {2:N1} MB): {3}" -f $limitMiB, $wsStats.Max, ($wsStats.Max * $MiB / 1e6), $verdict)

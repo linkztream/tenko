@@ -13,7 +13,10 @@
 # (one /8 and four /16 supernets, the rest /24 networks, as m9-idle-rss.sh creates them) is
 # added first. The server is then left idle and sampled, and stopped with SIGTERM.
 #
-# The verdict is against 100 MB read as 100,000,000 bytes (95.37 MiB), as in M9, on VmRSS.
+# The verdict is against 100 MB read as 100,000,000 bytes (95.37 MiB), as in M9, on VmRSS: the
+# measure of E32 until 2026-12-12, now the figure beside it. E32 asks for a node that starts and
+# answers under a memory limit of 96 MiB; results/2026-12-28-e32-musl.md, section "Reproduce",
+# runs this script so.
 # Measure the binary that ships, the static musl build:
 #   cargo build -p tenko --release --locked --target x86_64-unknown-linux-musl
 #   cargo build -p tenko-dhcp --release --locked --example dhcp_server --target x86_64-unknown-linux-musl
@@ -342,7 +345,7 @@ STATS=$(sort -n "$IDLE_FILE" | awk '{ v[NR] = $1 } END {
 MAX_RSS=$(sort -n "$IDLE_FILE" | tail -n 1)
 note "idle VmRSS MiB: $STATS final $FINAL_RSS"
 note "peak at the end of the run: VmHWM $END_HWM MiB; start-up and fill peak: VmHWM $LOAD_HWM MiB"
-# OPS-15 says 100 MB; read as 100,000,000 bytes (95.37 MiB), the stricter reading.
+# E32 said 100 MB until 2026-12-12; read as 100,000,000 bytes (95.37 MiB), the stricter reading.
 if awk -v m="$MAX_RSS" 'BEGIN { exit !(m * 1048576 < 100000000) }'; then VERDICT=PASS; else VERDICT=FAIL; fi
 note "verdict against 100 MB = 100,000,000 bytes = 95.37 MiB (largest idle VmRSS $MAX_RSS MiB = $(awk -v m="$MAX_RSS" 'BEGIN { printf "%.1f", m * 1.048576 }') MB): $VERDICT"
 

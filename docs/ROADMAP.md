@@ -300,7 +300,7 @@ Each phase is verified with the methods below. Measurements are reproducible and
 | Connectors | Proxmox inventory against the real node with a read-only API token. UniFi read against the reference controller. Dry-run of writes before the first real change. | 1 |
 | AD | Windows Server 2016 or later test domain in a VM: domain join, DC locator, GPO retrieval, Netlogon re-registration against Tenko with GSS-TSIG, and migration per the Phase 4 criteria. | 4 |
 | Platform | 3-node cluster: kill a controller and verify that DNS and DHCP keep serving. Windows service and systemd start, stop and upgrade. Passkey, TOTP and PIN policy end to end in the UI. | 1 |
-| Resources | RSS and CPU of the single-node home-lab profile measured and documented per release. Target: idle below 100 MB RSS with all roles on one node (OPS-15). | 1 onward, every release |
+| Resources | RSS and CPU of the single-node home-lab profile measured and documented per release. Target: one node with all roles starts and answers under a memory limit of 96 MiB, the idle RSS without a limit reported beside it (OPS-15; until 2026-12-12 idle below 100 MB RSS). | 1 onward, every release |
 
 ## Open questions
 

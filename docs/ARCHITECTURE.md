@@ -88,7 +88,7 @@ ARP and ND do not cross routers, so one probe is needed per network segment (SCA
 
 | Shape | Layout |
 |---|---|
-| Home | All roles in one process on one box. Target: idle below 100 MB RSS with all roles (OPS-15). |
+| Home | All roles in one process on one box. Target: starts and answers under a memory limit of 96 MiB with all roles (OPS-15). |
 | Enterprise | 3 to 5 controllers, N `dns` nodes behind anycast, `dhcp` nodes in failover pairs per site, one probe per segment. |
 | Reference home-lab environment (three LANs plus a DMZ) | One node with all roles plus one probe per segment. The DMZ probe is its own trust zone (SCAN-01). |
 | Branch site over a slow link | One `dns` node (and a `dhcp` node or pair) with no controller, fed by resumable deltas and serving from its local copy during outages (OPS-28); or an independent installation that receives the zones it needs through IXFR and NOTIFY with TSIG (DNS-09). Controllers stay together on one site, because Raft needs low latency and a quorum. |
@@ -256,7 +256,7 @@ The UI shows live gauges (queries per second, latency percentiles, cache hit rat
 3. **Expensive gauges are lazy and cached.** Store size on disk, index memory, zone and lease counts and Raft lag are computed on a timer (default every 30 s) or when a UI asks and the cached value is older than the timer, never on request. The same goes for per-zone and per-scope breakdowns, which are summed from per-shard tables only when that view is open.
 4. **Per-query logging is a separate, opt-in, asynchronous feature.** Query logs and dnstap (DNS-26) write a fixed-size record into a per-shard ring buffer; a dedicated thread drains, formats and ships it. When the ring is full, records are dropped and the drop counter rises, so the data plane is never blocked by a slow disk or collector. Logging is off by default and supports sampling (1 in N), and its cost is shown as a gauge of its own, which is also where the GDPR controls (OPS-06) live.
 
-The overhead budget is a measured number, not an intention: Spike B's load generator runs with metrics on and off, and the difference at saturation must stay below 2 percent throughput and must not move p99 latency. The result is recorded in `bench/` and tracked per release (OPS-15 covers idle resources, OPS-21 the hot-path cost).
+The overhead budget is a measured number, not an intention: Spike B's load generator runs with metrics on and off, and the difference at saturation must stay within the bounds of OPS-21. The result is recorded in `bench/` and tracked per release (OPS-15 covers idle resources, OPS-21 the hot-path cost).
 
 What the first dashboard shows, per node and cluster-wide, is deliberately small: a QPS gauge with two days of history (each controller keeps it in memory, [observability.md](observability.md)), p50/p99 latency, cache hit ratio, RCODE mix, DHCP leases per second and pool utilization per scope, store size on disk and in memory, Raft role and replication lag, and the drop counters of the logging rings. Everything on it is also available at `/metrics` for Prometheus and Grafana, so the built-in view is a convenience for the home user and a first look for the enterprise operator, never the only way to see the numbers.
 

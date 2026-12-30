@@ -1,12 +1,13 @@
 //! The listeners and workers over loopback (WP7.3): a relay-mode listener, the DORA path,
 //! a renewal and a release through the in-memory store, the ACK sent only after the commit
-//! and the lease table updated from it, and the store-refusal drop of P3-Q14.
+//! and the lease table updated from it, the store-refusal drop of P3-Q14, and the same
+//! answers with the metrics off (M33).
 
 mod engine_world;
 
 use std::{
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -14,10 +15,13 @@ use engine_world::{Ask, World, ip};
 use tenko_core::testing::wait_until;
 use tenko_core::{NodeId, dhcp::BindingState};
 use tenko_dhcp::{
-    lease::LeaseTable,
+    lease::{LeaseTable, MemLeaseTable},
     server::{DhcpServer, Listen, ServerConfig, SocketLayout},
     store::{LeaseStore, MemLeaseStore},
-    v4::{Message, MessageType, engine::ListenMode},
+    v4::{
+        Message, MessageType,
+        engine::{ListenMode, MetricsSnapshot},
+    },
 };
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -38,18 +42,13 @@ fn exchange(relay: &UdpSocket, server: SocketAddrV4, ask: &Ask) -> Option<Vec<u8
     }
 }
 
-#[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "one exchange after another over the same server"
-)]
-fn a_relay_listener_runs_dora_renew_and_release_through_the_store() {
-    let relay = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("bind");
-    relay
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .expect("timeout");
-    let relay_port = relay.local_addr().expect("addr").port();
-    let world = World::new();
+/// The server of `world` on loopback over the in-memory store, answering `relay_port`.
+fn start(
+    world: &World,
+    relay_port: u16,
+    workers: usize,
+    metrics: bool,
+) -> (DhcpServer<RwLock<MemLeaseTable>>, Arc<MemLeaseStore>) {
     let store = Arc::new(MemLeaseStore::with_capacity(NodeId(1), 1_024));
     let mut config = ServerConfig {
         listen: vec![Listen {
@@ -57,13 +56,14 @@ fn a_relay_listener_runs_dora_renew_and_release_through_the_store() {
             mode: ListenMode::Relay,
             interface: None,
         }],
-        workers: 2,
+        workers,
         layout: SocketLayout::Shared,
         node: NodeId(1),
         // Lab: the relay on loopback is trusted as every sender was before the relay list.
         guard: std::sync::Arc::new(tenko_dhcp::guard::Guard::new(
             tenko_dhcp::guard::DhcpProfile::Lab,
         )),
+        metrics,
         ..ServerConfig::default()
     };
     config.engine.relay_port = relay_port;
@@ -78,6 +78,18 @@ fn a_relay_listener_runs_dora_renew_and_release_through_the_store() {
         })),
     )
     .expect("start");
+    (server, store)
+}
+
+#[test]
+fn a_relay_listener_runs_dora_renew_and_release_through_the_store() {
+    let relay = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("bind");
+    relay
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("timeout");
+    let relay_port = relay.local_addr().expect("addr").port();
+    let world = World::new();
+    let (server, store) = start(&world, relay_port, 2, true);
     let address = server.local_addrs()[0];
 
     // DISCOVER and OFFER.
@@ -167,4 +179,72 @@ fn a_relay_listener_runs_dora_renew_and_release_through_the_store() {
     assert_eq!(metrics.commit.0.iter().sum::<u64>(), 3, "three commits");
     assert_eq!(server.in_flight(), 0);
     server.stop();
+}
+
+/// One client's DORA, a refused address (NAK) and a request the store refuses, over a server
+/// with the metrics on or off: the three replies and the counters.
+fn answers_and_counters(world: &World, metrics: bool) -> ([Vec<u8>; 3], MetricsSnapshot) {
+    let relay = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("bind");
+    relay
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("timeout");
+    // One worker answers in order: a reply shows that what was sent before it is done.
+    let relay_port = relay.local_addr().expect("addr").port();
+    let (server, store) = start(world, relay_port, 1, metrics);
+    let address = server.local_addrs()[0];
+
+    let offer = exchange(&relay, address, &relayed(MessageType::Discover, 0x30)).expect("offer");
+    let mut request = relayed(MessageType::Request, 0x30);
+    request.requested = Some(Message::parse(&offer).expect("parse").yiaddr());
+    request.server_id = Some(LOOPBACK);
+    let ack = exchange(&relay, address, &request).expect("ack");
+    assert_eq!(
+        Message::parse(&ack).expect("parse").message_type(),
+        Ok(Some(MessageType::Ack))
+    );
+
+    store.set_refusing(true);
+    let mut refused = relayed(MessageType::Request, 0x31);
+    refused.requested = Some(ip("192.0.2.170"));
+    refused.server_id = Some(LOOPBACK);
+    relay.send_to(&refused.bytes(), address).expect("send");
+    let mut foreign = relayed(MessageType::Request, 0x32);
+    foreign.requested = Some(ip("198.51.100.99"));
+    let nak = exchange(&relay, address, &foreign).expect("nak");
+    assert_eq!(
+        Message::parse(&nak).expect("parse").message_type(),
+        Ok(Some(MessageType::Nak))
+    );
+
+    assert!(server.last_commit().is_some(), "not a metric: still timed");
+    // The committer times an ACK after it has sent it.
+    wait_until("the ACK is timed", || {
+        !metrics || server.metrics().exchange[1].0.iter().sum::<u64>() == 1
+    });
+    let counters = server.metrics();
+    server.stop();
+    ([offer, ack, nak], counters)
+}
+
+/// M33 (OPS-21): the switch takes the counters away and nothing else.
+#[test]
+fn with_the_metrics_off_the_answers_are_the_same_and_every_counter_is_zero() {
+    let world = World::new();
+    let (with, on) = answers_and_counters(&world, true);
+    let (without, off) = answers_and_counters(&world, false);
+    assert_eq!(without, with);
+    assert_eq!(off, MetricsSnapshot::default());
+
+    // The same exchange moved these counters. It does not reach `retract`: the engine itself
+    // drops the refused request, before the hand-off.
+    assert_eq!(on.packets("discover", "answered"), 1);
+    assert_eq!(on.packets("request", "answered"), 1);
+    assert_eq!((on.naks, on.store_refused), (1, 1));
+    assert_eq!(on.dropped("store_refused"), 1);
+    for (step, times) in [&on.exchange[0], &on.exchange[1], &on.commit]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(times.0.iter().sum::<u64>(), 1, "step {step}");
+    }
 }

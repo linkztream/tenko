@@ -1,12 +1,12 @@
 //! The cost of the DHCPv4 metrics on the DORA path in isolation (M33's stand-in, WP9.5).
 //!
-//! Neither `tenko serve` nor the example server has a switch that turns the role's
-//! counters off, so M33 as the plan states it (M26 with the metrics on and off) cannot run
-//! yet. This measurement does the metrics work of one DORA exchange on one thread, as the
-//! worker and the committer do it (`crates/tenko-dhcp/src/server/mod.rs`): the DISCOVER
-//! counted and its DISCOVER-to-OFFER time read and recorded, the REQUEST counted, its
-//! commit time and its REQUEST-to-ACK time read and recorded. The results file sets the
-//! time per exchange against the CPU time of an exchange.
+//! M33 itself, two example servers side by side with the metrics on and off, is
+//! `bench/phase3-dhcp/scripts/run-m33.sh`; a loop does not see that the counters' cache
+//! lines are cold. This measurement does the metrics work of one DORA exchange on one
+//! thread, as the worker and the committer do it (`crates/tenko-dhcp/src/server/mod.rs`):
+//! the DISCOVER counted and its DISCOVER-to-OFFER time read and recorded, the REQUEST
+//! counted, its commit time and its REQUEST-to-ACK time read and recorded. The results file
+//! sets the time per exchange against the CPU time of an exchange.
 //!
 //! `TENKO_METRICS_ROUNDS` (default 5) rounds of `TENKO_METRICS_EXCHANGES` (default
 //! 5,000,000) exchanges; one line `METRICS ...` per round and one with the median.

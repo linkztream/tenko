@@ -375,7 +375,7 @@ On Linux, build the static musl binary that the releases ship, which lands in
 `target/x86_64-unknown-linux-musl/release/tenko`. It needs the target
 (`rustup target add x86_64-unknown-linux-musl`), `musl-gcc` (the `musl-tools` package on
 Debian and Ubuntu) and `make`. A glibc build of the same source is not a supported binary: its
-allocator keeps the start-up peak and its idle memory fails OPS-15
+allocator keeps the start-up peak and its idle memory fails M9 (below 100 MB)
 ([bench/phase1-server/results/2026-10-16-m9-linux-memory.md](../bench/phase1-server/results/2026-10-16-m9-linux-memory.md)).
 
 The musl binary uses jemalloc as its allocator instead of musl's own malloc, which serializes
@@ -387,7 +387,7 @@ the system allocator. Its options are compiled in from `.cargo/config.toml`
 (`JEMALLOC_SYS_WITH_MALLOC_CONF`): one background thread purges freed pages at once and one
 arena serves all threads, so the idle memory stays at the level of musl's malloc. Run cargo
 inside the repository (it reads `.cargo/config.toml` from the current directory upward), or
-the options are not applied. mimalloc was tried first and fails OPS-15: it
+the options are not applied. mimalloc was tried first and fails M9: it
 keeps freed memory on idle threads and asks for huge pages. The figures:
 [M9](../bench/phase1-server/results/2026-10-19-m9-idle-rss.md),
 [M18](../bench/phase2-dns/results/2026-10-19-m18-zone-load.md),
@@ -624,7 +624,7 @@ with room:
 
 | Role | Budget | What it covers |
 |---|---|---|
-| controller | 2048 MiB | about 100 MiB idle with every role (OPS-15 measurements, static musl build); password hashing up to 512 MiB (`[auth] password_hash_memory_mib`, 64 MiB per processor, 8 at most); a zone-file import of up to 1 GiB; the store's caches |
+| controller | 2048 MiB | about 120 MiB idle with every role (M34, static musl build); password hashing up to 512 MiB (`[auth] password_hash_memory_mib`, 64 MiB per processor, 8 at most); a zone-file import of up to 1 GiB; the store's caches |
 | dns | 5120 MiB | a start with 7.2 million RRsets holds the zone image (3.7 GiB) and the index (0.9 GiB) at once ([../docs/dns.md](../docs/dns.md), the M18 measurements); the resolver cache is 128 MiB at most |
 | dhcp | 512 MiB | 100,000 leases: the lease table about 20 MiB, the store's share 34 to 47 MiB (M30) |
 | probe | 256 MiB | the bounded state of the scans; not measured on its own |

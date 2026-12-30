@@ -5,6 +5,7 @@
 //! dhcp_server serve [--listen 127.0.0.1:6767] [--relay-port 67] [--workers 4]
 //!                   [--store mem|queue] [--seconds 60] [--lease-secs 3600]
 //!                   [--trusted-relays 0.0.0.0/0] [--renew-cache-percent 25]
+//!                   [--metrics on|off]
 //! dhcp_server load  [--server 127.0.0.1:6767] [--bind 127.0.0.1:6868] [--mode dora|renew]
 //!                   [--clients 10000] [--rate 0] [--window 64] [--seconds 30]
 //!                   [--subnet 198.18.0.0]
@@ -27,6 +28,8 @@
 //! which isolates the engine and the commit hand-off. The lease table is a hash table here,
 //! as WP7.2's production table is; the reference table's index walk would dominate at
 //! 100,000 leases. After `--seconds` it prints the server's counters and exits.
+//! `--metrics off` measures what the counters cost (M33): every counter then prints as zero,
+//! and `--idle-exit`, which watches them, never ends the run.
 //!
 //! `load` acts as a relay agent at `--bind` (`giaddr` is its address, option 118 selects
 //! the scope): in `dora` mode each of `--clients` clients runs DISCOVER, OFFER, REQUEST,
@@ -98,6 +101,15 @@ impl Args {
                 .parse()
                 .map_err(|error| format!("{name} {text}: {error}").into()),
             None => Ok(default),
+        }
+    }
+
+    /// `on`, or `off` when the option says so.
+    fn on_off(&self, name: &str) -> Result<&str, Error> {
+        match self.get(name) {
+            None | Some("on") => Ok("on"),
+            Some("off") => Ok("off"),
+            Some(other) => Err(format!("{name} {other}: on or off").into()),
         }
     }
 }
@@ -317,6 +329,7 @@ fn serve(args: &Args) -> Result<(), Error> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let renew_cache_percent: u8 = args.parse("--renew-cache-percent", 25)?;
+    let metrics = args.on_off("--metrics")?;
     let mut config = ServerConfig {
         // Lab: no limits per client and per scope for the load client's clients.
         guard: Arc::new(tenko_dhcp::guard::Guard::new(
@@ -331,6 +344,7 @@ fn serve(args: &Args) -> Result<(), Error> {
         pending: 8_192,
         offers: 262_144,
         node: NodeId(1),
+        metrics: metrics == "on",
         ..ServerConfig::default()
     };
     config.engine.relay_port = args.parse("--relay-port", 67)?;
@@ -361,7 +375,7 @@ fn serve(args: &Args) -> Result<(), Error> {
         Some(drive),
     )?;
     println!(
-        "serving on {} with {workers} workers, store {kind}, for {seconds} s",
+        "serving on {} with {workers} workers, store {kind}, metrics {metrics}, for {seconds} s",
         server.local_addrs()[0]
     );
     // Stops at `--seconds`, or `--idle-exit` seconds after the last packet once traffic

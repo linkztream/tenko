@@ -152,6 +152,8 @@ pub struct ServerConfig {
     /// The node's protections, shared with the DHCPv6 server: the profile in force and the
     /// relay log.
     pub guard: Arc<Guard>,
+    /// Count packets and their times (OPS-21; switched off only to measure its cost).
+    pub metrics: bool,
 }
 
 impl Default for ServerConfig {
@@ -171,6 +173,7 @@ impl Default for ServerConfig {
             conflict: ConflictSettings::default(),
             proxy: Vec::new(),
             guard: Arc::default(),
+            metrics: true,
         }
     }
 }
@@ -353,7 +356,8 @@ struct Shared<H> {
     links: Vec<(SocketAddrV4, Option<LinkSender>)>,
     /// The last commit's time from hand-off to completion, in microseconds (0: none yet).
     last_commit_us: AtomicU64,
-    /// One per worker, and the committer's last.
+    /// One per worker, and the committer's last; none with the metrics off, so that the
+    /// switch is not read from the counters' own memory, whose cold lines are part of the cost.
     metrics: Vec<WorkerMetrics>,
     stop: AtomicBool,
     committer: Mutex<Option<Thread>>,
@@ -375,6 +379,27 @@ impl<H> Shared<H> {
             .as_ref()
         {
             thread.unpark();
+        }
+    }
+
+    /// Counts an answer of the engine on the counters `at`.
+    fn count(&self, at: usize, answer: &engine::Answer) {
+        if let Some(metrics) = self.metrics.get(at) {
+            metrics.count(answer);
+        }
+    }
+
+    /// Moves an answer counted at `at` to dropped.
+    fn retract(&self, at: usize, request: Option<MessageType>, reason: DropReason) {
+        if let Some(metrics) = self.metrics.get(at) {
+            metrics.retract(request, reason);
+        }
+    }
+
+    /// Records the time of `step` since `received`; the clock is read for the metrics only.
+    fn time(&self, at: usize, step: usize, received: Instant) {
+        if let Some(metrics) = self.metrics.get(at) {
+            metrics.exchange[step].record(micros(received));
         }
     }
 }
@@ -500,6 +525,7 @@ impl<H: TableHandle> DhcpServer<H> {
             links,
             last_commit_us: AtomicU64::new(0),
             metrics: (0..=total + proxies.len())
+                .filter(|_| config.metrics)
                 .map(|_| WorkerMetrics::default())
                 .collect(),
             stop: AtomicBool::new(false),
@@ -781,7 +807,6 @@ fn worker_loop<H: TableHandle>(
     local: Ipv4Addr,
     mode: ListenMode,
 ) {
-    let metrics = &shared.metrics[me];
     let mut buf = vec![0u8; crate::v4::MAX_DATAGRAM_LEN];
     let mut scratch = Scratch::new();
     let mut seen = 0;
@@ -824,7 +849,7 @@ fn worker_loop<H: TableHandle>(
                 &mut scratch,
             )
         };
-        metrics.count(&answer);
+        shared.count(me, &answer);
         // WP8.5: an OFFER of an address never leased to the client waits for the probe; a
         // DECLINE beyond the client's limit is dropped.
         let request = Received {
@@ -850,7 +875,7 @@ fn worker_loop<H: TableHandle>(
                 if send(socket, &shared.links[listener], dest, &scratch.reply[..len]).is_ok()
                     && kind == MessageType::Offer
                 {
-                    metrics.exchange[0].record(micros(received));
+                    shared.time(me, 0, received);
                 }
             }
             Action::CommitThenReply { len, dest, .. } => {
@@ -924,7 +949,6 @@ fn spawn_proxies<H: TableHandle>(
 
 /// A proxy DHCP worker: boot replies without an address, nothing committed.
 fn proxy_loop<H: TableHandle>(shared: &Shared<H>, socket: &UdpSocket, me: usize, local: Ipv4Addr) {
-    let metrics = &shared.metrics[me];
     let mut buf = vec![0u8; crate::v4::MAX_DATAGRAM_LEN];
     let mut scratch = Scratch::new();
     let none = (SocketAddrV4::new(local, 0), None);
@@ -957,7 +981,7 @@ fn proxy_loop<H: TableHandle>(shared: &Shared<H>, socket: &UdpSocket, me: usize,
                 &mut scratch,
             )
         };
-        metrics.count(&answer);
+        shared.count(me, &answer);
         if let Action::Reply { len, dest, .. } = answer.action {
             let _ = send(socket, &none, dest, &scratch.reply[..len]);
         }
@@ -973,7 +997,6 @@ fn hand_off<H>(
     (listener, worker): (usize, usize),
     received: Instant,
 ) {
-    let metrics = &shared.metrics[worker];
     let ticket = {
         let mut pending = shared
             .pending
@@ -981,7 +1004,7 @@ fn hand_off<H>(
             .unwrap_or_else(PoisonError::into_inner);
         let Some(index) = pending.free.pop() else {
             drop(pending);
-            metrics.retract(request, DropReason::Queue);
+            shared.retract(worker, request, DropReason::Queue);
             return;
         };
         let slot = &mut pending.slots[index as usize];
@@ -1008,7 +1031,7 @@ fn hand_off<H>(
                 SubmitError::Full => DropReason::Queue,
                 SubmitError::Refused => DropReason::StoreRefused,
             };
-            metrics.retract(request, reason);
+            shared.retract(worker, request, reason);
         }
     }
 }
@@ -1031,7 +1054,7 @@ fn release<H>(shared: &Shared<H>, ticket: Ticket) -> Option<Slot> {
 }
 
 fn commit_loop<H: TableHandle>(shared: &Shared<H>) {
-    let committer = shared.metrics.len() - 1;
+    let committer = shared.metrics.len().saturating_sub(1);
     let mut done: Vec<Completion> = Vec::with_capacity(1_024);
     loop {
         if let Some(drive) = &shared.drive {
@@ -1056,9 +1079,8 @@ fn commit_loop<H: TableHandle>(shared: &Shared<H>) {
                 continue;
             };
             shared.in_flight.fetch_sub(1, Ordering::Relaxed);
-            let worker = &shared.metrics[slot.worker];
             if completion.outcome.is_err() {
-                worker.retract(slot.request, DropReason::StoreRefused);
+                shared.retract(slot.worker, slot.request, DropReason::StoreRefused);
                 continue;
             }
             if !shared.table.applies_commits() {
@@ -1067,7 +1089,9 @@ fn commit_loop<H: TableHandle>(shared: &Shared<H>) {
                 table.apply(slot.change.to_lease(shared.node, previous.as_ref()));
             }
             let commit_us = micros(slot.submitted);
-            shared.metrics[committer].commit.record(commit_us);
+            if let Some(metrics) = shared.metrics.get(committer) {
+                metrics.commit.record(commit_us);
+            }
             shared
                 .last_commit_us
                 .store(commit_us.max(1), Ordering::Relaxed);
@@ -1080,7 +1104,7 @@ fn commit_loop<H: TableHandle>(shared: &Shared<H>) {
                 )
                 .is_ok()
             {
-                shared.metrics[committer].exchange[1].record(micros(slot.received));
+                shared.time(committer, 1, slot.received);
             }
         }
     }
@@ -1149,7 +1173,7 @@ fn conflict_step<H: TableHandle>(
                 return false;
             };
             if !conflicts.decline_allowed(&identity[..len], received) {
-                shared.metrics[worker].retract(answer.request, DropReason::RateLimited);
+                shared.retract(worker, answer.request, DropReason::RateLimited);
                 return true;
             }
             let mac = crate::v4::Message::parse(request.bytes)
@@ -1200,7 +1224,7 @@ impl<H: TableHandle> Hooks for ProbeHooks<H> {
         )
         .is_ok()
         {
-            shared.metrics[parked.worker].exchange[0].record(micros(parked.received));
+            shared.time(parked.worker, 0, parked.received);
         }
     }
 
@@ -1348,7 +1372,7 @@ impl<H: TableHandle> Hooks for ProbeHooks<H> {
                 }
             }
             Action::Drop(reason) => {
-                shared.metrics[parked.worker].retract(answer.request, reason);
+                shared.retract(parked.worker, answer.request, reason);
                 Rerun::Nothing
             }
             _ => Rerun::Nothing,

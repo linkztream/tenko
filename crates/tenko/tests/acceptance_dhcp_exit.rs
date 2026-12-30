@@ -3,9 +3,8 @@
 //!
 //! - E22: the newest perfdhcp result file under `bench/phase3-dhcp/results/` (M26 to M28
 //!   through the binary) is documented, over the link from the load VM and on loopback,
-//!   with every lease committed to the store before its ACK. The metrics half (M33, the
-//!   same runs with the metrics on and off) is ignored while neither server can turn the
-//!   DHCP metrics off.
+//!   with every lease committed to the store before its ACK. The metrics half (M33, two
+//!   servers side by side with the metrics on and off) is ignored until a run of it passes.
 //! - E24: the newest crash result file (M32) passes the twenty kills, and the newest
 //!   power-off result file the five power-offs of the lab VM, both by the current check.
 //! - E31: the DHCPv4 and DHCPv6 fuzz targets are in the fuzz crate with their sources, and
@@ -13,8 +12,9 @@
 //! - E32: the newest exit result file (`-e32-` in its name) holds the M30, M33 and M34 rows;
 //!   M30 (the table of 100,000 leases below 50 MiB) and M34 on the workstation's Windows
 //!   release build (below 100 MB) pass since the role's tables were made compact and sized
-//!   from the configuration; M33 below 2 percent by the plan's method and M34 on the musl
-//!   binary are ignored tests until the rows pass.
+//!   from the configuration, and M34 on the musl binary passes under a memory limit of
+//!   96 MiB; M33 (below 2 percent, and a p99 that rises by less than 50 microseconds) is
+//!   an ignored test until a run of it passes.
 //!
 //! A result file is found by the date prefix of its name and a part of its name; the newest
 //! by name wins, except that a file which names others in a `Supersedes:` line below its
@@ -124,6 +124,18 @@ fn says(line: &str, word: &str) -> bool {
     line == expected || line.starts_with(&format!("{expected} ("))
 }
 
+/// The newest result of M33 is a PASS by the rule of 2026-12-30: a file of an older copy of the
+/// script names no bound in microseconds for the p99.
+fn assert_m33_passes(what: &str) {
+    let path = newest_result("-m33-");
+    let (_, line) = verdict(&path, what);
+    assert!(
+        says(&line, "PASS") && line.contains("against a bound of 50 us"),
+        "{what}: {} carries `{line}`, not `Verdict: PASS` with the p99 against a bound of 50 us",
+        path.display()
+    );
+}
+
 /// The summary row of `measurement` (`| M30 ...`) of the exit result file, and its
 /// verdict cell (the last non-empty cell).
 fn summary_row(text: &str, measurement: &str) -> Option<(String, String)> {
@@ -172,17 +184,11 @@ fn e22_dhcp_17_the_perfdhcp_figures_over_the_link_and_on_loopback_are_documented
     }
 }
 
-/// E22 and OPS-21 (M33): the M26 runs with the metrics on and off.
+/// E22 and OPS-21 (M33): the runs with the metrics on and off.
 #[test]
-#[ignore = "M33 is not measured: neither tenko serve nor the example server can turn the DHCP metrics off (phase-3-exit.md)"]
+#[ignore = "no run of M33 passes yet; runner: bench/phase3-dhcp/README.md"]
 fn e22_ops_21_the_perfdhcp_figures_with_and_without_metrics_pass() {
-    let path = newest_result("-m33-");
-    let (_, line) = verdict(&path, "E22 (OPS-21), M33");
-    assert!(
-        says(&line, "PASS"),
-        "E22 (OPS-21), M33: {} carries `{line}`, not `Verdict: PASS`",
-        path.display()
-    );
+    assert_m33_passes("E22 (OPS-21), M33");
 }
 
 /// E24 and DHCP-07: twenty kills of a node under lease load lose no acknowledged lease,
@@ -332,18 +338,13 @@ fn e32_ops_15_the_memory_of_100000_leases_is_below_50_mib() {
     assert!(cell.starts_with("PASS"), "E32 (OPS-15), M30: {row}");
 }
 
-/// E32 and OPS-21 (M33): the metrics cost on the DORA path below 2 percent by the plan's
-/// method (M26 with the metrics on and off).
+/// E32 and OPS-21 (M33): the metrics cost on the DORA path below 2 percent and the p99
+/// rises by less than 50 microseconds, by two servers side by side with the metrics on and
+/// off.
 #[test]
-#[ignore = "M33 is not measured by the plan's method: no switch turns the DHCP metrics off (phase-3-exit.md)"]
+#[ignore = "no run of M33 passes yet; runner: bench/phase3-dhcp/README.md"]
 fn e32_ops_21_the_metrics_cost_on_the_dora_path_is_below_2_percent() {
-    let path = newest_result("-m33-");
-    let (_, line) = verdict(&path, "E32 (OPS-21), M33");
-    assert!(
-        says(&line, "PASS"),
-        "E32 (OPS-21), M33: {} carries `{line}`, not `Verdict: PASS`",
-        path.display()
-    );
+    assert_m33_passes("E32 (OPS-21), M33");
 }
 
 /// E32 and OPS-15 (M34) on the workstation: the idle resident set of the Windows release
@@ -368,23 +369,40 @@ fn e32_ops_15_the_idle_rss_with_every_role_on_the_workstation_is_below_100_mb() 
     assert!(cell.starts_with("PASS"), "E32 (OPS-15), M34: {row}");
 }
 
-/// E32 and OPS-15 (M34): the idle resident set with every role including `dhcp` serving
-/// the home scopes is below 100 MB on the static musl binary.
+/// E32 and OPS-15 (M34): with every role including `dhcp` serving the home scopes, the
+/// static musl binary starts and answers under a memory limit of 96 MiB, and the idle
+/// resident set without a limit (below 100 MB was the check until 2026-12-12) is reported
+/// beside it.
 #[test]
-#[ignore = "M34 on the musl binary is the lab's run, and the Windows figure FAILs (phase-3-exit.md)"]
-fn e32_ops_15_the_idle_rss_with_every_role_on_the_musl_binary_is_below_100_mb() {
+fn e32_ops_15_every_role_on_the_musl_binary_starts_and_answers_under_96_mib() {
     let path = newest_result("-e32-");
     let (text, _) = verdict(&path, "E32 (OPS-15), M34");
-    let row = text
-        .lines()
-        .find(|line| line.starts_with("| M34 ") && line.contains("musl"))
-        .unwrap_or_else(|| panic!("E32 (OPS-15), M34: {} has no musl row", path.display()));
-    let cell = row
+    let row = |part: &str| {
+        text.lines()
+            .filter(|line| line.starts_with("| M34 ") && line.contains("musl"))
+            .find(|line| line.contains(part))
+            .unwrap_or_else(|| {
+                panic!(
+                    "E32 (OPS-15), M34: {} has no musl row with `{part}`",
+                    path.display()
+                )
+            })
+    };
+    let limited = row("under a memory limit");
+    let cell = limited
         .trim()
         .trim_end_matches('|')
         .rsplit('|')
         .next()
         .unwrap_or_default()
         .trim();
-    assert!(cell.starts_with("PASS"), "E32 (OPS-15), M34: {row}");
+    assert!(
+        limited.contains("limit of 96 MiB") && cell.starts_with("PASS"),
+        "E32 (OPS-15), M34: {limited}"
+    );
+    let reported = row("no memory limit");
+    assert!(
+        reported.contains(" MiB at most"),
+        "E32 (OPS-15), M34: {reported}"
+    );
 }
