@@ -916,7 +916,7 @@ pub struct DhcpLeaseItem {
     /// REQUEST: the mirror, the snapshot's sequence and whether the identity was guessed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted: Option<tenko_core::dhcp::Adopted>,
-    /// The host IPAM knows for the client, if any.
+    /// The IPAM host of the client's reservation in the scope, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostId>,
     /// Whether the address is the client's reservation.
@@ -1300,8 +1300,8 @@ pub struct DhcpRefusedRelay {
     /// The address the requests came from: the address to trust.
     #[schema(value_type = String, example = "192.0.2.1")]
     pub source: IpAddr,
-    /// The relay address the requests named (`giaddr`, or the link address of the refused
-    /// DHCPv6 relay).
+    /// The relay address the requests named: `giaddr`, or the link address of the refused
+    /// DHCPv6 relay, of a relay below it when that one named none.
     #[schema(value_type = String, example = "192.0.2.1")]
     pub relay: IpAddr,
     /// For a trusted relay refused because its data selected a scope outside the links it

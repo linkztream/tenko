@@ -51500,7 +51500,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/HostId",
-                "description": "The host IPAM knows for the client, if any."
+                "description": "The IPAM host of the client's reservation in the scope, if any."
               },
               {
                 "type": "null"
@@ -52532,7 +52532,7 @@
           },
           "relay": {
             "type": "string",
-            "description": "The relay address the requests named (`giaddr`, or the link address of the refused\nDHCPv6 relay).",
+            "description": "The relay address the requests named: `giaddr`, or the link address of the refused\nDHCPv6 relay, of a relay below it when that one named none.",
             "example": "192.0.2.1"
           },
           "seen_before": {
@@ -71848,7 +71848,7 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/HostId",
-                      "description": "The host IPAM knows for the client, if any."
+                      "description": "The IPAM host of the client's reservation in the scope, if any."
                     },
                     {
                       "type": "null"

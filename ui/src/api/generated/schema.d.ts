@@ -10028,8 +10028,8 @@ export interface components {
              */
             link?: string | null;
             /**
-             * @description The relay address the requests named (`giaddr`, or the link address of the refused
-             *     DHCPv6 relay).
+             * @description The relay address the requests named: `giaddr`, or the link address of the refused
+             *     DHCPv6 relay, of a relay below it when that one named none.
              * @example 192.0.2.1
              */
             relay: string;
