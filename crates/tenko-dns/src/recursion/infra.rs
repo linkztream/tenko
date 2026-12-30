@@ -273,6 +273,9 @@ pub struct ServerState {
     pub tcp_only: bool,
     /// The server cookie it last sent.
     pub cookie: Option<ServerCookie>,
+    /// It sends cookies, as far as is known: outlives a `cookie` that a failed exchange
+    /// drops, so that a UDP answer without one is still not used.
+    pub sends_cookies: bool,
     /// The zones it is lame for, each until a time.
     pub lame: LameZones,
     /// Unwanted answers in the current hour (recursion plan section 2.1).
@@ -291,6 +294,7 @@ impl ServerState {
             edns: EdnsSupport::Unknown,
             tcp_only: false,
             cookie: None,
+            sends_cookies: false,
             lame: LameZones::default(),
             unwanted: 0,
             unreachable_until: None,

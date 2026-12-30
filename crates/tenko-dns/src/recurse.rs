@@ -59,7 +59,9 @@
 //! case for the infrastructure TTL; a mismatch is retried in lower case at once), EDNS with
 //! 1,232 octets and DO (unless the server is known to answer FORMERR to it), the client
 //! cookie of this node for the server and the server cookie it sent last, unless the server
-//! refused one or the last exchange failed.
+//! refused one or the last exchange failed. A UDP answer without a cookie from a server that
+//! sends them is settled over TCP; when it is not, the resolution asks that server once more
+//! without the demand, at the cost of no attempt.
 //!
 //! **Priming** (RFC 8109, [`Engine::prime`]): at start, before the root's NS set expires,
 //! after a change of the hints file and after a flush, `./NS` is asked of the hints'
@@ -490,6 +492,8 @@ struct Work {
     /// The queries sent, which each exchange counts as it sends them.
     sent: AtomicU16,
     lower_case: Vec<IpAddr>,
+    /// The servers whose UDP answer lacked its cookie and that did not settle it over TCP.
+    cookie_optional: Vec<IpAddr>,
     /// The name-server lookups in progress, for the loop check.
     stack: Vec<Vec<u8>>,
     /// The zones whose referral the resolution followed, or went back to the parent for.
@@ -510,6 +514,7 @@ impl Work {
             deadline: now + budget.wall,
             sent: AtomicU16::new(0),
             lower_case: Vec::new(),
+            cookie_optional: Vec::new(),
             stack: Vec::new(),
             referred: Vec::new(),
             unanswered: HashMap::new(),
@@ -946,6 +951,8 @@ impl<A: Authority> Engine<A> {
                 mix_case: false,
                 client_cookie: Some(self.client_cookie(address)),
                 server_cookie: state.cookie,
+                sends_cookies: state.sends_cookies,
+                cookie_optional: false,
                 fresh_port: self.settings.fresh_port,
                 deadline: now + timeout,
                 clock: now + 2 * timeout,
@@ -1804,8 +1811,9 @@ impl<A: Authority> Engine<A> {
             asked = true;
             *attempts.entry(address).or_insert(0) += 1;
             match self.exchange(address, name, qtype, work, &mut buf).await {
-                Err(AuthorityError::Malformed("0x20")) => {
-                    // Asked again in lower case at once: the mismatch costs no attempt.
+                Err(AuthorityError::Malformed("0x20" | "no cookie")) => {
+                    // Asked again at once, in lower case or by the rules of a server without
+                    // cookies: neither costs an attempt.
                     if let Some(count) = attempts.get_mut(&address) {
                         *count = count.saturating_sub(1);
                     }
@@ -2013,6 +2021,8 @@ impl<A: Authority> Engine<A> {
             mix_case: mix,
             client_cookie: Some(self.client_cookie(address)),
             server_cookie: state.cookie,
+            sends_cookies: state.sends_cookies,
+            cookie_optional: work.cookie_optional.contains(&address),
             fresh_port: self.settings.fresh_port,
             deadline,
             clock: work.deadline,
@@ -2031,6 +2041,9 @@ impl<A: Authority> Engine<A> {
             }
             Err(error) => {
                 self.forget_cookie(&query);
+                if error == AuthorityError::Malformed("no cookie") {
+                    work.cookie_optional.push(address);
+                }
                 if matches!(error, AuthorityError::Malformed("0x20")) {
                     // Retry this server in lower case at once; two strikes and it is asked
                     // so for the infrastructure TTL.
@@ -2086,6 +2099,7 @@ impl<A: Authority> Engine<A> {
         let cookie = exchange.server_cookie;
         let (edns, edns_retried) = (exchange.edns, exchange.edns_retried);
         let refused = exchange.cookie_refused || edns_retried;
+        let none_over_tcp = cookie.is_none() && exchange.transport == AuthorityTransport::Tcp;
         self.infra.update_server(address, now, &mut |state| {
             // Any other answer without OPT leaves the state: a validator that dropped DO on
             // it would fail every signed zone on the server.
@@ -2096,11 +2110,13 @@ impl<A: Authority> Engine<A> {
             }
             // A cookie outlives only an exchange that accepted it: after a refusal the next
             // query carries the client cookie alone.
-            if refused {
+            if refused || none_over_tcp {
                 state.cookie = None;
             } else if cookie.is_some() {
                 state.cookie = cookie;
             }
+            // No UDP answer clears it: that one can be forged.
+            state.sends_cookies = cookie.is_some() || (state.sends_cookies && !none_over_tcp);
             if tcp_only {
                 state.tcp_only = true;
             }
@@ -2121,8 +2137,14 @@ impl<A: Authority> Engine<A> {
     /// What a failed exchange taught about the server.
     fn note_error(&self, address: IpAddr, error: &AuthorityError, timeout: Duration, tcp: bool) {
         let now = Instant::now();
-        self.servers.failed(address, timeout, now);
         self.count_authority(tcp, error.outcome());
+        if *error == AuthorityError::Malformed("no cookie") {
+            // The server answered: no failure, but it is no longer known to send cookies.
+            self.infra
+                .update_server(address, now, &mut |state| state.sends_cookies = false);
+            return;
+        }
+        self.servers.failed(address, timeout, now);
         let unreachable = matches!(error, AuthorityError::Unreachable(_))
             && address.is_ipv6()
             && self.settings.outbound == Outbound::Auto;

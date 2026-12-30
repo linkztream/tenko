@@ -12,8 +12,8 @@
 //!   authoritative answer); a less trusted origin never replaces a more trusted one that
 //!   has not expired (RFC 2181 section 5.4.1).
 //! - **Server addresses.** Per address what the resolver learned ([`ServerState`]): EDNS and
-//!   TCP capability, the server cookie, lameness per zone, the unreachable mark of an
-//!   address family without a route; together with names, at most `servers` entries.
+//!   TCP capability, the server cookie and whether it sends them, lameness per zone, the
+//!   unreachable mark of an address family without a route; together with names, at most `servers` entries.
 //! - **Figures** ([`ServerTable`], [`servers`]): per address the smoothed round-trip time
 //!   (an EWMA with weight 1/8, as the upstream pool keeps it), the p50 and p99 of the last
 //!   minute, failures in a row and the back-off, the 0x20 strikes, the unwanted answers of
@@ -152,6 +152,7 @@ impl Infra {
                 || !state.lame.is_empty()
                 || state.unreachable_until.is_some()
                 || state.cookie.is_some()
+                || state.sends_cookies
                 || state.tcp_only
                 || state.edns != crate::recursion::infra::EdnsSupport::Unknown
         });

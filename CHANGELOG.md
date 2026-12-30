@@ -16,6 +16,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - When DHCPv6 relay agents stand in a chain, the message names the one to trust: the outermost that is not trusted. It could name one you had trusted already.
 - The message about a key file in clear says when the file may go: when the rotation is done and names no controller as unreachable.
 - The message about names without an owner says when to use **Make names static**: now after a flip to primary; after an import or a release, let the computers register first.
+- The built-in recursion follows RFC 7873 more strictly for name servers that use DNS cookies.
 
 ## [0.0.18] - 2026-12-31
 

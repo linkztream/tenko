@@ -70,6 +70,8 @@ fn query_to(server: SocketAddr, qname: &[u8]) -> AuthorityQuery<'_> {
         mix_case: false,
         client_cookie: Some(CLIENT),
         server_cookie: None,
+        sends_cookies: false,
+        cookie_optional: false,
         fresh_port: true,
         deadline: in_ms(3_000),
         clock: in_ms(30_000),
@@ -1308,8 +1310,13 @@ async fn only_the_cookie_retry_keeps_its_port() {
     .await;
     let (net, _) = authority();
     let qname = wire_name("www.example.test");
+    // The new cookie is due in the second answer; TCP does not settle it here.
+    let query = AuthorityQuery {
+        cookie_optional: true,
+        ..query_to(lab.addr, &qname)
+    };
     let mut answer = Vec::new();
-    net.exchange(&query_to(lab.addr, &qname), &mut answer)
+    net.exchange(&query, &mut answer)
         .await
         .expect("answered without EDNS");
     let ports: Vec<u16> = lab.seen().iter().map(|seen| seen.from.port()).collect();
@@ -1553,7 +1560,8 @@ async fn a_badcookie_without_a_cookie_plants_nothing() {
     plant_dead_cookies(&engine, 1);
     let resolved = ask(&engine, 0).await;
     assert_eq!(resolved.rcode, 2);
-    assert_eq!(lab.seen().len(), 1, "not retried");
+    // The cookie is due and missing on both transports; then today's one query.
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp, Via::Udp]);
     assert_eq!(engine.infra().server(lab.ip(), Instant::now()).cookie, None);
 }
 
@@ -1692,4 +1700,553 @@ async fn the_resolution_s_clock_ends_the_tcp_step_and_blames_no_server() {
         engine.servers().figures(lab.ip(), Instant::now()).failures,
         0
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// A server cookie that is due and missing (RFC 7873 section 5.3)
+
+/// The address in [`Reply::answer`], and the one in [`forged`].
+const RIGHT: [u8; 4] = [192, 0, 2, 1];
+const FORGED: [u8; 4] = [203, 0, 113, 66];
+
+type Says = fn(&Seen) -> Vec<Vec<u8>>;
+
+/// An answer without a cookie and with another address than the server gives.
+fn forged(seen: &Seen) -> Vec<Vec<u8>> {
+    let mut answer = Reply::answer().to(&seen.query);
+    let address = answer.len() - FORGED.len();
+    answer[address..].copy_from_slice(&FORGED);
+    vec![answer]
+}
+
+/// The server's answer without a cookie.
+fn plain(seen: &Seen) -> Vec<Vec<u8>> {
+    vec![Reply::answer().to(&seen.query)]
+}
+
+/// `rcode` without a record and without an OPT record.
+fn bare(rcode: u16) -> Reply {
+    Reply {
+        rcode,
+        ..Reply::default()
+    }
+}
+
+fn formerr(seen: &Seen) -> Vec<Vec<u8>> {
+    vec![bare(FORMERR).to(&seen.query)]
+}
+
+/// REFUSED, the RCODE.
+fn refusal(seen: &Seen) -> Vec<Vec<u8>> {
+    vec![bare(5).to(&seen.query)]
+}
+
+/// An answer with another id.
+fn not_ours(seen: &Seen) -> Vec<Vec<u8>> {
+    let id = wire::parse_header(&seen.query).expect("a header").id;
+    vec![
+        Reply {
+            id: Some(!id),
+            ..Reply::answer()
+        }
+        .to(&seen.query),
+    ]
+}
+
+fn silent(_: &Seen) -> Vec<Vec<u8>> {
+    Vec::new()
+}
+
+/// `udp` over UDP and `tcp` over TCP.
+fn by_transport(udp: Says, tcp: Says) -> impl Fn(&Seen) -> Vec<Vec<u8>> + Send + Sync + 'static {
+    move |seen| match seen.via {
+        Via::Udp => udp(seen),
+        Via::Tcp => tcp(seen),
+    }
+}
+
+/// The data of the first record of an answer.
+fn address_in(answer: &[u8]) -> Option<Vec<u8>> {
+    let parsed = message::parse(answer)?;
+    parsed.answer.first().map(|rr| rr.data.clone())
+}
+
+/// The first `count` servers of `engine` sent a cookie in their last answer.
+fn know_cookies(engine: &Engine<NetAuthority>, count: u8) {
+    plant_dead_cookies(engine, count);
+    for last in 1..=count {
+        engine.infra().update_server(
+            IpAddr::from([127, 0, 0, last]),
+            Instant::now(),
+            &mut |state| state.sends_cookies = true,
+        );
+    }
+}
+
+fn failures(engine: &Engine<NetAuthority>, server: IpAddr) -> u32 {
+    engine.servers().figures(server, Instant::now()).failures
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udp_answer_without_the_cookie_that_is_due_is_not_used() {
+    for (what, reply) in [
+        ("an answer", Reply::answer()),
+        ("NXDOMAIN", bare(NXDOMAIN)),
+        ("REFUSED", bare(5)),
+        ("FORMERR without an OPT record", bare(FORMERR)),
+        ("the client cookie alone", Reply::with_cookie(&CLIENT, &[])),
+    ] {
+        let lab = lab(move |seen| match seen.via {
+            Via::Udp => vec![reply.to(&seen.query)],
+            Via::Tcp => answer_with_a_cookie(seen),
+        })
+        .await;
+        let (net, _) = authority();
+        let qname = wire_name("www.example.test");
+        let kept = Some(server_cookie(&OLD_COOKIE));
+        for (sends_cookies, server_cookie) in [(true, None), (false, kept), (true, kept)] {
+            let what = format!("{what}, known {sends_cookies}, kept {server_cookie:?}");
+            let query = AuthorityQuery {
+                sends_cookies,
+                server_cookie,
+                ..query_to(lab.addr, &qname)
+            };
+            let before = lab.seen().len();
+            let mut answer = Vec::new();
+            let exchange = net
+                .exchange(&query, &mut answer)
+                .await
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!(exchange.transport, AuthorityTransport::Tcp, "{what}");
+            assert!(exchange.edns && !exchange.edns_retried, "{what}");
+            assert!(!exchange.truncated, "{what}");
+            assert_eq!(address_in(&answer), Some(RIGHT.to_vec()), "{what}");
+            assert_eq!(vias(&lab)[before..], [Via::Udp, Via::Tcp], "{what}");
+            let seen = lab.seen();
+            assert_eq!(
+                query_cookie(&seen[before + 1].query),
+                query_cookie(&seen[before].query),
+                "{what}: the same cookies over TCP"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_tcp_step_after_a_missing_cookie_has_an_attempt_of_its_own() {
+    // Three round trips of 1.6 seconds, each within an attempt of three: UDP, TCP with EDNS
+    // and TCP without.
+    let lab = fleet(1, Duration::from_millis(1_600), true, |seen| {
+        if seen.via == Via::Tcp && opt_of(&seen.query).is_none() {
+            plain(seen)
+        } else {
+            formerr(seen)
+        }
+    })
+    .await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let query = AuthorityQuery {
+        sends_cookies: true,
+        ..query_to(lab.addr, &qname)
+    };
+    let mut answer = Vec::new();
+    let exchange = net
+        .exchange(&query, &mut answer)
+        .await
+        .expect("TCP answers without EDNS");
+    assert_eq!(exchange.transport, AuthorityTransport::Tcp);
+    assert!(exchange.edns_retried, "learned from the TCP answer");
+    assert_eq!(address_in(&answer), Some(RIGHT.to_vec()));
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp, Via::Tcp]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_cookie_that_tcp_does_not_settle_is_a_malformed_answer() {
+    let foreign: Says = |seen| vec![Reply::with_cookie(&[9; 8], &NEW_COOKIE).to(&seen.query)];
+    let servfail: Says = |seen| vec![bare(2).to(&seen.query)];
+    for (what, tcp, says) in [
+        ("no connection", false, silent as Says),
+        ("silence", true, silent),
+        ("another id", true, not_ours),
+        ("another client cookie", true, foreign),
+        ("REFUSED", true, refusal),
+        ("SERVFAIL", true, servfail),
+        ("FORMERR to the last query", true, formerr),
+        ("BADCOOKIE to the last query", true, refused),
+    ] {
+        let lab = fleet(1, Duration::ZERO, tcp, by_transport(forged, says)).await;
+        let (net, _) = authority();
+        let qname = wire_name("www.example.test");
+        let query = AuthorityQuery {
+            sends_cookies: true,
+            ..query_to(lab.addr, &qname)
+        };
+        let mut answer = Vec::new();
+        let result = net.exchange(&query, &mut answer).await;
+        assert_eq!(
+            result.err(),
+            Some(AuthorityError::Malformed("no cookie")),
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tcp_step_after_a_missing_cookie_never_passes_the_resolution_s_clock() {
+    let lab = lab(by_transport(forged, silent)).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let query = AuthorityQuery {
+        sends_cookies: true,
+        deadline: in_ms(60_000),
+        clock: in_ms(1_500),
+        ..query_to(lab.addr, &qname)
+    };
+    let started = Instant::now();
+    let mut answer = Vec::new();
+    let error = net
+        .exchange(&query, &mut answer)
+        .await
+        .expect_err("nothing answers over TCP");
+    assert_eq!(error, AuthorityError::Timeout, "the server is not blamed");
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncated_answer_needs_no_cookie() {
+    let truncated: Says = |seen| {
+        vec![
+            Reply {
+                tc: true,
+                ..Reply::default()
+            }
+            .to(&seen.query),
+        ]
+    };
+    let lab = lab(by_transport(truncated, refusal)).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let query = AuthorityQuery {
+        sends_cookies: true,
+        ..query_to(lab.addr, &qname)
+    };
+    let mut answer = Vec::new();
+    let exchange = net
+        .exchange(&query, &mut answer)
+        .await
+        .expect("REFUSED is an answer after a truncation");
+    assert!(exchange.truncated, "counted for the server");
+    assert_eq!(full_rcode(&answer), Some(5));
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp]);
+}
+
+/// BADCOOKIE with a new cookie to the client cookie alone; to the new cookie an answer
+/// without one.
+fn refused_then_plain(seen: &Seen) -> Vec<Vec<u8>> {
+    match query_cookie(&seen.query) {
+        Some(sent) if sent.len() == 8 => refused(seen),
+        _ => plain(seen),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_is_due_after_a_badcookie_that_brought_one() {
+    let lab = lab(by_transport(refused_then_plain, answer_with_a_cookie)).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let mut answer = Vec::new();
+    let exchange = net
+        .exchange(&query_to(lab.addr, &qname), &mut answer)
+        .await
+        .expect("TCP answers");
+    assert_eq!(exchange.transport, AuthorityTransport::Tcp);
+    assert_eq!(vias(&lab), [Via::Udp, Via::Udp, Via::Tcp]);
+    let mut newest = CLIENT.to_vec();
+    newest.extend_from_slice(&NEW_COOKIE);
+    assert_eq!(query_cookie(&lab.seen()[2].query), Some(newest));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tcp_answer_without_a_cookie_ends_the_demand() {
+    let lab = lab(by_transport(forged, plain)).await;
+    let engine = engine(&lab, 1, PATIENT);
+    know_cookies(&engine, 1);
+    let resolved = ask(&engine, 0).await;
+    assert_eq!(address_in(&resolved.message), Some(RIGHT.to_vec()));
+    let state = engine.infra().server(lab.ip(), Instant::now());
+    assert_eq!((state.cookie, state.sends_cookies), (None, false));
+    assert_eq!(ask(&engine, 1).await.rcode, 0);
+    assert_eq!(
+        vias(&lab),
+        [Via::Udp, Via::Tcp, Via::Udp],
+        "the next question costs one query"
+    );
+    let sent = query_cookie(&lab.seen()[2].query).expect("a cookie");
+    assert_eq!(sent.len(), 8, "the client cookie alone");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_servers_that_stopped_sending_cookies_cost_one_tcp_step() {
+    let lab = fleet(2, Duration::ZERO, true, by_transport(plain, silent)).await;
+    // An attempt of three seconds. The clock cannot pay for two, so no choice is random.
+    let (timeout, wall) = (Duration::from_secs(6), Duration::from_millis(5_900));
+    let engine = engine_within(&lab, 2, timeout, wall);
+    know_cookies(&engine, 2);
+    let resolved = ask(&engine, 0).await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp, Via::Udp]);
+    let seen = lab.seen();
+    assert!(seen.iter().all(|query| query.server == seen[0].server));
+    for last in 1..=2 {
+        assert_eq!(failures(&engine, IpAddr::from([127, 0, 0, last])), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_is_not_lost_to_a_badcookie_and_a_missing_cookie_without_tcp() {
+    let lab = fleet(1, Duration::ZERO, false, refused_then_plain).await;
+    let engine = engine(&lab, 1, PATIENT);
+    for n in 0..2 {
+        let before = lab.seen().len();
+        let resolved = ask(&engine, n).await;
+        assert_eq!(resolved.rcode, 0, "question {n}: {:?}", resolved.outcome);
+        // Two and the TCP that is refused, then the same two by the rules without cookies.
+        assert_eq!(lab.seen().len() - before, 4, "question {n}");
+        assert_eq!(failures(&engine, lab.ip()), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_is_not_lost_to_a_tcp_answer_that_settles_nothing() {
+    for (what, tcp) in [
+        ("another id", not_ours as Says),
+        ("REFUSED", refusal),
+        ("FORMERR", formerr),
+    ] {
+        let lab = lab(by_transport(plain, tcp)).await;
+        let engine = engine(&lab, 1, PATIENT);
+        know_cookies(&engine, 1);
+        let resolved = ask(&engine, 0).await;
+        assert_eq!(resolved.rcode, 0, "{what}: {:?}", resolved.outcome);
+        assert_eq!(failures(&engine, lab.ip()), 0, "{what}");
+        let now = Instant::now();
+        let state = engine.infra().server(lab.ip(), now);
+        assert!(!state.is_lame(&name("example.test"), now), "{what}");
+        assert_eq!((state.cookie, state.sends_cookies), (None, false));
+        let before = lab.seen().len();
+        assert_eq!(ask(&engine, 1).await.rcode, 0, "{what}");
+        assert_eq!(
+            vias(&lab)[before..],
+            [Via::Udp],
+            "{what}: the next question"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_clock_that_ends_the_tcp_step_keeps_the_demand() {
+    let lab = lab(by_transport(forged, silent)).await;
+    // An attempt of ten seconds, a clock of two.
+    // test-lint: allow deadline the clock that ends the wait is what the test checks
+    let engine = engine_within(&lab, 1, Duration::from_secs(20), Duration::from_secs(2));
+    know_cookies(&engine, 1);
+    let resolved = ask(&engine, 0).await;
+    assert_eq!(resolved.rcode, 2);
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp]);
+    // The resolution notes its end a moment after the question got its answer.
+    let state = || engine.infra().server(lab.ip(), Instant::now());
+    let noted = async || state().cookie.is_none();
+    tenko_core::testing::wait_until_async("the kept cookie is dropped", noted).await;
+    assert!(state().sends_cookies);
+    assert_eq!(failures(&engine, lab.ip()), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_exchange_does_not_end_the_demand() {
+    let wrong_case: Says = |seen| {
+        vec![
+            Reply {
+                lower_case: true,
+                ..Reply::answer()
+            }
+            .to(&seen.query),
+        ]
+    };
+    for (what, script) in [
+        ("silence", vec![silent as Says]),
+        ("another case", vec![wrong_case]),
+        ("BADCOOKIE to the end", vec![refused as Says; 3]),
+    ] {
+        // A cookie, the failure, and from then on an answer without a cookie over UDP.
+        let count = AtomicUsize::new(0);
+        let lab = lab(move |seen| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            match (n.checked_sub(1).map(|n| script.get(n)), seen.via) {
+                (Some(Some(says)), _) => says(seen),
+                (Some(None), Via::Udp) => forged(seen),
+                _ => answer_with_a_cookie(seen),
+            }
+        })
+        .await;
+        let engine = engine(&lab, 1, Duration::from_secs(4));
+        assert_eq!(ask(&engine, 0).await.rcode, 0, "{what}");
+        let after = ask(&engine, 1).await;
+        assert_ne!(
+            address_in(&after.message),
+            Some(FORGED.to_vec()),
+            "{what}: the question that met it"
+        );
+        let next = ask(&engine, 2).await;
+        assert_eq!(address_in(&next.message), Some(RIGHT.to_vec()), "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_site_with_and_without_cookies_answers_every_question() {
+    // Two servers behind one address, one of them without cookies: a fixed mix of both.
+    const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+    let count = AtomicUsize::new(0);
+    let lab = lab(move |seen| {
+        if MIX >> (count.fetch_add(1, Ordering::SeqCst) % 64) & 1 == 1 {
+            answer_with_a_cookie(seen)
+        } else {
+            plain(seen)
+        }
+    })
+    .await;
+    let engine = engine(&lab, 1, PATIENT);
+    for n in 0..20 {
+        let before = lab.seen().len();
+        let resolved = ask(&engine, n).await;
+        assert_eq!(resolved.rcode, 0, "question {n}: {:?}", resolved.outcome);
+        let cost = lab.seen().len() - before;
+        assert!(cost <= 2, "question {n}: {cost} queries");
+    }
+    assert!(vias(&lab).contains(&Via::Tcp), "a cookie was missing");
+}
+
+/// The root's NS set, without a cookie: the one server `host`.
+fn root_set(seen: &Seen, host: &str) -> Vec<Vec<u8>> {
+    let mut answer = Reply::answer().to(&seen.query);
+    // The type, class, TTL, length and data of the A record make way for an NS record's.
+    answer.truncate(answer.len() - 14);
+    let host = wire_name(host);
+    answer.extend_from_slice(&message::types::NS.to_be_bytes());
+    answer.extend_from_slice(&IN.to_be_bytes());
+    answer.extend_from_slice(&3_600u32.to_be_bytes());
+    answer.extend_from_slice(&u16::try_from(host.len()).expect("short").to_be_bytes());
+    answer.extend_from_slice(&host);
+    vec![answer]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn priming_follows_the_rules_of_a_missing_cookie() {
+    let root = |engine: &Engine<NetAuthority>| {
+        let cut = engine.infra().cut(&DnsName::root(), Instant::now());
+        cut.expect("the root").servers
+    };
+    let lab = lab(by_transport(
+        |seen| root_set(seen, "udp.root.test"),
+        |seen| root_set(seen, "tcp.root.test"),
+    ))
+    .await;
+    let settled = engine(&lab, 1, PATIENT);
+    know_cookies(&settled, 1);
+    settled.prime().await.expect("the root answers over TCP");
+    assert_eq!(root(&settled), [name("tcp.root.test")]);
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp]);
+
+    let lab = self::lab(by_transport(
+        |seen| root_set(seen, "udp.root.test"),
+        not_ours,
+    ))
+    .await;
+    let unsettled = engine(&lab, 1, PATIENT);
+    know_cookies(&unsettled, 1);
+    unsettled.prime().await.expect_err("the one root server");
+    assert_eq!(failures(&unsettled, lab.ip()), 0, "no failure is noted");
+    unsettled
+        .prime()
+        .await
+        .expect("the next run asks as before");
+    assert_eq!(root(&unsettled), [name("udp.root.test")]);
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp, Via::Udp]);
+}
+
+/// How a server answers the client cookie alone, a server cookie and a query without EDNS
+/// over UDP, and any query over TCP.
+type Manners = [(&'static str, Says); 4];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_resolves_without_the_demand_resolves_with_it() {
+    let udp: [(&str, Says); 4] = [
+        ("cookie", answer_with_a_cookie),
+        ("plain", plain),
+        ("BADCOOKIE", refused),
+        ("FORMERR", formerr),
+    ];
+    let tcp: [(&str, Says); 3] = [
+        ("plain", plain),
+        ("not ours", not_ours),
+        ("FORMERR", formerr),
+    ];
+    let manners: Arc<Mutex<Manners>> = Arc::new(Mutex::new(udp));
+    let current = Arc::clone(&manners);
+    let lab = lab(move |seen| {
+        let manners = *current.lock().unwrap_or_else(PoisonError::into_inner);
+        let which = match (seen.via, query_cookie(&seen.query)) {
+            (Via::Tcp, _) => 3,
+            (Via::Udp, Some(sent)) if sent.len() == 8 => 0,
+            (Via::Udp, Some(_)) => 1,
+            (Via::Udp, None) => 2,
+        };
+        manners[which].1(seen)
+    })
+    .await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let kept = Some(server_cookie(&OLD_COOKIE));
+    let (mut checked, mut lost) = (0, Vec::new());
+    for index in 0..4 * 3 * 2 * 3 {
+        let these = [
+            udp[index % 4],
+            udp[1 + index / 4 % 3],
+            udp[1 + index / 12 % 2 * 2],
+            tcp[index / 24],
+        ];
+        *manners.lock().unwrap_or_else(PoisonError::into_inner) = these;
+        // The exchange that demands nothing, without a kept cookie and with one.
+        let mut resolves = [false; 2];
+        for (resolves, server_cookie) in resolves.iter_mut().zip([None, kept]) {
+            let query = AuthorityQuery {
+                cookie_optional: true,
+                server_cookie,
+                ..query_to(lab.addr, &qname)
+            };
+            let mut answer = Vec::new();
+            *resolves = net.exchange(&query, &mut answer).await.is_ok()
+                && full_rcode(&answer) == Some(NOERROR);
+        }
+        for (known, cookie) in [(false, None), (true, None), (true, kept)] {
+            if !resolves[0] || (cookie.is_some() && !resolves[1]) {
+                continue;
+            }
+            let engine = engine(&lab, 1, PATIENT);
+            engine
+                .infra()
+                .update_server(lab.ip(), Instant::now(), &mut |state| {
+                    state.sends_cookies = known;
+                    state.cookie = cookie;
+                });
+            checked += 1;
+            if ask(&engine, 0).await.rcode != 0 {
+                let these = these.map(|(what, _)| what);
+                lost.push(format!("{these:?}, known {known}, kept {cookie:?}"));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+    println!("{checked} checked");
+    assert!(checked > 100, "{checked} checked");
 }

@@ -30,6 +30,8 @@ fuzz_target!(|data: &[u8]| {
         mix_case: false,
         client_cookie: client,
         server_cookie: server,
+        sends_cookies: false,
+        cookie_optional: false,
         fresh_port: true,
         deadline: Instant::now(),
         clock: Instant::now(),

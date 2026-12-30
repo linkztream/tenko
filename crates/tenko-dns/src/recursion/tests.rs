@@ -104,6 +104,8 @@ fn query(server: u8, qname: &[u8], qtype: u16, edns: bool) -> AuthorityQuery<'_>
         mix_case: false,
         client_cookie: None,
         server_cookie: None,
+        sends_cookies: false,
+        cookie_optional: false,
         fresh_port: true,
         deadline: Instant::now() + Duration::from_secs(1),
         clock: Instant::now() + Duration::from_secs(30),

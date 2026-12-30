@@ -8,7 +8,8 @@
 //! cookie and the server cookie it knows (RFC 7873, RFC 9018); TCP when the UDP answer is
 //! truncated (RFC 7766); one retry without EDNS when the server answers FORMERR or NOTIMP
 //! to it (RFC 6891 section 6.2.2, never on a timeout); one retry with the new server
-//! cookie on BADCOOKIE, and TCP when that is refused too; at most [`EXCHANGE_QUERIES`]
+//! cookie on BADCOOKIE, and TCP when that is refused too or a UDP answer lacks the server
+//! cookie that is due; at most [`EXCHANGE_QUERIES`]
 //! queries in all. What it learned goes back in the [`Exchange`], and the engine writes it
 //! into the infrastructure cache.
 
@@ -116,12 +117,17 @@ pub struct AuthorityQuery<'a> {
     pub client_cookie: Option<[u8; 8]>,
     /// The server cookie the infrastructure cache holds for it.
     pub server_cookie: Option<ServerCookie>,
+    /// The server is known to send cookies: a UDP answer without one is not used.
+    pub sends_cookies: bool,
+    /// Take a UDP answer without a cookie all the same, also from a server that sends
+    /// them: TCP did not settle the missing cookie of the exchange before.
+    pub cookie_optional: bool,
     /// Bind a fresh source port for this exchange (`[dns.recursion] fresh_port_per_query`).
     pub fresh_port: bool,
     /// The answer must be in before this.
     pub deadline: Instant,
-    /// When the resolution's clock ends: a TCP step after a refused cookie has the time of
-    /// an attempt of its own, past `deadline` but never past this.
+    /// When the resolution's clock ends: a TCP step after a refused or a missing cookie has
+    /// the time of an attempt of its own, past `deadline` but never past this.
     pub clock: Instant,
     /// Counts the queries of the exchange, also of one that fails.
     pub sent: &'a AtomicU16,
@@ -167,7 +173,8 @@ pub enum AuthorityError {
     /// The server could not be reached (no route, refused connection, no such family).
     #[error("the authority could not be reached: {0}")]
     Unreachable(&'static str),
-    /// The answer does not match the query (id, question, 0x20 case) or does not parse.
+    /// The answer does not match the query (id, question, 0x20 case), does not parse or
+    /// came without the server cookie that was due.
     #[error("the authority's answer is malformed: {0}")]
     Malformed(&'static str),
     /// BADCOOKIE without a new cookie, or again after the retries with it.

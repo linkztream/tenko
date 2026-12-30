@@ -115,6 +115,16 @@ fn cuts_names_and_servers_keep_the_contract() {
 }
 
 #[test]
+fn a_server_that_sends_cookies_is_remembered_after_its_cookie_is_dropped() {
+    let infra = Infra::new(InfraBounds::HOME);
+    let now = Instant::now();
+    infra.update_server(v4(40), now, &mut |state| state.sends_cookies = true);
+    let later = now + Duration::from_secs(3_600);
+    assert_eq!(infra.purge(later), 0, "there is something left to remember");
+    assert!(infra.server(v4(40), later).sends_cookies);
+}
+
+#[test]
 fn the_bounds_hold_least_recently_used_out() {
     let infra = Infra::new(InfraBounds {
         cuts: 32,

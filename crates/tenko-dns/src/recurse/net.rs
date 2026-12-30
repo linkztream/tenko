@@ -18,11 +18,15 @@
 //!   once over TCP (RFC 7873 section 5.3); a timeout is never a reason to drop EDNS
 //!   (RFC 8906). At most [`EXCHANGE_QUERIES`] queries, whatever the server mixes.
 //! - **TCP**: a connection per exchange, length-prefixed, within the deadline; after a
-//!   refused cookie within the time of an attempt of its own, which the resolution's clock
-//!   ends.
+//!   refused or a missing cookie within the time of an attempt of its own, which the
+//!   resolution's clock ends.
 //! - **Cookies**: an answer to a query with a client cookie whose cookie option carries
 //!   another client cookie is not ours (RFC 7873 section 5.3): ignored on UDP, malformed on
-//!   TCP.
+//!   TCP. From a server that is known to send cookies, or to a query that carried a server
+//!   cookie, a UDP answer without one is not used (the same section): the question goes
+//!   over TCP, whose NOERROR or NXDOMAIN is the answer. Any other end is
+//!   [`AuthorityError::Malformed`] `"no cookie"`, and the engine asks once more with
+//!   [`AuthorityQuery::cookie_optional`].
 
 use std::{sync::Arc, time::Instant};
 
@@ -45,7 +49,9 @@ use crate::{
 /// The RCODE BADCOOKIE (RFC 7873 section 8).
 pub const BADCOOKIE: u16 = 23;
 
+const NOERROR: u16 = 0;
 const FORMERR: u16 = 1;
+const NXDOMAIN: u16 = 3;
 const NOTIMP: u16 = 4;
 
 /// The authority on the network; see the module documentation.
@@ -307,13 +313,14 @@ impl NetAuthority {
             .await
             .map_err(|_| AuthorityError::Timeout)?
     }
-}
 
-impl Authority for NetAuthority {
-    async fn exchange(
+    /// The fallback ladder of one exchange; `missing` tells whether a UDP answer came
+    /// without the server cookie that was due.
+    async fn ladder(
         &self,
         query: &AuthorityQuery<'_>,
         answer: &mut Vec<u8>,
+        missing: &mut bool,
     ) -> Result<Exchange, AuthorityError> {
         let attempt = query.deadline.saturating_duration_since(Instant::now());
         let mut edns = query.edns;
@@ -332,7 +339,7 @@ impl Authority for NetAuthority {
             query.count();
             let started = Instant::now();
             if tcp {
-                let deadline = if refusals > 0 {
+                let deadline = if refusals > 0 || *missing {
                     (started + attempt).min(query.clock)
                 } else {
                     query.deadline
@@ -347,13 +354,21 @@ impl Authority for NetAuthority {
                     return Err(AuthorityError::BadCookie);
                 }
                 result?;
-            } else if let Got::Truncated = self.udp(query, &sent, answer, &mut held).await? {
-                if last {
-                    return Err(AuthorityError::Malformed("truncated to the last query"));
+            } else {
+                let got = self.udp(query, &sent, answer, &mut held).await?;
+                truncated = matches!(got, Got::Truncated);
+                *missing = !truncated
+                    && edns
+                    && !query.cookie_optional
+                    && (query.sends_cookies || server_cookie.is_some())
+                    && answer_cookie(answer, query.client_cookie) == Ok(None);
+                if truncated || *missing {
+                    if last {
+                        return Err(AuthorityError::Malformed("truncated to the last query"));
+                    }
+                    tcp = true;
+                    continue;
                 }
-                truncated = true;
-                tcp = true;
-                continue;
             }
             let rtt = started.elapsed();
             let rcode = full_rcode(answer).ok_or(AuthorityError::Malformed("the answer"))?;
@@ -391,6 +406,27 @@ impl Authority for NetAuthority {
                 server_cookie: cookie,
                 cookie_refused: refusals > 0 && query.server_cookie.is_some(),
             });
+        }
+    }
+}
+
+impl Authority for NetAuthority {
+    async fn exchange(
+        &self,
+        query: &AuthorityQuery<'_>,
+        answer: &mut Vec<u8>,
+    ) -> Result<Exchange, AuthorityError> {
+        let mut missing = false;
+        let result = self.ladder(query, answer, &mut missing).await;
+        if !missing {
+            return result;
+        }
+        tracing::debug!(server = %query.server, "no server cookie over UDP: asked over TCP");
+        match result {
+            Ok(_) if matches!(full_rcode(answer), Some(NOERROR | NXDOMAIN)) => result,
+            // The resolution's clock ended the wait: that proves nothing about the server.
+            Err(AuthorityError::Timeout) if Instant::now() >= query.clock => result,
+            _ => Err(AuthorityError::Malformed("no cookie")),
         }
     }
 }

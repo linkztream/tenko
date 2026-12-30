@@ -296,6 +296,8 @@ async fn authority_answer(
         mix_case: false,
         client_cookie: None,
         server_cookie: None,
+        sends_cookies: false,
+        cookie_optional: false,
         fresh_port: false,
         deadline: Instant::now() + Duration::from_secs(1),
         clock: Instant::now() + Duration::from_secs(30),
