@@ -215,7 +215,7 @@ fn the_report_names_the_outermost_relay_that_is_not_trusted() {
     relays.push("2001:db8:1::3/128");
     world.image = World6::trusting(DhcpProfile::Home, Some(&relays)).image;
     assert!(served(&mut world, &chain));
-    assert!(refused(&world).is_empty());
+    assert_eq!(refused(&world), []);
 }
 
 fn net(text: &str) -> ipnet::IpNet {
