@@ -1,6 +1,7 @@
 // The dialogs of a scope: create one for an IPAM network that has none (IPv4 or, WP9.4, IPv6), and
 // delete one (the prefix and its ranges stay in IPAM).
 import { createMemo, createResource, createSignal, For, Show, untrack } from "solid-js";
+import { kept } from "../api/live";
 import { session } from "../auth/session";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { ErrorNotice, ReadAgain } from "../components/Notice";
@@ -51,7 +52,8 @@ export function TriSelect(props: { id: string; label: string; value: Tri; onChan
 
 export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: () => void; onDone: (scope: Scope) => void }) {
   let prefixSelect!: HTMLSelectElement;
-  const [networks] = createResource(() => listNetworks());
+  const [networks, { refetch: readNetworks }] = createResource(() => listNetworks());
+  const known = kept(networks);
   const [shared] = createResource(() => listSharedNetworks());
   const { settings, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(undefined);
   const [prefix, setPrefix] = createSignal("");
@@ -73,7 +75,7 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
   // The networks of IPAM, IPv4 and IPv6 (WP9.4), that no scope serves yet.
   const free = createMemo(() => {
     const taken = new Set(props.scopes.map((s) => s.prefix));
-    return (networks.latest ?? []).filter((p) => !p.meta.deleted && p.role === "network" && !taken.has(p.id));
+    return (known() ?? []).filter((p) => !p.meta.deleted && p.role === "network" && !taken.has(p.id));
   });
   // A DHCPv6 scope has no server identifier (option 54 is DHCPv4).
   const chosenV6 = () => {
@@ -148,6 +150,7 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
             <For each={free()}>{(p) => <option value={p.id}>{p.meta.description ? `${p.cidr} ${p.meta.description}` : p.cidr}</option>}</For>
           </select>
         </Field>
+        <ReadAgain error={networks.error} busy={networks.loading} testid="scope-networks-retry" onRetry={() => void readNetworks()} />
         <Check id="enabled" label={t("dhcp.scope.field.enabled")} checked={enabled()} onChange={setEnabled} help={t("dhcp.scope.field.enabled_new_help")} />
         <LeaseChoice
           id="lease"
@@ -185,7 +188,7 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
         <Field id="description" label={t("dhcp.field.description")}>
           <input id="dhcp-f-description" class="input" value={description()} data-testid="field-description" onInput={(e) => setDescription(e.currentTarget.value)} />
         </Field>
-        <Show when={!networks.loading && free().length === 0}>
+        <Show when={known() && free().length === 0}>
           <p class="muted" data-testid="scope-no-networks">
             {t("dhcp.scope.no_networks")}
           </p>

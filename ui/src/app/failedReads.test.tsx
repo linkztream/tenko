@@ -304,6 +304,25 @@ describe("the DNS pages", () => {
   });
 });
 
+describe("a dialog that takes its choices from a list", () => {
+  it("a new DHCP scope: the networks cannot be read, which is not that each has a scope, and Try again gives them", async () => {
+    renderRoute(ScopesPage, { url: "/dhcp", path: "/dhcp" });
+    await waitFor(async () => expect(rows(await grid("dhcp-scopes")).length).toBeGreaterThan(0));
+    const networks = failing("/api/v1/prefixes");
+    fireEvent.click(screen.getByTestId("dhcp-scope-create"));
+    const dialog = await screen.findByTestId("dialog-scope-form");
+    await within(dialog).findByTestId("error-notice");
+    expect(within(dialog).queryByTestId("scope-no-networks")).toBeNull();
+    fireEvent.input(within(dialog).getByTestId("field-description"), { target: { value: "typed" } });
+    networks.over();
+    tryAgain(dialog);
+    const prefix = within(dialog).getByTestId<HTMLSelectElement>("field-prefix");
+    await waitFor(() => expect(prefix.options.length).toBeGreaterThan(2));
+    expect(within(dialog).queryByTestId("error-notice")).toBeNull();
+    expect(within(dialog).getByTestId<HTMLInputElement>("field-description").value).toBe("typed");
+  });
+});
+
 describe("a list whose later read fails", () => {
   it.each([
     ["dhcp-scopes", ScopesPage, "/dhcp/scopes", "dhcp"],

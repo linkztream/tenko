@@ -6,6 +6,7 @@ import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DHCP_IDS } from "../../api/mock/dhcp-model";
 import { DNS_IDS } from "../../api/mock/dns-model";
+import { failing, hold } from "../../api/mock/node";
 import { dhcpState } from "../../api/mock/routes-dhcp";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
@@ -223,11 +224,11 @@ describe("the policies", () => {
     // The options come once the policy exists.
     expect(within(dialog).getByTestId("policy-options-new")).toBeTruthy();
     expect(within(dialog).queryByTestId("policy-optset")).toBeNull();
-    // The DDNS action starts from the settings of the server, with DDNS on.
+    // The DDNS action starts from the settings of the server, with DDNS on, once they are read.
     const ddns = within(dialog).getByTestId("policy-ddns");
     expect(within(ddns).queryByTestId("ddns-fields")).toBeNull();
     fireEvent.click(within(ddns).getByTestId("field-policy-ddns-on"));
-    const zone = within(ddns).getByTestId("field-ddns-zone") as HTMLSelectElement;
+    const zone = await within(ddns).findByTestId<HTMLSelectElement>("field-ddns-zone");
     await waitFor(() => expect([...zone.options].map((o) => o.textContent)).toContain("example.test"));
     expect([...zone.options].map((o) => o.textContent)).not.toContain("2.0.192.in-addr.arpa");
     fireEvent.change(zone, { target: { value: DNS_IDS.zone.example } });
@@ -263,6 +264,41 @@ describe("the policies", () => {
     expect(writes().find((w) => w.method === "PUT")?.url).toContain(`/option-sets/policy%3A${made.id}`);
     // The list says the policy has options now.
     await waitFor(() => expect(within(row("dhcp-policies", "uefi-boot")).getByTestId("policy-action-words").textContent).toBe("DDNS on, zone example.test; options"));
+  });
+
+  it.each([
+    ["could not be read", () => failing("/api/v1/dhcp/settings").over],
+    ["are on their way", () => hold("get", "/api/v1/dhcp/settings").release],
+  ])("saves no DDNS settings while the server's %s, and starts from them afterwards", async (state, stop) => {
+    dhcpState().settings.ddns = { ttl: 120, conflict: "replace", reverse: false };
+    const go = stop();
+    const writes = recordIfMatch();
+    open();
+    await loaded("dhcp-policies");
+    fireEvent.click(screen.getByTestId("dhcp-policy-create"));
+    const dialog = await screen.findByTestId("dialog-policy-form");
+    fireEvent.input(within(dialog).getByTestId("field-name"), { target: { value: "phones" } });
+    fireEvent.change(within(dialog).getByTestId("term-kind"), { target: { value: "match" } });
+    fireEvent.change(within(dialog).getByTestId("match-kind"), { target: { value: "architecture" } });
+    fireEvent.change(within(dialog).getByTestId("match-arch"), { target: { value: "7" } });
+    fireEvent.click(within(dialog).getByTestId("field-policy-ddns-on"));
+    const again = state === "could not be read" ? await within(dialog).findByTestId("lease-retry") : undefined;
+    expect(within(dialog).queryByTestId("ddns-fields")).toBeNull();
+    const save = within(dialog).getByTestId<HTMLButtonElement>("form-submit");
+    expect(save.disabled).toBe(true);
+    fireEvent.submit(dialog.querySelector("#dhcp-policy-form")!);
+    // Without a DDNS action nothing of the server's settings is sent.
+    fireEvent.click(within(dialog).getByTestId("field-policy-ddns-on"));
+    expect(save.disabled).toBe(false);
+    fireEvent.click(within(dialog).getByTestId("field-policy-ddns-on"));
+    go();
+    if (again) fireEvent.click(again);
+    expect((await within(dialog).findByTestId<HTMLInputElement>("field-ddns-ttl")).value).toBe("120");
+    fireEvent.click(save);
+    await waitFor(() => expect(rows("dhcp-policies").map((r) => r.dataset.key)).toContain("phones"));
+    expect(writes().map((w) => (w.body as { action: unknown }).action)).toEqual([
+      { ddns: { enabled: true, reverse: false, conflict: "replace", client_may_update_a: false, legacy_clients: true, refuse_foreign: false, ttl: 120 } },
+    ]);
   });
 
   it("edits the DDNS action of a policy and takes it away with the switch", async () => {
@@ -315,7 +351,7 @@ describe("the policies", () => {
     await rowAction(row("dhcp-policies", "pxe-boot"), "edit");
     const dialog = await screen.findByTestId("dialog-policy-form");
     fireEvent.click(within(dialog).getByTestId("field-policy-ddns-on"));
-    fireEvent.input(within(dialog).getByTestId("field-ddns-ttl"), { target: { value: "abc" } });
+    fireEvent.input(await within(dialog).findByTestId("field-ddns-ttl"), { target: { value: "abc" } });
     fireEvent.click(within(dialog).getByTestId("form-submit"));
     await waitFor(() => expect(within(dialog).getAllByTestId("field-error").map((e) => e.dataset.field)).toEqual(["ddns-ttl"]));
     expect(within(dialog).getByTestId("field-error").textContent).toContain("whole number of seconds");

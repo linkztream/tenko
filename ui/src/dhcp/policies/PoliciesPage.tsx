@@ -127,22 +127,14 @@ function PolicyDialog(props: {
   const [rangeLast, setRangeLast] = createSignal(item?.action?.range?.last ?? "");
   const [inherit, setInherit] = createSignal(!item?.action?.lease);
   const [ddnsOn, setDdnsOn] = createSignal(item?.action?.ddns !== undefined && item.action.ddns !== null);
-  const [ddns, setDdns] = createSignal<DdnsDraft>(item?.action?.ddns ? draftOfDdns(item.action.ddns) : startingDraft(undefined));
-  const [ddnsTouched, setDdnsTouched] = createSignal(false);
+  const [ownDdns, setOwnDdns] = createSignal<DdnsDraft | undefined>(item?.action?.ddns ? draftOfDdns(item.action.ddns) : undefined);
+  /** The DDNS settings of the form: the policy's or what the person changed, else the server's with DDNS on; undefined until those are read. */
+  const ddns = () => ownDdns() ?? (read() && startingDraft(read()!.ddns));
   const [description, setDescription] = createSignal(item?.description ?? "");
   const [errors, setErrors] = createSignal<Record<string, string>>({});
   const [termErrors, setTermErrors] = createSignal<Record<number, string>>({});
   const [leaseErrors, setLeaseErrors] = createSignal<Partial<Record<LeaseField, string>>>({});
   const [ddnsErrors, setDdnsErrors] = createSignal<Partial<Record<DdnsField, string>>>({});
-  const editDdns = (next: DdnsDraft) => {
-    setDdnsTouched(true);
-    setDdns(next);
-  };
-  const toggleDdns = (on: boolean) => {
-    setDdnsOn(on);
-    // A DDNS action that is new starts from the settings of the server, with DDNS on.
-    if (on && !item?.action?.ddns && !ddnsTouched() && read()) setDdns(startingDraft(read()!.ddns));
-  };
   const [error, setError] = createSignal<unknown>();
   const [busy, setBusy] = createSignal(false);
 
@@ -154,7 +146,9 @@ function PolicyDialog(props: {
 
   const submit = async (event: Event) => {
     event.preventDefault();
-    if (busy()) return;
+    const updates = ddnsOn() ? ddns() : null;
+    // A save would store DDNS settings that the server never gave.
+    if (busy() || updates === undefined) return;
     const e: Record<string, string> = {};
     const te: Record<number, string> = {};
     const le: Partial<Record<LeaseField, string>> = {};
@@ -168,8 +162,8 @@ function PolicyDialog(props: {
     });
     const de: Partial<Record<DdnsField, string>> = {};
     const action: PolicyAction = {};
-    if (ddnsOn()) {
-      const parsed = ddnsOfDraft(ddns());
+    if (updates) {
+      const parsed = ddnsOfDraft(updates);
       if (parsed.ok) action.ddns = parsed.ddns;
       else de.ttl = t("dhcp.ddns.check.ttl");
     }
@@ -338,10 +332,8 @@ function PolicyDialog(props: {
           </fieldset>
           <fieldset class="dhcp-matches-field" data-testid="policy-ddns">
             <legend>{t("dhcp.policy.ddns.legend")}</legend>
-            <Check id="policy-ddns-on" label={t("dhcp.policy.ddns.on")} checked={ddnsOn()} onChange={toggleDdns} help={t("dhcp.policy.ddns.help")} />
-            <Show when={ddnsOn()}>
-              <DdnsFields value={ddns()} onChange={editDdns} zones={zones} errors={ddnsErrors()} />
-            </Show>
+            <Check id="policy-ddns-on" label={t("dhcp.policy.ddns.on")} checked={ddnsOn()} onChange={setDdnsOn} help={t("dhcp.policy.ddns.help")} />
+            <Show when={ddnsOn() && ddns()}>{(value) => <DdnsFields value={value()} onChange={setOwnDdns} zones={zones} errors={ddnsErrors()} />}</Show>
           </fieldset>
           <Field id="description" label={t("dhcp.field.description")}>
             <input id="dhcp-f-description" class="input" value={description()} data-testid="field-description" onInput={(ev) => setDescription(ev.currentTarget.value)} />
@@ -372,7 +364,7 @@ function PolicyDialog(props: {
           <button type="button" class="btn ghost" data-testid="form-cancel" onClick={() => props.onClose()}>
             {t("common.action.cancel")}
           </button>
-          <button type="submit" form="dhcp-policy-form" class="btn primary" data-testid="form-submit" disabled={busy()}>
+          <button type="submit" form="dhcp-policy-form" class="btn primary" data-testid="form-submit" disabled={busy() || (ddnsOn() && !ddns())}>
             {item ? t("dhcp.policy.save") : t("dhcp.policy.create")}
           </button>
         </div>
