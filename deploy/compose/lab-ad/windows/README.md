@@ -785,6 +785,16 @@ When the files are filed, the step directory of an entry goes to `results/<W ste
 | `39-w13-dc1-renegotiate` | `dc1.pcapng` | `captures/w13-dc1.pcapng` |
 | `40-w13-pc1-renegotiate` | `pc1.pcapng` | `captures/w13-pc1.pcapng` |
 
+The runs by hand of 2026-12-28 and 2026-12-30 recorded on `ns1` with tcpdump, so their files are
+`.pcap` ([RESULTS.md](RESULTS.md), "The recordings"):
+
+| Filed as | What it is |
+|---|---|
+| `captures/w9-dc2-cut.pcap` | W9 on `dc2`: a cut, the first TKEY exchange and five signed updates |
+| `captures/w10-pc1.pcap` | W10, the join and the first registrations in one file; the client is `pc9`, `192.0.2.130` |
+| `captures/w13-pc1.pcap` | W13 on `pc1`, here `192.0.2.130` |
+| `captures/w13-srv1.pcap` | W13 on `srv1` |
+
 **Secrets.** The job writes each secret as one file, the value and a newline, before the
 entry starts: `C:\lab\secrets\<name>` on Windows (the directory readable by SYSTEM and
 Administrators only), `/root/lab/secrets/<name>` on `ns1` (mode 600). The names are the same
