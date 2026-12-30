@@ -346,6 +346,7 @@ describe("a host that is registered already", () => {
 
   const LAPTOP_MAC = "00:00:5e:00:53:14";
   const LAPTOP_ID = "01:00:00:5e:00:53:14";
+  const identity = (d: HTMLElement) => [field(d, "reserve-mac").value, field(d, "reserve-client-id").value];
   const useOffer = async (d: HTMLElement) => fireEvent.click(within(await within(d).findByTestId("reserve-mac-host")).getByRole("button"));
   const chooseHost = (d: HTMLElement, value: string) => fireEvent.change(field(d, "reserve-host"), { target: { value } });
 
@@ -463,10 +464,16 @@ describe("a host that is registered already", () => {
   });
 
   const UNKNOWN_MAC = "00:00:5e:00:53:77";
+  const reservedById = () => {
+    reserved("laptop-ak");
+    const nics = ipamState().data.interface;
+    const id = INTERFACE_IDS["laptop-ak"] as string;
+    nics.set(id, { ...nics.get(id)!, mac: null, client_id: LAPTOP_ID.replaceAll(":", "") });
+  };
   it.each<[string, string, () => unknown, string[]]>([
     ["gets the device of the lease, which IPAM knows no host of", UNKNOWN_MAC, () => undefined, [UNKNOWN_MAC, `01:${UNKNOWN_MAC}`]],
     ["does not get it when IPAM knows it as another host, which the lease does not name", LAPTOP_MAC, () => undefined, ["", ""]],
-    ["does not get it when the lease names another host", LAPTOP_MAC, () => reserved("laptop-ak"), ["", ""]],
+    ["does not get it when the lease names another host, which has the client's identifier and no MAC address", LAPTOP_MAC, reservedById, ["", ""]],
     ["does not get it when IPAM did not answer whose it is", UNKNOWN_MAC, () => server.use(http.get("/api/v1/search", unavailable)), ["", ""]],
   ])("where nothing names a device: %s", async (_what, mac, given, expected) => {
     // One host without interfaces, and one whose interface has no MAC address.
@@ -479,13 +486,15 @@ describe("a host that is registered already", () => {
       find(d, name);
       await waitFor(() => expect(found(d)).toEqual([name]));
       fireEvent.click(within(d).getByTestId("reserve-found"));
+      // Nothing is filled in before the interfaces of the host are read.
+      expect(identity(d)).toEqual(["", ""]);
       await waitFor(() => expect(field(d, "reserve-iface").selectedOptions[0]?.textContent).toBe(iface));
       await waitFor(() => expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false));
-      expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual(expected);
+      expect(identity(d)).toEqual(expected);
     }
     // A new host is the device's, whatever IPAM knows.
     chooseHost(d, "new");
-    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual([mac, `01:${mac}`]);
+    expect(identity(d)).toEqual([mac, `01:${mac}`]);
   });
 
   it("does not get a device that discovery saw at the address when IPAM knows it as another host", async () => {
