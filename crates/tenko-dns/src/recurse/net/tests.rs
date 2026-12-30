@@ -1807,8 +1807,8 @@ async fn a_udp_answer_without_the_cookie_that_is_due_is_not_used() {
         for (sends_cookies, server_cookie) in [(true, None), (false, kept), (true, kept)] {
             let what = format!("{what}, known {sends_cookies}, kept {server_cookie:?}");
             let query = AuthorityQuery {
-                sends_cookies,
                 server_cookie,
+                sends_cookies,
                 ..query_to(lab.addr, &qname)
             };
             let before = lab.seen().len();
