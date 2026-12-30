@@ -87,6 +87,8 @@ interface Loaded {
   hosts: HostChoice[];
   leaseMac: string | undefined;
   leaseClientId: string | undefined;
+  /** The host that IPAM knows the lease's client as, by its identifier. */
+  deviceHost: string | undefined;
   /** Whether the lease's client identity is a guess of a takeover: it is not filled in as the device's own. */
   guessed: boolean;
   leaseHostname: string | undefined;
@@ -160,6 +162,7 @@ async function load(source: ReserveSource): Promise<Loaded> {
     hosts,
     leaseMac: macOf(lease?.client),
     leaseClientId: guessed ? undefined : clientIdOf(lease?.client),
+    deviceHost: lease?.host ?? undefined,
     guessed,
     leaseHostname: lease?.hostname ?? undefined,
     observedMac: seen?.macs[0] ?? (stored && colons(stored)),
@@ -310,11 +313,13 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   };
   /**
    * Chooses an interface: its own values take the place of an empty field, and of a MAC address that is the same. A
-   * new one beside those of another host gets nothing filled in: the device the dialog was opened for is not known to
-   * be there, so the person says which device it is.
+   * new one gets the device the dialog was opened for on that device's host and on a new host, and on a host without
+   * interfaces when IPAM knows no host of the device. Else the person says which device it is.
    */
   const chooseInterface = (pick: InterfaceChoice | undefined) => {
-    const unknown = !pick && choices().length > 0 && hostId() !== opened ? "" : undefined;
+    const at = hostId();
+    const mayBeThere = at === "new" || at === data.deviceHost || (!data.deviceHost && choices().length === 0);
+    const unknown = pick || mayBeThere ? undefined : "";
     setForm((f) => ({
       ...f,
       iface: pick?.id ?? "new",

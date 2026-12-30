@@ -4,7 +4,7 @@
 // record, the reservation shown afterwards, the address inside a pool, the box that asks when
 // another device has the address, a host that is registered already (found by its name, offered by
 // its MAC address), the lease that already is a reservation, and who is offered the action.
-import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
@@ -449,6 +449,47 @@ describe("a host that is registered already", () => {
     await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
     pick("new");
     expect(identity()).toEqual([LAPTOP_MAC, LAPTOP_ID]);
+  });
+
+  it("gets the device of the lease on a new interface only where the device can be", async () => {
+    await api.post("/api/v1/hosts", { body: { name: "bare-box", mode: "dynamic" } as never });
+    const identity = (d: HTMLElement) => [field(d, "reserve-mac").value, field(d, "reserve-client-id").value];
+    const bareBox = async (d: HTMLElement) => {
+      find(d, "bare-box");
+      fireEvent.click(await within(d).findByTestId("reserve-found"));
+      await waitFor(() => expect(field(d, "reserve-iface").value).toBe("new"));
+      await waitFor(() => expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false));
+    };
+    // The lease is of laptop-ak, so its device is not the host without interfaces.
+    let d = await reserveLease("192.0.2.104");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
+    await bareBox(d);
+    expect(identity(d)).toEqual(["", ""]);
+    cleanup();
+    // IPAM knows no host of this client: it can be the one that the person registered.
+    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.88" });
+    d = await reserveLease("192.0.2.88");
+    await bareBox(d);
+    expect(identity(d)).toEqual(["00:00:5e:00:53:77", "01:00:00:5e:00:53:77"]);
+  });
+
+  it.each([
+    ["a device that IPAM does not know", "00:00:5e:00:53:77"],
+    ["the device of another host", TV_MAC],
+  ])("does not get the lease of %s at its own address on a new interface", async (_whose, mac) => {
+    grantMockLease({ mac, addr: "192.0.2.30" });
+    const d = await reserveLease("192.0.2.30");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    const newInterface = () => {
+      fireEvent.change(field(d, "reserve-iface"), { target: { value: "new" } });
+      return [field(d, "reserve-mac").value, field(d, "reserve-client-id").value];
+    };
+    expect(newInterface()).toEqual(["", ""]);
+    if (mac !== TV_MAC) return;
+    // The lease's own host does.
+    chooseHost(d, HOST_IDS[TV] as string);
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS[TV]));
+    expect(newInterface()).toEqual([TV_MAC, `01:${TV_MAC}`]);
   });
 
   it("keeps its own client identifier, and does not get the one of the host chosen before", async () => {
