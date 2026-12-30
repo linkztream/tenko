@@ -151,7 +151,7 @@ table.wz-tg { width: 100%; border-collapse: collapse; font-size: var(--fs-12); }
 /* Passkey card (administrator step note and the result) */
 .wz-pk { display: flex; align-items: flex-start; gap: var(--sp-6); padding: var(--sp-5) var(--sp-6); border: 1px solid var(--line); border-radius: var(--r-3); }
 .wz-pk .info { flex: 1; min-width: 0; }
-.wz-pk h2, .wz-pk h3 { font-size: var(--fs-13); display: flex; align-items: center; gap: var(--sp-4); }
+.wz-pk h2 { font-size: var(--fs-13); display: flex; align-items: center; gap: var(--sp-4); }
 .wz-pk .added { display: inline-flex; align-items: center; gap: var(--sp-3); color: var(--ok-ink); font-weight: var(--fw-medium); white-space: nowrap; }
 .wz-pk .act { display: flex; align-items: center; gap: var(--sp-3); flex: none; }
 .wz-pk .err { margin-top: var(--sp-3); color: var(--danger-ink); font-size: var(--fs-12); }

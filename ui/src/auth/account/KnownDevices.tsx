@@ -1,6 +1,6 @@
 import { createSignal, Show } from "solid-js";
 import { api } from "../../api/client";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, latest } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import type { KnownDeviceInfo } from "../../api/types";
 import { ConfirmDialog } from "../../components/Dialog";
@@ -9,7 +9,7 @@ import { Notice } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { t } from "../../i18n";
 import { KnownDeviceList } from "./KnownDeviceList";
-import { describeError, latest } from "./shared";
+import { describeError } from "./shared";
 
 /**
  * The known devices of the account: browsers that completed a sign-in and so pass the account-wide

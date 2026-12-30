@@ -1,8 +1,7 @@
-// Pieces the account pages share: error wording, reading live lists, copying a secret and
+// Pieces the account pages share: error wording, copying a secret and
 // the dialog that shows recovery codes exactly once.
 import { createSignal, Show } from "solid-js";
 import { api } from "../../api/client";
-import type { LiveQuery } from "../../api/live";
 import { errorMessage, isApiError } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { Dialog } from "../../components/Dialog";
@@ -47,14 +46,6 @@ export function Refused(props: { error: unknown }) {
       </Show>
     </Show>
   );
-}
-
-/**
- * The newest value of a live query without suspending the page on a refetch;
- * undefined during the first load and after a failed load.
- */
-export function latest<T>(query: LiveQuery<T>): T | undefined {
-  return query.value.error ? undefined : query.value.latest;
 }
 
 /** Copies a secret to the clipboard and says whether it worked. */

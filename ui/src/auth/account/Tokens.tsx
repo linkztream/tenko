@@ -1,6 +1,6 @@
 import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import { api } from "../../api/client";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, latest } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import type { CreatedToken, TokenInfo } from "../../api/types";
 import { ConfirmDialog, Dialog } from "../../components/Dialog";
@@ -14,7 +14,7 @@ import { rowsToGrants, TokenGrantsEditor, type GrantRow } from "../../settings/a
 import "../../settings/access/access.css";
 import { session } from "../session";
 import { lifetimeChoices, tokenMaxDays } from "./client";
-import { copyText, describeError, latest } from "./shared";
+import { copyText, describeError } from "./shared";
 
 /** The value of the lifetime choice that creates a token without an expiry. */
 const NO_EXPIRY = "none";

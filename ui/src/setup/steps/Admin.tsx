@@ -183,7 +183,7 @@ export function Admin() {
       <div class="wz-blk tight">
         <div class="wz-pk">
           <div class="info">
-            <h2 class="wz-pk-title">
+            <h2>
               {t("setup.admin.passkey.title")} <span class="tag" classList={{ accent: w.state.profile === "hardened" }}>{passkeyTag()}</span>
             </h2>
             <p class="wz-help ink">{t(`setup.admin.passkey.help.${w.state.profile}`)}</p>

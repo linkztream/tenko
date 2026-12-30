@@ -7,12 +7,11 @@
 // from the server's answers (`auth.totp.already_enrolled`).
 import { createEffect, createSignal, on } from "solid-js";
 import { api } from "../../api/client";
-import { createLiveQuery, type LiveQuery } from "../../api/live";
+import { createLiveQuery, latest, type LiveQuery } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import { isApiError } from "../../api/problem";
 import type { CredentialInfo, FactorSummary } from "../../api/types";
 import { session } from "../session";
-import { latest } from "./shared";
 
 /**
  * The session in which this UI removed the app. The session keeps the strength it signed in

@@ -1,6 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { api } from "../../api/client";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, latest } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import type { SessionSummary } from "../../api/types";
 import { Addr } from "../../components/Addr";
@@ -11,7 +11,7 @@ import { toast } from "../../components/toast";
 import { formatDateTime, formatRelative, t } from "../../i18n";
 import { signOut } from "../session";
 import { clientLabel } from "./client";
-import { describeError, latest } from "./shared";
+import { describeError } from "./shared";
 
 /** The sessions of the account (IAM-08): where it is signed in, revoke one or all the others. */
 export default function Sessions() {
