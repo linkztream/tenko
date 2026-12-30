@@ -370,7 +370,7 @@ describe("the VRF in view", () => {
     );
     renderIpam();
     const tree = await screen.findByTestId("ipam-tree");
-    await waitFor(() => expect(tree.textContent).toContain("No prefixes in this VRF yet."), { timeout: 3000 });
+    await waitFor(() => expect(tree.textContent).toContain("No prefixes in this VRF yet."));
   });
 
   it("says so when no VRF has the prefix", async () => {

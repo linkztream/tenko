@@ -306,7 +306,6 @@
     {"rule":"read-guard","file":"ui/src/dhcp/EffectiveOptions.tsx","scope":"","text":".error ? undefined : policies.latest"},
     {"rule":"field-error","file":"ui/src/dhcp/Parts.tsx","scope":"fieldErrors","text":"function fieldErrors"},
     {"rule":"field-kit","file":"ui/src/dhcp/Parts.tsx","scope":"Field","text":"function Field"},
-    {"rule":"read-guard","file":"ui/src/dhcp/ScopeDialogs.tsx","scope":"","text":".error ? undefined : settings.latest"},
     {"rule":"read-guard","file":"ui/src/dhcp/SharedNetworksPage.tsx","scope":"","text":".error ? undefined : scopes.latest"},
     {"rule":"read-guard","file":"ui/src/dhcp/UtilizationBar.tsx","scope":"","text":".error ? undefined : util.latest"},
     {"rule":"read-guard","file":"ui/src/dhcp/boot/ScopeBoot.tsx","scope":"","text":".error ? undefined : server.latest"},
