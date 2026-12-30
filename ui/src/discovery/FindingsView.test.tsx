@@ -263,7 +263,7 @@ describe("the default action of a row", () => {
     expect(link.getAttribute("href")).toBe("/dns/zones/z1?act=make-static");
     const evidence = () => screen.getByTestId("finding-evidence").textContent;
     expect(evidence()).toBe(
-      "8 record sets of corp.example.test came without an owner: by a flip in 0.0.12 or 0.0.13, an approved Windows import, or a released owner. A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership; locator names (_ldap, _msdcs) are not open. Make names static closes them. After an import or a release, let the computers register first: in a zone that takes secure updates with the Windows ownership rules, a static name refuses them.",
+      "8 record sets of corp.example.test came without an owner: by a flip in 0.0.12 or 0.0.13, an approved Windows import, or a released owner. A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership; locator names (_ldap, _msdcs) are not open. After a flip, close them now (Make names static). After an import or release, let the computers register first: a static name refuses them if secure updates follow the Windows ownership rules.",
     );
     await setLocale("sv");
     await waitFor(() => expect(evidence()).toContain("8 postuppsättningar i corp.example.test kom utan ägare"));

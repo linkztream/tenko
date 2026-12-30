@@ -406,8 +406,8 @@ async fn a_primary_zone_with_records_without_an_owner_is_a_finding() {
             assert!(detail.starts_with(&start), "{detail}");
             for part in [
                 "A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership",
-                "are not open. Make names static closes them.",
-                "After an import or a release, let the computers register first: in a zone that takes secure updates with the Windows ownership rules, a static name refuses them.",
+                "are not open. After a flip, close them now (Make names static).",
+                "After an import or release, let the computers register first: a static name refuses them if secure updates follow the Windows ownership rules.",
             ] {
                 assert!(detail.contains(part), "{detail}");
             }

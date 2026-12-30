@@ -377,7 +377,7 @@ fn unclaimed(view: &dyn ReadView, zone: &Zone) -> ZoneResult<Option<Finding>> {
         UNCLAIMED,
         zone,
         format!(
-            "{count} record sets of {} came without an owner: by a flip in 0.0.12 or 0.0.13, an approved Windows import, or a released owner. A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership; locator names (`_ldap`, `_msdcs`) are not open. Make names static closes them. After an import or a release, let the computers register first: in a zone that takes secure updates with the Windows ownership rules, a static name refuses them.",
+            "{count} record sets of {} came without an owner: by a flip in 0.0.12 or 0.0.13, an approved Windows import, or a released owner. A computer account called like the name may be able to take it, now or once the zone takes secure updates with name ownership; locator names (`_ldap`, `_msdcs`) are not open. After a flip, close them now (Make names static). After an import or release, let the computers register first: a static name refuses them if secure updates follow the Windows ownership rules.",
             zone.name
         ),
         &[("zone_id", zone.id.to_string()), ("count", count.to_string())],
