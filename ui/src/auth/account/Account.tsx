@@ -1,6 +1,7 @@
 import { A, useParams } from "@solidjs/router";
 import { For, Match, Show, Switch } from "solid-js";
 import { decodeSegment, paths, type AccountSection } from "../../app/paths";
+import { currentInView } from "../../components/currentInView";
 import { CaRootLink } from "../../components/CaRootLink";
 import { PageHead } from "../../components/PageHead";
 import { t, type MessageKey } from "../../i18n";
@@ -30,7 +31,7 @@ export default function Account() {
   return (
     <div class="page" data-testid="page-account">
       <PageHead title={t("account.title")} sub={session()?.user.display_name} />
-      <nav class="subnav" aria-label={t("account.nav.label")}>
+      <nav ref={currentInView} class="subnav" aria-label={t("account.nav.label")}>
         <For each={LINKS}>
           {(link) => (
             <A

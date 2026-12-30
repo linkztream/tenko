@@ -7,6 +7,7 @@
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createResource, For, Match, Show, Switch } from "solid-js";
 import { decodeSegment, paths } from "../app/paths";
+import { currentInView } from "../components/currentInView";
 import { ErrorNotice } from "../components/Notice";
 import { PageHead } from "../components/PageHead";
 import { t } from "../i18n";
@@ -25,7 +26,7 @@ export default function MirrorPage() {
     <div class="page" data-testid="page-migrate-mirror" data-id={id()}>
       <PageHead crumbs={<A href={paths.connectors()}>{t("shell.nav.connectors")}</A>} title={t("migrate.mirror.title")} sub={<span class="mono">{mirror.latest?.name ?? id()}</span>} />
       <ErrorNotice error={mirror.error} />
-      <div class="tabs" role="tablist" aria-label={t("migrate.mirror.tabs")}>
+      <div ref={currentInView} class="tabs" role="tablist" aria-label={t("migrate.mirror.tabs")}>
         <For each={MIRROR_TABS}>
           {(name) => (
             <button type="button" role="tab" aria-selected={tab() === name} data-testid={`mirror-tab-${name}`} onClick={() => navigate(migratePaths.mirror(id(), name))}>

@@ -14,6 +14,7 @@ import { createLiveQuery } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import { ApiError, isApiError } from "../../api/problem";
 import type { Address, AddressRow, Prefix, Range, Site, TreeNode, TreeResponse, Vrf } from "../../api/types";
+import { currentInView } from "../../components/currentInView";
 import type { MapFinding } from "../../components/addressMapCells";
 import { PageHeader } from "../../components/PageHeader";
 import { paths } from "../../app/paths";
@@ -467,7 +468,7 @@ export function PrefixPane(props: PrefixPaneProps) {
         <Tags tags={props.prefix.meta.tags} max={6} />
       </div>
 
-      <div class="tabs" role="tablist" aria-label={t("ipam.prefix.tabs")}>
+      <div ref={currentInView} class="tabs" role="tablist" aria-label={t("ipam.prefix.tabs")}>
         <For each={tabs()}>
           {(item) => (
             <button

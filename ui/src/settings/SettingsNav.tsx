@@ -6,6 +6,7 @@
 import { A } from "@solidjs/router";
 import { For } from "solid-js";
 import { paths } from "../app/paths";
+import { currentInView } from "../components/currentInView";
 import { t, type MessageKey } from "../i18n";
 import { DNS_SETTINGS_PATH } from "./dns/paths";
 // WP13.0
@@ -46,7 +47,7 @@ const TABS: readonly Tab[] = [
 
 export function SettingsNav() {
   return (
-    <nav class="subnav" aria-label={t("settings.nav.label")} data-testid="settings-nav">
+    <nav ref={currentInView} class="subnav" aria-label={t("settings.nav.label")} data-testid="settings-nav">
       <For each={TABS}>
         {(tab) => (
           <A href={tab.href} data-testid="settings-nav-link" data-key={tab.id}>

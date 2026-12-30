@@ -9,6 +9,7 @@ import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, Show, Switch, untrack } from "solid-js";
 import { createLiveQuery, latest } from "../api/live";
 import { decodeSegment } from "../app/paths";
+import { currentInView } from "../components/currentInView";
 import { Icon } from "../components/Icon";
 import { PageHead } from "../components/PageHead";
 import { toast } from "../components/toast";
@@ -140,7 +141,7 @@ export default function ZonePage() {
                 </>
               }
             />
-            <div class="tabs" role="tablist" aria-label={t("dns.zone.tabs")}>
+            <div ref={currentInView} class="tabs" role="tablist" aria-label={t("dns.zone.tabs")}>
               <For each={TABS.filter((name) => name !== "owners" || z().kind === "primary")}>
                 {(name) => (
                   <button

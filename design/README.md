@@ -188,6 +188,17 @@ The shell keeps its parts and tells you where the findings are, from any page.
 - **Filter bar.** One pattern for every list: query field, exception chips with counts, density, columns. Each list shows the chips its findings need.
 - **Status bar.** Live, last event, running and waiting jobs and the version, then open findings as one count per severity; each count links to the filtered findings list. Info is a plain count outside the totals.
 
+### Narrow screens
+
+The mockups start at 1280 px and none was drawn for a phone, so these are the rules the product follows (`ui/src/app/styles/app.css`, "Narrow screens"). From 1024 px nothing differs from the rest of this document.
+
+- **Up to 1023 px.** The parts of the frame stay where they are. A row of tabs and the status bar scroll sideways and never break a word; the chosen tab comes into view by itself (`ui/src/components/currentInView.ts`), and so does the one the keyboard is on. The head of a page wraps. A page scrolls as a whole, but a list scrolls in a box of its own: at least 240 px high and never as tall as its rows, since it draws and loads the rows in view alone. A wide table scrolls in its own box too, and a column without a width of its own gets 210 px. The page itself never scrolls sideways. A window lower than 360 px scrolls with its bars.
+- **Up to 720 px.** The top bar shows the mark without the word. In IPAM the prefix tree and a network take turns: the **Networks** tab leads back to the tree.
+- **Phones, up to 560 px.** The rail lies along the bottom above the status bar, with the same items, order, names and badges, and scrolls sideways. The banner shows its title and its button on one line and the text under them. The profile chip shows its glyph alone (its name stays for a screen reader), and the theme and the keyboard sheet are in the account menu.
+- **Targets.** Up to 1023 px a control is at least 24 by 24 px. A link in the cell of a table is exempt: its row is the room around it.
+
+`ui/e2e/phone-layout.spec.ts` measures the main pages at 390 and 360 px and fails on every fault that `ui/e2e/support/layout.ts` knows: a page that scrolls sideways, parts that lie on each other, a text or a control that is cut, a control that is too small, and a list that is squeezed or as tall as its rows.
+
 ## Component inventory
 
 All of these exist in [`mockups/shell.css`](mockups/shell.css) and are used across the mockups.

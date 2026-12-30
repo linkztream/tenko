@@ -17,7 +17,7 @@
 .finding-subject a { color: var(--ink); }
 .finding-subject a:hover, .finding-subject a:focus-visible { color: var(--accent); }
 .finding-evidence { overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
-.grid td .btn.finding-action { height: 22px; }
+.grid td .btn.finding-action { height: var(--ctl-h-sm); }
 
 /* The panel. */
 .finding-panel .panel-head { align-items: flex-start; gap: var(--sp-4); }

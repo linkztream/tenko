@@ -3,6 +3,7 @@
 import { A, useLocation } from "@solidjs/router";
 import { For } from "solid-js";
 import { paths } from "../app/paths";
+import { currentInView } from "../components/currentInView";
 import { t, type MessageKey } from "../i18n";
 import { reconcilePath } from "./reconcile/links";
 
@@ -31,7 +32,7 @@ const TABS: readonly Tab[] = [
 export function IpamNav() {
   const location = useLocation();
   return (
-    <nav class="subnav" aria-label={t("ipam.nav.label")} data-testid="ipam-nav">
+    <nav ref={currentInView} class="subnav" aria-label={t("ipam.nav.label")} data-testid="ipam-nav">
       <For each={TABS}>
         {(tab) => (
           <A

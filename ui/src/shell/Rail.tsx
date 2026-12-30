@@ -1,6 +1,7 @@
 import { A } from "@solidjs/router";
 import { createMemo, For, Show } from "solid-js";
 import { session } from "../auth/session";
+import { currentInView } from "../components/currentInView";
 import { Icon } from "../components/Icon";
 import { t } from "../i18n";
 import { areaEnabled } from "../updates/modules";
@@ -27,7 +28,7 @@ export function Rail(props: {
   // A hairline before the first item of every group but the first; Settings is pushed down.
   const startsGroup = (area: Area, index: number) => index > 0 && area.group !== "bottom" && shown()[index - 1]?.group !== area.group;
   return (
-    <nav class="rail" aria-label={t("shell.nav.label")} data-testid="rail">
+    <nav ref={currentInView} class="rail" aria-label={t("shell.nav.label")} data-testid="rail">
       <For each={shown()}>
         {(area, index) => {
           const badge = createMemo(() => props.badges?.railBadge(area, props.counts, weakened(), props.reading?.standing() === "failed") ?? null);

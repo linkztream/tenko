@@ -2,6 +2,7 @@
 // filters, then the leases and the history, which come with later packages.
 import { A, useLocation } from "@solidjs/router";
 import { For } from "solid-js";
+import { currentInView } from "../components/currentInView";
 import { t, type MessageKey } from "../i18n";
 import { dhcpPaths } from "./paths";
 
@@ -26,7 +27,7 @@ const TABS: readonly Tab[] = [
 export function DhcpNav() {
   const location = useLocation();
   return (
-    <nav class="subnav" aria-label={t("dhcp.nav.label")} data-testid="dhcp-nav">
+    <nav ref={currentInView} class="subnav" aria-label={t("dhcp.nav.label")} data-testid="dhcp-nav">
       <For each={TABS}>
         {(tab) => (
           <A

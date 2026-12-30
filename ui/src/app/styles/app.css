@@ -203,3 +203,98 @@ textarea.input { height: auto; padding: var(--sp-3) var(--sp-4); line-height: va
 
 /* The CA root download (internal CA mode). */
 .ca-root { display: flex; align-items: center; gap: var(--sp-4); flex-wrap: wrap; margin-top: var(--sp-4); }
+
+/*
+ * Narrow screens (design/README.md, "Narrow screens"). Nothing here reaches 1024 px and wider.
+ *
+ * Up to 1023 px the frame keeps its shape: the rows of tabs and the status bar scroll sideways
+ * instead of breaking their words, the head of a page wraps instead of drawing its parts over each
+ * other, and a page scrolls as a whole with each of its lists scrolling in a box of its own.
+ */
+@media (max-width: 1023px) {
+  /* Positioned, like .table-wrap below: a box for a screen reader (.sr-only) in a wide table would
+     otherwise make the whole document scroll. A window lower than 360 px does scroll: the bars and the banner
+     alone can fill it. */
+  .app { position: relative; height: 100dvh; min-height: 360px; }
+  /* The link the keyboard is on comes to the middle: without the padding a browser leaves one that shows in part. */
+  .tabs, .subnav, .statusbar, .rail { scroll-padding-inline: 50%; }
+  .tabs, .subnav, .statusbar { overflow: auto hidden; scrollbar-width: none; }
+  .tabs, .subnav { flex: none; }
+  .tabs > *, .subnav > * { flex: none; min-width: 24px; justify-content: center; white-space: nowrap; }
+  .tabs button[aria-selected="true"]::after, .subnav a.active::after { bottom: 0; }
+  /* What scrolls clips: the focus ring and the line under the chosen tab go inside. */
+  .tabs :focus-visible, .subnav :focus-visible, .statusbar :focus-visible, .rail :focus-visible { outline-offset: -2px; }
+  .statusbar > * { flex: none; }
+  .page-head { flex: none; flex-wrap: wrap; row-gap: var(--sp-3); }
+  .page-head > *, .page-head h1 { min-width: 0; }
+  .page-head h1, .page-head .actions { flex-wrap: wrap; }
+  .page-body, .page-section { grid-template-columns: minmax(0, 1fr); }
+  /* A page scrolls as a whole around its lists, and a list keeps a readable height, also where the screen is low
+     (a phone on its side). More specific than an area's own page, which clips and lets its list alone scroll. */
+  .app .main .page { overflow: auto; }
+  .app .main .page > * { flex-shrink: 0; }
+  .app .main .page :has(.grid-wrap) { min-height: min-content; }
+  /* `size`: a list is as tall as the room it gets and never as its rows, or it would draw and load every one (DataGrid.tsx). */
+  .grid-shell .grid-wrap { flex: 1 0 0px; min-height: 240px; contain: size; }
+  /* A wide table scrolls in its own box and does not widen what it stands in. */
+  .grid-shell, .table-wrap { contain: inline-size; }
+  .table-wrap { position: relative; }
+  .filterbar .right { flex-wrap: wrap; }
+  .topbar .cmd .kbd { display: none; }
+  /* A column without a width of its own gets what the others leave, which here is nothing. */
+  .grid col:not([class], [style]) { width: 210px; }
+  /* A finger's target is 24 by 24 px or more. */
+  :root { --ctl-h-sm: 24px; }
+  .seg button, .app .filterbar .seg button { min-width: 24px; height: 24px; white-space: nowrap; }
+  .crumbs a, a.aside { display: inline-flex; align-items: center; }
+  .crumbs a, .tag-remove, .grid .th-sort { min-width: 24px; }
+  .statusbar :is(a, button), .crumbs a, a.aside, .linkbtn, .tag-remove, .grid .th-sort, .grid .group-toggle, summary, label:has(> input:is([type="checkbox"], [type="radio"])) { min-height: 24px; }
+  input[type="checkbox"].cb { position: relative; }
+  input[type="checkbox"].cb::before { content: ""; position: absolute; inset: -5px; }
+}
+/* The top bar keeps the mark without its word, and a long node state ends in an ellipsis (its card says it all). */
+@media (max-width: 720px) {
+  .brand { padding-inline-end: 0; }
+  .brand .wordmark { display: none; }
+  .top-group { flex: 0 1 auto; min-width: 0; }
+  .pill { min-width: 0; }
+  .pill > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+  .topbar .spacer { display: none; }
+  .cmd { flex: 1 1 64px; min-width: 64px; }
+}
+/*
+ * Phones: the rail lies along the bottom and scrolls sideways, and the text of a banner has the
+ * whole width under its title.
+ */
+@media (max-width: 560px) {
+  :root { --rail-h: 52px; --rail-w: 48px; }
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: var(--topbar-h) auto minmax(0, 1fr) var(--rail-h) var(--statusbar-h);
+    grid-template-areas: "top" "banner" "main" "rail" "status";
+  }
+  .topbar { gap: var(--sp-3); padding-inline-end: var(--sp-4); }
+  /* The account menu has the theme and the keyboard sheet. */
+  .topbar .in-account-menu { display: none; }
+  .topbar .pill-profile { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+  .rail { flex-direction: row; padding: 0 var(--sp-2); border-inline-end: 0; border-block-start: 1px solid var(--line); overflow: auto hidden; scrollbar-width: none; }
+  .rail a { flex: none; justify-content: center; min-width: 56px; padding: 0 var(--sp-3); }
+  .rail a.bottom { margin-top: 0; }
+  .rail a.active::before { inset: 0 var(--sp-4) auto; width: auto; height: 3px; border-radius: 0 0 3px 3px; }
+  .rail .sep { width: 1px; height: auto; margin: var(--sp-4) var(--sp-1); }
+  .rail .badge-count { inset-inline-end: 6px; }
+  .toasts { bottom: calc(var(--statusbar-h) + var(--rail-h) + var(--sp-4)); }
+
+  .banner { flex-wrap: wrap; }
+  .banner > strong { flex: 1; }
+  .banner > strong ~ .grow { order: 1; flex: 1 0 100%; }
+
+  .page-head, .tabs, .subnav { padding-inline: var(--sp-5); }
+  .page-body { padding: var(--sp-5); }
+  .query { min-width: 0; max-width: none; }
+  .note { flex-wrap: wrap; }
+  .app .note .grow { flex: 1 1 200px; }
+  /* A name or an address in a table stays whole; the table scrolls. */
+  .app .table-wrap table:not(.changes) td, .app .table-wrap table:not(.changes) td * { overflow-wrap: break-word; }
+}

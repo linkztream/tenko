@@ -152,7 +152,6 @@ svg.i.xs { width: 12px; height: 12px; }
 
 /* Persistent security banner (Lab profile, weakened toggles). Loud on purpose. */
 .banner {
-  grid-area: banner;
   display: flex;
   align-items: center;
   gap: var(--sp-4);
@@ -309,6 +308,7 @@ svg.i.xs { width: 12px; height: 12px; }
 
 input[type="checkbox"].cb {
   appearance: none;
+  flex: none;
   width: 14px; height: 14px; margin: 0;
   border: 1.5px solid var(--control-line);
   border-radius: var(--r-1);
@@ -328,7 +328,7 @@ input[type="checkbox"].cb:indeterminate::after { content: ""; width: 8px; height
 
 /* Toggle switch */
 .switch { display: inline-flex; align-items: center; gap: var(--sp-4); cursor: pointer; }
-.switch input { appearance: none; width: 30px; height: 18px; margin: 0; border-radius: var(--r-pill); background: var(--line-strong); position: relative; cursor: pointer; transition: background var(--dur-2); }
+.switch input { appearance: none; flex: none; width: 30px; height: 18px; margin: 0; border-radius: var(--r-pill); background: var(--line-strong); position: relative; cursor: pointer; transition: background var(--dur-2); }
 .switch input::after { content: ""; position: absolute; top: 2px; inset-inline-start: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform var(--dur-2) var(--ease-out); }
 .switch input:checked { background: var(--accent); }
 .switch input:checked::after { transform: translateX(calc(12px * var(--inline-sign, 1))); }
@@ -602,7 +602,7 @@ table.grid { width: 100%; border-collapse: separate; border-spacing: 0; table-la
 .actionbar .count .n { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: var(--r-pill); background: var(--accent); color: var(--accent-ink); font-size: var(--fs-12); }
 .actionbar .sep { width: 1px; height: 20px; background: var(--line); margin: 0 var(--sp-2); }
 
-.toasts { position: fixed; inset-inline-end: var(--sp-6); bottom: calc(var(--statusbar-h) + var(--sp-6)); z-index: var(--z-toast); display: grid; gap: var(--sp-4); width: 360px; }
+.toasts { position: fixed; inset-inline-end: var(--sp-6); bottom: calc(var(--statusbar-h) + var(--sp-6)); z-index: var(--z-toast); display: grid; gap: var(--sp-4); width: min(360px, calc(100vw - 2 * var(--sp-6))); }
 .toast {
   display: grid; grid-template-columns: auto 1fr auto; gap: var(--sp-2) var(--sp-4); align-items: start;
   padding: var(--sp-5) var(--sp-5) var(--sp-5) var(--sp-5);

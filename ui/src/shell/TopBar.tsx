@@ -134,13 +134,13 @@ export function TopBar(props: {
               onClick={(e) => toggle("profile", e.currentTarget)}
             >
               <Icon name="shield" size="sm" />
-              <span>{t("shell.top.profile", { profile: t(`profile.${p()}.name`) })}</span>
+              <span class="pill-profile">{t("shell.top.profile", { profile: t(`profile.${p()}.name`) })}</span>
             </button>
           )}
         </Show>
         <button
           type="button"
-          class="icon-btn"
+          class="icon-btn in-account-menu"
           onClick={() => props.onShortcuts()}
           title={t("shell.top.shortcuts_title")}
           aria-label={t("shell.keys.title")}
@@ -149,7 +149,7 @@ export function TopBar(props: {
         </button>
         <button
           type="button"
-          class="icon-btn"
+          class="icon-btn in-account-menu"
           onClick={() => cycleTheme()}
           title={t("shell.theme.change", { current: themeLabel() })}
           aria-label={themeLabel()}

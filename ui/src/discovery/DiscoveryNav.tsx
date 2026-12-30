@@ -3,6 +3,7 @@
 import { A, useLocation } from "@solidjs/router";
 import { For } from "solid-js";
 import { paths } from "../app/paths";
+import { currentInView } from "../components/currentInView";
 import { t, type MessageKey } from "../i18n";
 
 interface Tab {
@@ -21,7 +22,7 @@ const TABS: readonly Tab[] = [
 export function DiscoveryNav() {
   const location = useLocation();
   return (
-    <nav class="subnav" aria-label={t("discovery.nav.label")} data-testid="discovery-nav">
+    <nav ref={currentInView} class="subnav" aria-label={t("discovery.nav.label")} data-testid="discovery-nav">
       <For each={TABS}>
         {(tab) => (
           <A

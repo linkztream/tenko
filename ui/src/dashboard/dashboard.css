@@ -49,6 +49,10 @@
 .dpanel-figure-value { font-size: var(--fs-16); font-weight: var(--fw-semibold); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dpanel-figure-value.quiet { color: var(--ink-3); }
 .dpanel-figure-note { color: var(--ink-3); font-size: var(--fs-11); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1023px) {
+  .dpanel-figure-note { white-space: normal; }
+  .dpanel-link, .attention-link { display: inline-flex; align-items: center; min-block-size: 24px; }
+}
 .dpanel .metric-row.flat { border: 0; border-radius: 0; margin-inline: calc(-1 * var(--sp-6)); margin-block-end: calc(-1 * var(--sp-5)); border-block-start: 1px solid var(--line); }
 
 /* Rows of panels: one panel to a row on a narrow page; three tracks from 1040 px, the wide

@@ -12,10 +12,10 @@ import { t } from "../i18n";
  */
 export function SecurityBanner() {
   return (
-    <div class="banners">
+    <>
       <RiskBanner />
       <ActionBanner />
-    </div>
+    </>
   );
 }
 

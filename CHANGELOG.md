@@ -46,6 +46,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - A reserved host gets the warning about a missing MAC address or DUID also when another interface of the host has one, but not the interface with the reserved address.
 - The first-run wizard switches the DHCP scope on after its router and DNS servers are saved. When that fails, the scope stays off and the wizard says so.
 - `tenko dhcp reservation list` and `show` work. They always answered "not implemented".
+- The web UI can be read on a phone. The navigation lies along the bottom, tabs and tables scroll sideways while the page does not, and nothing in the top bar, the banner or the head of a page lies on anything else. On a phone the theme and the keyboard shortcuts are in the account menu, and in IPAM the tab **Networks** leads back to the tree. In a narrow window a list no longer loses a column, such as the name of a job. At 1024 pixels and wider only the banners change: each takes the whole width.
+- A controller with the Lab profile that is cut off from its cluster shows both banners, one under the other. The one about the cluster covered the warning about the Lab profile, at every width.
 
 ## [0.0.17] - 2026-12-30
 

@@ -28,6 +28,7 @@
 .connect-row .connect-unscanned { grid-column: 2 / -1; }
 .connect-web { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); }
 .host-credentials { display: grid; gap: var(--sp-3); margin-top: var(--sp-5); }
+@media (max-width: 1023px) { .host-credentials { grid-template-columns: minmax(0, 1fr); overflow-x: auto; } }
 .credentials-title { display: flex; align-items: center; gap: var(--sp-3); font-size: var(--fs-13); margin: 0; }
 .credentials-title .aside-btn { margin-inline-start: auto; }
 .host-credentials td.actions { text-align: end; white-space: nowrap; }

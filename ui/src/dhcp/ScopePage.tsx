@@ -9,6 +9,7 @@ import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import { createLiveQuery, latest } from "../api/live";
 import { isApiError } from "../api/problem";
 import { decodeSegment, paths } from "../app/paths";
+import { currentInView } from "../components/currentInView";
 import { Icon } from "../components/Icon";
 import { ErrorNotice } from "../components/Notice";
 import { PageHead } from "../components/PageHead";
@@ -130,7 +131,7 @@ export default function ScopePage() {
                 </div>
               )}
             </Show>
-            <div class="tabs" role="tablist" aria-label={t("dhcp.scope.tabs")}>
+            <div ref={currentInView} class="tabs" role="tablist" aria-label={t("dhcp.scope.tabs")}>
               <For each={tabsOf(s())}>
                 {(name) => (
                   <button

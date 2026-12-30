@@ -2,6 +2,7 @@
 // view, access lists, for holders of `dns.keys` the TSIG keys, the query log, and the cache of a node.
 import { A, useLocation } from "@solidjs/router";
 import { For, Show } from "solid-js";
+import { currentInView } from "../components/currentInView";
 import { t, type MessageKey } from "../i18n";
 import { mayKeys } from "./access";
 import { KERBEROS_PATH } from "./kerberos/paths";
@@ -42,7 +43,7 @@ const TABS: readonly Tab[] = [
 export function DnsNav() {
   const location = useLocation();
   return (
-    <nav class="subnav" aria-label={t("dns.nav.label")} data-testid="dns-nav">
+    <nav ref={currentInView} class="subnav" aria-label={t("dns.nav.label")} data-testid="dns-nav">
       <For each={TABS}>
         {(tab) => (
           <Show when={tab.shown()}>

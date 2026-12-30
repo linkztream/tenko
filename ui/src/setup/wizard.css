@@ -199,7 +199,7 @@ table.wz-tg { width: 100%; border-collapse: collapse; font-size: var(--fs-12); }
 
 @media (max-width: 860px) {
   .wz-layout { grid-template-columns: minmax(0, 1fr); gap: var(--sp-6); padding-top: var(--sp-6); }
-  .wz-steps { position: static; display: flex; gap: var(--sp-2); overflow-x: auto; }
+  .wz-steps { position: static; display: flex; flex-wrap: wrap; gap: var(--sp-2); }
   .wz-steps li::after { display: none; }
   .wz-step { grid-template-columns: 22px auto; width: auto; }
   .wz-step .meta { display: none; }

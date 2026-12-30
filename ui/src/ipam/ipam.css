@@ -43,6 +43,19 @@
 
 @media (max-width: 1400px) { .ipam { --tree-w: 264px; } }
 @media (max-width: 1180px) { .ipam { --tree-w: 228px; } .summary .facts { display: none; } }
+/* The page scrolls as a whole (app.css, "Narrow screens"), so the two are as tall as what they hold. */
+@media (max-width: 1023px) {
+  .ipam { flex: 1 0 auto; }
+  .side-panel .more { display: inline-flex; align-items: center; min-block-size: 24px; }
+}
+/* Too narrow for both: the tree and a network take turns, the tree at /ipam (the Networks tab) and the network behind it. */
+@media (max-width: 720px) {
+  .ipam { display: flex; flex-direction: column; }
+  .ipam:has(.prefix-pane) .tree-pane { display: none; }
+  .tree-pane { border-inline-end: 0; border-block-end: 1px solid var(--line); }
+  .tree-foot { display: none; }
+  .ipam-main { flex: 1 0 auto; }
+}
 
 /* Pages that are one grid with a filter bar (addresses, hosts, VLANs, ...). */
 .list-page { overflow: hidden; }
