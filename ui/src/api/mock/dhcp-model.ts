@@ -361,10 +361,10 @@ function checkSharedNetwork(state: DhcpState, id: unknown): string | undefined {
 
 /**
  * WP9.4: the DHCPv6 settings of a scope (docs/dhcp.md 19.2). They belong to an IPv6 prefix; the
- * preferred lifetime is a whole number of seconds that is not above the valid lifetime, which is
- * the default lease time in force; the Interface-Id is text of 1 to 128 octets without control characters.
+ * preferred lifetime is a whole number of seconds, stored also when it is above the valid lifetime (a
+ * grant shortens it); the Interface-Id is text of 1 to 128 octets without control characters.
  */
-function checkV6(value: unknown, family: string, validSecs: number): Scope6Settings {
+function checkV6(value: unknown, family: string): Scope6Settings {
   if (family !== "v6") return invalid("dhcp.scope.invalid", "v6", "only a scope on an IPv6 prefix takes DHCPv6 settings");
   if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid("dhcp.scope.invalid", "v6", "an object is required");
   const raw = value as Obj;
@@ -372,7 +372,6 @@ function checkV6(value: unknown, family: string, validSecs: number): Scope6Setti
   if (raw.preferred_secs !== undefined && raw.preferred_secs !== null) {
     const secs = raw.preferred_secs;
     if (typeof secs !== "number" || !Number.isInteger(secs) || secs < 1) return invalid("dhcp.scope.invalid", "v6.preferred_secs", "a whole number of seconds is required");
-    if (secs > validSecs) return invalid("dhcp.scope.invalid", "v6.preferred_secs", "the preferred lifetime is above the valid lifetime");
     out.preferred_secs = secs;
   }
   if (raw.rapid_commit !== undefined && raw.rapid_commit !== null) {
@@ -403,7 +402,7 @@ export function createScope(state: DhcpState, ctx: DhcpContext, body: Obj): Scop
     revision: 0,
   };
   if (body.lease !== undefined && body.lease !== null) row.lease = checkLease(body.lease, "lease");
-  if (body.v6 !== undefined && body.v6 !== null) row.v6 = checkV6(body.v6, row.family, row.lease?.default_secs ?? (state.settings.lease?.default_secs ?? 86_400));
+  if (body.v6 !== undefined && body.v6 !== null) row.v6 = checkV6(body.v6, row.family);
   if (typeof body.authoritative === "boolean") row.authoritative = body.authoritative;
   const serverId = checkServerId(body.server_id);
   if (serverId) row.server_id = serverId;
@@ -425,7 +424,7 @@ export function updateScope(state: DhcpState, ctx: DhcpContext, prefix: string, 
   else if (body.lease !== undefined && body.lease !== null) next.lease = checkLease(body.lease, "lease");
   // WP9.4: `v6` replaces the DHCPv6 settings whole, `clear_v6` drops them.
   if (body.clear_v6 === true) delete next.v6;
-  else if (body.v6 !== undefined && body.v6 !== null) next.v6 = checkV6(body.v6, next.family, next.lease?.default_secs ?? (state.settings.lease?.default_secs ?? 86_400));
+  else if (body.v6 !== undefined && body.v6 !== null) next.v6 = checkV6(body.v6, next.family);
   if (typeof body.authoritative === "boolean") next.authoritative = body.authoritative;
   const serverId = checkServerId(body.server_id);
   if (serverId) next.server_id = serverId;

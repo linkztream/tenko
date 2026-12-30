@@ -1,7 +1,8 @@
 // The DHCPv6 tab of a scope on an IPv6 prefix (WP9.4, docs/dhcp.md 19.2): the preferred lifetime,
 // Rapid Commit and the relay Interface-Id. A save sends the whole `v6` object (the server replaces
 // it whole), "Use the defaults" sends `clear_v6`. The valid lifetime is the scope's default lease
-// time, else the server's; the preferred lifetime may not be above it.
+// time, else the server's. The form takes no preferred lifetime above it; the server stores one,
+// and a device then gets the valid lifetime for both.
 import { createResource, createSignal, Show, untrack } from "solid-js";
 import { kept } from "../../api/live";
 import { ErrorNotice, ReadAgain } from "../../components/Notice";
@@ -31,7 +32,7 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
   const [settings, { refetch: readSettings }] = createResource(() => getSettings());
   const serverSettings = kept(settings);
   // The valid lifetime of an address is the lease time of the scope (a pool or a range may set its own); undefined
-  // until the server's is read, and then the server alone refuses a longer preferred lifetime.
+  // until the server's is read, and until then the form takes a longer preferred lifetime, as the server does.
   const validSecs = () => props.scope.lease?.default_secs ?? serverSettings()?.lease?.default_secs;
 
   const [preferred, setPreferred] = createSignal(initial.preferred);

@@ -4,8 +4,10 @@
 // an old link to the boot tab), the dhcp6 options of the scope, the utilization of a very large
 // pool, and the DHCPv4 scope unchanged.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DHCP_IDS } from "../../api/mock/dhcp-model";
+import { server } from "../../api/mock/node";
 import { dhcpState } from "../../api/mock/routes-dhcp";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
@@ -240,11 +242,22 @@ describe("the DHCPv6 tab", () => {
     open(DHCP_IDS.lanV6, "v6");
     await loaded();
     await screen.findByTestId("scope-v6");
-    // The valid lifetime shrank on another session after the form was read: the server refuses.
+    const problem = { type: "about:blank", status: 400, code: "dhcp.scope.invalid", title: "", detail: "", params: { field: "v6.preferred_secs", reason: "at least one second" } };
+    server.use(http.patch("/api/v1/dhcp/scopes/:prefix", () => HttpResponse.json(problem, { status: 400 })));
+    change("field-preferred", "80000");
+    fireEvent.click(screen.getByTestId("v6-save"));
+    await waitFor(() => expect(screen.getByTestId("field-error").dataset.field).toBe("preferred"));
+  });
+
+  it("saves a preferred lifetime that the lease time has gone below since the form was read, as the server does", async () => {
+    open(DHCP_IDS.lanV6, "v6");
+    await loaded();
+    await screen.findByTestId("v6-preferred-default");
     change("field-preferred", "80000");
     updateLease(3600);
     fireEvent.click(screen.getByTestId("v6-save"));
-    await waitFor(() => expect(screen.getByTestId("field-error").dataset.field).toBe("preferred"));
+    await waitFor(() => expect(lan6().v6).toEqual({ rapid_commit: true, preferred_secs: 80_000 }));
+    expect(screen.queryByTestId("field-error")).toBeNull();
   });
 
   it("saves another field beside a long Interface-Id, and takes a new one of up to 128 octets", async () => {

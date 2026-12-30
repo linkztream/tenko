@@ -612,15 +612,13 @@ describe("DHCPv6 (WP9.4)", () => {
     expect(createScope(state, ctx, { prefix: WIFI }).v6).toBeUndefined();
   });
 
-  it("refuses the DHCPv6 settings on an IPv4 prefix, a preferred lifetime above the valid lifetime and a long Interface-Id", () => {
+  it("refuses the DHCPv6 settings on an IPv4 prefix, a preferred lifetime that is no whole number of seconds and a long Interface-Id", () => {
     const v4 = failure(() => createScope(state, ctx, { prefix: DHCP_IDS.iot, v6: { rapid_commit: true } }));
     expect([v4.status, v4.code, v4.params.field]).toEqual([400, "dhcp.scope.invalid", "v6"]);
     expect(failure(() => updateScope(state, ctx, DHCP_IDS.lan, { v6: { rapid_commit: true } }, "*")).params.field).toBe("v6");
-    // The valid lifetime is the default lease time in force: the server's 24 hours, then the scope's 2 hours.
-    expect(failure(() => updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { preferred_secs: 86_401 } }, "*")).params.field).toBe("v6.preferred_secs");
-    expect(updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { preferred_secs: 86_400 } }, "*").v6).toEqual({ preferred_secs: 86_400 });
+    // One above the valid lifetime (the scope's lease time, 2 hours) is stored, as `Scope6Settings::validate` has it: a grant shortens it.
     updateScope(state, ctx, DHCP_IDS.lanV6, { lease: LEASE }, "*");
-    expect(failure(() => updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { preferred_secs: 7201 } }, "*")).code).toBe("dhcp.scope.invalid");
+    expect(updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { preferred_secs: 7201 } }, "*").v6).toEqual({ preferred_secs: 7201 });
     for (const secs of [0, -1, 1.5, "3600"]) {
       expect(failure(() => updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { preferred_secs: secs } }, "*")).params.field, String(secs)).toBe("v6.preferred_secs");
     }
