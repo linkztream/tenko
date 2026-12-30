@@ -292,8 +292,6 @@
     {"rule":"list-type","file":"ui/src/auth/account/Tokens.tsx","scope":"fetchAll","text":"fetchAll<"},
     {"rule":"list-type","file":"ui/src/auth/account/data.ts","scope":"fetchAll","text":"fetchAll<"},
     {"rule":"clipboard","file":"ui/src/auth/account/shared.tsx","scope":"","text":"navigator.clipboard"},
-    {"rule":"read-guard","file":"ui/src/auth/account/shared.tsx","scope":"","text":".error ? undefined : query.value.latest"},
-    {"rule":"read-guard","file":"ui/src/auth/account/shared.tsx","scope":"latest","text":"function latest"},
     {"rule":"list-type","file":"ui/src/auth/gate.ts","scope":"fetchAll","text":"fetchAll<","count":3},
     {"rule":"read-guard","file":"ui/src/auth/gate.ts","scope":"","text":".error ? undefined : index.latest"},
     {"rule":"object-cache","file":"ui/src/components/Principal.tsx","scope":"names","text":"const names = new Map<string, Promise<"},
