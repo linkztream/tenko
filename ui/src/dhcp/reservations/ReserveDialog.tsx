@@ -308,14 +308,20 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     if (host) setKnown((list) => (list.some((h) => h.id === host.id) ? list : [...list, host]));
     setForm((f) => ({ ...f, host: host?.id ?? "new", iface: "", mac: withMac ?? (f.mac && checkMac(f.mac) !== device.mac ? f.mac : undefined), clientId: f.clientId || undefined }));
   };
-  /** Chooses an interface: its own values take the place of an empty field, and of a MAC address that is the same. */
-  const chooseInterface = (pick: InterfaceChoice | undefined) =>
+  /**
+   * Chooses an interface: its own values take the place of an empty field, and of a MAC address that is the same. A
+   * new one beside those of another host gets nothing filled in: the device the dialog was opened for is not known to
+   * be there, so the person says which device it is.
+   */
+  const chooseInterface = (pick: InterfaceChoice | undefined) => {
+    const unknown = !pick && choices().length > 0 && hostId() !== opened ? "" : undefined;
     setForm((f) => ({
       ...f,
       iface: pick?.id ?? "new",
-      mac: pick?.mac && (!f.mac || checkMac(f.mac) === pick.mac) ? undefined : f.mac,
-      clientId: pick?.client_id && !f.clientId ? undefined : f.clientId,
+      mac: pick?.mac && (!f.mac || checkMac(f.mac) === pick.mac) ? undefined : (f.mac ?? unknown),
+      clientId: pick?.client_id && !f.clientId ? undefined : (f.clientId ?? unknown),
     }));
+  };
   const chooseFound = (host: HostChoice, withMac?: string) => {
     // The host that is chosen already stays as it is; the MAC address it was found by says which interface.
     const iface = host.id === form().host && withMac ? choices().find((i) => i.mac === withMac) : undefined;
@@ -346,9 +352,6 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
       const wanted = mac() ?? checkMac(device.mac);
       const pick = list.find((i) => wanted !== null && i.mac === wanted) ?? list.find((i) => i.id === address()?.interface) ?? (list.length === 1 ? list[0] : undefined);
       chooseInterface(pick);
-      // Another host with several interfaces, none of them the device's: the person says which. The device the
-      // dialog was opened for does not become a new interface of that host by itself.
-      if (!pick && list.length > 0 && draft().host !== opened) setForm((f) => ({ ...f, mac: f.mac ?? "", clientId: f.clientId ?? "" }));
     }),
   );
 

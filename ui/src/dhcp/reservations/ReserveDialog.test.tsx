@@ -429,6 +429,28 @@ describe("a host that is registered already", () => {
     expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual([LAPTOP_MAC, LAPTOP_ID]);
   });
 
+  it("does not get the device of the lease as a new interface that is chosen by hand, but keeps what is typed", async () => {
+    const d = await reserveLease("192.0.2.104");
+    find(d, "tv");
+    fireEvent.click(await within(d).findByTestId("reserve-found"));
+    await waitFor(() => expect(field(d, "reserve-mac").value).toBe(TV_MAC));
+    const pick = (value: string | undefined) => fireEvent.change(field(d, "reserve-iface"), { target: { value } });
+    const identity = () => [field(d, "reserve-mac").value, field(d, "reserve-client-id").value];
+    pick("new");
+    expect(identity()).toEqual(["", ""]);
+    pick(INTERFACE_IDS[TV]);
+    expect(identity()).toEqual([TV_MAC, ""]);
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "02:00:5e:10:00:99" } });
+    pick("new");
+    expect(identity()).toEqual(["02:00:5e:10:00:99", ""]);
+    // A new interface of the device's own host is the device's.
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "" } });
+    chooseHost(d, HOST_IDS["laptop-ak"] as string);
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
+    pick("new");
+    expect(identity()).toEqual([LAPTOP_MAC, LAPTOP_ID]);
+  });
+
   it("keeps its own client identifier, and does not get the one of the host chosen before", async () => {
     const data = ipamState().data;
     const [printer, tv] = [INTERFACE_IDS["printer-1"] as string, INTERFACE_IDS[TV] as string];
