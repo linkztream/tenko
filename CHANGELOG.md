@@ -11,6 +11,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The lease list marks a lease that Tenko took over from the DHCP server before it, and a device whose identity is a guess, and says what that means.
 - TLSA, SVCB and HTTPS records can be added and changed in the web UI and with `tenko dns record`, and DS records with `tenko dns record` too. In the web UI these four types have a field for each part, with a line of help, and a line that you paste into the first of them fills in all of them, with its name and TTL. A digest that was cut when it was copied is refused.
 - A zone's **Settings** have a switch that lets Tenko's DHCP server write names in the zone, and `tenko dns zone update` has `--dhcp-updates true` or `false`. Both leave the zone's access lists, protected names and Kerberos settings as they are. A change through the API that sends `dhcp` alone still resets those (`docs/dns.md` section 13.2).
+- Before you switch a DHCP scope on, its page shows whether the network's requests reach Tenko: when the last one came, and through which relay agent or directly. The DHCP settings page shows it for every scope. Renewals do not count, the times begin again when Tenko restarts, and no request on a quiet network proves nothing (`docs/dhcp.md` section 9.9). A listed relay agent that names a scope which is off outside its links is now reported, so you can add the link first.
+- The start page and `GET /api/v1/system/status` say when a part of the DHCP role has stopped (`dhcp.role.worker_ended`) and when no relay agent or listener reaches any active scope (`dhcp.role.scope_unreachable`). Before, only the readiness probe said so.
 
 ### Changed
 

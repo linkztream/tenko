@@ -49,6 +49,7 @@ fn disabled_scope(network: &str, shared: Option<SharedNetworkId>) -> DisabledSco
         domain: None,
         network: net(network).into(),
         shared_network: shared,
+        interface_id: None,
     }
 }
 

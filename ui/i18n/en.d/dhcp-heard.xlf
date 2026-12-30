@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xliff xmlns="urn:oasis:names:tc:xliff:document:2.0" xmlns:mda="urn:oasis:names:tc:xliff:metadata:2.0" version="2.0" srcLang="en">
+  <file id="tenko-ui">
+    <group id="dhcp-heard">
+      <unit id="dhcp.heard.title">
+        <notes><note category="description">Heading of the block on a scope's page that says when a DHCP request of the scope's network last reached this server.</note></notes>
+        <segment><source>Requests from this network</source></segment>
+      </unit>
+      <unit id="dhcp.heard.title_all">
+        <notes><note category="description">Heading of the same block on the DHCP settings page, which lists every scope.</note></notes>
+        <segment><source>Requests from the networks</source></segment>
+      </unit>
+      <unit id="dhcp.heard.last">
+        <notes><note category="description">The last DHCP request counted for a scope: {last} is a date and time, {relay} the address of the relay agent that sent it; {way} is relay, or direct when no relay agent did.</note></notes>
+        <segment><source>The last request counted here reached Tenko at {last}, {way, select, relay {through the relay agent {relay}} other {directly, on this server's own link}}.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.inactive">
+        <notes><note category="description">Beside the last request while the scope is inactive: what it means, and how to see that requests still arrive.</note></notes>
+        <segment><source>Requests from this network have reached Tenko. It does not answer them while the scope is inactive. To see that they still arrive, turn a device's network off and on.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.none">
+        <notes><note category="description">No request was counted for the scope since {since}, a date and time: the start of the DHCP role, or when it took the scope. Never say that there has not been one before that.</note></notes>
+        <segment><source>Tenko has counted no request from this network since {since}. That proves nothing on a quiet network: turn a device's network off and on.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.refused">
+        <notes><note category="description">This server refused a relay agent that named the scope's network after the last request it counted. {settings} is a link to the page with the list of relay agents (dhcp.heard.refused_link).</note></notes>
+        <segment><source>This server refused relay agents: see {settings}.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.refused_link">
+        <notes><note category="description">The name of the DHCP settings page inside the line about refused relay agents.</note></notes>
+        <segment><source>DHCP settings</source></segment>
+      </unit>
+      <unit id="dhcp.heard.shared">
+        <notes><note category="description">Beside the line that no request was counted, for a scope of a shared network.</note></notes>
+        <segment><source>This scope belongs to a shared network. A request counts only for the scope that holds the address the relay names, or this server's own address: look at the other scopes too.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.node">
+        <notes><note category="description">Which controller observed it: each answers for itself. {node} is the number of the node.</note></notes>
+        <segment><source>Seen by node {node}, which shows this page.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.not_counted">
+        <notes><note category="description">What the block does not count.</note></notes>
+        <segment><source>Renewals and other messages that a device sends straight to Tenko do not count.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.no_listener">
+        <notes><note category="description">In place of the line that no request was counted, when the server has no listener of the scope's address family; {protocol} is DHCPv4 or DHCPv6.</note></notes>
+        <segment><source>This server has no {protocol} listener, so it hears no request from this network.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.no_listener_all">
+        <notes><note category="description">The same on the DHCP settings page, once for all scopes of the address family; {protocol} is DHCPv4 or DHCPv6.</note></notes>
+        <segment><source>This server has no {protocol} listener, so it hears no request from the {protocol} networks.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.not_serving">
+        <notes><note category="description">In place of the line that no request was counted, when the DHCP role answers nothing: it has no listener, or it stopped. {node} is the number of the node.</note></notes>
+        <segment><source>The DHCP role on node {node} has no listener or has stopped, so it answers no DHCP request.</source></segment>
+      </unit>
+      <unit id="dhcp.heard.worker_ended">
+        <notes><note category="description">In place of the line that no request was counted, when a part of the DHCP role has ended by a fault. {node} is the number of the node.</note></notes>
+        <segment><source>A part of the DHCP role on node {node} has stopped. Restart the service.</source></segment>
+      </unit>
+    </group>
+  </file>
+</xliff>

@@ -1171,6 +1171,41 @@ pub struct DhcpNodeStatus {
     /// The limits per client and per scope as the node applies them, and their refusals.
     #[serde(default)]
     pub limits: DhcpLimitReport,
+    /// When a request of each scope's network last reached this node, by network: the scopes
+    /// that are off too, those the caller may read. A scope the role has not taken yet has no
+    /// row.
+    #[serde(default)]
+    pub heard: Vec<DhcpHeardScope>,
+    /// Why this node could not answer a DHCP request now, absent while it could: the reason
+    /// that `GET /health/ready?role=dhcp` gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "dhcp_no_scope")]
+    pub unready: Option<String>,
+}
+
+/// When a DHCP request of one scope's network last reached a node. A renewal that a device
+/// sends straight to the server is not counted, nor is a request that the relay which sent it
+/// may not send for the scope.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DhcpHeardScope {
+    /// The scope.
+    pub scope: PrefixId,
+    /// Its network.
+    #[schema(value_type = String, example = "192.0.2.0/24")]
+    pub network: ipnet::IpNet,
+    /// Whether the node serves the scope now.
+    pub served: bool,
+    /// Since when the node counts: the start of its DHCP role, or when the role took the scope
+    /// or its new network.
+    pub since: Timestamp,
+    /// The last request counted since then; absent when there was none, which proves nothing
+    /// on a quiet network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Timestamp>,
+    /// The relay agent that sent it; absent when the device's request came directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, example = "192.0.2.1")]
+    pub relay: Option<IpAddr>,
 }
 
 /// The limits of a node and the requests they refused since the role started.

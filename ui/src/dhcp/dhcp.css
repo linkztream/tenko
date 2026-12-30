@@ -12,6 +12,8 @@
 .dhcp-list-body + .dhcp-actions, .dhcp-tab > .dhcp-actions { padding-inline: var(--sp-6); }
 .dhcp-set-body { display: grid; gap: var(--sp-5); max-width: 760px; }
 .dhcp-kv dd { margin: 0; }
+.dhcp-heard { display: grid; gap: var(--sp-2); margin: 0; max-width: 72ch; }
+.dhcp-heard dd { margin: 0 0 var(--sp-3); color: var(--ink-2); line-height: var(--lh-text); }
 
 .dhcp-form { display: grid; gap: var(--sp-5); }
 .dhcp-form .field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--sp-5); align-items: start; }

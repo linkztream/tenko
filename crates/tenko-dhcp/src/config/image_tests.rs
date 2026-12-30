@@ -317,6 +317,9 @@ fn reference_disabled(data: &DhcpData, id: PrefixId, scope: &Scope) -> Option<Di
         domain,
         network: row.cidr,
         shared_network: scope.shared_network,
+        interface_id: (scope.v6.iter())
+            .find_map(|v6| v6.interface_id.clone())
+            .map(String::into_bytes),
     })
 }
 
@@ -1425,6 +1428,10 @@ fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_s
         data.prefixes.insert(row.id, row);
     }
     data.scopes.get_mut(&id).expect("scope").shared_network = Some(shared);
+    data.scopes.get_mut(&v6_id).expect("scope").v6 = Some(tenko_core::dhcp::Scope6Settings {
+        interface_id: Some("vlan-20".to_owned()),
+        ..tenko_core::dhcp::Scope6Settings::default()
+    });
     // The DHCPv4 domain from the server's level, the DHCPv6 one from the scope's own.
     let v4_domain = OptionValue::v4(15, b"lan.example.test".to_vec());
     let v6_domain = OptionValue {
@@ -1457,6 +1464,7 @@ fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_s
             domain: Some(v4_domain),
             network: data.prefixes[&id].cidr,
             shared_network: Some(shared),
+            interface_id: None,
         })
     );
     assert_eq!(
@@ -1466,6 +1474,7 @@ fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_s
             domain: Some(v6_domain),
             network: "2001:db8::/64".parse().expect("a network"),
             shared_network: None,
+            interface_id: Some(b"vlan-20".to_vec()),
         })
     );
     assert_eq!(held(supernet_id), None);

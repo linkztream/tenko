@@ -95,6 +95,8 @@ const ERRORS: &[&str] = &[
     super::DNS_ROLE_NOT_SERVING,
     super::DHCP_ROLE_NOT_SERVING,
     super::DHCP_ROLE_STORE_REFUSED,
+    super::DHCP_ROLE_WORKER_ENDED,
+    super::DHCP_ROLE_SCOPE_UNREACHABLE,
     // A local stop file that cannot be read keeps both data-plane roles off.
     crate::routes::node_roles::LOCAL_STOP_UNREADABLE,
     super::LEADER_SERVICE_FAILING,

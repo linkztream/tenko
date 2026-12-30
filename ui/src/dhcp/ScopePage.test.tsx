@@ -163,6 +163,8 @@ describe("the settings tab", () => {
     fireEvent.change(screen.getByTestId("field-shared_network"), { target: { value: DHCP_IDS.sharedNetwork } });
     fireEvent.click(screen.getByTestId("scope-save"));
     await waitFor(() => expect(lan().shared_network).toBe(DHCP_IDS.sharedNetwork));
+    // The server has it before the answer is here, and until then the button takes no click.
+    await waitFor(() => expect((screen.getByTestId("scope-save") as HTMLButtonElement).disabled).toBe(false));
     fireEvent.change(screen.getByTestId("field-shared_network"), { target: { value: "" } });
     fireEvent.click(screen.getByTestId("scope-save"));
     await waitFor(() => expect(lan().shared_network).toBeUndefined());

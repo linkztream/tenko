@@ -184,6 +184,9 @@ pub struct DhcpStatus {
     /// applied (a pending reset included) waited more than 60 s, or the lease fence warned
     /// within 600 s. Not `lag`: the role's own lease commits raise both sides of it.
     pub lagging: Option<Lagging>,
+    /// When a request of each scope's network last reached the node, scopes that are off
+    /// included, by network ([`crate::heard`]).
+    pub heard: Vec<crate::heard::HeardScope>,
 }
 
 impl DhcpStatus {
@@ -210,6 +213,10 @@ pub struct Lagging {
 
 /// The reason of [`DhcpNode::unready`] when a worker of the role has ended by a fault.
 pub const WORKER_ENDED: &str = "dhcp_worker_ended";
+
+/// The reason of [`DhcpNode::unready`] when no request of a new client reaches a scope the
+/// role serves.
+pub const SCOPE_UNREACHABLE: &str = "dhcp_scope_unreachable";
 
 /// A node's DHCP role as the API reaches it: locally in Phase 3.
 #[async_trait::async_trait]
@@ -715,6 +722,11 @@ impl DhcpNode for LocalNode {
                 server.guard().limit_report(image.as_deref())
             }),
             lagging: self.lagging(image.as_deref()),
+            heard: image.as_ref().map_or_else(Vec::new, |image| {
+                image
+                    .heard()
+                    .report(|scope| image.disabled(scope).is_none())
+            }),
         }
     }
 
@@ -731,8 +743,7 @@ impl DhcpNode for LocalNode {
         }
         let any_relay = server.guard().profile().trusts_any_relay();
         let v6 = server6.map_or(&[][..], Dhcp6Server::listeners);
-        (!reached(&server.image(), any_relay, server.listeners(), v6))
-            .then_some("dhcp_scope_unreachable")
+        (!reached(&server.image(), any_relay, server.listeners(), v6)).then_some(SCOPE_UNREACHABLE)
     }
 
     async fn execute(&self, kind: &str, args: &[u8]) -> CommandResult {

@@ -10,6 +10,7 @@
 
 mod engine6_world;
 mod harness;
+mod heard_world;
 
 use std::{alloc::System, hint::black_box};
 
@@ -181,6 +182,66 @@ fn the_dhcpv6_path_allocates_nothing_from_the_parse_to_the_hand_off() {
         "the REPLY path or the hand-off allocated"
     );
     the_options_left_out_allocate_nothing();
+    what_the_node_says_it_hears_allocates_nothing();
+}
+
+// Noting a request on its scope's cell, once a second: a scope that is off by its link address
+// and by its Interface-Id, one a denied device names, one its relay may not name, a client on
+// the listener's link, and a scope that is on.
+fn what_the_node_says_it_hears_allocates_nothing() {
+    use engine6_world::{LINK1, RELAY};
+    use heard_world::{DENIED, Net, image, net};
+    use tenko_dhcp::guard::DhcpProfile;
+
+    let (own, on) = (net("2001:db8:1::/64", false), net("2001:db8:4::/64", true));
+    let off = Net {
+        interface_id: Some("vlan-20"),
+        ..net("2001:db8:2::/64", false)
+    };
+    let start = tenko_core::Timestamp::UNIX_EPOCH;
+    let listed = ["2001:db8:ff::1/128=2001:db8:2::/64+2001:db8:4::/64"];
+    let mut world = World6::trusting(DhcpProfile::Home, None);
+    world.image = image(&[&own, &off, &on], &listed, None, start);
+    let solicit = |client| {
+        message(MessageType::Solicit, 12, |b| {
+            client_options(b, &duid_ll(mac(client)));
+            ia_na(b, 1, None);
+        })
+    };
+    let peer = addr("fe80::200:5eff:fe00:5301");
+    let through = |client, link, id| relayed(&solicit(client), &[(link, peer, id)], None);
+    let requests = [
+        (through(1, LINK2, None), RELAY),
+        (
+            through(1, std::net::Ipv6Addr::UNSPECIFIED, Some(b"vlan-20")),
+            RELAY,
+        ),
+        (through(DENIED, LINK2, None), RELAY),
+        (through(1, LINK1, None), RELAY),
+        (through(1, addr("2001:db8:4::1"), None), RELAY),
+        (solicit(1), peer),
+    ];
+    let mut secs = 0;
+    let (allocations, reallocations, bytes) = measure(50, || {
+        secs += 1;
+        world.now = start
+            .checked_add(std::time::Duration::from_secs(secs))
+            .expect("time");
+        for (bytes, source) in &requests {
+            let source = std::net::SocketAddrV6::new(*source, 547, 0, 0);
+            black_box(world.handle_from(black_box(bytes), source));
+        }
+    });
+    assert_eq!(
+        (allocations, reallocations, bytes),
+        (0, 0, 0),
+        "what the node says it hears"
+    );
+    for row in world.image.heard().report(|_| true) {
+        assert_eq!(row.last.map(|last| last.at), Some(world.now), "{row:?}");
+    }
+    let refused = world.guard.relay_report(Some(&world.image)).refused;
+    assert_eq!((refused.len(), refused[0].count), (1, secs));
 }
 
 // More codes than a reply and the log hold, from the first option left out on: the guard, made

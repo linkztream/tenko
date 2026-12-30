@@ -389,6 +389,14 @@ pub const DHCP_ROLE_DERIVED_DROPPED: &str = tenko_dhcp::lease::derived::FINDING;
 /// ([`tenko_dhcp::role::DhcpStatus::lagging`]): scopes changed since then lease nothing new.
 pub const DHCP_ROLE_LAGGING: &str = "dhcp.role.lagging";
 
+/// Warning code of a `dhcp` role of which a worker has ended by a fault
+/// ([`tenko_dhcp::role::WORKER_ENDED`]).
+pub const DHCP_ROLE_WORKER_ENDED: &str = "dhcp.role.worker_ended";
+
+/// Warning code of a `dhcp` role that no request of a new client reaches
+/// ([`tenko_dhcp::role::SCOPE_UNREACHABLE`]).
+pub const DHCP_ROLE_SCOPE_UNREACHABLE: &str = "dhcp.role.scope_unreachable";
+
 /// Warning code of a profile that expects conflict detection while no `probe` role runs
 /// (TGL-16 under Hardened).
 pub const DHCP_PROBE_MISSING: &str = "dhcp.probe.missing";
@@ -489,6 +497,31 @@ pub fn dhcp_role_warnings(role: &tenko_dhcp::role::DhcpStatus) -> Vec<StatusWarn
         });
     }
     warnings
+}
+
+/// The health row of a reason of [`dhcp_unready`] that the role's report says nothing about;
+/// the others have their own row, or are a choice (no scope serves).
+fn dhcp_unready_warning(
+    role: &tenko_dhcp::role::DhcpStatus,
+    reason: &'static str,
+) -> Option<StatusWarning> {
+    let (code, detail) = match reason {
+        tenko_dhcp::role::WORKER_ENDED => (
+            DHCP_ROLE_WORKER_ENDED,
+            "a part of the dhcp role of this node has stopped; restart the service",
+        ),
+        tenko_dhcp::role::SCOPE_UNREACHABLE => (
+            DHCP_ROLE_SCOPE_UNREACHABLE,
+            "this node has active scopes, but no listed relay agent and no direct listener \
+             reaches any of them; list the relay agent and its links, or add a direct listener",
+        ),
+        _ => return None,
+    };
+    Some(StatusWarning {
+        code: code.to_owned(),
+        detail: detail.to_owned(),
+        params: [("node".to_owned(), role.node.to_string())].into(),
+    })
 }
 
 // WP14.2 T4d-a: the warning `dhcp.role.lagging`.
@@ -913,8 +946,10 @@ async fn ready(
         .await
         .map_err(|_| not_ready("store_unavailable"))?;
     if query.role == Some(ReadyRole::Dhcp) {
-        let role = dhcp.as_ref().and_then(|Extension(slot)| slot.get());
-        if let Some(reason) = dhcp_unready(&state, role) {
+        let Some(node) = dhcp.as_ref().and_then(|Extension(slot)| slot.get()) else {
+            return Err(not_ready("dhcp_not_running"));
+        };
+        if let Some(reason) = dhcp_unready(&state, &node.status(), node.unready()) {
             return Err(not_ready(reason));
         }
     }
@@ -924,18 +959,17 @@ async fn ready(
     }))
 }
 
-/// Why this node could not answer a DHCP request now; none while it could: the report the
-/// health rows come from ([`dhcp_role_warnings`]), and what the role says beside it.
-fn dhcp_unready(
+/// Why this node could not answer a DHCP request now; none while it could: `role`, the report
+/// the health rows come from ([`dhcp_role_warnings`]), and `unready`, what the role says beside
+/// it ([`tenko_dhcp::role::DhcpNode::unready`]). The one source of the readiness probe, of the
+/// health rows of [`dhcp_unready_warning`] and of the node's report.
+pub(super) fn dhcp_unready(
     state: &AppState,
-    node: Option<&Arc<dyn tenko_dhcp::role::DhcpNode>>,
+    role: &tenko_dhcp::role::DhcpStatus,
+    unready: Option<&'static str>,
 ) -> Option<&'static str> {
     use tenko_dhcp::role::WORKER_ENDED;
 
-    let Some(node) = node else {
-        return Some("dhcp_not_running");
-    };
-    let (role, unready) = (node.status(), node.unready());
     let served =
         (role.leases_v4() && role.scopes > 0) || (!role.listeners6.is_empty() && role.scopes6 > 0);
     // The role learns of a store that takes no write from a client's request; ask before it.
@@ -1137,9 +1171,13 @@ pub(crate) async fn assemble(
         }
     }
     if let Some(Extension(slot)) = dhcp
-        && let Some(role) = slot.status()
+        && let Some(node) = slot.get()
     {
+        let role = node.status();
         status.warnings.extend(dhcp_role_warnings(&role));
+        let unready = dhcp_unready(state, &role, node.unready());
+        let row = unready.and_then(|reason| dhcp_unready_warning(&role, reason));
+        status.warnings.extend(row);
     }
     // WP8.2: two MAC addresses on one address across leases and sightings (IPAM-23), the
     // conflict rows of the reconciliation view; never resolved automatically.
@@ -2150,6 +2188,7 @@ mod tests {
             relays: tenko_dhcp::relay::RelayReport::default(),
             limits: tenko_dhcp::limits::LimitReport::default(),
             lagging: None,
+            heard: Vec::new(),
         }
     }
 
@@ -2309,9 +2348,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_dhcp_probe_names_what_the_role_says_beside_its_report() {
         let bench = Bench::new().await;
-        for (reason, without_scope) in [
-            ("dhcp_worker_ended", "dhcp_worker_ended"),
-            ("dhcp_scope_unreachable", "dhcp_no_scope"),
+        for (reason, row, without_scope) in [
+            (
+                "dhcp_worker_ended",
+                "dhcp.role.worker_ended",
+                "dhcp_worker_ended",
+            ),
+            (
+                "dhcp_scope_unreachable",
+                "dhcp.role.scope_unreachable",
+                "dhcp_no_scope",
+            ),
         ] {
             let role = |status| Some(Reports(status, Some(reason)));
             assert_unready(
@@ -2319,15 +2366,63 @@ mod tests {
                 reason,
             );
             assert_eq!(ready_as(&bench, role(serving()), "").await.0, 200);
+            // The status says the same, from the same source.
+            assert_eq!(
+                role_rows(&bench, Reports(serving(), Some(reason))).await,
+                [format!("{row} 7 Error")]
+            );
             let no_scope = DhcpStatus {
                 scopes: 0,
                 ..serving()
             };
             assert_unready(
-                ready_as(&bench, role(no_scope), "?role=dhcp").await,
+                ready_as(&bench, role(no_scope.clone()), "?role=dhcp").await,
                 without_scope,
             );
+            // Every scope off is a choice and has no row; another reason that comes first has
+            // its own row only.
+            let rows = role_rows(&bench, Reports(no_scope, Some(reason))).await;
+            assert_eq!(rows.len(), usize::from(without_scope == reason), "{rows:?}");
+            let silent = DhcpStatus {
+                serving: false,
+                listeners: Vec::new(),
+                ..serving()
+            };
+            assert_eq!(
+                role_rows(&bench, Reports(silent, Some(reason))).await,
+                ["dhcp.role.not_serving 7 Error"]
+            );
         }
+        let rows = role_rows(&bench, Reports(serving(), None)).await;
+        assert_eq!(rows, Vec::<String>::new());
+    }
+
+    /// The `dhcp.role.*` rows of `GET /system/status` with this role: the code, the node and
+    /// the severity.
+    async fn role_rows(bench: &Bench, role: Reports) -> Vec<String> {
+        let slot = crate::routes::dhcp::DhcpNodeSlot::default();
+        slot.set(Arc::new(role));
+        let request = Request::get("/api/v1/system/status")
+            .body(Body::empty())
+            .expect("request");
+        let response = crate::api(bench.state.clone())
+            .0
+            .layer(Extension(slot))
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status().as_u16(), 200);
+        let body = to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .expect("body");
+        let status: SystemStatus = serde_json::from_slice(&body).expect("JSON");
+        (status.warnings.into_iter())
+            .filter(|row| row.code.starts_with("dhcp.role."))
+            .map(|row| {
+                let severity = diagnostics::warning_severity(&row);
+                format!("{} {} {severity:?}", row.code, row.params["node"])
+            })
+            .collect()
     }
 
     /// The store takes no new lease before the role has met a refusal: without a quorum, and

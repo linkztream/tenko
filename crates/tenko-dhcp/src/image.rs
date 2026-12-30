@@ -26,7 +26,7 @@ use crate::class::Matcher;
 
 use ipnet::{IpNet, Ipv4Net};
 use tenko_core::{
-    HostId, InterfaceId, PrefixId, RangeId, Revision, VrfId,
+    HostId, InterfaceId, PrefixId, RangeId, Revision, Timestamp, VrfId,
     dhcp::{
         Class, ClassId, DdnsPolicy, Filter, FilterVerdict, LeaseTimes, OptionDef, OptionValue,
         Policy, SharedNetworkId, filter_verdict,
@@ -77,6 +77,8 @@ pub struct DisabledScope {
     pub network: IpNet,
     /// The shared network: an address of the scope is on the link of its enabled siblings.
     pub shared_network: Option<SharedNetworkId>,
+    /// DHCPv6: the relay Interface-Id that would select the scope, as octets.
+    pub interface_id: Option<Vec<u8>>,
 }
 
 /// One enabled DHCPv4 scope, precompiled.
@@ -220,6 +222,8 @@ pub struct ConfigImage {
     // WP14.2 T4w: kept apart from `scopes`, so a disabled scope is never served.
     /// The DDNS part of each disabled scope of a live network, both families.
     disabled: BTreeMap<PrefixId, DisabledScope>,
+    /// When a request of each scope's network last reached the node.
+    heard: crate::heard::Heard,
 }
 
 impl ConfigImage {
@@ -253,6 +257,32 @@ impl ConfigImage {
                     && disabled.network.contains(&IpAddr::V4(addr))
             })
         })
+    }
+
+    /// The disabled scopes, both families.
+    pub fn disabled_scopes(&self) -> impl Iterator<Item = (PrefixId, &DisabledScope)> {
+        self.disabled.iter().map(|(prefix, scope)| (*prefix, scope))
+    }
+
+    /// The one disabled scope whose network holds `addr`; none when several do (networks of
+    /// more than one VRF, which the address does not tell apart).
+    pub fn disabled_at(&self, addr: IpAddr) -> Option<(PrefixId, &DisabledScope)> {
+        let mut holders = self
+            .disabled_scopes()
+            .filter(|(_, scope)| scope.network.contains(&addr));
+        holders.next().filter(|_| holders.next().is_none())
+    }
+
+    /// Every scope and its network, enabled or not, both families.
+    pub fn networks(&self) -> impl Iterator<Item = (PrefixId, IpNet)> {
+        let v4 = self.scopes.iter();
+        let v6 = self.v6.scopes().iter();
+        v4.map(|scope| (scope.prefix, scope.network.into()))
+            .chain(v6.map(|scope| (scope.prefix, scope.network.into())))
+            .chain(
+                self.disabled_scopes()
+                    .map(|(prefix, scope)| (prefix, scope.network)),
+            )
     }
 
     /// The scope whose network holds `addr`: the selection by link selection, option 118,
@@ -407,6 +437,19 @@ impl ConfigImage {
     /// replaces; the server calls it before it installs the image.
     pub fn adopt_activity(&mut self, previous: &ConfigImage) {
         self.moving.adopt(&previous.moving);
+    }
+
+    /// Gives every scope the cell that says when its network was last heard: the one of
+    /// `previous`, the image it replaces, for the same scope and network, else a new one
+    /// since `now`; the server calls it when it takes the image.
+    pub fn adopt_heard(&mut self, previous: Option<&ConfigImage>, now: Timestamp) {
+        let previous = previous.map(|image| &image.heard);
+        self.heard = crate::heard::Heard::of(self.networks(), previous, now);
+    }
+
+    /// When a request of each scope's network last reached the node.
+    pub fn heard(&self) -> &crate::heard::Heard {
+        &self.heard
     }
 }
 

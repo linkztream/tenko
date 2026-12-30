@@ -188,6 +188,7 @@ fn status(serving: bool, revision: u64) -> DhcpStatus {
         relays: tenko_dhcp::relay::RelayReport::default(),
         limits: tenko_dhcp::limits::LimitReport::default(),
         lagging: None,
+        heard: Vec::new(),
     }
 }
 

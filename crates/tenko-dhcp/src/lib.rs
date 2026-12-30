@@ -37,6 +37,8 @@ pub mod feed;
 pub mod fingerprint;
 // The protections both engines read: the profile in force and the relay log.
 pub mod guard;
+// When the node last heard a request from each scope's network.
+pub mod heard;
 pub mod image;
 pub mod lease;
 // The limits per client and per scope, and the renewal cache.

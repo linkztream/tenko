@@ -18,7 +18,8 @@
 //! - A release through the API ends the binding, and the history shows it.
 //! - A node with the role and no listener says so in the health view.
 //! - `GET /health/ready?role=dhcp` and `tenko health --role dhcp`, which a watcher outside
-//!   Tenko asks, follow the scope and the role; the bare probe does not.
+//!   Tenko asks, follow the scope and the role; the bare probe does not. While the scope is
+//!   off, the report of the node says that a request of its network arrived.
 //!
 //! On Windows the listener is the one shared UDP socket of the workers; on Linux the
 //! workers have a socket each with `SO_REUSEPORT` (`docs/dhcp.md` section 10).
@@ -404,6 +405,26 @@ fn dhcp_unready(watcher: &Api) -> Option<String> {
     Some(reason.expect("a 503 names its reason").to_owned())
 }
 
+/// The report of the node says when a request of the network of its one scope arrived, and
+/// through which relay, while the scope is off and nobody answers.
+#[track_caller]
+fn hears_a_scope_that_is_off(api: &Api, port: u16) {
+    let node = api.get("/system/status").expect(200)["node"]["id"].clone();
+    let heard = || api.get(&format!("/nodes/{node}/dhcp")).expect(200)["heard"].clone();
+    let quiet = heard();
+    assert_eq!(quiet[0]["served"], false, "{quiet}");
+    assert!(quiet[0]["since"].is_string() && quiet[0]["last"].is_null());
+    let relay = UdpSocket::bind((LOOPBACK, 0)).expect("bind");
+    let ask = Ask::new(MessageType::Discover, 1).bytes();
+    wait_until("the report says that the request arrived", || {
+        relay.send_to(&ask, (LOOPBACK, port)).expect("send");
+        let rows = heard();
+        (rows[0]["last"].is_string() && rows[0]["relay"] == "127.0.0.1")
+            .then_some(())
+            .ok_or(rows)
+    });
+}
+
 /// What a watcher without an account reads while the scope is switched on and off, before and
 /// after its relay is trusted, and after the stop on the machine: `tenko dhcp shutdown` writes
 /// the stop file and restarts the service. The bare probe, which load balancers and the
@@ -454,8 +475,14 @@ fn the_dhcp_probe_follows_the_scope_and_the_stop_and_the_bare_probe_does_not() {
     };
     // The one listener is in relay mode and no relay is trusted: every new client is dropped.
     becomes(Some("dhcp_scope_unreachable"));
+    let unreachable = || {
+        let status = api.get("/system/status").expect(200);
+        warning_codes(&status).contains(&"dhcp.role.scope_unreachable".to_owned())
+    };
+    assert!(unreachable(), "the status says what the probe says");
     api.trust_loopback_relays();
     becomes(None);
+    assert!(!unreachable());
     node.client(&["health", "--role", "dhcp"])
         .assert_code(0)
         .assert_stdout_contains("ready at revision");
@@ -467,6 +494,9 @@ fn the_dhcp_probe_follows_the_scope_and_the_stop_and_the_bare_probe_does_not() {
         )
         .ok();
         becomes(reason);
+        if !enabled {
+            hears_a_scope_that_is_off(&api, port);
+        }
     }
 
     put_stop(&node.config_path().with_file_name("local-stop"), "dhcp\n");

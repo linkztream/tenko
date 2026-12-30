@@ -178,6 +178,14 @@ describe("findingEvidence", () => {
     );
   });
 
+  it("says in words what the readiness probe of DHCP says with a code", () => {
+    const words = (code: string) => findingEvidence(finding({ kind: "health", source: "health", code, params: { node: "1" } })).text;
+    expect(words("dhcp.role.worker_ended")).toBe("A part of the DHCP role on 1 has stopped. Restart the service.");
+    expect(words("dhcp.role.scope_unreachable")).toBe(
+      "Node 1 has active scopes, but no listed relay agent and no direct listener reaches any of them. List the relay agent and its links, or add a direct listener.",
+    );
+  });
+
   it("words a takeover finding by its code and case, and one without a case by its code", () => {
     const evidence = "dhcp1: push 2026-10-09T12:00:00Z seq 2, bindings not read";
     const window = finding({

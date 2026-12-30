@@ -54,6 +54,7 @@ fn status(lagging: Option<Lagging>) -> DhcpStatus {
         relays: tenko_dhcp::relay::RelayReport::default(),
         limits: tenko_dhcp::limits::LimitReport::default(),
         lagging,
+        heard: Vec::new(),
     }
 }
 

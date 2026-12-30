@@ -220,6 +220,11 @@ export class RelayClient {
     }
   }
 
+  /** One DISCOVER, whose answer nobody waits for: what a device behind a relay agent sends while the scope is off. */
+  async discover(options: Pick<DoraOptions, "mac" | "hostname" | "network">): Promise<void> {
+    await this.send(buildRequest({ ...options, xid: randomBytes(4), type: DISCOVER }));
+  }
+
   /** DISCOVER, OFFER, REQUEST, ACK for one client; the address the server leased. */
   async dora(options: DoraOptions): Promise<string> {
     const timeout = options.timeoutMs ?? STEP_TIMEOUT_MS;

@@ -21,6 +21,8 @@ mod dora;
 // ADR 0027: the world of the engine tests with moving clients.
 mod engine_world;
 mod harness;
+// The scopes on and off whose networks the node says it hears.
+mod heard_world;
 mod support;
 // The world of the vendor spaces (option 43).
 mod vendor_world;
@@ -219,6 +221,64 @@ fn the_codec_and_the_dora_path_do_not_allocate() {
     windows_key_section();
     // The options a full reply leaves out, their metric and their log.
     left_out_section();
+    // When the node last heard each scope's network, on or off.
+    heard_section();
+}
+
+// Noting a request on its scope's cell, once a second, does not allocate: a scope that is off
+// through its relay and on the listener's link, one a denied device names, one its relay may
+// not name, and one that is on.
+fn heard_section() {
+    use engine_world::{Ask, SERVER, World, at, ip, t0};
+    use heard_world::{DENIED, image, net};
+    use std::net::SocketAddrV4;
+    use tenko_dhcp::v4::engine::Scratch;
+
+    let (relay, elsewhere) = (ip("192.0.2.1"), ip("203.0.113.1"));
+    let (off, on) = (net("192.0.2.0/25", false), net("192.0.2.128/25", true));
+    let (own, outside) = (net("198.51.100.0/24", false), net("203.0.113.0/24", false));
+    let mut world = World::trusting(DhcpProfile::Home, None);
+    let listed = "192.0.2.1/32=192.0.2.0/24";
+    world.image = image(&[&off, &on, &own, &outside], &[listed], None, t0());
+    let ask = |client, giaddr| {
+        let ask = Ask {
+            giaddr,
+            ..Ask::new(MessageType::Discover, client)
+        };
+        (ask.bytes(), giaddr.map_or(Ipv4Addr::UNSPECIFIED, |_| relay))
+    };
+    let requests = [
+        ask(1, Some(relay)),
+        ask(DENIED, Some(relay)),
+        ask(1, Some(ip("192.0.2.129"))),
+        ask(1, None),
+        ask(1, Some(elsewhere)),
+    ];
+    assert!(own.network.contains(&std::net::IpAddr::V4(SERVER)));
+    let mut scratch = Scratch::new();
+    let mut secs = 0;
+    let (allocations, reallocations, bytes) = measure(50, || {
+        secs += 1;
+        for (bytes, source) in &requests {
+            let source = SocketAddrV4::new(*source, 67);
+            black_box(world.run_from(black_box(bytes), source, at(secs), &mut scratch));
+        }
+    });
+    assert_eq!(
+        (allocations, reallocations, bytes),
+        (0, 0, 0),
+        "what the node says it hears"
+    );
+    // The measured rounds took the way that writes, and the refused relay the one that logs.
+    for (scope, heard) in [(&off, true), (&on, true), (&own, true), (&outside, false)] {
+        let row = (world.image.heard().report(|_| true).into_iter())
+            .find(|row| row.scope == scope.id)
+            .expect("a row");
+        let last = row.last.map(|last| last.at);
+        assert_eq!(last, heard.then(|| at(secs)), "{}", scope.network);
+    }
+    let refused = world.guard.relay_report(Some(&world.image)).refused;
+    assert_eq!((refused.len(), refused[0].count), (1, secs));
 }
 
 // Forty options without room: the reply that leaves out the first one, the log filling up and

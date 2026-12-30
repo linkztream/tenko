@@ -1670,6 +1670,8 @@ export type MessageKey =
   | "dashboard.finding.health.auth.token.expiring"
   | "dashboard.finding.health.auth.token.revoked"
   | "dashboard.finding.health.dhcp.role.lagging"
+  | "dashboard.finding.health.dhcp.role.scope_unreachable"
+  | "dashboard.finding.health.dhcp.role.worker_ended"
   | "dashboard.finding.health.dns.recursion.forwarders_unused"
   | "dashboard.finding.health.integration.certificate_expiring"
   | "dashboard.finding.health.integration.tls12_allowed"
@@ -2121,6 +2123,20 @@ export type MessageKey =
   | "dhcp.filters.note"
   | "dhcp.filters.sub"
   | "dhcp.filters.title"
+  | "dhcp.heard.inactive"
+  | "dhcp.heard.last"
+  | "dhcp.heard.no_listener"
+  | "dhcp.heard.no_listener_all"
+  | "dhcp.heard.node"
+  | "dhcp.heard.none"
+  | "dhcp.heard.not_counted"
+  | "dhcp.heard.not_serving"
+  | "dhcp.heard.refused"
+  | "dhcp.heard.refused_link"
+  | "dhcp.heard.shared"
+  | "dhcp.heard.title"
+  | "dhcp.heard.title_all"
+  | "dhcp.heard.worker_ended"
   | "dhcp.history.empty"
   | "dhcp.history.empty_body"
   | "dhcp.history.empty_filtered"
@@ -9208,6 +9224,8 @@ export interface MessageArgs {
   "dashboard.finding.health.auth.token.expiring": { count: string | number; expires_at: string | number };
   "dashboard.finding.health.auth.token.revoked": { count: string | number };
   "dashboard.finding.health.dhcp.role.lagging": { behind_secs: string | number; cause: string; node: string | number; scopes: string | number };
+  "dashboard.finding.health.dhcp.role.scope_unreachable": { node: string | number };
+  "dashboard.finding.health.dhcp.role.worker_ended": { node: string | number };
   "dashboard.finding.health.dns.recursion.forwarders_unused": { count: string | number; node: string | number };
   "dashboard.finding.health.integration.certificate_expiring": { count: string | number; label: string | number; not_after: string | number };
   "dashboard.finding.health.migrate.mirror.scope_active": { mirrors: string | number };
@@ -9312,6 +9330,14 @@ export interface MessageArgs {
   "dhcp.filter.deleted": { mac: string | number };
   "dhcp.filter.edit_title": { mac: string | number };
   "dhcp.filter.saved": { mac: string | number };
+  "dhcp.heard.last": { last: string | number; relay: string | number; way: string };
+  "dhcp.heard.no_listener": { protocol: string | number };
+  "dhcp.heard.no_listener_all": { protocol: string | number };
+  "dhcp.heard.node": { node: string | number };
+  "dhcp.heard.none": { since: string | number };
+  "dhcp.heard.not_serving": { node: string | number };
+  "dhcp.heard.refused": { settings: string | number };
+  "dhcp.heard.worker_ended": { node: string | number };
   "dhcp.lease.dropped_t1": { time: string | number };
   "dhcp.lease.dropped_t2": { time: string | number };
   "dhcp.lease.release_body": { addr: string | number; mac: string | number };
@@ -12414,6 +12440,8 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.finding.health.auth.token.expiring",
   "dashboard.finding.health.auth.token.revoked",
   "dashboard.finding.health.dhcp.role.lagging",
+  "dashboard.finding.health.dhcp.role.scope_unreachable",
+  "dashboard.finding.health.dhcp.role.worker_ended",
   "dashboard.finding.health.dns.recursion.forwarders_unused",
   "dashboard.finding.health.integration.certificate_expiring",
   "dashboard.finding.health.integration.tls12_allowed",
@@ -12865,6 +12893,20 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.filters.note",
   "dhcp.filters.sub",
   "dhcp.filters.title",
+  "dhcp.heard.inactive",
+  "dhcp.heard.last",
+  "dhcp.heard.no_listener",
+  "dhcp.heard.no_listener_all",
+  "dhcp.heard.node",
+  "dhcp.heard.none",
+  "dhcp.heard.not_counted",
+  "dhcp.heard.not_serving",
+  "dhcp.heard.refused",
+  "dhcp.heard.refused_link",
+  "dhcp.heard.shared",
+  "dhcp.heard.title",
+  "dhcp.heard.title_all",
+  "dhcp.heard.worker_ended",
   "dhcp.history.empty",
   "dhcp.history.empty_body",
   "dhcp.history.empty_filtered",

@@ -4474,7 +4474,7 @@ export interface paths {
         };
         /**
          * Get the DHCP role of a node
-         * @description Scope: `dhcp.read`. The report `dhcp.status` of the node's DHCP role: whether it answers and the store takes its lease writes, its listeners and workers, the scopes it serves, its leases by state, the last commit's time and the revision of its configuration image; the DHCPv6 listeners, scopes and leases in `listeners6`, `scopes6` and `leases6`; the relay agents it refused (`relays`) and the limits per client and per scope with the requests they refused (`limits`).
+         * @description Scope: `dhcp.read`. The report `dhcp.status` of the node's DHCP role: whether it answers and the store takes its lease writes, its listeners and workers, the scopes it serves, its leases by state, the last commit's time and the revision of its configuration image; the DHCPv6 listeners, scopes and leases in `listeners6`, `scopes6` and `leases6`; the relay agents it refused (`relays`) and the limits per client and per scope with the requests they refused (`limits`); when a request of each scope's network last reached the node, scopes that are off included (`heard`).
          */
         get: operations["get_node_dhcp_status"];
         put?: never;
@@ -9402,6 +9402,33 @@ export interface components {
             note?: string | null;
         };
         /**
+         * @description When a DHCP request of one scope's network last reached a node. A renewal that a device
+         *     sends straight to the server is not counted, nor is a request that the relay which sent it
+         *     may not send for the scope.
+         */
+        DhcpHeardScope: {
+            last?: components["schemas"]["Timestamp"] | null;
+            /**
+             * @description Its network.
+             * @example 192.0.2.0/24
+             */
+            network: string;
+            /**
+             * @description The relay agent that sent it; absent when the device's request came directly.
+             * @example 192.0.2.1
+             */
+            relay?: string | null;
+            /** @description The scope. */
+            scope: components["schemas"]["PrefixId"];
+            /** @description Whether the node serves the scope now. */
+            served: boolean;
+            /**
+             * @description Since when the node counts: the start of its DHCP role, or when the role took the scope
+             *     or its new network.
+             */
+            since: components["schemas"]["Timestamp"];
+        };
+        /**
          * @description One row of the lease history: an event of `dhcp.history` (`family` `v4`) or of
          *     `dhcp.history6` (`family` `v6`).
          */
@@ -9739,6 +9766,12 @@ export interface components {
             /** @description Whether the store accepts lease writes (P3-Q14). */
             accepting: boolean;
             /**
+             * @description When a request of each scope's network last reached this node, by network: the scopes
+             *     that are off too, those the caller may read. A scope the role has not taken yet has no
+             *     row.
+             */
+            heard?: components["schemas"]["DhcpHeardScope"][];
+            /**
              * Format: double
              * @description The last commit's duration in milliseconds.
              */
@@ -9783,6 +9816,12 @@ export interface components {
             server_duid?: string | null;
             /** @description Whether the role serves. */
             serving: boolean;
+            /**
+             * @description Why this node could not answer a DHCP request now, absent while it could: the reason
+             *     that `GET /health/ready?role=dhcp` gives.
+             * @example dhcp_no_scope
+             */
+            unready?: string | null;
         };
         /** @description How full the delegation pools of a DHCPv6 scope are (`pd` of the utilization). */
         DhcpPdUtilization: {

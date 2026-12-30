@@ -53,6 +53,7 @@ fn no_listener() -> DhcpStatus {
         relays: RelayReport::default(),
         limits: LimitReport::default(),
         lagging: None,
+        heard: Vec::new(),
     }
 }
 

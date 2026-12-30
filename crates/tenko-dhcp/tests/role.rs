@@ -541,6 +541,8 @@ async fn the_role_serves_from_the_store_follows_it_and_survives_a_snapshot_insta
     // and the table are rebuilt from it and swapped together, every lease committed before
     // is still there, the missed rows are in, and the role keeps serving.
     let before = node.leases().read().sorted_rows();
+    let heard = node.status().heard;
+    assert!(heard.len() == 2 && heard.iter().all(|row| row.last.is_some()));
     assert_eq!(node.status().installs, 0);
     installing.lag();
     let late = network(
@@ -577,6 +579,11 @@ async fn the_role_serves_from_the_store_follows_it_and_survives_a_snapshot_insta
         assert_eq!(after.get(key), Some(lease), "{key:?} kept");
     }
     assert_eq!(after.get(&(vrf, foreign.addr)), Some(&foreign));
+    let installed = node.status().heard;
+    assert!(
+        heard.iter().all(|row| installed.contains(row)),
+        "{installed:?}"
+    );
     let fifth = dora(&relay, address, 0x46, "203.0.113.0").await;
     assert_eq!(fifth.octets()[..3], [203, 0, 113]);
     let _ = late;
@@ -828,5 +835,123 @@ async fn an_upgraded_node_names_its_relays_before_it_refuses_and_serves_them_onc
     assert_eq!(offer.message_type().expect("53"), Some(MessageType::Offer));
     let report = node.status().relays;
     assert!(report.listed && report.relayed.is_empty());
+    role.stop().await;
+}
+
+/// What the node heard of each scope outlives the switch of the scope, and begins anew for a
+/// new scope, for a scope whose network changed and at a restart (`docs/dhcp.md` section 9.9,
+/// row 14 of its design).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_heard_outlives_a_switch_and_begins_anew_with_the_scope_the_network_and_the_role()
+{
+    use tenko_dhcp::{
+        config::{scopes::ScopeChange, settings::SettingsChange},
+        heard::HeardScope,
+        role::LocalNode,
+    };
+
+    let store: Arc<dyn Store> = Arc::new(MemStore::default());
+    let config = ConfigService::with_direct_jobs(Arc::clone(&store));
+    let vrf = VrfId::generate();
+    let pool = ("192.0.2.100", "192.0.2.199");
+    let moved = network(&store, &config, vrf, "192.0.2.0/24", pool).await;
+    let switch = async |on: bool| {
+        let change = ScopeChange {
+            enabled: Some(on),
+            ..ScopeChange::default()
+        };
+        let done = config.update_scope(&cx(), moved, change, None, true).await;
+        done.expect("the switch");
+    };
+    switch(false).await;
+    let relays = SettingsChange {
+        trusted_relays: Some(vec!["127.0.0.1/32=192.0.2.0/24".parse().expect("a relay")]),
+        ..SettingsChange::default()
+    };
+    let listed = config.update_settings(&cx(), relays, None).await;
+    listed.expect("the list");
+    let start = async || {
+        let settings = RoleSettings {
+            server: ServerConfig {
+                listen: vec![Listen {
+                    address: SocketAddrV4::new(LOOPBACK, 0),
+                    mode: ListenMode::Relay,
+                    interface: None,
+                }],
+                workers: 1,
+                layout: SocketLayout::Shared,
+                ..ServerConfig::default()
+            },
+            commit: CommitSettings::default(),
+            probe: false,
+            probe_expected: false,
+            server6: tenko_dhcp::v6::server::Server6Config::default(),
+        };
+        let role = Role::start(Arc::clone(&store), NodeId(1), settings).await;
+        role.expect("start")
+    };
+    let row = |node: &LocalNode, scope| -> Option<HeardScope> {
+        let mut rows = node.status().heard;
+        rows.retain(|row| row.scope == scope);
+        rows.pop()
+    };
+    // The row of a scope once `holds` is true of it.
+    let until = async |node: &LocalNode, scope, holds: &dyn Fn(&HeardScope) -> bool| {
+        wait_until_async("the row of the scope", async || {
+            let row = row(node, scope);
+            row.clone().filter(holds).ok_or(row)
+        })
+        .await
+    };
+
+    let before = tenko_core::Timestamp::now();
+    let role = start().await;
+    let node = role.node();
+    let quiet = row(&node, moved).expect("a row for a scope that is off");
+    assert!(!quiet.served && quiet.since >= before, "{quiet:?}");
+    assert_eq!(quiet.last, None);
+
+    // A request of its network through the listed relay: no answer, and the row says it came.
+    let relay = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("bind");
+    let ask = relayed(MessageType::Discover, 0x61, "192.0.2.0").bytes();
+    let address = node.status().listeners[0].address;
+    let heard = until(&node, moved, &|row| {
+        relay.send_to(&ask, address).expect("send");
+        row.last.is_some()
+    })
+    .await;
+    let last = heard.last.expect("heard");
+    assert_eq!(last.relay, Some(std::net::IpAddr::V4(LOOPBACK)));
+    assert!(last.at >= heard.since && heard.since == quiet.since);
+
+    switch(true).await;
+    let on = until(&node, moved, &|row| row.served).await;
+    let kept = on.last.expect("the time stays");
+    assert!(on.since == heard.since && kept.at >= last.at, "{on:?}");
+
+    // A scope made while the role runs is heard since then.
+    let pool = ("203.0.113.100", "203.0.113.199");
+    let new = network(&store, &config, vrf, "203.0.113.0/24", pool).await;
+    let new = until(&node, new, &|_| true).await;
+    assert!(new.since > last.at && new.last.is_none(), "{new:?}");
+
+    // The scope's prefix gets another network: nothing was heard from that one.
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    let (mut prefix, _) = (view.get_typed(&PREFIXES, &moved).expect("read")).expect("the prefix");
+    drop(view);
+    prefix.cidr = "198.51.100.0/24".parse().expect("cidr");
+    let mut batch = WriteBatch::new(
+        Principal::system(SystemComponent::Api),
+        tenko_core::Timestamp::now(),
+    );
+    batch.put_typed(&PREFIXES, &moved, &prefix).expect("prefix");
+    store.propose(batch).await.expect("the other network");
+    let other = until(&node, moved, &|row| row.network == prefix.cidr).await;
+    assert!(other.since > last.at && other.last.is_none(), "{other:?}");
+
+    role.stop().await;
+    let role = start().await;
+    let again = row(&role.node(), moved).expect("a row");
+    assert!(again.since > other.since && again.last.is_none());
     role.stop().await;
 }

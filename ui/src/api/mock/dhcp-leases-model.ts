@@ -425,7 +425,18 @@ export function nodeStatusOf(state: LeaseState, revision: number): NodeStatus {
     scopes6: 1,
     serving: true,
     server_duid: "00040000000000000000000000000000002a",
+    heard: heardScopes(),
   };
+}
+
+/** What the node heard since its role started two hours ago: nothing through the relay agent of the LAN, which it refuses (relayReport), and no DHCPv6, for which it has no listener. */
+function heardScopes(): NonNullable<NodeStatus["heard"]> {
+  const since = new Date(Date.now() - 7_200_000).toISOString();
+  return [
+    { scope: LEASE_SCOPES.lan, network: "192.0.2.0/24", served: true, since },
+    { scope: LEASE_SCOPES.lanV6, network: "2001:db8:0:10::/64", served: true, since },
+    { scope: LEASE_SCOPES.pdV6, network: "2001:db8:1::/48", served: true, since },
+  ];
 }
 
 /** The limits of the node: a MAC address at its cap of bindings, a scope that held back new clients at its offer rate, and a full DHCPv6 scope. */

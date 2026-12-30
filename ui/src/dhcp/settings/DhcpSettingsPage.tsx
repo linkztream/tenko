@@ -4,8 +4,9 @@
 // scope. The last four follow the security profile until they are set; the form shows the value in
 // force either way. A panel below lists the senders refused as relay agents and the trusted relays
 // refused for a link outside their links (read from this server's node) with a button to fix each,
-// and the relays that may name every link; another lists the requests the limits refused. Both are
-// hidden when the node cannot be read. Saved with `PUT /dhcp/settings` and the revision read.
+// and the relays that may name every link; another lists when a request of each scope's network last
+// reached this server, and a third the requests the limits refused. They are hidden when the node
+// cannot be read. Saved with `PUT /dhcp/settings` and the revision read.
 import { createResource, createSignal, For, Show, untrack } from "solid-js";
 import { createLiveQuery, latest } from "../../api/live";
 import { ErrorNotice, Notice } from "../../components/Notice";
@@ -15,6 +16,7 @@ import { formatDateTime, formatList, t } from "../../i18n";
 import { parseCidr } from "../../ipam/ip";
 import { SettingsNav } from "../../settings/SettingsNav";
 import { getSettings, putSettings, type Settings, type SettingsUpdate } from "../api";
+import { NetworksHeard } from "../heard/Heard";
 import { LeaseFields, leaseProblem } from "../LeaseFields";
 import { thisNodeDhcp } from "../leases/api";
 import { draftOfLease, leaseOfDraft, type LeaseDraft, type LeaseField } from "../model";
@@ -449,6 +451,7 @@ function SettingsForm(props: { initial: Settings }) {
         </Show>
       </section>
       <RelaysSeen settings={current()} onEdit={editRelays} />
+      <NetworksHeard />
       <section class="page-section" aria-labelledby="dhcp-settings-limits-title">
         <h2 id="dhcp-settings-limits-title">{t("dhcp.settings.limits")}</h2>
         <p class="muted">{t("dhcp.settings.limits_help")}</p>

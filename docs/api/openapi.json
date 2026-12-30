@@ -28011,7 +28011,7 @@
           "dhcp"
         ],
         "summary": "Get the DHCP role of a node",
-        "description": "Scope: `dhcp.read`. The report `dhcp.status` of the node's DHCP role: whether it answers and the store takes its lease writes, its listeners and workers, the scopes it serves, its leases by state, the last commit's time and the revision of its configuration image; the DHCPv6 listeners, scopes and leases in `listeners6`, `scopes6` and `leases6`; the relay agents it refused (`relays`) and the limits per client and per scope with the requests they refused (`limits`).",
+        "description": "Scope: `dhcp.read`. The report `dhcp.status` of the node's DHCP role: whether it answers and the store takes its lease writes, its listeners and workers, the scopes it serves, its leases by state, the last commit's time and the revision of its configuration image; the DHCPv6 listeners, scopes and leases in `listeners6`, `scopes6` and `leases6`; the relay agents it refused (`relays`) and the limits per client and per scope with the requests they refused (`limits`); when a request of each scope's network last reached the node, scopes that are off included (`heard`).",
         "operationId": "get_node_dhcp_status",
         "parameters": [
           {
@@ -51083,6 +51083,54 @@
           }
         }
       },
+      "DhcpHeardScope": {
+        "type": "object",
+        "description": "When a DHCP request of one scope's network last reached a node. A renewal that a device\nsends straight to the server is not counted, nor is a request that the relay which sent it\nmay not send for the scope.",
+        "required": [
+          "scope",
+          "network",
+          "served",
+          "since"
+        ],
+        "properties": {
+          "last": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp",
+                "description": "The last request counted since then; absent when there was none, which proves nothing\non a quiet network."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "network": {
+            "type": "string",
+            "description": "Its network.",
+            "example": "192.0.2.0/24"
+          },
+          "relay": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The relay agent that sent it; absent when the device's request came directly.",
+            "example": "192.0.2.1"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PrefixId",
+            "description": "The scope."
+          },
+          "served": {
+            "type": "boolean",
+            "description": "Whether the node serves the scope now."
+          },
+          "since": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "Since when the node counts: the start of its DHCP role, or when the role took the scope\nor its new network."
+          }
+        }
+      },
       "DhcpHistoryItem": {
         "type": "object",
         "description": "One row of the lease history: an event of `dhcp.history` (`family` `v4`) or of\n`dhcp.history6` (`family` `v6`).",
@@ -51926,6 +51974,13 @@
             "type": "boolean",
             "description": "Whether the store accepts lease writes (P3-Q14)."
           },
+          "heard": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DhcpHeardScope"
+            },
+            "description": "When a request of each scope's network last reached this node, by network: the scopes\nthat are off too, those the caller may read. A scope the role has not taken yet has no\nrow."
+          },
           "last_commit_ms": {
             "type": [
               "number",
@@ -52009,6 +52064,14 @@
           "serving": {
             "type": "boolean",
             "description": "Whether the role serves."
+          },
+          "unready": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why this node could not answer a DHCP request now, absent while it could: the reason\nthat `GET /health/ready?role=dhcp` gives.",
+            "example": "dhcp_no_scope"
           }
         }
       },

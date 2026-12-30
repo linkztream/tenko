@@ -1024,6 +1024,17 @@ pub(super) fn status_dto(status: DhcpStatus) -> DhcpNodeStatus {
             .map(|duid| tenko_core::serde_util::to_hex(&duid)),
         relays: relays_dto(&status.relays),
         limits: limits_dto(&status.limits),
+        heard: (status.heard.into_iter())
+            .map(|heard| super::model::DhcpHeardScope {
+                scope: heard.scope,
+                network: heard.network,
+                served: heard.served,
+                since: heard.since,
+                last: heard.last.map(|last| last.at),
+                relay: heard.last.and_then(|last| last.relay),
+            })
+            .collect(),
+        unready: None,
     }
 }
 
@@ -1317,7 +1328,8 @@ pub(super) async fn list_dhcp_history(
                    time and the revision of its configuration image; the DHCPv6 listeners, \
                    scopes and leases in `listeners6`, `scopes6` and `leases6`; the relay \
                    agents it refused (`relays`) and the limits per client and per scope with \
-                   the requests they refused (`limits`).",
+                   the requests they refused (`limits`); when a request of each scope's \
+                   network last reached the node, scopes that are off included (`heard`).",
     params(("id" = u64, Path, description = "Node id")),
     responses(
         (status = 200, description = "The report of the DHCP role", body = DhcpNodeStatus),
@@ -1343,7 +1355,12 @@ pub(super) async fn get_node_dhcp_status(
         &anywhere(ObjectKind::DhcpScope),
     )?;
     let role = local_role(&app, slot, registry, node).await?;
-    Ok(Json(status_dto(role.status())).into_response())
+    let status = role.status();
+    let unready = crate::routes::system::dhcp_unready(&app, &status, role.unready());
+    let mut report = status_dto(status);
+    report.unready = unready.map(str::to_owned);
+    (report.heard).retain(|heard| may_read_scope(&app, &cx.principal, heard.scope));
+    Ok(Json(report).into_response())
 }
 
 #[utoipa::path(

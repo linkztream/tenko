@@ -2,7 +2,7 @@
 // and six tabs: the settings with the utilization figures, the pools, the exclusions, the options
 // with the effective options of a client, DDNS and network boot (WP8.6). A DHCPv6 scope (WP9.4) has
 // a DHCPv6 tab after the settings and no network boot tab: an old link to it shows the line that
-// says why. The scope follows the `dhcp` topic; a switched-off module or a server without the
+// says why. Above the settings stands when a request of the network last reached this server. The scope follows the `dhcp` topic; a switched-off module or a server without the
 // service shows the notice.
 import { A, useNavigate, useParams } from "@solidjs/router";
 import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
@@ -16,6 +16,7 @@ import { t } from "../i18n";
 import { mayWriteDhcp } from "./access";
 import { getScope, type Scope } from "./api";
 import { DhcpNav } from "./DhcpNav";
+import { ScopeHeard } from "./heard/Heard";
 import { DhcpProblem, unavailable } from "./Parts";
 import { isV6 } from "./model";
 import { dhcpPaths, type ScopeTab } from "./paths";
@@ -146,6 +147,7 @@ export default function ScopePage() {
             </div>
             <Switch>
               <Match when={tabOf(s()) === "settings"}>
+                <ScopeHeard scope={s()} />
                 <SettingsTab
                   scope={s()}
                   onSaved={(next) => {

@@ -626,8 +626,16 @@ impl Authorizer for Scoped {
     }
 }
 
-/// The routes of `world` for a principal that holds `prefix` and its subtree only.
-fn scoped_router(world: &World, prefix: &str) -> axum::Router {
+/// The rule of a principal that holds `prefix` and its subtree.
+fn holds(prefix: &str) -> ScopeRule {
+    ScopeRule::Prefix {
+        id: prefix.parse().expect("prefix id"),
+        subtree: true,
+    }
+}
+
+/// The routes of `world` for a principal that holds what `rules` cover only.
+fn scoped_router(world: &World, rules: &[ScopeRule]) -> axum::Router {
     let index = Arc::new(ScopeIndex::new());
     world
         .app
@@ -636,10 +644,7 @@ fn scoped_router(world: &World, prefix: &str) -> axum::Router {
         .expect("register the anchors index");
     let mut state = AppState::default();
     state.authorizer = Some(Arc::new(Scoped {
-        rules: vec![ScopeRule::Prefix {
-            id: prefix.parse().expect("prefix id"),
-            subtree: true,
-        }],
+        rules: rules.to_vec(),
         index,
     }));
     let slot = DhcpNodeSlot::default();
@@ -654,7 +659,7 @@ fn scoped_router(world: &World, prefix: &str) -> axum::Router {
 async fn a_lease_is_released_only_in_a_scope_the_principal_holds() {
     let world = world().await;
     let elsewhere = world.app.prefix("198.51.100.0/24").await;
-    let outsider = scoped_router(&world, &elsewhere);
+    let outsider = scoped_router(&world, &[holds(&elsewhere)]);
     for addr in ["192.0.2.100", "2001:db8:1::101"] {
         let refused = send(
             &outsider,
@@ -672,7 +677,7 @@ async fn a_lease_is_released_only_in_a_scope_the_principal_holds() {
     assert_eq!(still.body["state"], "active");
     // A principal holding the scope's prefix releases there, and the administrator
     // releases anywhere.
-    let holder = scoped_router(&world, &world.v6);
+    let holder = scoped_router(&world, &[holds(&world.v6)]);
     let released = send(
         &holder,
         "POST",
@@ -688,6 +693,34 @@ async fn a_lease_is_released_only_in_a_scope_the_principal_holds() {
         .await;
     released.assert_status(200);
     assert_eq!(released.body["state"], "released");
+    world.role.stop().await;
+}
+
+/// Row 19 of the design of what the node hears: a reader of one scope gets the row of that
+/// scope alone, and a reader who may not read the node gets no report.
+#[tokio::test]
+async fn a_reader_of_one_scope_gets_what_was_heard_of_that_scope_alone() {
+    let world = world().await;
+    let scopes = |reply: &Reply| -> Vec<Value> {
+        let rows = reply.body["heard"].as_array().expect("the rows");
+        rows.iter().map(|row| row["scope"].clone()).collect()
+    };
+    let all = world.get("/nodes/1/dhcp").await;
+    all.assert_status(200);
+    assert_eq!(scopes(&all), [json!(world.v4), json!(world.v6)]);
+    // This role has no listener, and the report says what the readiness probe says.
+    assert_eq!(all.body["unready"], "dhcp_no_listener");
+    let ready = world.get("/health/ready?role=dhcp").await;
+    assert_eq!(ready.body["params"]["reason"], "dhcp_no_listener");
+
+    let the_node = ScopeRule::Object(ObjectRef::node(NodeId(1)));
+    let one = scoped_router(&world, &[holds(&world.v6), the_node]);
+    let seen = send(&one, "GET", "/nodes/1/dhcp", None, &[]).await;
+    seen.assert_status(200);
+    assert_eq!(scopes(&seen), [json!(world.v6)]);
+    let outsider = scoped_router(&world, &[holds(&world.v6)]);
+    let refused = send(&outsider, "GET", "/nodes/1/dhcp", None, &[]).await;
+    refused.assert_status(403);
     world.role.stop().await;
 }
 

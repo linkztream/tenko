@@ -12,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
 };
 
+use ipnet::IpNet;
 use tenko_core::Timestamp;
 use tenko_ipam::net::Family;
 
@@ -162,13 +163,7 @@ impl Guard {
 
     /// Whether the trusted relay at `relay` may name the scope of `network` under `image`'s
     /// list, scopes and the profile ([`crate::relay::RelayTrust::may_name`]).
-    pub fn relay_may_name(
-        &self,
-        image: &ConfigImage,
-        relay: IpAddr,
-        network: ipnet::IpNet,
-    ) -> bool {
-        use ipnet::IpNet;
+    pub fn relay_may_name(&self, image: &ConfigImage, relay: IpAddr, network: IpNet) -> bool {
         let home = |link: IpNet| match link {
             IpNet::V4(link) => image
                 .select(link.network())
@@ -177,6 +172,25 @@ impl Guard {
                 .v6()
                 .select(link.network())
                 .map(|scope| IpNet::V6(scope.network)),
+        };
+        image
+            .relay_trust()
+            .may_name(relay, network, self.profile().trusts_any_relay(), home)
+    }
+
+    /// [`Guard::relay_may_name`] for the scope of `network` as if it served: a link lies in
+    /// the most specific scope of all, enabled or not, that holds it. So a disabled scope
+    /// takes the same links as when it is switched on.
+    pub fn relay_may_name_disabled(
+        &self,
+        image: &ConfigImage,
+        relay: IpAddr,
+        network: IpNet,
+    ) -> bool {
+        let home = |link: IpNet| {
+            (image.networks().map(|(_, network)| network))
+                .filter(|network| network.contains(&link.network()))
+                .max_by_key(IpNet::prefix_len)
         };
         image
             .relay_trust()

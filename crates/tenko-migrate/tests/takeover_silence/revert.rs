@@ -110,6 +110,7 @@ fn role_at(revision: u64, serving: bool) -> DhcpStatus {
         relays: tenko_dhcp::relay::RelayReport::default(),
         limits: tenko_dhcp::limits::LimitReport::default(),
         lagging: None,
+        heard: Vec::new(),
     }
 }
 

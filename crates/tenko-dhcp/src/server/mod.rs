@@ -430,7 +430,7 @@ impl<H: TableHandle> DhcpServer<H> {
     )]
     pub fn start_with(
         config: &ServerConfig,
-        image: ConfigImage,
+        mut image: ConfigImage,
         table: H,
         store: Arc<dyn LeaseStore>,
         drive: Option<Box<dyn Fn() + Send + Sync>>,
@@ -485,6 +485,8 @@ impl<H: TableHandle> DhcpServer<H> {
             cache_entries: room.probe_cache,
             ..config.conflict.clone()
         };
+        // The listeners are bound: what they hear counts from here.
+        image.adopt_heard(None, Timestamp::now());
         let shared = Arc::new(Shared {
             image: RwLock::new(Arc::new(image)),
             generation: AtomicU64::new(1),
@@ -585,8 +587,7 @@ impl<H: TableHandle> DhcpServer<H> {
     /// tables grow for the new image first (E32).
     pub fn swap(&self, mut image: ConfigImage, reset: impl FnOnce(&mut H::Table)) {
         self.fit(&image);
-        // ADR 0027: what the role saw of moving clients outlives the image.
-        image.adopt_activity(&self.image());
+        self.adopt(&mut image);
         let mut table = self.shared.table.write();
         reset(&mut table);
         *self
@@ -623,14 +624,21 @@ impl<H: TableHandle> DhcpServer<H> {
     /// Swaps the configuration image; the fixed tables grow for it first (E32).
     pub fn set_image(&self, mut image: ConfigImage) {
         self.fit(&image);
-        // ADR 0027: what the role saw of moving clients outlives the image.
-        image.adopt_activity(&self.image());
+        self.adopt(&mut image);
         *self
             .shared
             .image
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(image);
         self.shared.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Gives `image` what the role saw of the moving clients (ADR 0027) and heard of the
+    /// scopes' networks, which outlive the image it replaces.
+    fn adopt(&self, image: &mut ConfigImage) {
+        let previous = self.image();
+        image.adopt_activity(&previous);
+        image.adopt_heard(Some(&previous), Timestamp::now());
     }
 
     // E32: the fixed tables sized from the image.

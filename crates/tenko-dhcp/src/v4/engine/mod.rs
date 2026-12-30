@@ -380,6 +380,10 @@ fn dropped(request: Option<MessageType>, reason: DropReason, selector: Selector)
 
 /// Handles one received datagram: the reply in `scratch.reply`, the lease change in
 /// `scratch.change`, and what to do with them.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the checks and the scope, in order, before the dispatch"
+)]
 pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) -> Answer {
     let mut joined = None; // RFC 3396: split options read as one value
     let Ok(message) = Message::parse(received.bytes).and_then(|m| m.join(&mut joined)) else {
@@ -420,15 +424,20 @@ pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch)
     let mut hardware = [0u8; MAX_IDENTITY];
     let hardware_len = write_identity(message.htype(), chaddr, None, &mut hardware);
     let hardware = &hardware[..hardware_len];
-    let (trusted, verdict) = match admit(ctx, &message, received) {
+    let (trusted, mac) = match admit(ctx, &message, received) {
         Ok(admitted) => admitted,
         Err(reason) => return answer(request, Action::Drop(reason)),
     };
     let echo = relay;
     let relay = relay.filter(|_| trusted);
-    let Some((scope, selector)) =
-        select::select(ctx.image, &message, kind, relay, trusted, received)
-    else {
+    let (selecting, selector) = select::selector(&message, kind, relay, trusted, received);
+    let scope = ctx.image.select(selecting);
+    note_heard(ctx, &message, received, (selecting, selector), scope);
+    let verdict = mac.map_or(FilterVerdict::Unlisted, |mac| ctx.image.verdict(&mac));
+    if verdict == FilterVerdict::Denied {
+        return answer(request, Action::Drop(DropReason::Filtered));
+    }
+    let Some(scope) = scope else {
         note_unserved_relay(ctx, &message, received, trusted);
         return answer(request, Action::Drop(DropReason::NoScope));
     };
@@ -491,21 +500,63 @@ pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch)
     }
 }
 
-/// The relay trust of a request and the MAC filters' verdict on it: whether its sender is
-/// a trusted relay, and the verdict; a request the relay rule or the deny list refuses is
-/// dropped.
+/// The relay trust of a request and the MAC address the filters read: whether its sender is
+/// a trusted relay, and the address; a request the relay rule refuses is dropped.
 fn admit(
     ctx: &Context<'_>,
     message: &Message<'_>,
     received: &Received<'_>,
-) -> Result<(bool, FilterVerdict), DropReason> {
+) -> Result<(bool, Option<[u8; 6]>), DropReason> {
     let trusted = relay_gate(ctx, message, received)?;
-    let verdict =
-        filter_mac(message)?.map_or(FilterVerdict::Unlisted, |mac| ctx.image.verdict(&mac));
-    if verdict == FilterVerdict::Denied {
-        return Err(DropReason::Filtered);
+    Ok((trusted, filter_mac(message)?))
+}
+
+/// Notes that a request of a scope's network reached the node ([`crate::heard`]), before the
+/// MAC filter, whose refusal says nothing about the way here: of `scope`, the scope that
+/// `addr` selected, else of the one disabled scope that holds `addr`. A relay counts when it
+/// may name the scope, a client without one when it sends from no address or from the scope's
+/// network; a `ciaddr` proves neither. A trusted relay that names a disabled scope outside its
+/// links goes to the relay log, as it does for a scope that is served.
+fn note_heard(
+    ctx: &Context<'_>,
+    message: &Message<'_>,
+    received: &Received<'_>,
+    (addr, selector): (Ipv4Addr, Selector),
+    scope: Option<&ScopeImage>,
+) {
+    let source = *received.source.ip();
+    let relay = match selector {
+        Selector::ClientAddress => return,
+        Selector::Interface => None,
+        Selector::LinkSelection | Selector::SubnetSelection | Selector::Giaddr => {
+            Some(IpAddr::V4(source))
+        }
+    };
+    // Under Lab without a list the option 118 of a client selects too: no address, no relay.
+    let through = relay.filter(|_| !source.is_unspecified());
+    let (image, heard) = (ctx.image, ctx.image.heard());
+    if let Some(scope) = scope {
+        let network = ipnet::IpNet::V4(scope.network);
+        heard.note(scope.prefix, through, ctx.now, || match relay {
+            Some(relay) => ctx.guard.relay_may_name(image, relay, network),
+            None => source.is_unspecified() || on_link(image, scope, source),
+        });
+        return;
     }
-    Ok((trusted, verdict))
+    let Some((prefix, disabled)) = image.disabled_at(IpAddr::V4(addr)) else {
+        return;
+    };
+    let network = disabled.network;
+    let counts = match relay {
+        Some(relay) => ctx.guard.relay_may_name_disabled(image, relay, network),
+        None => source.is_unspecified() || network.contains(&IpAddr::V4(source)),
+    };
+    if counts {
+        heard.note(prefix, through, ctx.now, || true);
+    } else if let Some(relay) = relay {
+        let named = IpAddr::V4(message.giaddr());
+        ctx.guard.refuse_relay_link(relay, named, network, ctx.now);
+    }
 }
 
 /// Whether the request's sender is a trusted relay (`dhcp.settings.trusted_relays`), so

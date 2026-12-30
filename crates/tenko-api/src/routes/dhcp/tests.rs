@@ -432,16 +432,13 @@ async fn a_malformed_path_is_refused_before_anything_else() {
     assert_eq!(policy.asked(), []);
 }
 
-// WP9.4: the router advertisement check and the server DUID in the node report.
-#[test]
-fn the_node_report_carries_the_ra_check_and_the_server_duid() {
-    use std::collections::BTreeMap;
-
+/// The report of a dhcp role that serves one DHCPv6 scope, with this router advertisement check
+/// and this server DUID.
+fn role_report(
+    ra: tenko_dhcp::ra::RaReport,
+    server_duid: Option<Vec<u8>>,
+) -> tenko_dhcp::role::DhcpStatus {
     use tenko_core::{Revision, Timestamp, dhcp::BindingState};
-    use tenko_dhcp::{
-        ra::{FLAGS_OFF, RaCheck, RaFinding, RaLinkReport, RaReport},
-        role::DhcpStatus,
-    };
 
     let none = [
         (BindingState::Free, 0),
@@ -452,7 +449,7 @@ fn the_node_report_carries_the_ra_check_and_the_server_duid() {
         (BindingState::Reset, 0),
         (BindingState::Backup, 0),
     ];
-    let status = |ra: RaReport, server_duid: Option<Vec<u8>>| DhcpStatus {
+    tenko_dhcp::role::DhcpStatus {
         node: NodeId(7),
         serving: true,
         accepting: true,
@@ -477,7 +474,18 @@ fn the_node_report_carries_the_ra_check_and_the_server_duid() {
         relays: tenko_dhcp::relay::RelayReport::default(),
         limits: tenko_dhcp::limits::LimitReport::default(),
         lagging: None,
-    };
+        heard: Vec::new(),
+    }
+}
+
+// WP9.4: the router advertisement check and the server DUID in the node report.
+#[test]
+fn the_node_report_carries_the_ra_check_and_the_server_duid() {
+    use std::collections::BTreeMap;
+
+    use tenko_core::Timestamp;
+    use tenko_dhcp::ra::{FLAGS_OFF, RaCheck, RaFinding, RaLinkReport, RaReport};
+
     let seen: Timestamp = "2026-10-25T12:00:00Z".parse().expect("time");
     let watching = RaReport {
         check: RaCheck::Watching,
@@ -502,7 +510,7 @@ fn the_node_report_carries_the_ra_check_and_the_server_duid() {
         }],
     };
     let duid = vec![0, 1, 0, 1, 0x2e, 0x8b, 0x58, 0, 0, 0, 0x5e, 0, 0x53, 0x10];
-    let dto = super::leases::status_dto(status(watching, Some(duid)));
+    let dto = super::leases::status_dto(role_report(watching, Some(duid)));
     let json = serde_json::to_value(&dto).expect("json");
     assert_eq!(json["server_duid"], "000100012e8b580000005e005310");
     assert_eq!(json["ra"]["check"], "watching");
@@ -526,12 +534,61 @@ fn the_node_report_carries_the_ra_check_and_the_server_duid() {
         check: RaCheck::Unavailable("no CAP_NET_RAW".to_owned()),
         ..RaReport::default()
     };
-    let json =
-        serde_json::to_value(super::leases::status_dto(status(unavailable, None))).expect("json");
+    let json = serde_json::to_value(super::leases::status_dto(role_report(unavailable, None)))
+        .expect("json");
     assert_eq!(json["ra"]["check"], "unavailable");
     assert_eq!(json["ra"]["reason"], "no CAP_NET_RAW");
     assert!(json.get("server_duid").is_none());
-    let json = serde_json::to_value(super::leases::status_dto(status(RaReport::default(), None)))
-        .expect("json");
+    let json = serde_json::to_value(super::leases::status_dto(role_report(
+        RaReport::default(),
+        None,
+    )))
+    .expect("json");
     assert_eq!(json["ra"]["check"], "off");
+    assert_eq!(json["heard"], json!([]));
+    assert!(json.get("unready").is_none());
+}
+
+/// When each scope's network was last heard: through a relay, directly, and not yet.
+#[test]
+fn the_node_report_says_when_each_network_was_last_heard() {
+    use tenko_core::{PrefixId, Timestamp};
+    use tenko_dhcp::{
+        heard::{HeardScope, LastHeard},
+        ra::RaReport,
+    };
+
+    let (a, b, c) = (
+        PrefixId::generate(),
+        PrefixId::generate(),
+        PrefixId::generate(),
+    );
+    let seen: Timestamp = "2026-10-25T12:00:00Z".parse().expect("time");
+    let mut heard = role_report(RaReport::default(), None);
+    let row = |scope, network: &str, served, last| HeardScope {
+        scope,
+        network: network.parse().expect("a network"),
+        served,
+        since: Timestamp::UNIX_EPOCH,
+        last,
+    };
+    let came = |relay| Some(LastHeard { at: seen, relay });
+    let relay = "192.0.2.1".parse().expect("a relay");
+    heard.heard = vec![
+        row(a, "192.0.2.0/24", false, came(Some(relay))),
+        row(b, "198.51.100.0/24", true, came(None)),
+        row(c, "2001:db8:30::/64", true, None),
+    ];
+    let json = serde_json::to_value(super::leases::status_dto(heard)).expect("json");
+    let since = "1970-01-01T00:00:00Z";
+    assert_eq!(
+        json["heard"],
+        json!([
+            { "scope": a, "network": "192.0.2.0/24", "served": false, "since": since,
+              "last": "2026-10-25T12:00:00Z", "relay": "192.0.2.1" },
+            { "scope": b, "network": "198.51.100.0/24", "served": true, "since": since,
+              "last": "2026-10-25T12:00:00Z" },
+            { "scope": c, "network": "2001:db8:30::/64", "served": true, "since": since },
+        ])
+    );
 }

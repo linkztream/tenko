@@ -266,7 +266,14 @@ fn disabled(data: &DhcpData, prefix: PrefixId) -> Option<DisabledScope> {
         domain,
         network: row.cidr,
         shared_network: scope.shared_network,
+        interface_id: interface_id(scope),
     })
+}
+
+/// The relay Interface-Id that selects a DHCPv6 scope, as octets.
+fn interface_id(scope: &Scope) -> Option<Vec<u8>> {
+    let id = scope.v6.as_ref()?.interface_id.as_ref()?;
+    Some(id.as_bytes().to_vec())
 }
 
 fn v6(address: IpAddr) -> Option<Ipv6Addr> {
@@ -353,7 +360,6 @@ fn scope6_image(
             excluded.push((ip, ip));
         }
     }
-    let v6_settings = scope.v6.clone().unwrap_or_default();
     Some(Scope6Image {
         prefix,
         vrf: row.vrf,
@@ -361,11 +367,8 @@ fn scope6_image(
         authoritative: scope.authoritative.unwrap_or(settings.authoritative),
         restricted: scope.restricted,
         lease,
-        interface_id: v6_settings
-            .interface_id
-            .as_ref()
-            .map(|id| id.as_bytes().to_vec()),
-        v6: v6_settings,
+        interface_id: interface_id(scope),
+        v6: scope.v6.clone().unwrap_or_default(),
         shared_network: scope.shared_network,
         pools,
         pd_pools,

@@ -54,7 +54,7 @@ use std::{
 };
 
 use tenko_core::{
-    Timestamp,
+    PrefixId, Timestamp,
     dhcp::{BindingState, FilterVerdict, Lease6Kind, LeaseEventKind, lease::MAX_IDENTITY6},
 };
 use tenko_ipam::net::Family;
@@ -75,7 +75,7 @@ use super::{
     status,
 };
 use crate::{
-    image::ConfigImage,
+    image::{ConfigImage, DisabledScope},
     lease::InlineBytes,
     v4::{
         WireName,
@@ -371,23 +371,105 @@ pub fn relays_may_name(
     scope: &Scope6Image,
 ) -> Result<(), DropReason> {
     let network = ipnet::IpNet::V6(scope.network);
+    let may = |relay| ctx.guard.relay_may_name(ctx.image, relay, network);
+    match first_outside(chain, source, may) {
+        None => Ok(()),
+        Some((relay, named)) => {
+            ctx.guard.refuse_relay_link(relay, named, network, ctx.now);
+            Err(DropReason::UntrustedRelay)
+        }
+    }
+}
+
+/// The first relay of `chain` whose data counts and that `may` does not let name the scope:
+/// its address, and the link address it named.
+fn first_outside(
+    chain: &RelayChain<'_>,
+    source: Ipv6Addr,
+    may: impl Fn(IpAddr) -> bool,
+) -> Option<(IpAddr, IpAddr)> {
     let mut addr = source;
     for relay in chain.trusted_relays() {
-        if !ctx
-            .guard
-            .relay_may_name(ctx.image, IpAddr::V6(addr), network)
-        {
-            ctx.guard.refuse_relay_link(
-                IpAddr::V6(addr),
-                IpAddr::V6(relay.link_address()),
-                network,
-                ctx.now,
-            );
-            return Err(DropReason::UntrustedRelay);
+        if !may(IpAddr::V6(addr)) {
+            return Some((IpAddr::V6(addr), IpAddr::V6(relay.link_address())));
         }
         addr = relay.peer_address();
     }
-    Ok(())
+    None
+}
+
+/// The one disabled scope a request selects, as [`select`] selects one that serves; none when
+/// several do.
+fn select_disabled<'a>(
+    image: &'a ConfigImage,
+    chain: &RelayChain<'_>,
+    local: Ipv6Addr,
+) -> Option<(PrefixId, &'a DisabledScope)> {
+    if !chain.is_relayed() {
+        return image.disabled_at(IpAddr::V6(local));
+    }
+    for relay in chain.trusted_relays().rev() {
+        let Some(id) = relay.interface_id().ok().flatten() else {
+            continue;
+        };
+        let mut named = image
+            .disabled_scopes()
+            .filter(|(_, scope)| scope.interface_id.as_deref() == Some(id));
+        if let Some(found) = named.next() {
+            return named.next().is_none().then_some(found);
+        }
+    }
+    image.disabled_at(IpAddr::V6(chain.link_address()?))
+}
+
+/// Notes that a request of a scope's network reached the node ([`crate::heard`]), as the
+/// DHCPv4 engine does: of `scope`, the scope the request selected, else of the one disabled
+/// scope it names.
+fn note_heard(
+    ctx: &Context6<'_>,
+    chain: &RelayChain<'_>,
+    received: &Received6<'_>,
+    scope: Option<&Scope6Image>,
+) {
+    let source = *received.source.ip();
+    let relay = chain.is_relayed().then_some(IpAddr::V6(source));
+    let (image, heard) = (ctx.image, ctx.image.heard());
+    if let Some(scope) = scope {
+        let network = ipnet::IpNet::V6(scope.network);
+        let may = |relay| ctx.guard.relay_may_name(image, relay, network);
+        heard.note(scope.prefix, relay, ctx.now, || {
+            if chain.is_relayed() {
+                first_outside(chain, source, may).is_none()
+            } else {
+                on_listener_link(image, scope, source)
+            }
+        });
+        return;
+    }
+    let Some((prefix, disabled)) = select_disabled(image, chain, received.local) else {
+        return;
+    };
+    let network = disabled.network;
+    let may = |relay| ctx.guard.relay_may_name_disabled(image, relay, network);
+    if let Some((relay, named)) = first_outside(chain, source, may) {
+        ctx.guard.refuse_relay_link(relay, named, network, ctx.now);
+    } else if chain.is_relayed()
+        || source.is_unicast_link_local()
+        || network.contains(&IpAddr::V6(source))
+    {
+        heard.note(prefix, relay, ctx.now, || true);
+    }
+}
+
+/// Whether `source` is an address a client on the link of `scope` sends from: a link-local
+/// one, or one on the scope's network or its shared network's.
+fn on_listener_link(image: &ConfigImage, scope: &Scope6Image, source: Ipv6Addr) -> bool {
+    let v6 = image.v6();
+    source.is_unicast_link_local()
+        || v6.select(source).is_some_and(|found| {
+            v6.siblings(scope)
+                .any(|sibling| sibling.prefix == found.prefix)
+        })
 }
 
 /// Whether a message that was not relayed came from the listener's link: a client sends from
@@ -402,14 +484,7 @@ fn from_listener_link(
     scope: &Scope6Image,
 ) -> Result<(), DropReason> {
     let source = *received.source.ip();
-    let v6 = ctx.image.v6();
-    let on_link = || {
-        v6.select(source).is_some_and(|found| {
-            v6.siblings(scope)
-                .any(|sibling| sibling.prefix == found.prefix)
-        })
-    };
-    if chain.is_relayed() || source.is_unicast_link_local() || on_link() {
+    if chain.is_relayed() || on_listener_link(ctx.image, scope, source) {
         return Ok(());
     }
     ctx.guard.refuse_client_address(
@@ -503,11 +578,13 @@ pub fn handle(ctx: &Context6<'_>, received: &Received6<'_>, scratch: &mut Scratc
     let mac = link_layer
         .filter(|(kind, _)| *kind == 1)
         .and_then(|(_, address)| <[u8; 6]>::try_from(address).ok());
+    let selected = select(ctx.image, &chain, received.local);
+    note_heard(ctx, &chain, received, selected.map(|(scope, _)| scope));
     let verdict = mac.map_or(FilterVerdict::Unlisted, |mac| ctx.image.verdict(&mac));
     if verdict == FilterVerdict::Denied {
         return answer(request, Action6::Drop(DropReason::Filtered));
     }
-    let Some((scope, selector)) = select(ctx.image, &chain, received.local) else {
+    let Some((scope, selector)) = selected else {
         return answer(request, Action6::Drop(DropReason::NoScope));
     };
     // A trusted relay's word counts only for the links it is bound to, and a message that
