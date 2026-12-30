@@ -630,9 +630,14 @@ it("says what could not be read when the dialog opens", async () => {
   openAddress("192.0.2.30");
   const page = await addressPage("192.0.2.30");
   const reserve = await within(page).findByTestId("address-reserve", {}, { timeout: READ_TIMEOUT });
-  failing("/api/v1/dhcp/scopes");
+  const scopes = failing("/api/v1/dhcp/scopes");
   fireEvent.click(reserve);
-  expect((await within(await screen.findByTestId("dialog-reserve")).findByTestId("error-notice")).dataset.code).toBe("sys.store.storage");
+  const opened = within(await screen.findByTestId("dialog-reserve"));
+  expect((await opened.findByTestId("error-notice")).dataset.code).toBe("sys.store.storage");
+  scopes.over();
+  fireEvent.click(opened.getByTestId("reserve-retry"));
+  await dialog();
+  expect(opened.queryByTestId("error-notice")).toBeNull();
 });
 
 describe("from the address list", () => {
@@ -752,6 +757,7 @@ describe("from the lease list", () => {
     const d = await dialog();
     fireEvent.input(field(d, "reserve-ip"), { target: { value: "192.0.2.88" } });
     fireEvent.change(field(d, "reserve-ip"));
+    await waitFor(() => expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(within(d).getByTestId("form-submit"));
     const box = await screen.findByTestId("dialog-plan");
     expect(within(box).getByTestId("reserve-holder").textContent).toBe("The other device: old-box 00:00:5e:00:53:77.");
@@ -760,7 +766,62 @@ describe("from the lease list", () => {
     expect(within(d).getByRole("heading", { name: "Reserve 192.0.2.88 in DHCP" })).toBeTruthy();
   });
 
-  it("reserves the address that is typed last, also while IPAM has not answered for it yet", async () => {
+  // The server finds the address by its value, so a save that says "new" moves it from the host that has it.
+  it.each([
+    ["the address", "/api/v1/addresses", "192.0.2.30", "printer-1"],
+    ["the host that the lease names", "/api/v1/hosts/:id", "192.0.2.104", "laptop-ak"],
+  ])("does not open as if IPAM had not got %s when that could not be read, and reads it again", async (_what, path, addr, host) => {
+    reserved(host);
+    if (addr === "192.0.2.30") grantMockLease({ mac: "00:00:5e:00:53:77", addr });
+    openLeases();
+    await waitFor(async () => expect(await rowActions(row(LEASES, addr))).toContain("reserve"));
+    const read = failing(path);
+    await rowAction(row(LEASES, addr), "reserve");
+    const opened = within(await screen.findByTestId("dialog-reserve", {}, { timeout: READ_TIMEOUT }));
+    expect((await opened.findByTestId("error-notice")).dataset.code).toBe("sys.store.storage");
+    expect(opened.queryByTestId("reserve-form")).toBeNull();
+    read.over();
+    fireEvent.click(opened.getByTestId("reserve-retry"));
+    expect(field(await dialog(), "reserve-host").value).toBe(HOST_IDS[host]);
+  });
+
+  it.each([
+    [403, "auth.out_of_scope"],
+    [404, "ipam.not_found"],
+  ])("opens without the host that the lease names when the answer is %i %s", async (status, code) => {
+    reserved("laptop-ak");
+    openLeases();
+    await waitFor(async () => expect(await rowActions(row(LEASES, "192.0.2.104"))).toContain("reserve"));
+    server.use(http.get("/api/v1/hosts/:id", () => HttpResponse.json({ type: "about:blank", status, code, title: "", detail: "", params: {} }, { status })));
+    await rowAction(row(LEASES, "192.0.2.104"), "reserve");
+    expect(field(await dialog(), "reserve-host").value).toBe("new");
+  });
+
+  it("does not take an address typed for a new one when it could not be read, and reads it again", async () => {
+    const writes = recordWrites();
+    const d = await reserveLease("192.0.2.104");
+    const save = () => within(d).getByTestId("form-submit") as HTMLButtonElement;
+    const addresses = failing("/api/v1/addresses");
+    // The address of printer-1.
+    fireEvent.input(field(d, "reserve-ip"), { target: { value: "192.0.2.30" } });
+    fireEvent.change(field(d, "reserve-ip"));
+    expect((await within(d).findByTestId("error-notice")).dataset.code).toBe("sys.store.storage");
+    expect(sentences(d).filter((key) => key.startsWith("dhcp.reserve.will.address"))).toEqual([]);
+    expect(save().disabled).toBe(true);
+    expect(await axeViolations(d)).toEqual([]);
+    fireEvent.submit(within(d).getByTestId("reserve-form"));
+    addresses.over();
+    fireEvent.click(within(d).getByTestId("reserve-ip-retry"));
+    await waitFor(() => expect(sentence(d, "dhcp.reserve.will.address_bound")).toContain("192.0.2.30"));
+    expect(within(d).queryByTestId("error-notice")).toBeNull();
+    expect(writes()).toEqual([]);
+    expect(save().disabled).toBe(false);
+    fireEvent.click(save());
+    await within(d).findByTestId("reserve-done");
+    expect(writes()[0]?.url).toContain(`/api/v1/addresses/${ADDRESS_IDS["192.0.2.30"]}/reserve`);
+  });
+
+  it("reserves the address that is typed last, and waits until IPAM has answered for it", async () => {
     reserved("laptop-ak");
     const writes = recordWrites();
     const d = await reserveLease("192.0.2.104");
@@ -777,11 +838,15 @@ describe("from the lease list", () => {
     await waitFor(() => expect(late.held()).toBe(1));
     // Nobody knows yet whether the save creates it.
     expect(sentences(d).filter((key) => key.startsWith("dhcp.reserve.will.address"))).toEqual([]);
-    fireEvent.click(within(d).getByTestId("form-submit"));
-    await waitFor(() => expect(writes()).not.toHaveLength(0));
-    expect(writes()[0]).toMatchObject({ url: expect.stringContaining("/api/v1/addresses/reserve"), body: { ip: "192.0.2.88" } });
+    const save = within(d).getByTestId("form-submit") as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.submit(within(d).getByTestId("reserve-form"));
     late.release();
     await waitFor(() => expect(sentence(d, "dhcp.reserve.will.address_new")).toContain("192.0.2.88"));
+    expect(writes()).toEqual([]);
+    fireEvent.click(save);
+    await waitFor(() => expect(writes()).not.toHaveLength(0));
+    expect(writes()[0]).toMatchObject({ url: expect.stringContaining("/api/v1/addresses/reserve"), body: { ip: "192.0.2.88" } });
   });
 
   it("asks when the lease is of the same MAC address and the reservation by another client identifier", async () => {

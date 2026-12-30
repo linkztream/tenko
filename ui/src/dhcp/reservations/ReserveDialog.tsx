@@ -20,11 +20,11 @@ import { createEffect, createMemo, createResource, createSignal, For, on, Show }
 import { api } from "../../api/client";
 import { latest } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
-import { ApiError, isApiError } from "../../api/problem";
+import { ApiError, isApiError, isRefusal } from "../../api/problem";
 import type { AddressRow, Host, Interface } from "../../api/types";
 import { paths } from "../../app/paths";
 import { Dialog } from "../../components/Dialog";
-import { ErrorNotice, Notice } from "../../components/Notice";
+import { ErrorNotice, Notice, ReadAgain } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { getSubject } from "../../discovery/api";
 import { hostsWithMac } from "../../hosts/byMac";
@@ -133,7 +133,7 @@ async function findHosts(text: string): Promise<{ hosts: readonly HostChoice[]; 
 async function load(source: ReserveSource): Promise<Loaded> {
   const lease = source.lease;
   const { ip, vrf, ...place } = placeOf(source);
-  const address = source.address ?? (await optional(findAddress(ip, vrf)));
+  const address = source.address ?? (await findAddress(ip, vrf));
   const prefix = address?.prefix ?? place.prefix;
   const signal = new AbortController().signal;
   const [scopes, serving, held, observed, leaseHost] = await Promise.all([
@@ -142,7 +142,12 @@ async function load(source: ReserveSource): Promise<Loaded> {
     // A lease that could not be read may hold the address.
     lease ? true : api.get("/api/v1/dhcp/leases/{addr}", { path: { addr: ip }, query: { vrf } }).then(holds, (err: unknown) => !isApiError(err, "dhcp.lease.not_found")),
     optional(getSubject(ip)),
-    lease?.host ? optional(api.get("/api/v1/hosts/{id}", { path: { id: lease.host } })) : Promise.resolve(undefined),
+    // A host that is gone, or that this account may not read, is not offered.
+    lease?.host
+      ? api.get("/api/v1/hosts/{id}", { path: { id: lease.host } }).catch((err: unknown) => {
+          if (!isRefusal(err)) throw err;
+        })
+      : undefined,
   ]);
   const hosts: HostChoice[] = [];
   const own = address?.host;
@@ -172,7 +177,7 @@ async function load(source: ReserveSource): Promise<Loaded> {
 }
 
 export default function ReserveDialog(props: { source: ReserveSource; onClose: () => void; onDone?: (result: ReserveResponse) => void }) {
-  const [loaded] = createResource(() => load(props.source));
+  const [loaded, { refetch }] = createResource(() => load(props.source));
   const [done, setDone] = createSignal<ReserveResponse>();
   // What was reserved, which can be another address than the one the dialog was opened from.
   const ip = () => done()?.address?.ip ?? placeOf(props.source).ip;
@@ -185,7 +190,7 @@ export default function ReserveDialog(props: { source: ReserveSource; onClose: (
           <>
             <Show when={loaded.error}>
               <div class="dialog-body">
-                <ErrorNotice error={loaded.error} />
+                <ReadAgain error={loaded.error} busy={loaded.loading} testid="reserve-retry" onRetry={() => void refetch()} />
               </div>
             </Show>
             <Show when={loaded.loading}>
@@ -336,12 +341,13 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
 
   // From a lease the address may change: the IPAM address of what is typed, read when the field is left.
   const [committedIp, setCommittedIp] = createSignal(data.ip);
-  const [typed] = createResource(
+  const [typed, { refetch: readTyped }] = createResource(
     () => (props.fromLease && committedIp() !== data.ip ? committedIp() : undefined),
-    (value) => (parseIp(value) ? optional(findAddress(value, data.vrf)) : Promise.resolve(undefined)),
+    (value) => (parseIp(value) ? findAddress(value, data.vrf) : Promise.resolve(undefined)),
   );
-  // While the next one is read, `latest` still holds the one typed before.
-  const address = () => (props.fromLease && committedIp() !== data.ip ? (typed.loading ? undefined : typed.latest) : data.address);
+  /** Nobody knows whether IPAM has the address typed: `latest` still holds the one before, or throws. */
+  const unread = () => typed.loading || !!typed.error;
+  const address = () => (props.fromLease && committedIp() !== data.ip ? (unread() ? undefined : typed.latest) : data.address);
 
   // The interface the dialog starts with for a host: the one with the MAC address of the field, or of the device
   // when nothing is typed, else the address's on that host, else its only one, else a new one.
@@ -386,10 +392,9 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   const sentences = createMemo(() => {
     const c = ctx();
     const all = c ? preview(draft(), c) : [];
-    // Before IPAM has answered for the address typed, nobody knows whether the save creates it.
-    return typed.loading ? all.filter((s) => s.key !== "dhcp.reserve.will.address_new") : all;
+    return unread() ? all.filter((s) => s.key !== "dhcp.reserve.will.address_new") : all;
   });
-  const blocked = () => !ctx() || outside() || (draft().host !== "new" && (interfaces.loading || !!interfaces.error));
+  const blocked = () => !ctx() || outside() || unread() || (draft().host !== "new" && (interfaces.loading || !!interfaces.error));
 
   /** The box that asks, with the device that has the address, when it is known. */
   const [asking, setAsking] = createSignal<{ holder: string | undefined }>();
@@ -462,6 +467,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
             onChange={(e) => setCommittedIp(e.currentTarget.value.trim())}
           />
         </Field>
+        <ReadAgain error={typed.error} busy={typed.loading} testid="reserve-ip-retry" onRetry={() => void readTyped()} />
       </Show>
       <Show when={outside() && scope()}>
         <Notice kind="warn" role="status" testid="reserve-outside">
