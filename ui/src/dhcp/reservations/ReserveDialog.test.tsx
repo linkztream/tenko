@@ -821,6 +821,17 @@ describe("from the lease list", () => {
     expect(writes()[0]?.url).toContain(`/api/v1/addresses/${ADDRESS_IDS["192.0.2.30"]}/reserve`);
   });
 
+  it("knows the address typed also when more addresses than a page name it in their description", async () => {
+    const { address } = ipamState().data;
+    const printer = address.get(ADDRESS_IDS["192.0.2.30"] as string)!;
+    // In front of it in the list, which is by address.
+    for (let i = 0; i < 60; i += 1) address.set(`behind-${i}`, { ...printer, id: `behind-${i}`, ip: `192.0.0.${i}`, meta: { ...printer.meta, description: "behind 192.0.2.30" } });
+    const d = await reserveLease("192.0.2.104");
+    fireEvent.input(field(d, "reserve-ip"), { target: { value: "192.0.2.30" } });
+    fireEvent.change(field(d, "reserve-ip"));
+    await waitFor(() => expect(sentences(d).filter((key) => key.startsWith("dhcp.reserve.will.address"))).toEqual(["address_bound", "address_kept"].map((k) => `dhcp.reserve.will.${k}`)));
+  });
+
   it("reserves the address that is typed last, and waits until IPAM has answered for it", async () => {
     reserved("laptop-ak");
     const writes = recordWrites();
@@ -833,7 +844,7 @@ describe("from the lease list", () => {
     // An address that IPAM holds, then one that it does not.
     type("192.0.2.30");
     await waitFor(() => expect(sentence(d, "dhcp.reserve.will.address_bound")).toContain("192.0.2.30"));
-    const late = hold("get", "/api/v1/addresses", { when: (url) => url.searchParams.get("q") === "192.0.2.88" });
+    const late = hold("get", "/api/v1/addresses", { when: (url) => url.searchParams.get("within") === "192.0.2.88" });
     type("192.0.2.88");
     await waitFor(() => expect(late.held()).toBe(1));
     // Nobody knows yet whether the save creates it.

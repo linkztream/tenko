@@ -8,7 +8,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 - A policy starts its DNS updates from the server's settings. When you switched them on before Tenko had read those settings, the policy could store other values. **Worth a look:** policies with DNS updates.
 - **Reserve in DHCP** from the lease list reserves the address that you typed last. When you saved before Tenko had looked it up, it could reserve the one that you typed before it.
-- **Reserve in DHCP** shows the error with **Try again** when Tenko could not look the address up, and saves only when it has. Before, it said that the address was new in IPAM, and the save could take it from another host. **Worth a look:** addresses that you reserved from the lease list.
+- **Reserve in DHCP** shows the error with **Try again** when Tenko could not look the address up, and saves only when it has. Before, it said that the address was new in IPAM, and the save could take it from another host. It said so too when 50 other addresses named this one in their description. **Worth a look:** addresses that you reserved from the lease list.
 - **Reserve in DHCP** no longer fills in the MAC address and the client identifier of another device when you choose **A new interface**, or a host that has no MAC address.
 - More pages and dialogs say when Tenko could not read something. Before, they stopped working: the query log, the DNS cache, a mirrored source, the rules for names, a finding opened from a link, and the dialogs that claim or reserve an address, add a DHCP scope, edit a host, release a zone's names or report a bug.
 - The settings of a mirrored source show its partner, and the form of a host shows its site. Before, they said **No partner** and **None**.

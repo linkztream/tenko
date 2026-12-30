@@ -108,8 +108,8 @@ const hostWords = (h: HostChoice) => t("dhcp.reserve.host_option", { name: h.nam
 
 /** The IPAM address with this value in the VRF, with its host. */
 async function findAddress(ip: string, vrf: string): Promise<AddressRow | undefined> {
-  const page = await api.get("/api/v1/addresses", { query: { q: ip, vrf, expand: "host", limit: 50 } });
-  return page.items.find((a) => a.ip === ip && !a.meta.deleted);
+  // Not `q`: a text search also finds the addresses that name this one, a page or more of them.
+  return (await api.get("/api/v1/addresses", { query: { within: ip, vrf, expand: "host" } })).items[0];
 }
 
 /** How many hosts the search shows: enough to choose from, and never the whole list. */
