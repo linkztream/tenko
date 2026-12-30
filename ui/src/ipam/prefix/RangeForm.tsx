@@ -7,6 +7,7 @@ import { createMemo, createSignal, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
 import { RANGE_ROLES, type CustomValue, type NewRange, type Prefix, type Range, type RangePatch, type RangeRole, type Status, type WriteResponse } from "../../api/types";
 import { LEASE_UNITS, readSpan, type LeaseUnit } from "../../dhcp/model";
+import { MAX_LEASE_SECS } from "../../dhcp/types";
 import { t } from "../../i18n";
 import { CustomFieldsEditor, customPatch, TagsInput } from "../fields/CustomFieldsEditor";
 import {
@@ -29,8 +30,7 @@ import { addressIn } from "./inputs";
 
 const PLACED = ["first", "last", "role", "status", "description", "lease_secs", "delegated_len", "tags", "custom", "prefix"] as const;
 
-export const MIN_LEASE_SECS = 60;
-export const MAX_LEASE_SECS = 31_536_000;
+const MIN_LEASE_SECS = 60;
 
 /** A lease time in its largest whole unit: 86,400 s is 1 day, 5,400 s is 90 minutes. */
 export function leaseParts(secs: number): { value: string; unit: LeaseUnit } {

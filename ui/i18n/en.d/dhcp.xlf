@@ -1114,6 +1114,10 @@
       <unit id="dhcp.policy.field.order_help">
         <segment><source>Lowest first. Empty: after the last policy of the scope.</source></segment>
       </unit>
+      <unit id="dhcp.policy.field.order_help_edit">
+        <notes><note category="description">Help under the order of a policy that exists. The page works out the last place itself, so two people can get the same one.</note></notes>
+        <segment><source>Lowest first. Empty: after the last policy of the scope. If somebody adds a policy at the same moment, both can get the same order.</source></segment>
+      </unit>
       <unit id="dhcp.policy.field.enabled">
         <segment><source>The policy applies</source></segment>
       </unit>
@@ -1607,7 +1611,7 @@
         <segment><source>This address or this client is reserved twice.</source></segment>
       </unit>
       <unit id="errors.dhcp.reservation.leased">
-        <segment><source>{ip} is in use by another device, until {until} at the latest. {family, select, v6 {The other device leaves at its next renewal. The new device gets {ip} at its first renewal after {until}.} other {If you reserve it anyway, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to {ip} at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.}}</source></segment>
+        <segment><source>{ip} is in use by another device, until {until} at the latest. {family, select, v6 {The other device leaves at its next renewal. The new device gets {ip} at its first renewal after {until}.} other {Once it is reserved, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to {ip} at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.}}</source></segment>
       </unit>
       <unit id="errors.dhcp.store_refused">
         <segment><source>The store refused the lease write. Try again shortly.</source></segment>
@@ -1702,6 +1706,22 @@
       </unit>
       <unit id="dhcp.lease.reserved">
         <segment><source>Reserved</source></segment>
+      </unit>
+      <unit id="dhcp.lease.adopted">
+        <notes><note category="description">Tag on a lease that a takeover made from a lease of the DHCP server before Tenko.</note></notes>
+        <segment><source>Taken over</source></segment>
+      </unit>
+      <unit id="dhcp.lease.guessed">
+        <notes><note category="description">Tag in place of the MAC address on a lease taken over whose client identity is a guess.</note></notes>
+        <segment><source>Identity guessed</source></segment>
+      </unit>
+      <unit id="dhcp.leases.adopted_note">
+        <notes><note category="description">Above the lease list, once, while a listed lease has the tag Taken over.</note></notes>
+        <segment><source>Taken over: the lease comes from the DHCP server that Tenko replaced. The device keeps its address.</source></segment>
+      </unit>
+      <unit id="dhcp.leases.guessed_note">
+        <notes><note category="description">Above the lease list, once, while a listed lease has the tag Identity guessed.</note></notes>
+        <segment><source>Identity guessed: the old server did not tell how the device identifies itself, so Tenko guessed. The device keeps its address while the lease runs. To reserve the address, use the MAC address of the device.</source></segment>
       </unit>
       <unit id="dhcp.lease.history_link">
         <segment><source>Show the history of this address</source></segment>

@@ -624,8 +624,11 @@ describe("DHCPv6 (WP9.4)", () => {
     for (const secs of [0, -1, 1.5, "3600"]) {
       expect(failure(() => updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { preferred_secs: secs } }, "*")).params.field, String(secs)).toBe("v6.preferred_secs");
     }
-    expect(failure(() => updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { interface_id: "x".repeat(65) } }, "*")).params.field).toBe("v6.interface_id");
-    expect(updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { interface_id: "x".repeat(64) } }, "*").v6?.interface_id).toHaveLength(64);
+    // 1 to 128 octets without control characters, as `Scope6Settings::validate` has it.
+    for (const id of ["", "x".repeat(129), "å".repeat(65), "ge\n1"]) {
+      expect(failure(() => updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { interface_id: id } }, "*")).params.field, id).toBe("v6.interface_id");
+    }
+    expect(updateScope(state, ctx, DHCP_IDS.lanV6, { v6: { interface_id: "x".repeat(128) } }, "*").v6?.interface_id).toHaveLength(128);
   });
 
   it("replaces the DHCPv6 settings whole on a change and drops them with clear_v6", () => {

@@ -3,7 +3,7 @@
 // then the plan dialog shows what the server found (the address or network it would take) before
 // anything is written. A chosen address that another device has on lease is refused; the dialog
 // then offers to reserve it for a device instead.
-import { createMemo, createSignal, For, lazy, Show, untrack } from "solid-js";
+import { createMemo, createResource, createSignal, For, lazy, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
 import type { components } from "../../api/generated/schema";
 import { createLiveQuery } from "../../api/live";
@@ -11,6 +11,7 @@ import { fetchAll } from "../../api/paginate";
 import { isApiError } from "../../api/problem";
 import type { Address, AddressInput, AllocPolicy, NextFreeAddress, NextFreePrefix, Prefix, PrefixRole, Range, Status, WriteResponse } from "../../api/types";
 import { mayWriteDhcp } from "../../dhcp/access";
+import { leaseHolder } from "../../dhcp/leases/api";
 import { t, tx, withPacks } from "../../i18n";
 import { normalizeDnsName } from "../address/AddressForm";
 import {
@@ -39,6 +40,13 @@ function policyOptions(): Option<AllocPolicy>[] {
 
 // ---------------------------------------------------------------------------------
 // The next free address, or a chosen one
+
+/** Which device has the address, when that is why the claim was refused. */
+function LeasedBy(props: { error: unknown; vrf: string }) {
+  const refusal = () => (isApiError(props.error, "ipam.address.leased") ? props.error : undefined);
+  const [holder] = createResource(refusal, (error) => leaseHolder(error.params.ip ?? "", props.vrf));
+  return <Show when={refusal() && holder()}>{(device) => <p data-testid="claim-holder">{t("ipam.claim.holder", { device: device() })}</p>}</Show>;
+}
 
 export function NextFreeAddressDialog(props: {
   prefix: Prefix;
@@ -199,6 +207,7 @@ export function NextFreeAddressDialog(props: {
               )}
             </Field>
           </Show>
+          <LeasedBy error={flow.error()} vrf={prefix.vrf} />
           <Show when={isApiError(flow.error(), "ipam.address.leased") && mayWriteDhcp()}>
             <button type="button" class="btn" data-testid="claim-reserve" onClick={() => setReserving(true)}>
               {t("ipam.claim.reserve")}

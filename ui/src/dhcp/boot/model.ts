@@ -3,7 +3,7 @@
 // option set, the client types of the "add a boot file" dialog with the matches of their classes,
 // the policies of a scope that set a boot file, and the order of the iPXE chain policy. No DOM, no
 // i18n: problems are short codes the views translate.
-import { dataText, draftOfMatch, keptValue, valueOf, type OptionShape, type SentValue, type ValueProblem } from "../model";
+import { dataText, draftOfMatch, keptValue, octets, valueOf, type OptionShape, type SentValue, type ValueProblem } from "../model";
 import type { Match, OptionSet, OptionValueItem, Policy } from "../types";
 
 const SPACE = "dhcp4";
@@ -61,11 +61,6 @@ export function draftOfSet(values: readonly OptionValueItem[]): BootDraft {
 }
 
 export type BootProblem = ValueProblem | "long";
-
-/** The octets of a text in UTF-8, which is what the length limit of a text option counts. */
-function octets(text: string): number {
-  return new TextEncoder().encode(text).length;
-}
 
 /** The value a field sends for its text, or what is wrong with it. */
 export function bootValue(field: BootField, text: string): { ok: true; value: SentValue } | { ok: false; problem: BootProblem } {

@@ -123,6 +123,11 @@ export function validDhcpName(name: string): boolean {
   return /^[a-z0-9-]{1,64}$/.test(name);
 }
 
+/** The octets of a text in UTF-8, which is what the server's length limits count. */
+export function octets(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
 /** Whether a text holds something a field does not show: an outer space, other white space than the plain space, a control or format character, a character that draws nothing (a variation selector, a filler, an empty braille cell). */
 export function unseen(text: string): boolean {
   return /^ | $|[^\S ]|[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/u.test(text);
@@ -561,8 +566,8 @@ export function preferredOfText(text: string, validSecs: number): { ok: true; se
   return secs > validSecs ? { ok: false, problem: "above" } : { ok: true, secs };
 }
 
-/** The longest relay Interface-Id the server takes, in characters. */
-export const MAX_INTERFACE_ID = 64;
+/** The longest relay Interface-Id the server takes, in octets (`Scope6Settings::validate`). */
+export const MAX_INTERFACE_ID = 128;
 
 /** The size of an address range as a power of two, rounded down, from 2^32 up; null below. */
 export function bitsOfSize(size: bigint): number | null {

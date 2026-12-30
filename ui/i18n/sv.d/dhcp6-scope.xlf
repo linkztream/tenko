@@ -67,8 +67,8 @@
         <segment><source>The preferred lifetime cannot be above the valid lifetime of {valid} s.</source><target>Den föredragna livslängden får inte vara över den giltiga livslängden på {valid} s.</target></segment>
       </unit>
       <unit id="dhcp.v6.check.interface_id">
-        <notes><note category="description">Local check of the Interface-Id: it is too long; {max} is the longest length in characters.</note></notes>
-        <segment><source>The Interface-Id is at most {max} characters.</source><target>Interface-Id får vara högst {max} tecken.</target></segment>
+        <notes><note category="description">Local check of the Interface-Id: it is too long; {max} is the longest length in octets.</note></notes>
+        <segment><source>The Interface-Id is too long. It is at most {max} octets, and a letter such as å takes two.</source><target>Interface-Id är för långt. Det får vara högst {max} oktetter, och en bokstav som å tar två.</target></segment>
       </unit>
       <unit id="dhcp.v6.save">
         <notes><note category="description">Button that saves the DHCPv6 settings of the scope.</note></notes>
@@ -97,6 +97,10 @@
       <unit id="dhcp.v6.lease_link">
         <notes><note category="description">Link from the lease note to the DHCPv6 tab.</note></notes>
         <segment><source>Preferred lifetime and Rapid Commit</source><target>Föredragen livslängd och Rapid Commit</target></segment>
+      </unit>
+      <unit id="dhcp.v6.preferred_cut">
+        <notes><note category="description">Warning under the lease times of a DHCPv6 scope or pool. {time} is the stored preferred lifetime, such as 10 hr.</note></notes>
+        <segment><source>The preferred lifetime of this scope ({time}) is longer than this lease time. Devices get the lease time for both. Change it on the DHCPv6 tab.</source><target>Omfångets föredragna livslängd ({time}) är längre än den här lånetiden. Enheterna får lånetiden för båda. Ändra den på fliken DHCPv6.</target></segment>
       </unit>
       <unit id="dhcp.v6.options_help">
         <notes><note category="description">Introduction on the options tab of a DHCPv6 scope.</note></notes>

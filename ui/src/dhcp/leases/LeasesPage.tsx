@@ -14,7 +14,7 @@
 // an active lease, with an optional reason. A lease that is not its client's reservation is
 // reserved from the row menu (the reserve dialog, prefilled from the lease) by a principal who may
 // write DHCP and IPAM in the scope's network; a lease that is one says Reserved and links to the
-// host. A 409 `dhcp.module.disabled` or a 404 of the route
+// host. A lease that a takeover made says so, and whether its client's identity is a guess. A 409 `dhcp.module.disabled` or a 404 of the route
 // shows the module-off state, a 501 the not-available notice.
 import { A, useNavigate, useSearchParams } from "@solidjs/router";
 import { createMemo, createResource, createSignal, For, lazy, Show } from "solid-js";
@@ -191,15 +191,38 @@ export default function LeasesPage() {
     {
       id: "state",
       header: () => t("dhcp.col.state"),
-      width: 110,
+      width: 150,
       text: (l) => t(`dhcp.leases.state.${l.state}`),
       render: (l) => (
-        <span class={l.state === "active" ? "tag accent" : l.state === "abandoned" || l.state === "reset" ? "tag conflict" : "tag"} data-testid="lease-state" data-key={l.state}>
-          {t(`dhcp.leases.state.${l.state}`)}
-        </span>
+        <>
+          <span class={l.state === "active" ? "tag accent" : l.state === "abandoned" || l.state === "reset" ? "tag conflict" : "tag"} data-testid="lease-state" data-key={l.state}>
+            {t(`dhcp.leases.state.${l.state}`)}
+          </span>
+          <Show when={l.adopted}>
+            {" "}
+            <span class="tag" data-testid="lease-adopted">
+              {t("dhcp.lease.adopted")}
+            </span>
+          </Show>
+        </>
       ),
     },
-    { id: "mac", header: () => t("dhcp.col.client_mac"), width: 150, text: clientMac, render: (l) => <span class="mono">{clientMac(l)}</span> },
+    {
+      id: "mac",
+      header: () => t("dhcp.col.client_mac"),
+      width: 150,
+      text: clientMac,
+      render: (l) => (
+        <>
+          <span class="mono">{clientMac(l)}</span>
+          <Show when={l.adopted?.guessed}>
+            <span class="tag" data-testid="lease-guessed">
+              {t("dhcp.lease.guessed")}
+            </span>
+          </Show>
+        </>
+      ),
+    },
     {
       id: "duid",
       header: () => t("dhcp.leases6.col_duid"),
@@ -356,7 +379,7 @@ export default function LeasesPage() {
   ];
 
   return (
-    <div class="page dhcp-page list-page" data-testid="page-dhcp-leases">
+    <div class="page dhcp-page list-page dhcp-leases-page" data-testid="page-dhcp-leases">
       <DhcpNav />
       <PageHead
         title={t("dhcp.leases.title")}
@@ -480,6 +503,17 @@ export default function LeasesPage() {
             </div>
           </Show>
         </form>
+        {/* A takeover's marks, explained once and only while a listed lease has them. */}
+        <Show when={list.rows().some((l) => l.adopted)}>
+          <p class="dhcp-strip-note muted" data-testid="leases-adopted-note">
+            {t("dhcp.leases.adopted_note")}
+          </p>
+        </Show>
+        <Show when={list.rows().some((l) => l.adopted?.guessed)}>
+          <p class="dhcp-strip-note muted" data-testid="leases-guessed-note">
+            {t("dhcp.leases.guessed_note")}
+          </p>
+        </Show>
         <div class="dhcp-list-body">
           <DataGrid
             id="dhcp-leases"

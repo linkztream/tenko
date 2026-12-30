@@ -70,6 +70,10 @@
         <notes><note category="description">Shown under an empty boot field when the server sets no value either.</note></notes>
         <segment><source>Not set here, and the server sets none.</source></segment>
       </unit>
+      <unit id="dhcp.boot.hidden">
+        <notes><note category="description">Note under a boot field whose stored text has something that the field does not show.</note></notes>
+        <segment><source>The stored value starts or ends with a space, or holds a character that does not show, such as a line break. It stays as it is until you change this field.</source></segment>
+      </unit>
       <unit id="dhcp.boot.save">
         <notes><note category="description">Button that saves the boot form.</note></notes>
         <segment><source>Save boot settings</source></segment>

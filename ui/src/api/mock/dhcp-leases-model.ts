@@ -200,6 +200,15 @@ export function seedLeases(vrfs: LeaseVrfs, now = Date.now()): LeaseState {
     if (state === "abandoned") event(lease, "declined", now - 7_200_000);
   }
 
+  // A takeover made two of them from the leases of the Windows server: the client of the first is known from
+  // its DNS record, the identity of the second is a guess, and such a row names no hardware address.
+  const mirror = "0190d1c2-0000-7000-8000-00000000f001";
+  leases[3]!.adopted = { mirror, sequence: 7, guessed: false };
+  const guess = leases[6]!;
+  guess.adopted = { mirror, sequence: 7, guessed: true };
+  guess.client = { htype: 1, chaddr: "", client_id: `01${macDigitsOf(docMac(0x16))}` };
+  delete guess.mac;
+
   // The DHCPv6 leases: two clients that are also DHCPv4 clients (the same MAC address), one whose
   // DUID names no MAC address, and one expired.
   const v6 = [

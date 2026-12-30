@@ -13,7 +13,7 @@ import type { components } from "../generated/schema";
 import { compareCidr, compareIp, containsIp, formatCidr, formatIp, parseCidr, parseIp, type Cidr } from "../../ipam/ip";
 import type { TrustedRelay } from "../../dhcp/settings/relays";
 import { canonical, validName } from "../../dns/model";
-import { bitsOfSize, checkMacPattern, parseHex, validDhcpName } from "../../dhcp/model";
+import { bitsOfSize, checkMacPattern, octets, parseHex, validDhcpName } from "../../dhcp/model";
 import { MAX_LEASE_SECS, NIL_ID } from "../../dhcp/types";
 import type {
   CatalogEntry,
@@ -362,7 +362,7 @@ function checkSharedNetwork(state: DhcpState, id: unknown): string | undefined {
 /**
  * WP9.4: the DHCPv6 settings of a scope (docs/dhcp.md 19.2). They belong to an IPv6 prefix; the
  * preferred lifetime is a whole number of seconds that is not above the valid lifetime, which is
- * the default lease time in force; the Interface-Id is text of 1 to 64 characters.
+ * the default lease time in force; the Interface-Id is text of 1 to 128 octets without control characters.
  */
 function checkV6(value: unknown, family: string, validSecs: number): Scope6Settings {
   if (family !== "v6") return invalid("dhcp.scope.invalid", "v6", "only a scope on an IPv6 prefix takes DHCPv6 settings");
@@ -380,7 +380,7 @@ function checkV6(value: unknown, family: string, validSecs: number): Scope6Setti
     out.rapid_commit = raw.rapid_commit;
   }
   if (raw.interface_id !== undefined && raw.interface_id !== null) {
-    if (typeof raw.interface_id !== "string" || raw.interface_id === "" || raw.interface_id.length > 64) return invalid("dhcp.scope.invalid", "v6.interface_id", "text of 1 to 64 characters is required");
+    if (typeof raw.interface_id !== "string" || raw.interface_id === "" || octets(raw.interface_id) > 128 || /\p{Cc}/u.test(raw.interface_id)) return invalid("dhcp.scope.invalid", "v6.interface_id", "1 to 128 printable characters");
     out.interface_id = raw.interface_id;
   }
   return out;
@@ -575,8 +575,13 @@ export function listExclusions(state: DhcpState, prefix: string): Exclusion[] {
 
 const ZERO = { version: 4, value: 0n } as const;
 
+/** A change of an exclusion is a change of the scope: its revision and stamp rise. */
+function stampScope(ctx: DhcpContext, scope: ScopeRow): void {
+  Object.assign(scope, { updated: stamp(ctx), revision: ctx.nextRevision() });
+}
+
 export function createExclusion(state: DhcpState, ctx: DhcpContext, prefixId: string, body: Obj): Exclusion {
-  findScopeRow(state, prefixId);
+  const scope = findScopeRow(state, prefixId);
   const prefix = ctx.ipam.prefix(prefixId);
   const network = prefix ? parseCidr(prefix.cidr) : null;
   const first = typeof body.first === "string" ? parseIp(body.first) : null;
@@ -596,14 +601,15 @@ export function createExclusion(state: DhcpState, ctx: DhcpContext, prefixId: st
   const description = describe(body.description);
   if (description) row.description = description;
   state.exclusions.push(row);
+  stampScope(ctx, scope);
   return row;
 }
 
 export function deleteExclusion(state: DhcpState, ctx: DhcpContext, prefix: string, id: string): Exclusion {
-  findScopeRow(state, prefix);
+  const scope = findScopeRow(state, prefix);
   const row = state.exclusions.find((e) => e.scope === prefix && e.id === id) ?? fail(404, "dhcp.exclusion.not_found", { id });
   state.exclusions = state.exclusions.filter((e) => e !== row);
-  ctx.nextRevision();
+  stampScope(ctx, scope);
   return row;
 }
 

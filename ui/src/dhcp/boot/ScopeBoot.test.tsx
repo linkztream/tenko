@@ -188,6 +188,44 @@ describe("the boot form", () => {
     expect(input("field-boot-file").value).toBe("undionly.kpxe");
   });
 
+  it.each([["when the tab opens", false], ["after the form's own save", true]])("offers to read the values again when that fails %s", async (_, saved) => {
+    let down = !saved;
+    server.use(
+      http.get("/api/v1/dhcp/option-sets/:owner", ({ params }) =>
+        down && params.owner === SCOPE_SET
+          ? HttpResponse.json({ type: "about:blank", status: 503, code: "sys.store.no_quorum", title: "Unavailable", detail: "no", params: {} }, { status: 503, headers: { "content-type": "application/problem+json" } })
+          : undefined,
+      ),
+    );
+    open();
+    if (saved) {
+      await ready();
+      type("field-boot-file", "undionly.kpxe");
+      down = true;
+      fireEvent.click(screen.getByTestId("boot-save"));
+    }
+    const again = await screen.findByTestId("boot-retry");
+    expect(screen.queryByTestId("boot-form")).toBeNull();
+    expect(screen.getByTestId("error-notice").dataset.code).toBe("sys.store.no_quorum");
+    down = false;
+    fireEvent.click(again);
+    await ready();
+    expect(input("field-boot-file").value).toBe(saved ? "undionly.kpxe" : "");
+    expect(screen.queryByTestId("boot-retry")).toBeNull();
+  });
+
+  it("says that a stored value holds something the field does not show, until the field is edited", async () => {
+    await putOptionSet({ path: SCOPE_SET, revision: scopeSet()?.revision ?? 0 }, givenValues({ code: 66, typed: { text: "tftp.example.test" } }, { code: 67, data: hexOf("a.efi\n") }, { code: 210, data: hexOf(" boot/") }));
+    open();
+    await ready();
+    const notes = () => screen.queryAllByTestId("boot-hidden").map((n) => n.dataset.field);
+    expect(notes()).toEqual(["boot-file", "boot-pxelinux-prefix"]);
+    expect(screen.getAllByTestId("boot-hidden")[0]?.textContent).toBe("The stored value starts or ends with a space, or holds a character that does not show, such as a line break. It stays as it is until you change this field.");
+    expect(input("field-boot-file").getAttribute("aria-describedby")).toContain(screen.getAllByTestId("boot-hidden")[0]!.id);
+    type("field-boot-file", "b.efi");
+    expect(notes()).toEqual(["boot-pxelinux-prefix"]);
+  });
+
   it("lets a viewer read the form and change nothing", async () => {
     await signInWithRoles(["viewer"]);
     scopeSet()?.values.push({ space: "dhcp4", code: 67, data: hexOf("undionly.kpxe") });
@@ -216,6 +254,16 @@ describe("the boot files per client type", () => {
     expect(within(rows[1] as HTMLElement).getByTestId("boot-policy-condition").textContent).toBe("in class pxe-clients");
     expect(screen.getByTestId("boot-policies-note").textContent).toMatch(/first matching policy wins/);
     expect(screen.getByTestId("boot-policies-link").getAttribute("href")).toBe("/dhcp/policies");
+  });
+
+  it("offers to read the policies again when that fails", async () => {
+    server.use(http.get("/api/v1/dhcp/policies", () => HttpResponse.json({ type: "about:blank", status: 503, code: "sys.store.no_quorum", title: "Unavailable", detail: "no", params: {} }, { status: 503, headers: { "content-type": "application/problem+json" } })));
+    open();
+    const again = await screen.findByTestId("boot-policies-retry");
+    server.resetHandlers();
+    fireEvent.click(again);
+    expect(await screen.findByTestId("boot-policies-empty")).toBeTruthy();
+    expect(screen.queryByTestId("boot-policies-retry")).toBeNull();
   });
 
   it("says so when no policy sets a boot file", async () => {

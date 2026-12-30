@@ -82,6 +82,42 @@
         <notes><note category="description">Menu entry: create a new host.</note></notes>
         <segment><source>A new host</source></segment>
       </unit>
+      <unit id="dhcp.reserve.find">
+        <notes><note category="description">In the dialog that reserves an address: label of the field that searches the hosts that exist.</note></notes>
+        <segment><source>Find a host</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.find_help">
+        <notes><note category="description">In the dialog that reserves an address: help under the field that searches the hosts.</note></notes>
+        <segment><source>Type a part of its name or description, or its MAC address. Then choose the host.</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.find_none">
+        <notes><note category="description">In the dialog that reserves an address: the search found no host.</note></notes>
+        <segment><source>No host matches. Check the spelling, or choose a new host.</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.find_retired">
+        <notes><note category="description">In the dialog that reserves an address: the only host with the MAC address that was searched for is decommissioned.</note></notes>
+        <segment><source>{host} has this MAC address, but it is decommissioned. Reinstate that host first, or choose a new host.</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.find_more">
+        <notes><note category="description">In the dialog that reserves an address: the search shows the first few hosts only.</note></notes>
+        <segment><source>More hosts match. Type more of the name.</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.mac_on_host">
+        <notes><note category="description">In the dialog that reserves an address: the MAC address in the field stands on an interface of the host {host}.</note></notes>
+        <segment><source>{host} has this MAC address already. Reserve the address for that host, so that one device does not become two hosts.</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.mac_unread">
+        <notes><note category="description">In the dialog that reserves an address: the search for hosts with the MAC address in the field failed.</note></notes>
+        <segment><source>Tenko could not check if a host has this MAC address already. Search for the device by name before you create a new host.</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.use_host">
+        <notes><note category="description">In the dialog that reserves an address: button that chooses the host {host}, which has the MAC address.</note></notes>
+        <segment><source>Use {host}</source></segment>
+      </unit>
+      <unit id="dhcp.reserve.guessed">
+        <notes><note category="description">In the dialog that reserves an address, opened from a lease whose client identity is a guess.</note></notes>
+        <segment><source>Tenko took this lease over and guessed how the device identifies itself. Check the MAC address, and leave the client identifier empty.</source></segment>
+      </unit>
       <unit id="dhcp.reserve.field.new_host">
         <notes><note category="description">Label: the name of the new host.</note></notes>
         <segment><source>Name of the new host</source></segment>

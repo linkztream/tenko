@@ -82,6 +82,26 @@ describe("the leases", () => {
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
+  it("marks a lease taken over from another server and a client whose identity is a guess, and says once what that means", async () => {
+    const view = open();
+    await loaded(GRID);
+    const marked = (testid: string) => rows(GRID).filter((r) => within(r).queryByTestId(testid)).map((r) => r.dataset.key);
+    expect(marked("lease-adopted")).toEqual(["192.0.2.103", "192.0.2.106"]);
+    expect(marked("lease-guessed")).toEqual(["192.0.2.106"]);
+    expect(screen.getByTestId("leases-adopted-note").textContent).toBe("Taken over: the lease comes from the DHCP server that Tenko replaced. The device keeps its address.");
+    expect(screen.getByTestId("leases-guessed-note").textContent).toBe(
+      "Identity guessed: the old server did not tell how the device identifies itself, so Tenko guessed. The device keeps its address while the lease runs. To reserve the address, use the MAC address of the device.",
+    );
+    expect(await axeViolations(view.container)).toEqual([]);
+    // Without such a lease in the list there is nothing to explain.
+    fireEvent.change(screen.getByTestId("filter-addr"), { target: { value: "192.0.2.103" } });
+    await waitFor(() => expect(rows(GRID)).toHaveLength(1));
+    expect(screen.queryByTestId("leases-guessed-note")).toBeNull();
+    fireEvent.change(screen.getByTestId("filter-addr"), { target: { value: "192.0.2.104" } });
+    await waitFor(() => expect(rows(GRID).map((r) => r.dataset.key)).toEqual(["192.0.2.104"]));
+    expect(screen.queryByTestId("leases-adopted-note")).toBeNull();
+  });
+
   it("links an address to its history", async () => {
     open();
     await loaded(GRID);

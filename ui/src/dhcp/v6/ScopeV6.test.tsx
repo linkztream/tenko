@@ -79,6 +79,41 @@ describe("the settings tab of a DHCPv6 scope", () => {
     expect(screen.getByTestId("scope-v6-link").getAttribute("href")).toBe(`/dhcp/scopes/${DHCP_IDS.lanV6}/v6`);
   });
 
+  it("says that a lease time below the stored preferred lifetime cuts it, in the scope and in a pool", async () => {
+    lan6().v6 = { preferred_secs: 36_000 };
+    const view = open(DHCP_IDS.lanV6);
+    await loaded();
+    const cut = () => screen.queryByTestId("lease-preferred-cut");
+    // The server's lease time, 24 hours, leaves it as it is.
+    await screen.findByText(/^The server grants/);
+    expect(cut()).toBeNull();
+    fireEvent.click(screen.getByTestId("field-lease-inherit"));
+    change("field-lease-default", "8");
+    fireEvent.change(screen.getByTestId("field-lease-default-unit"), { target: { value: "hours" } });
+    expect(cut()?.textContent).toBe("The preferred lifetime of this scope (10 hr) is longer than this lease time. Devices get the lease time for both. Change it on the DHCPv6 tab.");
+    expect(await axeViolations(view.container)).toEqual([]);
+    change("field-lease-default", "10");
+    expect(cut()).toBeNull();
+    // A shorter lease time of the server cuts it as well, once the scope follows the server.
+    view.unmount();
+    dhcpState().settings.lease = { default_secs: 7200, min_secs: 3600, max_secs: 86_400 };
+    const again = open(DHCP_IDS.lanV6);
+    await loaded();
+    await waitFor(() => expect(cut()).toBeTruthy());
+    again.unmount();
+
+    open(DHCP_IDS.lanV6, "pools");
+    await loaded();
+    await waitFor(() => expect(rows("dhcp-pools")).toHaveLength(1));
+    await rowAction(rows("dhcp-pools")[0]!, "edit");
+    const dialog = within(await screen.findByTestId("dialog-pool-form"));
+    expect(cut()).toBeNull();
+    fireEvent.click(dialog.getByTestId("field-lease-inherit"));
+    fireEvent.input(dialog.getByTestId("field-lease-default"), { target: { value: "1" } });
+    fireEvent.change(dialog.getByTestId("field-lease-default-unit"), { target: { value: "hours" } });
+    expect(dialog.getByTestId("lease-preferred-cut")).toBeTruthy();
+  });
+
   it("shows the utilization of the pool, the leases of the DHCPv6 table counted", async () => {
     open(DHCP_IDS.lanV6);
     await loaded();
@@ -140,7 +175,8 @@ describe("the DHCPv6 tab", () => {
     change("field-preferred", "soon");
     fireEvent.click(screen.getByTestId("v6-save"));
     await waitFor(() => expect(screen.getByTestId("field-error").textContent).toBe("Enter a whole number of seconds, 1 or more, or leave the field empty."));
-    change("field-interface_id", "x".repeat(65));
+    // 65 letters of two octets each: the server counts octets, and takes 128.
+    change("field-interface_id", "å".repeat(65));
     change("field-preferred", "");
     fireEvent.click(screen.getByTestId("v6-save"));
     await waitFor(() => expect(screen.getByTestId("field-error").dataset.field).toBe("interface_id"));
@@ -208,6 +244,25 @@ describe("the DHCPv6 tab", () => {
     updateLease(3600);
     fireEvent.click(screen.getByTestId("v6-save"));
     await waitFor(() => expect(screen.getByTestId("field-error").dataset.field).toBe("preferred"));
+  });
+
+  it("saves another field beside a long Interface-Id, and takes a new one of up to 128 octets", async () => {
+    const long = "ge-0/0/1 ".repeat(11) + "x";
+    expect(long).toHaveLength(100);
+    lan6().v6 = { rapid_commit: true, interface_id: long };
+    open(DHCP_IDS.lanV6, "v6");
+    await loaded();
+    change("field-preferred", "600");
+    fireEvent.click(screen.getByTestId("v6-save"));
+    await waitFor(() => expect(lan6().v6).toEqual({ rapid_commit: true, preferred_secs: 600, interface_id: long }));
+    await waitFor(() => expect((screen.getByTestId("v6-save") as HTMLButtonElement).disabled).toBe(false));
+    change("field-interface_id", "x".repeat(128));
+    fireEvent.click(screen.getByTestId("v6-save"));
+    await waitFor(() => expect(lan6().v6?.interface_id).toBe("x".repeat(128)));
+    await waitFor(() => expect((screen.getByTestId("v6-save") as HTMLButtonElement).disabled).toBe(false));
+    change("field-interface_id", "x".repeat(129));
+    fireEvent.click(screen.getByTestId("v6-save"));
+    expect((await screen.findByTestId("field-error")).textContent).toBe("The Interface-Id is too long. It is at most 128 octets, and a letter such as å takes two.");
   });
 
   it("does not put back an Interface-Id that another person changed meanwhile", async () => {

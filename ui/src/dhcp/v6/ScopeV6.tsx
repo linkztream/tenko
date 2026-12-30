@@ -8,8 +8,9 @@ import { toast } from "../../components/toast";
 import { formatDuration, formatNumber, t } from "../../i18n";
 import { mayWriteDhcp } from "../access";
 import { getSettings, updateScope, type Scope, type Scope6Settings } from "../api";
-import { defaultPreferred, MAX_INTERFACE_ID, preferredOfText, unseen } from "../model";
+import { defaultPreferred, MAX_INTERFACE_ID, octets, preferredOfText, unseen } from "../model";
 import { Check, describedBy, errorFor, Field, fieldErrors, hasField } from "../Parts";
+import { createShownScope } from "../shownScope";
 
 const SERVER_VALID_SECS = 86_400;
 
@@ -25,8 +26,7 @@ function draftOf(v6: Scope6Settings | null | undefined): Draft {
 }
 
 export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => void }) {
-  // The scope the form shows: a save compares with it and sends its revision, so a change made meanwhile by another person answers 412.
-  const [shown, setShown] = createSignal(untrack(() => props.scope));
+  const [shown, setShown] = createShownScope(() => props.scope);
   const initial = draftOf(untrack(shown).v6);
   const writable = () => mayWriteDhcp();
   const [settings] = createResource(() => getSettings());
@@ -54,8 +54,11 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
     if (!parsed.ok) e.preferred = t(`dhcp.v6.check.preferred_${parsed.problem}`, { valid: formatNumber(validSecs()) });
     const now = draftOf(shown().v6);
     const id = interfaceId();
-    if (id.length > MAX_INTERFACE_ID) e.interface_id = t("dhcp.v6.check.interface_id", { max: MAX_INTERFACE_ID });
-    else if (id !== now.interfaceId && unseen(id)) e.interface_id = t("dhcp.optset.check.unseen");
+    // A stored value goes back as it is: only a new one is checked.
+    if (id !== now.interfaceId) {
+      if (octets(id) > MAX_INTERFACE_ID) e.interface_id = t("dhcp.v6.check.interface_id", { max: MAX_INTERFACE_ID });
+      else if (unseen(id)) e.interface_id = t("dhcp.optset.check.unseen");
+    }
     setErrors(e);
     setError(undefined);
     if (!parsed.ok || Object.keys(e).length > 0) return;

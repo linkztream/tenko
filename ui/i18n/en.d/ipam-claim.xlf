@@ -18,6 +18,10 @@
         <notes><note category="description">Error under the address field when the typed address is not inside the network; {ip} is the text typed, {cidr} the network.</note></notes>
         <segment><source>{ip} is not in {cidr}.</source></segment>
       </unit>
+      <unit id="ipam.claim.holder">
+        <notes><note category="description">Under the refusal of an address that another device has on DHCP lease: which one. {device} is its host name and MAC address.</note></notes>
+        <segment><source>The other device: {device}.</source></segment>
+      </unit>
       <unit id="ipam.claim.reserve">
         <notes><note category="description">Button in the address dialog after a refusal because another device has the address on lease: open the dialog that reserves it in DHCP.</note></notes>
         <segment><source>Reserve it for a device instead</source></segment>

@@ -4,6 +4,8 @@ import { CUT_OCTETS } from "../testkit";
 import {
   draftProblems,
   identity,
+  identityFields,
+  type InterfaceChoice,
   macPrefill,
   namePrefill,
   preview,
@@ -40,9 +42,30 @@ const draft = (extra: Partial<ReserveDraft> = {}): ReserveDraft => ({
 const keys = (d: ReserveDraft, c: ReserveContext) => preview(d, c).map((s) => s.key);
 
 describe("the prefill", () => {
-  it("takes the MAC address of the interface, else of the lease, else the observed one", () => {
-    expect(macPrefill({ interfaceMac: "02:00:5E:10:00:01", leaseMac: "02:00:5e:10:00:02" })).toBe("02:00:5e:10:00:01");
-    expect(macPrefill({ interfaceMac: null, leaseMac: "02-00-5e-10-00-02", observedMac: "02:00:5e:10:00:03" })).toBe("02:00:5e:10:00:02");
+  // The device that has the address, and an interface with the identities given.
+  const device = { mac: "02:00:5e:10:00:02", clientId: "01:02:00:5e:10:00:02" };
+  const nic = (own: Partial<InterfaceChoice>): InterfaceChoice => ({ id: "i1", name: "eth0", mac: null, client_id: null, ...own });
+  const OTHER = "02:00:5e:10:00:01";
+  it.each<[string, { mac?: string; clientId?: string }, InterfaceChoice | undefined, { mac: string; clientId: string }]>([
+    ["a new interface is the device's", {}, undefined, device],
+    ["so is one that nothing names a device of", {}, nic({}), device],
+    ["the device's own, by its MAC address", {}, nic({ mac: device.mac }), device],
+    ["by its client identifier", {}, nic({ mac: OTHER, client_id: "0102005e100002" }), device],
+    ["by its Windows key", {}, nic({ windows_key: "02005e100002" }), device],
+    ["another device's keeps its MAC address", {}, nic({ mac: OTHER }), { mac: OTHER, clientId: "" }],
+    ["its client identifier", {}, nic({ client_id: "ff00aa" }), { mac: "", clientId: "ff00aa" }],
+    ["and its Windows key", {}, nic({ windows_key: "02005e100001" }), { mac: "", clientId: "" }],
+    ["another MAC address typed leaves the device's identifier behind", { mac: OTHER }, undefined, { mac: OTHER, clientId: "" }],
+    ["the device's own typed in another form does not", { mac: "02-00-5E-10-00-02" }, undefined, { mac: "02-00-5E-10-00-02", clientId: device.clientId }],
+    ["nor does an empty field", { mac: "" }, undefined, { mac: "", clientId: device.clientId }],
+    ["what is typed counts", { mac: OTHER, clientId: "ff" }, nic({ mac: device.mac }), { mac: OTHER, clientId: "ff" }],
+    ["an emptied field stays empty", { clientId: "" }, nic({ mac: device.mac }), { mac: device.mac, clientId: "" }],
+  ])("fills in one device's identity: %s", (_what, typed, iface, expected) => {
+    expect(identityFields(typed, iface, device)).toEqual(expected);
+  });
+
+  it("takes the MAC address of the lease, else the observed one", () => {
+    expect(macPrefill({ leaseMac: "02-00-5e-10-00-02", observedMac: "02:00:5e:10:00:03" })).toBe("02:00:5e:10:00:02");
     expect(macPrefill({ observedMac: "02:00:5e:10:00:03" })).toBe("02:00:5e:10:00:03");
     expect(macPrefill({})).toBe("");
   });

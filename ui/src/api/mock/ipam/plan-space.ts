@@ -7,6 +7,7 @@
 // deleting and restoring prefixes move addresses accordingly. Ranges live in network
 // prefixes and do not overlap each other; a DHCP pool never covers the address of a
 // `reserved` host.
+import { MAX_LEASE_SECS } from "../../../dhcp/types";
 import { containsCidr, containsIp, formatCidr, formatIp, parseCidr, type Cidr, type Ip } from "../../../ipam/ip";
 import type {
   Address,
@@ -33,7 +34,6 @@ import type { Workspace } from "./workspace";
 const ROLES: readonly PrefixRole[] = ["supernet", "network"];
 const POLICIES: readonly AllocPolicy[] = ["lowest", "highest"];
 const MIN_LEASE_SECS = 60;
-const MAX_LEASE_SECS = 31_536_000;
 
 function ref(kind: ObjectRef["kind"], id: string): ObjectRef {
   return { kind, id };

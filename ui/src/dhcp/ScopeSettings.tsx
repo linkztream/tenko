@@ -14,11 +14,12 @@ import { formatDateTime, formatNumber, t } from "../i18n";
 import { parseIp } from "../ipam/ip";
 import { mayWriteDhcp } from "./access";
 import { getSettings, getUtilization, listClasses, listSharedNetworks, updateScope, type Scope, type ScopePatch } from "./api";
-import { LeaseChoice, leaseProblem } from "./LeaseFields";
-import { draftOfLease, isV6, leaseOfDraft, percentOf, sameLease, type LeaseDraft, type LeaseField } from "./model";
+import { LeaseChoice, leaseProblem, PreferredCut } from "./LeaseFields";
+import { draftOfLease, isV6, leaseOfDraft, percentOf, sameLease, secsOf, type LeaseDraft, type LeaseField } from "./model";
 import { Check, describedBy, errorFor, Field, fieldErrors, hasField } from "./Parts";
 import { dhcpPaths } from "./paths";
 import { boolOf, triOf, TriSelect, type Tri } from "./ScopeDialogs";
+import { createShownScope } from "./shownScope";
 import { NIL_ID } from "./types";
 import { V4Only } from "./v6/V4Only";
 import { leaseWords, poolCountWords } from "./words";
@@ -73,8 +74,7 @@ function Utilization(props: { prefix: string }) {
 }
 
 export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => void }) {
-  // The scope the form shows: a save compares with it and sends its revision, so a change made meanwhile by another person answers 412.
-  const [shown, setShown] = createSignal(untrack(() => props.scope));
+  const [shown, setShown] = createShownScope(() => props.scope);
   const initial = untrack(shown);
   const writable = () => mayWriteDhcp();
   const [shared] = createResource(() => listSharedNetworks());
@@ -172,6 +172,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
             errors={{ ...leaseErrors(), ...(errorFor(errors(), "lease") && !leaseErrors().default ? { default: errorFor(errors(), "lease") } : {}) }}
             serverWords={t("dhcp.lease.server_now", { lease: leaseWords(serverLease()) })}
           />
+          <PreferredCut preferred={props.scope.v6?.preferred_secs} valid={inherit() ? latest(settings)?.lease?.default_secs : secsOf(lease().default)} />
           <Show when={isV6(props.scope)}>
             <p class="muted" data-testid="scope-v6-lease-note">
               {t("dhcp.v6.lease_note")}{" "}

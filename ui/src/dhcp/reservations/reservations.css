@@ -1,5 +1,7 @@
 /* The DHCP reservations block on the page of a reserved host (WP8.6): the state tags and the
    warning about a lease held by another client. */
+/* The hidden words of the header stay in the table: outside it they would widen a narrow dialog. */
+table.host-reservations { position: relative; }
 .host-reservations td { vertical-align: top; }
 .tag.reservation-state.served { background: var(--ok-wash); color: var(--ok-ink); }
 .tag.reservation-state.scope_disabled, .tag.reservation-state.not_serving { background: var(--discrepancy-wash); color: var(--discrepancy); }
@@ -8,6 +10,7 @@
 /* The reserve dialog: the sentences of what the save changes, and the status choice. */
 .reserve-preview { border: 1px solid var(--line); border-radius: var(--r-2); padding: var(--sp-2) var(--sp-3); margin-block: var(--sp-2); }
 .reserve-preview h3 { margin: 0 0 var(--sp-1); font-size: inherit; }
-.reserve-preview ul { margin: 0; padding-inline-start: var(--sp-4); }
+.reserve-preview ul { margin: 0; padding-inline-start: var(--sp-7); }
+.reserve-found { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: center; margin-block-start: var(--sp-2); }
 .dhcp-form fieldset.field { border: 0; padding: 0; margin: 0; }
 .dhcp-form fieldset.field .choice { margin-inline-end: var(--sp-3); }

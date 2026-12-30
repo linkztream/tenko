@@ -423,7 +423,8 @@ describe("range form: edit", () => {
     choose("field-lease-unit", "hours");
     expect(submit.disabled).toBe(false);
     submitForm();
-    await confirmPlan();
+    const plan = await confirmPlan();
+    expect(plan.querySelector(".plan-fields")?.textContent).toBe("Lease 1 day → 12 hr");
     await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
     const patches = writes().filter((w) => w.method === "PATCH");
     expect(patches).toHaveLength(2);

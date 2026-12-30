@@ -543,16 +543,30 @@ describe("the proposal panel", () => {
 
   it("says what an adoption policy that failed tried, and links the newer proposal that replaced this one", async () => {
     const current = stored(P.mediaPc);
-    reconcileState().proposals.set(P.mediaPc, { ...current, adoption_error: "ipam.adoption.invalid" });
+    reconcileState().proposals.set(P.mediaPc, { ...current, adoption_error: "ipam.host.decommissioned" });
     reconcileState().proposals.set(P.oldTest, { ...stored(P.oldTest), state: "superseded", superseded_by: P.mediaPc });
     await openPanel(P.mediaPc);
-    expect(screen.getByTestId("proposal-adoption-error").textContent).toContain("An adoption policy tried to apply it and failed:");
+    expect(screen.getByTestId("proposal-adoption-error").textContent).toContain("An adoption policy tried to apply it and failed: The host is decommissioned already.");
     expect(screen.getByTestId("proposal-adoption-error").textContent).toContain("A person decides it now.");
 
     renderInbox(paths.proposal(P.oldTest));
     const link = await screen.findByTestId("proposal-superseded-by");
     expect(link.getAttribute("href")).toBe(`/discovery/${P.mediaPc}`);
     expect(link.textContent).toBe("The newer proposal");
+  });
+});
+
+describe("an adoption that was refused", () => {
+  // The proposal keeps the code of the refusal alone, without the address or the time its text needs.
+  it.each([
+    ["ipam.address.leased", "An adoption policy could not apply it: another device has the address on DHCP lease. Tenko does not try again by itself. Approve it when that device has left the address."],
+    ["ipam.address.duplicate", "An adoption policy tried to apply it and failed. A person decides it now. If the obstacle remains, it is shown under Suggested change."],
+    ["ipam.adoption.invalid", "An adoption policy tried to apply it and failed. A person decides it now. If the obstacle remains, it is shown under Suggested change."],
+    ["ipam.no_such_code", "An adoption policy tried to apply it and failed. A person decides it now. If the obstacle remains, it is shown under Suggested change."],
+  ])("reads in words, never as a code or the key of a text: %s", async (code, words) => {
+    reconcileState().proposals.set(P.mediaPc, { ...stored(P.mediaPc), adoption_error: code });
+    await openPanel(P.mediaPc);
+    expect(screen.getByTestId("proposal-adoption-error").textContent).toBe(words);
   });
 });
 

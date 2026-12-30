@@ -4,7 +4,7 @@
 import type { Query } from "../../api/client";
 import type { CodedError, IpamObject, PlanWarning, PlannedChange } from "../../api/types";
 import { messageArgs } from "../../api/problem";
-import { tDynamic } from "../../i18n";
+import { formatDuration, t, tDynamic } from "../../i18n";
 
 /** The identifier a person knows the object by: a network, an address, a name. */
 export function objectLabel(obj: IpamObject | null | undefined): string {
@@ -30,6 +30,13 @@ export function objectLabel(obj: IpamObject | null | undefined): string {
 /** The label of a planned change: from the object after the change, else before it. */
 export function changeLabel(change: PlannedChange): string {
   return objectLabel(change.after ?? change.before) || change.object.id;
+}
+
+/** A changed field as a person reads it: a lease time with its name and unit, any other as the server gives it. */
+export function fieldWords(f: { field: string; old?: string | null; new?: string | null }): { field: string; old: string; new: string } {
+  const lease = f.field === "lease_secs";
+  const text = (value: string | null | undefined) => (value && lease ? formatDuration(Number(value)) : (value ?? "–"));
+  return { field: lease ? t("ipam.col.lease") : f.field, old: text(f.old), new: text(f.new) };
 }
 
 /** The translated text of a warning or coded error (`errors.<code>`), else the server's English. */

@@ -6,7 +6,7 @@ import type { PlanView, PlanWarning } from "../../api/types";
 import { Notice } from "../../components/Notice";
 import { locale, t } from "../../i18n";
 import { actionWord, kindTitle, kindWord } from "../words";
-import { changeLabel, warningText } from "./describe";
+import { changeLabel, fieldWords, warningText } from "./describe";
 
 function capitalize(text: string): string {
   return text.charAt(0).toLocaleUpperCase(locale()) + text.slice(1);
@@ -90,12 +90,12 @@ export function PlanPreview(props: {
                       <span class="muted">{kindTitle(c.object.kind)}</span> <span class="mono">{changeLabel(c)}</span>
                     </td>
                     <td class="plan-fields">
-                      <For each={c.fields ?? []}>
+                      <For each={(c.fields ?? []).map(fieldWords)}>
                         {(f) => (
                           <div>
-                            <span class="muted">{f.field}</span> <del class="mono">{f.old ?? "–"}</del>
+                            <span class="muted">{f.field}</span> <del class="mono">{f.old}</del>
                             {" → "}
-                            <ins class="mono">{f.new ?? "–"}</ins>
+                            <ins class="mono">{f.new}</ins>
                           </div>
                         )}
                       </For>

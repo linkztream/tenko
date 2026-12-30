@@ -119,6 +119,7 @@ describe("a chosen address", () => {
     expect(noteOf("field-ip")).toBe(
       `Taken by another device, until ${until} at the latest: 192.0.2.77. Reserve the address, choose another one, or wait. If it is this device, enter its MAC address first (IPv6: its DUID). Last resort: release the lease. The device can go on using the address until ${until}, also after a release.`,
     );
+    expect((await screen.findByTestId("claim-holder")).textContent).toBe("The other device: old-box 00:00:5e:00:53:77.");
     expect(reserve.textContent).toBe("Reserve it for a device instead");
     fireEvent.click(reserve);
     await screen.findByTestId("reserve-form");

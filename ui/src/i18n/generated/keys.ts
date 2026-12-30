@@ -1852,6 +1852,7 @@ export type MessageKey =
   | "dhcp.boot.field.tftp_name"
   | "dhcp.boot.form_help"
   | "dhcp.boot.form_title"
+  | "dhcp.boot.hidden"
   | "dhcp.boot.hint.file"
   | "dhcp.boot.hint.next_server"
   | "dhcp.boot.hint.pxe_config"
@@ -2131,9 +2132,11 @@ export type MessageKey =
   | "dhcp.history.title"
   | "dhcp.join.and"
   | "dhcp.join.or"
+  | "dhcp.lease.adopted"
   | "dhcp.lease.default"
   | "dhcp.lease.dropped_t1"
   | "dhcp.lease.dropped_t2"
+  | "dhcp.lease.guessed"
   | "dhcp.lease.history_link"
   | "dhcp.lease.host_missing"
   | "dhcp.lease.inherit"
@@ -2153,11 +2156,13 @@ export type MessageKey =
   | "dhcp.lease.server_now"
   | "dhcp.lease.unit"
   | "dhcp.lease.words"
+  | "dhcp.leases.adopted_note"
   | "dhcp.leases.empty"
   | "dhcp.leases.empty_body"
   | "dhcp.leases.empty_filtered"
   | "dhcp.leases.empty_filtered_body"
   | "dhcp.leases.filters"
+  | "dhcp.leases.guessed_note"
   | "dhcp.leases.more"
   | "dhcp.leases.state.abandoned"
   | "dhcp.leases.state.active"
@@ -2395,6 +2400,7 @@ export type MessageKey =
   | "dhcp.policy.field.name"
   | "dhcp.policy.field.order"
   | "dhcp.policy.field.order_help"
+  | "dhcp.policy.field.order_help_edit"
   | "dhcp.policy.field.range_first"
   | "dhcp.policy.field.range_last"
   | "dhcp.policy.field.scope"
@@ -2494,11 +2500,19 @@ export type MessageKey =
   | "dhcp.reserve.field.new_host"
   | "dhcp.reserve.field.new_interface"
   | "dhcp.reserve.field.status"
+  | "dhcp.reserve.find"
+  | "dhcp.reserve.find_help"
+  | "dhcp.reserve.find_more"
+  | "dhcp.reserve.find_none"
+  | "dhcp.reserve.find_retired"
+  | "dhcp.reserve.guessed"
   | "dhcp.reserve.holder"
   | "dhcp.reserve.host_new"
   | "dhcp.reserve.host_option"
   | "dhcp.reserve.interface_new"
   | "dhcp.reserve.loading"
+  | "dhcp.reserve.mac_on_host"
+  | "dhcp.reserve.mac_unread"
   | "dhcp.reserve.mode.dynamic"
   | "dhcp.reserve.mode.reserved"
   | "dhcp.reserve.mode.static"
@@ -2518,6 +2532,7 @@ export type MessageKey =
   | "dhcp.reserve.status.active"
   | "dhcp.reserve.status.planned"
   | "dhcp.reserve.title"
+  | "dhcp.reserve.use_host"
   | "dhcp.reserve.will.address_bound"
   | "dhcp.reserve.will.address_kept"
   | "dhcp.reserve.will.address_new"
@@ -2732,6 +2747,7 @@ export type MessageKey =
   | "dhcp.v6.no_effective"
   | "dhcp.v6.no_server_id"
   | "dhcp.v6.options_help"
+  | "dhcp.v6.preferred_cut"
   | "dhcp.v6.preferred_default"
   | "dhcp.v6.save"
   | "dhcp.v6.saved"
@@ -2979,6 +2995,8 @@ export type MessageKey =
   | "discovery.observations.sub"
   | "discovery.panel.adopted_by"
   | "discovery.panel.adoption_failed"
+  | "discovery.panel.adoption_leased"
+  | "discovery.panel.adoption_refused"
   | "discovery.panel.change"
   | "discovery.panel.change_conflict"
   | "discovery.panel.change_count"
@@ -5641,6 +5659,7 @@ export type MessageKey =
   | "ipam.children.filter_placeholder"
   | "ipam.children.no_description"
   | "ipam.children.no_vlan"
+  | "ipam.claim.holder"
   | "ipam.claim.outside"
   | "ipam.claim.reserve"
   | "ipam.claim.submit"
@@ -9325,8 +9344,10 @@ export interface MessageArgs {
   "dhcp.ra.state.unavailable": { reason: string | number };
   "dhcp.reservations.lease_ends": { when: string | number };
   "dhcp.reservations.lease_other": { client: string | number };
+  "dhcp.reserve.find_retired": { host: string | number };
   "dhcp.reserve.holder": { device: string | number };
   "dhcp.reserve.host_option": { mode: string | number; name: string | number };
+  "dhcp.reserve.mac_on_host": { host: string | number };
   "dhcp.reserve.no_scope": { ip: string | number };
   "dhcp.reserve.open_host": { host: string | number };
   "dhcp.reserve.outside": { cidr: string | number; ip: string | number };
@@ -9336,6 +9357,7 @@ export interface MessageArgs {
   "dhcp.reserve.scope_not_serving": { cidr: string | number };
   "dhcp.reserve.scope_served": { cidr: string | number };
   "dhcp.reserve.title": { ip: string | number };
+  "dhcp.reserve.use_host": { host: string | number };
   "dhcp.reserve.will.address_bound": { ip: string | number; name: string | number };
   "dhcp.reserve.will.address_kept": { ip: string | number; status: string | number };
   "dhcp.reserve.will.address_new": { ip: string | number; name: string | number; status: string | number };
@@ -9397,6 +9419,7 @@ export interface MessageArgs {
   "dhcp.util.pd_words": { leased: string | number; size: string | number };
   "dhcp.v6.check.interface_id": { max: string | number };
   "dhcp.v6.check.preferred_above": { valid: string | number };
+  "dhcp.v6.preferred_cut": { time: string | number };
   "dhcp.v6.preferred_default": { seconds: string | number; valid: string | number };
   "dhcp.v6.saved": { network: string | number };
   "dhcp.v6.title": { network: string | number };
@@ -9958,6 +9981,7 @@ export interface MessageArgs {
   "ipam.cfdef.deleted": { key: string | number };
   "ipam.cfdef.edit_title": { key: string | number };
   "ipam.children.count": { count: number };
+  "ipam.claim.holder": { device: string | number };
   "ipam.claim.outside": { cidr: string | number; ip: string | number };
   "ipam.claim.title": { cidr: string | number };
   "ipam.delete.done": { kind: string | number; label: string | number };
@@ -12521,6 +12545,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.boot.field.tftp_name",
   "dhcp.boot.form_help",
   "dhcp.boot.form_title",
+  "dhcp.boot.hidden",
   "dhcp.boot.hint.file",
   "dhcp.boot.hint.next_server",
   "dhcp.boot.hint.pxe_config",
@@ -12800,9 +12825,11 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.history.title",
   "dhcp.join.and",
   "dhcp.join.or",
+  "dhcp.lease.adopted",
   "dhcp.lease.default",
   "dhcp.lease.dropped_t1",
   "dhcp.lease.dropped_t2",
+  "dhcp.lease.guessed",
   "dhcp.lease.history_link",
   "dhcp.lease.host_missing",
   "dhcp.lease.inherit",
@@ -12822,11 +12849,13 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.lease.server_now",
   "dhcp.lease.unit",
   "dhcp.lease.words",
+  "dhcp.leases.adopted_note",
   "dhcp.leases.empty",
   "dhcp.leases.empty_body",
   "dhcp.leases.empty_filtered",
   "dhcp.leases.empty_filtered_body",
   "dhcp.leases.filters",
+  "dhcp.leases.guessed_note",
   "dhcp.leases.more",
   "dhcp.leases.state.abandoned",
   "dhcp.leases.state.active",
@@ -13064,6 +13093,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.policy.field.name",
   "dhcp.policy.field.order",
   "dhcp.policy.field.order_help",
+  "dhcp.policy.field.order_help_edit",
   "dhcp.policy.field.range_first",
   "dhcp.policy.field.range_last",
   "dhcp.policy.field.scope",
@@ -13163,11 +13193,19 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.field.new_host",
   "dhcp.reserve.field.new_interface",
   "dhcp.reserve.field.status",
+  "dhcp.reserve.find",
+  "dhcp.reserve.find_help",
+  "dhcp.reserve.find_more",
+  "dhcp.reserve.find_none",
+  "dhcp.reserve.find_retired",
+  "dhcp.reserve.guessed",
   "dhcp.reserve.holder",
   "dhcp.reserve.host_new",
   "dhcp.reserve.host_option",
   "dhcp.reserve.interface_new",
   "dhcp.reserve.loading",
+  "dhcp.reserve.mac_on_host",
+  "dhcp.reserve.mac_unread",
   "dhcp.reserve.mode.dynamic",
   "dhcp.reserve.mode.reserved",
   "dhcp.reserve.mode.static",
@@ -13187,6 +13225,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.status.active",
   "dhcp.reserve.status.planned",
   "dhcp.reserve.title",
+  "dhcp.reserve.use_host",
   "dhcp.reserve.will.address_bound",
   "dhcp.reserve.will.address_kept",
   "dhcp.reserve.will.address_new",
@@ -13401,6 +13440,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.v6.no_effective",
   "dhcp.v6.no_server_id",
   "dhcp.v6.options_help",
+  "dhcp.v6.preferred_cut",
   "dhcp.v6.preferred_default",
   "dhcp.v6.save",
   "dhcp.v6.saved",
@@ -13648,6 +13688,8 @@ export const messageKeys: readonly MessageKey[] = [
   "discovery.observations.sub",
   "discovery.panel.adopted_by",
   "discovery.panel.adoption_failed",
+  "discovery.panel.adoption_leased",
+  "discovery.panel.adoption_refused",
   "discovery.panel.change",
   "discovery.panel.change_conflict",
   "discovery.panel.change_count",
@@ -16310,6 +16352,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.children.filter_placeholder",
   "ipam.children.no_description",
   "ipam.children.no_vlan",
+  "ipam.claim.holder",
   "ipam.claim.outside",
   "ipam.claim.reserve",
   "ipam.claim.submit",

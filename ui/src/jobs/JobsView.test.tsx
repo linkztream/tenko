@@ -692,6 +692,8 @@ describe("200 finished jobs by one person", () => {
     renderList();
     await waitFor(() => expect(screen.getByTestId("page-sub").textContent).toBe("0 running · 0 waiting for you · 200+ finished"));
     expect(within(groupOf("earlier")).getByTestId("group-count").textContent).toBe("200+");
+    // The foot counts as the other lists do, but no row loads by scrolling here.
+    expect(screen.getByTestId("grid-count").textContent).toBe("200+ rows");
     expect(lineCount()).toBe(1);
     fireEvent.click(within(groupOf("earlier")).getByRole("button", { name: /^Open Earlier/ }));
     await listed(10);
@@ -708,6 +710,7 @@ describe("200 finished jobs by one person", () => {
     expect(older).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("page-sub").textContent).toBe("0 running · 0 waiting for you · 210 finished"));
     await waitFor(() => expect(lineCount()).toBe(1 + 210));
+    expect(screen.getByTestId("grid-count").textContent).toBe("210 rows");
     expect(screen.queryByTestId("jobs-tail")).toBeNull();
   });
 

@@ -79,6 +79,19 @@ export function LeaseFields(props: {
   );
 }
 
+/** A lease time below the DHCPv6 preferred lifetime of the scope: the server keeps the stored one and grants the lease time for both. */
+export function PreferredCut(props: { preferred: number | null | undefined; valid: number | null | undefined }) {
+  return (
+    <Show when={props.valid && props.preferred && props.preferred > props.valid && props.preferred}>
+      {(secs) => (
+        <Notice kind="warn" role="status" testid="lease-preferred-cut">
+          {t("dhcp.v6.preferred_cut", { time: formatDuration(secs()) })}
+        </Notice>
+      )}
+    </Show>
+  );
+}
+
 /** "Use the server's lease times", and the three values while it is off. */
 export function LeaseChoice(props: {
   id: string;

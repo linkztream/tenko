@@ -9,7 +9,7 @@ import { fetchAll } from "../api/paginate";
 import type { NetworkFacts, Profile } from "../api/types";
 import { createScope, getOptionSet, putOptionSet } from "../dhcp/api";
 import { valueOf, type SentValue } from "../dhcp/model";
-import type { Prefix } from "../dhcp/types";
+import { MAX_LEASE_SECS, type Prefix } from "../dhcp/types";
 import { compareIp, containsIp, formatCidr, formatIp, lastOf, parseCidr, parseIp, sizeOf, type Cidr, type Ip } from "../ipam/ip";
 
 export type DhcpListen = "relay" | "direct";
@@ -39,8 +39,6 @@ export interface DhcpStepState {
 
 /** The lease time a first scope starts with: one day. */
 export const DEFAULT_LEASE_HOURS = 24;
-/** The longest lease the model accepts: one year. */
-const MAX_LEASE_SECS = 365 * 24 * 3600;
 /** The shortest lease the step offers: one hour. */
 const MIN_LEASE_SECS = 3600;
 const UNIT_SECS: Readonly<Record<DhcpLeaseUnit, number>> = { hours: 3600, days: 86_400 };

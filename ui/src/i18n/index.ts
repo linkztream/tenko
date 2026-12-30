@@ -367,10 +367,11 @@ export function hasMessage(key: string): key is MessageKey {
   return source[key] !== undefined;
 }
 
-/** A message for a key built at run time; `undefined` when the key does not exist. */
+/** A message for a key built at run time; `undefined` when the key does not exist, or its text lacks an argument. */
 export function tDynamic(key: string, args?: Record<string, unknown>): string | undefined {
   if (!hasMessage(key)) return undefined;
   const out = render(key, args);
+  if (out === key) return undefined;
   return typeof out === "string" ? out : out.map(String).join("");
 }
 

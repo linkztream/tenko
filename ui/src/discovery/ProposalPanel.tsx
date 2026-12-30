@@ -166,13 +166,17 @@ export function ProposalPanel(props: ProposalPanelProps) {
               </Show>
 
               <Show when={p().adoption_error}>
-                {(code) => (
-                  <div class="section">
-                    <Notice kind="warn" testid="proposal-adoption-error">
-                      {t("discovery.panel.adoption_failed", { error: tDynamic(`errors.${code()}`) ?? code() })}
-                    </Notice>
-                  </div>
-                )}
+                {(code) => {
+                  // The proposal keeps the code alone: many texts need more than that.
+                  const error = () => tDynamic(`errors.${code()}`);
+                  return (
+                    <div class="section">
+                      <Notice kind="warn" testid="proposal-adoption-error">
+                        {code() === "ipam.address.leased" ? t("discovery.panel.adoption_leased") : error() ? t("discovery.panel.adoption_failed", { error: error()! }) : t("discovery.panel.adoption_refused")}
+                      </Notice>
+                    </div>
+                  );
+                }}
               </Show>
 
               <section class="section" aria-labelledby="proposal-subject">

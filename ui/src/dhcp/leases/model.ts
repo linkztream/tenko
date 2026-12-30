@@ -76,6 +76,11 @@ export function holderOf(item: { mac?: string | null | undefined; client?: Clien
   return item.duid ? colons(item.duid) : "";
 }
 
+/** Whether a lease row keeps its address from other devices. The server ends a lease; the clock of the browser can be wrong. */
+export function holds(lease: Pick<Lease, "state">): boolean {
+  return lease.state === "active" || lease.state === "abandoned";
+}
+
 /** The key of a lease row: the VRF and the address. */
 export function leaseKey(lease: Pick<Lease, "vrf" | "addr">): string {
   return `${lease.vrf}/${lease.addr}`;

@@ -153,9 +153,9 @@ export interface DataGridProps<T> {
   /**
    * What the footer counts instead of the rows, for a list whose rows are not all objects
    * (an address list with its free gaps): the number, the noun after it, and a tooltip that
-   * says what is counted.
+   * says what is counted. `more` is for a list with rows to come that does not load them by scrolling.
    */
-  count?: { value: number; noun: string; title?: string | undefined } | undefined;
+  count?: { value: number; noun: string; title?: string | undefined; more?: boolean } | undefined;
   /** Called with the table element, for views that move the focus into the grid (the `]` key). */
   ref?: (el: HTMLTableElement) => void;
 }
@@ -558,7 +558,7 @@ export function DataGrid<T>(props: DataGridProps<T>) {
   };
 
   /** The number of the footer, in full; "200+" while more rows can load. */
-  const counted = (n: number) => (props.hasMore ? t("grid.filter.count_more", { count: formatNumber(n) }) : formatNumber(n));
+  const counted = (n: number) => (props.hasMore || props.count?.more ? t("grid.filter.count_more", { count: formatNumber(n) }) : formatNumber(n));
 
   const isFocus = (row: number, col: number) => active() && focus().row === row && focus().col === col;
 

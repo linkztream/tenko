@@ -190,6 +190,15 @@ describe("the policies", () => {
     expect(dhcpState().policies[0]!.order).toBe(8);
   });
 
+  it("says beside the order of an existing policy that two can get the same one", async () => {
+    open();
+    await loaded("dhcp-policies");
+    await rowAction(row("dhcp-policies", "pxe-boot"), "edit");
+    const dialog = within(await screen.findByTestId("dialog-policy-form"));
+    const help = document.getElementById(dialog.getByTestId("field-order").getAttribute("aria-describedby") ?? "");
+    expect(help?.textContent).toBe("Lowest first. Empty: after the last policy of the scope. If somebody adds a policy at the same moment, both can get the same order.");
+  });
+
   it("deletes a policy after the confirmation", async () => {
     open();
     await loaded("dhcp-policies");

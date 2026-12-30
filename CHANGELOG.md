@@ -6,8 +6,6 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Added
 
-- **Replace the app** on the account page, for a new or lost phone. Where the authenticator app is the only second factor, it leads through a change of the password, which also ends your other sessions and tokens. After a sign-in with a recovery code, a message says where the button is.
-
 ### Changed
 
 - **Updates** says from when its release list is beside "You are running the newest release", and claims nothing before a list was read. After a restart, **Last checked** says "Not since Tenko started" instead of "Not checked yet".
@@ -22,6 +20,21 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The account page no longer says that a sign-in method is the only one you have when its removal failed because the account was changed at the same moment.
 - An account that is not an administrator no longer sees a removed authenticator app as set up when it comes back to the account page.
 - The page of a user showed names such as `account.devices.forget` instead of the words in its list of known devices. So did the message when the browser cannot copy.
+- A DHCPv6 scope or pool says it when a new lease time is shorter than the scope's stored preferred lifetime. Tenko then uses the lease time for both.
+- The preview of a changed address range shows the lease time as `12 hr`, not as `43200`.
+- The DHCPv6 tab of a scope saves again when the scope has a relay Interface-Id of more than 64 characters. The limit is now the one of the server, 128 octets, and only a changed Interface-Id is checked.
+- The network boot tab has **Try again** when its values cannot be read, and says it when a stored value holds a space or a line break that the field does not show.
+- A DHCP scope tab no longer says that someone else changed the scope when only an exclusion was added or removed.
+- **Reserve in DHCP** no longer keeps the client identifier of the old device when you reserve its address for another one. The old device could then keep the address, although the dialog said that the address was reserved for the new one.
+- **Reserve in DHCP** names the other device also when you type another address than the one you opened the dialog from, and **Claim** names it when it refuses an address.
+- **Reserve in DHCP** fills in the MAC address that discovery saw also when the address has an old lease that has ended.
+- A discovered device that Tenko could not add by itself, because another device leases its address, says so in words. Tenko does not try again by itself: approve it when the other device has left. Other failures no longer show a code there.
+- The jobs list shows a plus sign after its count while older jobs can load.
+- **Reserve this address** on such a guessed lease fills in the MAC address, not the guessed client identifier. A device that identifies itself in another way could lose the reserved address when the lease ended.
+
+- **Replace the app** on the account page, for a new or lost phone. Where the authenticator app is the only second factor, it leads through a change of the password, which also ends your other sessions and tokens. After a sign-in with a recovery code, a message says where the button is.
+- **Reserve in DHCP** finds a host that you have registered, by its name or its MAC address. When a host has the MAC address you type already, the dialog offers that host, so that one device does not become two hosts.
+- The lease list marks a lease that Tenko took over from the DHCP server before it, and a device whose identity is a guess, and says what that means.
 
 ## [0.0.17] - 2026-12-30
 

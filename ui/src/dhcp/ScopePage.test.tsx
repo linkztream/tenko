@@ -4,6 +4,7 @@
 // options and the effective options of a client with the level of each; who sees what; Swedish.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
+import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DHCP_IDS } from "../api/mock/dhcp-model";
 import { server } from "../api/mock/node";
@@ -14,8 +15,12 @@ import { signInAlex } from "../auth/account/testkit";
 import { signInWithRoles } from "../auth/scope-testkit";
 import { setSessionForTest } from "../auth/session";
 import { setLocale } from "../i18n";
+import { createExclusion, getScope } from "./api";
+import { DdnsTab } from "./ddns/ScopeDdns";
 import ScopePage from "./ScopePage";
+import { SettingsTab } from "./ScopeSettings";
 import { dhcpChanges, dhcpNotBuilt, dhcpSwitchedOff, recordIfMatch, row, rowAction, rowActions, rows } from "./testkit";
+import { ScopeV6Tab } from "./v6/ScopeV6";
 
 beforeEach(async () => {
   await signInAlex();
@@ -194,6 +199,27 @@ describe("the settings tab", () => {
     const notice = await screen.findByTestId("error-notice");
     expect(notice.dataset.code).toBe("sys.store.precondition_failed");
     expect(lan().description).toBe("House LAN");
+  });
+
+  it.each([
+    ["settings", SettingsTab, DHCP_IDS.lan, "field-description", "Mine", "scope-save", { description: "Mine" }],
+    ["DDNS", DdnsTab, DHCP_IDS.lan, "field-ddns-ttl", "45", "ddns-save", { ddns: { ttl: 45 } }],
+    ["DHCPv6", ScopeV6Tab, DHCP_IDS.lanV6, "field-preferred", "600", "v6-save", { v6: { preferred_secs: 600 } }],
+  ])("saves the %s tab after an exclusion was added, which changes nothing but the revision of the scope", async (_, Tab, prefix, field, typed, save, saved) => {
+    const before = await getScope(prefix);
+    const [scope, setScope] = createSignal(before);
+    renderRoute(() => <Tab scope={scope()} onSaved={() => {}} />);
+    await screen.findByTestId(field);
+    const [first, last] = prefix === DHCP_IDS.lan ? (["192.0.2.10", "192.0.2.19"] as const) : (["2001:db8:0:10::10", "2001:db8:0:10::19"] as const);
+    await createExclusion(prefix, { first, last });
+    // What the page reads after the event: a new revision, and a count of leases that never stands still.
+    const after = { ...(await getScope(prefix)), leases: 77 };
+    expect(after.revision).toBeGreaterThan(before.revision);
+    setScope(after);
+    change(field, typed);
+    fireEvent.click(screen.getByTestId(save));
+    await waitFor(() => expect(dhcpState().scopes.find((s) => s.prefix === prefix)).toMatchObject(saved));
+    expect(screen.queryByTestId("error-notice")).toBeNull();
   });
 
   it("does not switch on a scope that another person switched off meanwhile", async () => {

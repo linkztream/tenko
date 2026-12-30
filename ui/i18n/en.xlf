@@ -8680,6 +8680,14 @@
       <unit id="discovery.panel.adoption_failed">
         <segment><source>An adoption policy tried to apply it and failed: {error}. A person decides it now.</source></segment>
       </unit>
+      <unit id="discovery.panel.adoption_refused">
+        <notes><note category="description">On a proposal whose automatic adoption failed, when the stored code of the failure alone gives no text.</note></notes>
+        <segment><source>An adoption policy tried to apply it and failed. A person decides it now. If the obstacle remains, it is shown under Suggested change.</source></segment>
+      </unit>
+      <unit id="discovery.panel.adoption_leased">
+        <notes><note category="description">On a proposal whose automatic adoption was refused because another device leases the address.</note></notes>
+        <segment><source>An adoption policy could not apply it: another device has the address on DHCP lease. Tenko does not try again by itself. Approve it when that device has left the address.</source></segment>
+      </unit>
       <unit id="discovery.panel.subject">
         <segment><source>What it is about</source></segment>
       </unit>

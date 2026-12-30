@@ -11,14 +11,14 @@ import { t } from "../../i18n";
 import { mayWriteDhcp } from "../access";
 import { getSettings, updateScope, type Scope } from "../api";
 import { fieldErrors } from "../Parts";
+import { createShownScope } from "../shownScope";
 import { ddnsWords } from "../words";
 import { createZoneChoices, DdnsFields, zoneNameIn } from "./DdnsFields";
 import { ddnsFieldErrors, ddnsOfDraft, draftOfDdns, sameDdns, type DdnsDraft, type DdnsField } from "./model";
 import "./ddns.css";
 
 export function DdnsTab(props: { scope: Scope; onSaved: (scope: Scope) => void }) {
-  // The scope the form shows: a save compares with it and sends its revision, so a change made meanwhile by another person answers 412.
-  const [shown, setShown] = createSignal(untrack(() => props.scope));
+  const [shown, setShown] = createShownScope(() => props.scope);
   const writable = () => mayWriteDhcp();
   const [settings] = createResource(() => getSettings());
   const zones = createZoneChoices();

@@ -411,7 +411,7 @@ export default function JobsView() {
           flashed={(id) => active.flashed(id) || finished.flashed(id)}
           onOpen={open}
           onOpenPage={open}
-          count={{ value: listed().length, noun: t("grid.rows", { count: listed().length }) }}
+          count={{ value: listed().length, noun: t("grid.rows", { count: listed().length }), more: finished.hasMore() }}
           empty={
             <div class="empty">
               <h3>{filtered() && openJobs.known() ? t("jobs.empty.filtered") : t("grid.empty.title")}</h3>

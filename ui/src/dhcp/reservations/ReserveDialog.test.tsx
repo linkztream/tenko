@@ -2,13 +2,15 @@
 // address list's row menu, and from the lease list; the prefill (host, interface, MAC address,
 // client identifier, name), the sentences before the save, the save in one request with one audit
 // record, the reservation shown afterwards, the address inside a pool, the box that asks when
-// another device has the address, the lease that already is a reservation, and who is offered the
-// action.
+// another device has the address, a host that is registered already (found by its name, offered by
+// its MAC address), the lease that already is a reservation, and who is offered the action.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { http, HttpResponse } from "msw";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { audit } from "../../api/mock/audit-store";
 import { ADDRESS_IDS, HOST_IDS, INTERFACE_IDS, ipamState } from "../../api/mock/ipam/api";
+import { server } from "../../api/mock/node";
 import { dhcpLeaseState, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import { paths } from "../../app/paths";
 import { axeViolations } from "../../app/testing/axe";
@@ -90,6 +92,16 @@ function sentence(d: HTMLElement, key: string): string {
 }
 
 const field = (d: HTMLElement, id: string) => within(d).getByTestId(`field-${id}`) as HTMLInputElement & HTMLSelectElement;
+
+/** The dialog opened from the row menu of a lease. */
+async function reserveLease(addr: string): Promise<HTMLElement> {
+  openLeases();
+  await waitFor(async () => expect(await rowActions(row(LEASES, addr))).toContain("reserve"));
+  await rowAction(row(LEASES, addr), "reserve");
+  return dialog();
+}
+
+const unavailable = () => HttpResponse.json({ type: "about:blank", status: 503, code: "ipam.unavailable", title: "Unavailable", detail: "", params: {} }, { status: 503, headers: { "content-type": "application/problem+json" } });
 
 describe("from the address page", () => {
   it("prefills the address's host, interface and MAC address and says what the save changes", async () => {
@@ -214,6 +226,280 @@ describe("from the address page", () => {
   });
 });
 
+describe("a host that is registered already", () => {
+  const TV = "tv-living";
+  const TV_MAC = "00:00:5e:00:53:39";
+  const found = (d: HTMLElement) => within(d).queryAllByTestId("reserve-found").map((b) => b.dataset.key);
+  const find = (d: HTMLElement, text: string) => fireEvent.change(within(d).getByTestId("filter-reserve-find"), { target: { value: text } });
+  /** The reads of the host list, by their query. */
+  const hostReads = (spy: { mock: { calls: unknown[][] } }) =>
+    spy.mock.calls.map(([url]) => new URL(String(url), "http://localhost")).filter((u) => u.pathname === "/api/v1/hosts").map((u) => u.search);
+
+  async function open(ip: string): Promise<HTMLElement> {
+    openAddress(ip);
+    const page = await addressPage(ip);
+    fireEvent.click(await within(page).findByTestId("address-reserve", {}, { timeout: READ_TIMEOUT }));
+    return dialog();
+  }
+
+  it("is found by a part of its name with one search, and the old device's MAC address does not go along", async () => {
+    const spy = vi.spyOn(globalThis, "fetch");
+    const writes = recordWrites();
+    const d = await open("192.0.2.30");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    expect(field(d, "reserve-mac").value).toBe("00:00:5e:00:53:1e");
+    find(d, "tv");
+    await waitFor(() => expect(found(d)).toEqual([TV]));
+    // The search of the host list, a few rows of it: never the whole list.
+    expect(hostReads(spy)).toEqual(["?q=tv&limit=8"]);
+    // Found is not chosen.
+    expect(field(d, "reserve-host").value).toBe(HOST_IDS["printer-1"]);
+    expect(await axeViolations(d)).toEqual([]);
+    fireEvent.click(within(d).getByTestId("reserve-found"));
+    expect(field(d, "reserve-host").value).toBe(HOST_IDS[TV]);
+    expect(document.activeElement).toBe(field(d, "reserve-host"));
+    expect(found(d)).toEqual([]);
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS[TV]));
+    expect(field(d, "reserve-mac").value).toBe(TV_MAC);
+    expect(sentences(d)).toContain("dhcp.reserve.will.interface_mac_kept");
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await within(d).findByTestId("reserve-done");
+    expect(applied(writes()).map((w) => w.body)).toMatchObject([{ host: HOST_IDS[TV], interface: INTERFACE_IDS[TV], mac: TV_MAC }]);
+  });
+
+  it("is offered first when the MAC address typed stands on it, and chosen only by the person", async () => {
+    await api.post("/api/v1/addresses", { body: { ip: "192.0.2.77", dns_name: "box.example.test" } as never });
+    const hosts = ipamState().data.host.size;
+    const writes = recordWrites();
+    const d = await open("192.0.2.77");
+    expect(within(d).queryByTestId("reserve-mac-host")).toBeNull();
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "00-00-5E-00-53-39" } });
+    const offer = await within(d).findByTestId("reserve-mac-host");
+    expect(offer.textContent).toContain("tv-living has this MAC address already.");
+    expect(field(d, "reserve-host").value).toBe("new");
+    expect([...field(d, "reserve-host").options].map((o) => o.value)).toEqual([HOST_IDS[TV], "new"]);
+    expect(await axeViolations(d)).toEqual([]);
+    // Another MAC address, which no host has: no offer stays behind.
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "02:00:5e:10:00:77" } });
+    expect(within(d).queryByTestId("reserve-mac-host")).toBeNull();
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: TV_MAC } });
+    fireEvent.click(within(await within(d).findByTestId("reserve-mac-host")).getByRole("button", { name: "Use tv-living" }));
+    expect(field(d, "reserve-host").value).toBe(HOST_IDS[TV]);
+    expect(field(d, "reserve-mac").value).toBe(TV_MAC);
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS[TV]));
+    expect(within(d).queryByTestId("reserve-mac-host")).toBeNull();
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await within(d).findByTestId("reserve-done");
+    expect(applied(writes()).map((w) => w.body)).toMatchObject([{ host: HOST_IDS[TV], interface: INTERFACE_IDS[TV] }]);
+    expect(ipamState().data.host.size).toBe(hosts);
+  });
+
+  it("is found by its MAC address too, on the interface that has it", async () => {
+    await api.post("/api/v1/hosts/{id}/interfaces", { path: { id: HOST_IDS[TV] as string }, body: { name: "eth9", mac: "02:00:5e:10:00:09" } as never });
+    const d = await open("192.0.2.30");
+    find(d, "02-00-5e-10-00-09");
+    await waitFor(() => expect(found(d)).toEqual([TV]));
+    fireEvent.click(within(d).getByTestId("reserve-found"));
+    expect(field(d, "reserve-mac").value).toBe("02:00:5e:10:00:09");
+    await waitFor(() => expect(field(d, "reserve-iface").selectedOptions[0]?.textContent).toBe("eth9 (02:00:5e:10:00:09)"));
+  });
+
+  it("keeps the dialog and does not save when the interfaces of the host cannot be read", async () => {
+    const d = await open("192.0.2.30");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    server.use(http.get("/api/v1/hosts/:id/interfaces", unavailable));
+    find(d, "tv");
+    fireEvent.click(await within(d).findByTestId("reserve-found"));
+    expect((await within(d).findByTestId("error-notice")).dataset.code).toBe("ipam.unavailable");
+    expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(true);
+    // The host chosen before can be chosen again.
+    server.resetHandlers();
+    fireEvent.change(field(d, "reserve-host"), { target: { value: HOST_IDS["printer-1"] } });
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    expect(within(d).queryByTestId("error-notice")).toBeNull();
+    expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("says when nothing matches, when there are more, and when the search failed", async () => {
+    const d = await open("192.0.2.30");
+    find(d, "no-such-host");
+    expect((await within(d).findByTestId("reserve-find-none")).textContent).toBe("No host matches. Check the spelling, or choose a new host.");
+    for (let i = 0; i < 9; i += 1) await api.post("/api/v1/hosts", { body: { name: `lamp-${i}`, mode: "dynamic" } as never });
+    find(d, "lamp");
+    expect((await within(d).findByTestId("reserve-find-more")).textContent).toBe("More hosts match. Type more of the name.");
+    expect(found(d)).toHaveLength(8);
+    server.use(http.get("/api/v1/hosts", unavailable));
+    find(d, "printer");
+    expect((await within(d).findByTestId("error-notice")).dataset.code).toBe("ipam.unavailable");
+    expect(within(d).queryByTestId("reserve-find-none")).toBeNull();
+  });
+
+  const LAPTOP_MAC = "00:00:5e:00:53:14";
+  const LAPTOP_ID = "01:00:00:5e:00:53:14";
+  const useOffer = async (d: HTMLElement) => fireEvent.click(within(await within(d).findByTestId("reserve-mac-host")).getByRole("button"));
+  const chooseHost = (d: HTMLElement, value: string) => fireEvent.change(field(d, "reserve-host"), { target: { value } });
+
+  it.each([
+    [
+      "offered by its MAC address",
+      async (d: HTMLElement) => {
+        fireEvent.input(field(d, "reserve-mac"), { target: { value: TV_MAC } });
+        await useOffer(d);
+      },
+    ],
+    [
+      "found by its name",
+      async (d: HTMLElement) => {
+        find(d, "tv");
+        fireEvent.click(await within(d).findByTestId("reserve-found"));
+      },
+    ],
+  ])("gets the address that another device leases under its own identity, after the box asked: %s", async (_way, choose) => {
+    const writes = recordWrites();
+    // The lease of laptop-ak, which sends a client identifier.
+    const d = await reserveLease("192.0.2.104");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
+    expect(field(d, "reserve-client-id").value).toBe(LAPTOP_ID);
+    await choose(d);
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS[TV]));
+    expect(field(d, "reserve-mac").value).toBe(TV_MAC);
+    expect(field(d, "reserve-client-id").value).toBe("");
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    const box = await screen.findByTestId("dialog-plan");
+    expect(within(box).getByTestId("reserve-holder").textContent).toContain(LAPTOP_MAC);
+    await confirmPlan();
+    await within(d).findByTestId("reserve-done");
+    expect(applied(writes()).map((w) => w.body)).toEqual([{ ip: "192.0.2.104", vrf: expect.any(String), host: HOST_IDS[TV], interface: INTERFACE_IDS[TV], mac: TV_MAC, status: "active" }]);
+    expect(ipamState().data.interface.get(INTERFACE_IDS[TV] as string)).toMatchObject({ mac: TV_MAC, client_id: null });
+  });
+
+  it("leaves the lease's identifier with the lease's MAC address, and gives both back with its host", async () => {
+    const d = await reserveLease("192.0.2.104");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
+    chooseHost(d, "new");
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual([LAPTOP_MAC, LAPTOP_ID]);
+    // Another device for the new host.
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "02:00:5e:10:00:99" } });
+    expect(field(d, "reserve-client-id").value).toBe("");
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: LAPTOP_MAC } });
+    expect(field(d, "reserve-client-id").value).toBe(LAPTOP_ID);
+    // The TV and back again. Nothing is filled in, and nobody offered, before the interfaces of the TV are read.
+    find(d, "tv");
+    fireEvent.click(await within(d).findByTestId("reserve-found"));
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual(["", ""]);
+    expect(within(d).queryByTestId("reserve-mac-host")).toBeNull();
+    await waitFor(() => expect(field(d, "reserve-mac").value).toBe(TV_MAC));
+    chooseHost(d, HOST_IDS["laptop-ak"] as string);
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual([LAPTOP_MAC, LAPTOP_ID]);
+  });
+
+  it("gets the lease's address on the interface that has the lease's MAC address, when it is chosen in the list", async () => {
+    // The client of 192.0.2.108 has no reservation, so the dialog opens with a new host and offers this one.
+    await api.post("/api/v1/hosts/{id}/interfaces", { path: { id: HOST_IDS[TV] as string }, body: { name: "wlan0", mac: "00:00:5e:00:53:18" } as never });
+    const lease = dhcpLeaseState().leases.find((l) => l.addr === "192.0.2.108")!;
+    server.use(http.get("/api/v1/dhcp/leases", () => HttpResponse.json({ items: [{ ...lease, reserved: false }], next_cursor: null, revision: 1 })));
+    const d = await reserveLease("192.0.2.108");
+    expect(field(d, "reserve-host").value).toBe("new");
+    await within(d).findByTestId("reserve-mac-host");
+    chooseHost(d, HOST_IDS[TV] as string);
+    await waitFor(() => expect(field(d, "reserve-iface").selectedOptions[0]?.textContent).toBe("wlan0 (00:00:5e:00:53:18)"));
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual(["00:00:5e:00:53:18", "01:00:00:5e:00:53:18"]);
+  });
+
+  it("does not get the device of the lease as a new interface when it has several of its own", async () => {
+    await api.post("/api/v1/hosts/{id}/interfaces", { path: { id: HOST_IDS[TV] as string }, body: { name: "eth9", mac: "02:00:5e:10:00:09" } as never });
+    const d = await reserveLease("192.0.2.104");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
+    find(d, "tv");
+    fireEvent.click(await within(d).findByTestId("reserve-found"));
+    // Its two interfaces and "A new interface", which is chosen.
+    await waitFor(() => expect(field(d, "reserve-iface").options).toHaveLength(3));
+    expect(field(d, "reserve-iface").value).toBe("new");
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual(["", ""]);
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    expect((await within(d).findByTestId("field-error")).textContent).toBe("A reservation needs a MAC address or a client identifier.");
+    // The person says which interface: it comes with its own MAC address.
+    fireEvent.change(field(d, "reserve-iface"), { target: { value: INTERFACE_IDS[TV] } });
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual([TV_MAC, ""]);
+    chooseHost(d, "new");
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual([LAPTOP_MAC, LAPTOP_ID]);
+  });
+
+  it("keeps its own client identifier, and does not get the one of the host chosen before", async () => {
+    const data = ipamState().data;
+    const [printer, tv] = [INTERFACE_IDS["printer-1"] as string, INTERFACE_IDS[TV] as string];
+    data.interface.set(printer, { ...data.interface.get(printer)!, client_id: "ff00aa" });
+    data.interface.set(tv, { ...data.interface.get(tv)!, client_id: "ff00bb" });
+    const d = await open("192.0.2.30");
+    await waitFor(() => expect(field(d, "reserve-client-id").value).toBe("ff00aa"));
+    find(d, "tv");
+    fireEvent.click(await within(d).findByTestId("reserve-found"));
+    await waitFor(() => expect(field(d, "reserve-client-id").value).toBe("ff00bb"));
+    chooseHost(d, "new");
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual(["", ""]);
+  });
+
+  it.each([
+    ["name", "printer", "eth0 (00:00:5e:00:53:1e)", "00:00:5e:00:53:1e"],
+    ["MAC address", "00:00:5e:00:53:1e", "eth0 (00:00:5e:00:53:1e)", "00:00:5e:00:53:1e"],
+    ["MAC address of its other interface", "02:00:5e:10:00:09", "eth9 (02:00:5e:10:00:09)", "02:00:5e:10:00:09"],
+  ])("stays as it is when the person finds the host that is chosen already, by its %s", async (_what, text, iface, mac) => {
+    await api.post("/api/v1/hosts/{id}/interfaces", { path: { id: HOST_IDS["printer-1"] as string }, body: { name: "eth9", mac: "02:00:5e:10:00:09" } as never });
+    const writes = recordWrites();
+    const d = await open("192.0.2.30");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    find(d, text);
+    await waitFor(() => expect(found(d)).toEqual(["printer-1"]));
+    fireEvent.click(within(d).getByTestId("reserve-found"));
+    expect(found(d)).toEqual([]);
+    const chosen = field(d, "reserve-iface").selectedOptions[0];
+    expect(chosen?.textContent).toBe(iface);
+    expect(field(d, "reserve-mac").value).toBe(mac);
+    expect(sentences(d)).toContain("dhcp.reserve.will.interface_mac_kept");
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await within(d).findByTestId("reserve-done");
+    expect(applied(writes()).map((w) => w.body)).toMatchObject([{ host: HOST_IDS["printer-1"], interface: chosen?.value, mac }]);
+  });
+
+  it("is chosen with Enter, which in the search field only searches", async () => {
+    const d = await open("192.0.2.30");
+    find(d, "tv");
+    // fireEvent answers false when the page stopped what the key does by itself.
+    expect(fireEvent.keyDown(await within(d).findByTestId("reserve-found"), { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(within(d).getByTestId("filter-reserve-find"), { key: "Enter" })).toBe(false);
+  });
+
+  it("is neither offered nor found when it is decommissioned, and the search says so", async () => {
+    await api.post("/api/v1/hosts/{id}/decommission", { path: { id: HOST_IDS[TV] as string }, body: {} as never });
+    const d = await open("192.0.2.30");
+    find(d, TV_MAC);
+    expect((await within(d).findByTestId("reserve-find-retired")).textContent).toBe("tv-living has this MAC address, but it is decommissioned. Reinstate that host first, or choose a new host.");
+    expect(found(d)).toEqual([]);
+    expect(within(d).queryByTestId("reserve-find-none")).toBeNull();
+    // Its successor has the same MAC address: the two are found together, and one is offered.
+    await api.post("/api/v1/hosts", { body: { name: "tv-new", mode: "dynamic", interfaces: [{ name: "eth0", mac: TV_MAC }] } as never });
+    find(d, "00-00-5e-00-53-39");
+    await waitFor(() => expect(found(d)).toEqual(["tv-new"]));
+    expect(within(d).queryByTestId("reserve-find-retired")).toBeNull();
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: TV_MAC } });
+    expect((await within(d).findByTestId("reserve-mac-host")).textContent).toContain("tv-new");
+    expect(within(d).getAllByTestId("reserve-mac-host")).toHaveLength(1);
+  });
+
+  it("says when it could not check who has the MAC address, and still saves", async () => {
+    const d = await open("192.0.2.30");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    expect(within(d).queryByTestId("reserve-mac-unread")).toBeNull();
+    server.use(http.get("/api/v1/search", unavailable));
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "02:00:5e:10:00:99" } });
+    expect((await within(d).findByTestId("reserve-mac-unread")).textContent).toBe("Tenko could not check if a host has this MAC address already. Search for the device by name before you create a new host.");
+    expect(await axeViolations(d)).toEqual([]);
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await within(d).findByTestId("reserve-done");
+  });
+});
+
 describe("from a reservation keyed by a Windows key", () => {
   it("prefills the lease's own identifier, never the key, and warns when the key is typed again", async () => {
     // The host of 192.0.2.41 as an import left it: the key on the interface, no MAC address.
@@ -299,7 +585,7 @@ describe("from the lease list", () => {
     const d = await printerDialog();
     // The old sentence said that the device keeps the address until its lease ends.
     expect(sentences(d)).toEqual(["host_mode", "interface_mac_kept", "address_kept", "keyed_mac", "scope_served"].map((k) => `dhcp.reserve.will.${k}`));
-    const said = `192.0.2.30 is in use by another device, until ${formatDateTime(lease.ends)} at the latest. If you reserve it anyway, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to 192.0.2.30 at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.`;
+    const said = `192.0.2.30 is in use by another device, until ${formatDateTime(lease.ends)} at the latest. Once it is reserved, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to 192.0.2.30 at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.`;
 
     fireEvent.click(within(d).getByTestId("form-submit"));
     const box = await screen.findByTestId("dialog-plan");
@@ -323,15 +609,39 @@ describe("from the lease list", () => {
   });
 
   it("asks when a leased address is reserved for another device than the lease's", async () => {
+    // The client of 192.0.2.108 sends a client identifier, which does not go along to the other device.
+    const d = await reserveLease("192.0.2.108");
+    expect(field(d, "reserve-client-id").value).toBe("01:00:00:5e:00:53:18");
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "02:00:5e:10:00:99" } });
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    const box = await screen.findByTestId("dialog-plan");
+    expect(within(box).getByTestId("reserve-holder").textContent).toContain("00:00:5e:00:53:18");
+  });
+
+  it("fills in the host of the address without the client identifier of another device that leases it", async () => {
+    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.30" });
+    const d = await reserveLease("192.0.2.30");
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    expect([field(d, "reserve-mac").value, field(d, "reserve-client-id").value]).toEqual(["00:00:5e:00:53:1e", ""]);
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    const box = await screen.findByTestId("dialog-plan");
+    expect(within(box).getByTestId("reserve-holder").textContent).toBe("The other device: old-box 00:00:5e:00:53:77.");
+  });
+
+  it("names the device that has the address typed instead of the lease's", async () => {
+    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.88" });
     openLeases();
     await waitFor(async () => expect(await rowActions(row(LEASES, "192.0.2.101"))).toContain("reserve"));
     await rowAction(row(LEASES, "192.0.2.101"), "reserve");
     const d = await dialog();
-    fireEvent.input(field(d, "reserve-mac"), { target: { value: "02:00:5e:10:00:99" } });
-    fireEvent.input(field(d, "reserve-client-id"), { target: { value: "" } });
+    fireEvent.input(field(d, "reserve-ip"), { target: { value: "192.0.2.88" } });
+    fireEvent.change(field(d, "reserve-ip"));
     fireEvent.click(within(d).getByTestId("form-submit"));
     const box = await screen.findByTestId("dialog-plan");
-    expect(within(box).getByTestId("reserve-holder").textContent).toContain("00:00:5e:00:53:11");
+    expect(within(box).getByTestId("reserve-holder").textContent).toBe("The other device: old-box 00:00:5e:00:53:77.");
+    await confirmPlan();
+    await within(d).findByTestId("reserve-done");
+    expect(within(d).getByRole("heading", { name: "Reserve 192.0.2.88 in DHCP" })).toBeTruthy();
   });
 
   it("asks when the lease is of the same MAC address and the reservation by another client identifier", async () => {
@@ -375,6 +685,17 @@ describe("from the lease list", () => {
     const free = await open("192.0.2.49");
     expect(field(free.d, "reserve-mac").value).toBe("00:00:5e:00:53:29");
     free.view.unmount();
+    // A stored lease that has ended holds nothing: the help of the field promises the same.
+    const ended = grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.49" });
+    Object.assign(dhcpLeaseState().leases.find((l) => l.addr === ended.addr)!, { state: "expired", ends: "2026-01-01T00:00:00Z" });
+    const after = await open("192.0.2.49");
+    expect(field(after.d, "reserve-mac").value).toBe("00:00:5e:00:53:29");
+    after.view.unmount();
+    // The server says whether a lease has ended, not the clock of the browser, which can run ahead.
+    Object.assign(dhcpLeaseState().leases.find((l) => l.addr === ended.addr)!, { state: "active" });
+    const ahead = await open("192.0.2.49");
+    expect(field(ahead.d, "reserve-mac").value).toBe("");
+    ahead.view.unmount();
     // The same address on lease, and one on a host whose interface has no MAC address.
     grantMockLease({ mac: "00:00:5e:00:53:29", hostname: "old-box", addr: "192.0.2.49" });
     const leased = await open("192.0.2.49");
@@ -386,6 +707,39 @@ describe("from the lease list", () => {
     data.interface.set(id, { ...data.interface.get(id)!, mac: null });
     grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
     expect(field(await printerDialog(), "reserve-mac").value).toBe("");
+  });
+
+  it("fills in no client identifier that Tenko guessed: the MAC address reserves the address for the device", async () => {
+    const lease = dhcpLeaseState().leases.find((l) => l.addr === "192.0.2.106")!;
+    expect(lease).toMatchObject({ adopted: { guessed: true }, client: { client_id: "0100005e005316" } });
+    openLeases();
+    await waitFor(async () => expect(await rowActions(row(LEASES, "192.0.2.106"))).toContain("reserve"));
+    await rowAction(row(LEASES, "192.0.2.106"), "reserve");
+    const d = await dialog();
+    expect(field(d, "reserve-mac").value).toBe("00:00:5e:00:53:16");
+    expect(field(d, "reserve-client-id").value).toBe("");
+    expect(within(d).getByTestId("reserve-guessed").textContent).toBe("Tenko took this lease over and guessed how the device identifies itself. Check the MAC address, and leave the client identifier empty.");
+    expect(await axeViolations(d)).toEqual([]);
+  });
+
+  it("fills in the identifier of a client that a takeover knows, and no MAC address that is none", async () => {
+    const leases = dhcpLeaseState().leases;
+    const mark = leases.find((l) => l.addr === "192.0.2.106")!.adopted!;
+    Object.assign(leases.find((l) => l.addr === "192.0.2.104")!, { adopted: { ...mark, guessed: false } });
+    Object.assign(leases.find((l) => l.addr === "192.0.2.106")!, { client: { htype: 1, chaddr: "", client_id: "01000102030405060708" } });
+    const view = openLeases();
+    await waitFor(async () => expect(await rowActions(row(LEASES, "192.0.2.104"))).toContain("reserve"));
+    await rowAction(row(LEASES, "192.0.2.104"), "reserve");
+    const known = await dialog();
+    expect(field(known, "reserve-client-id").value).toBe("01:00:00:5e:00:53:14");
+    expect(within(known).queryByTestId("reserve-guessed")).toBeNull();
+    view.unmount();
+    openLeases();
+    await waitFor(async () => expect(await rowActions(row(LEASES, "192.0.2.106"))).toContain("reserve"));
+    await rowAction(row(LEASES, "192.0.2.106"), "reserve");
+    const longer = await dialog();
+    expect(field(longer, "reserve-mac").value).toBe("");
+    expect(field(longer, "reserve-client-id").value).toBe("");
   });
 
   it("names a new host after the lease's host name", async () => {

@@ -4,7 +4,8 @@
 // MAC or client identifier. The first host's page shows its reservation in the served scope with
 // no lease yet; once a relay agent of the test (support/dhcp-client.ts) took the lease for the
 // host's MAC, the block shows the reserved address leased and active, without a reload. The second
-// host shows the IPAM-18 case: no identity, so no reservation. Swedish rendering of the block.
+// host shows the IPAM-18 case: no identity, so no reservation. A leased address is reserved for a
+// registered host, which the dialog finds and offers. Swedish rendering of the block.
 //
 // NO FAKES: the IPAM, scope and lease routes, the DHCP engine and its feed from the store are the
 // real ones. Documentation values only: 192.0.2.0/24, MAC 00:00:5e:00:53:xx.
@@ -14,7 +15,8 @@ import type { Api, Schemas } from "./support/api";
 import { arrangeScope } from "./support/dhcp";
 import { freeDhcpPorts, RelayClient, type DhcpPorts } from "./support/dhcp-client";
 import { expectRendered } from "./support/i18n";
-import { withKey } from "./support/ui";
+import { rowMenuItem } from "./support/ipam";
+import { gridRow, withKey } from "./support/ui";
 
 /** The server runs the role on ports found for this test; a relay agent is bound to the reply port. */
 const test = base.extend<{ ports: DhcpPorts; relay: RelayClient }>({
@@ -97,6 +99,44 @@ test("a reserved host without a MAC address or client identifier has no reservat
   const row = withKey(page.getByTestId("host-reservations"), "host-reservation", "192.0.2.21");
   await expect(row).toHaveAttribute("data-state", "no_identity");
   await expect(row.getByTestId("host-reservation-identity")).toHaveAttribute("data-kind", "none");
+});
+
+test("a leased address is reserved for a host that is registered: found by its name, offered by its MAC address", async ({ page, api, signedIn, relay }) => {
+  void signedIn;
+  await arrange(api);
+  const TABLET = "tablet.example.test";
+  const TABLET_MAC = "00:00:5e:00:53:31";
+  const tablet = (await api.post<Schemas["WriteResponse_Host"]>("/hosts", { name: TABLET, mode: "dynamic", interfaces: [{ name: "wlan0", mac: TABLET_MAC }] })).item!;
+  const hosts = async () => (await api.get<Items<Schemas["Host"]>>("/hosts")).items.length;
+  const before = await hosts();
+  const leased = await relay.dora({ mac: "00:00:5e:00:53:32", hostname: "old-box", network: NETWORK });
+
+  await page.goto("/dhcp/leases");
+  await gridRow(page, "dhcp-leases", leased).getByRole("button", { name: /Actions for/ }).click();
+  await rowMenuItem(page, "reserve").click();
+  const dialog = page.getByTestId("dialog-reserve");
+  await dialog.getByTestId("filter-reserve-find").fill("tabl");
+  // The old device sends a client identifier: it stays behind when another device is chosen, with the keyboard here.
+  const [mac, clientId] = [dialog.getByTestId("field-reserve-mac"), dialog.getByTestId("field-reserve-client-id")];
+  await expect(clientId).toHaveValue("01:00:00:5e:00:53:32");
+  await withKey(dialog, "reserve-found", TABLET).press("Enter");
+  await expect(mac).toHaveValue(TABLET_MAC);
+  await expect(clientId).toHaveValue("");
+  await dialog.getByTestId("field-reserve-host").selectOption("new");
+  await expect(clientId).toHaveValue("01:00:00:5e:00:53:32");
+  await mac.fill(TABLET_MAC.toUpperCase().replaceAll(":", "-"));
+  const offer = dialog.getByTestId("reserve-mac-host");
+  await expect(offer).toContainText(TABLET);
+  await offer.getByRole("button").click();
+  await expect(dialog.getByTestId("field-reserve-host").locator("option:checked")).toContainText(TABLET);
+  await expect(dialog.getByTestId("field-reserve-iface").locator("option:checked")).toContainText("wlan0");
+  await dialog.getByTestId("form-submit").click();
+  await expect(page.getByTestId("reserve-holder")).toContainText("old-box 00:00:5e:00:53:32");
+  await page.getByTestId("plan-confirm").click();
+  await expect(dialog.getByTestId("reserve-done")).toBeVisible();
+  expect(await hosts()).toBe(before);
+  const interfaces = await api.get<Items<Schemas["Interface"]>>(`/hosts/${tablet.id}/interfaces`);
+  expect(interfaces.items.map((i) => [i.name, i.mac, i.client_id ?? null])).toEqual([["wlan0", TABLET_MAC, null]]);
 });
 
 test.describe("in Swedish", () => {

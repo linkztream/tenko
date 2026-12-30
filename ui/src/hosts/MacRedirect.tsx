@@ -2,23 +2,19 @@
 // link from elsewhere). One match opens the host; several are listed; none says so.
 import { A, Navigate, useParams } from "@solidjs/router";
 import { createResource, For, Match, Switch } from "solid-js";
-import { api } from "../api/client";
 import { decodeSegment, paths } from "../app/paths";
 import { Mac } from "../components/Addr";
 import { ErrorNotice } from "../components/Notice";
 import { t } from "../i18n";
 import { IpamNav } from "../ipam/IpamNav";
+import { hostsWithMac } from "./byMac";
 import { normalizeMac } from "./HostForm";
 
 export default function MacRedirect() {
   const params = useParams();
   const mac = () => normalizeMac(decodeSegment(params.mac)) ?? decodeSegment(params.mac);
-  const [hosts] = createResource(mac, async (m) => {
-    const hits = await api.get("/api/v1/search", { query: { q: m, limit: 50 } });
-    const ids = hits.items.filter((h) => h.item.kind === "interface" && h.item.data.mac === m).map((h) => (h.item.data as { host: string }).host);
-    // A host that cannot be read fails the page: the cached reader answers null, which would read as "no host".
-    return Promise.all([...new Set(ids)].map((id) => api.get("/api/v1/hosts/{id}", { path: { id } })));
-  });
+  // A host that cannot be read fails the page: the cached reader answers null, which would read as "no host".
+  const [hosts] = createResource(mac, hostsWithMac);
   // An errored resource throws when it is read; the error is shown by the notice.
   const list = () => (hosts.error ? undefined : hosts.latest);
   return (

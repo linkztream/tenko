@@ -79,10 +79,36 @@ function first(values: readonly (string | null | undefined)[]): string {
   return "";
 }
 
-/** The MAC address the dialog starts from: the interface's, else the lease's, else the observed one. */
-export function macPrefill(sources: { interfaceMac?: string | null; leaseMac?: string | null; observedMac?: string | null }): string {
-  const mac = first([sources.interfaceMac, sources.leaseMac, sources.observedMac]);
+/** The device the dialog was opened for: the lease's client, or what discovery saw at the address. */
+export interface Device {
+  mac: string;
+  clientId: string;
+}
+
+/** The MAC address of that device: the lease's, else the observed one. */
+export function macPrefill(sources: { leaseMac?: string | null; observedMac?: string | null }): string {
+  const mac = first([sources.leaseMac, sources.observedMac]);
   return checkMac(mac) ?? mac;
+}
+
+/** Whether the device may stand on the interface: it is there already, or nothing says which device is. */
+function mayBe(device: Device, iface: InterfaceChoice): boolean {
+  const own = [iface.mac, iface.client_id, iface.windows_key].map((v) => hexDigits(v ?? "")).filter((v) => v !== "");
+  const id = hexDigits(device.clientId);
+  // A Windows key is the client identifier without its type octet, which is the MAC address of most clients.
+  return own.length === 0 || own.some((v) => v === hexDigits(device.mac) || v === id || v === id.slice(2));
+}
+
+/**
+ * The MAC address and the client identifier of the form. What the person typed counts. What the dialog
+ * fills in belongs to one device: the interface's own values, and those of the device the dialog was opened
+ * for only where it may stand on the interface. Its client identifier never goes with another MAC address.
+ */
+export function identityFields(typed: { mac?: string | undefined; clientId?: string | undefined }, iface: InterfaceChoice | undefined, device: Device): Device {
+  const from = !iface || mayBe(device, iface) ? device : undefined;
+  const mac = typed.mac ?? (from?.mac || iface?.mac || "");
+  const same = !typed.mac?.trim() || checkMac(typed.mac) === device.mac;
+  return { mac, clientId: typed.clientId ?? ((same && from?.clientId) || iface?.client_id || "") };
 }
 
 /**

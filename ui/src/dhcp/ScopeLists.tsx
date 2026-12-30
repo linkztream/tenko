@@ -30,8 +30,8 @@ import {
   type PoolSet,
   type Scope,
 } from "./api";
-import { LeaseChoice, leaseProblem } from "./LeaseFields";
-import { checkExclusion, draftOfLease, isV6, leaseOfDraft, networkOf, rangeBits, type LeaseDraft, type LeaseField } from "./model";
+import { LeaseChoice, leaseProblem, PreferredCut } from "./LeaseFields";
+import { checkExclusion, draftOfLease, isV6, leaseOfDraft, networkOf, rangeBits, secsOf, type LeaseDraft, type LeaseField } from "./model";
 import { OptionSetDialog } from "./options/OptionSetDialog";
 import { describedBy, DhcpProblem, errorFor, Field, fieldErrors, hasField, unavailable } from "./Parts";
 import { PdPools } from "./v6/PdPools";
@@ -43,7 +43,7 @@ const SERVER_LEASE = { default_secs: 86_400, min_secs: 3600, max_secs: 604_800 }
 // ---------------------------------------------------------------------------------
 // Pools
 
-function PoolDialog(props: { pool: Pool; classes: readonly DhcpClass[]; /** A pool of a DHCPv6 scope admits no classes. */ v6?: boolean | undefined; onClose: () => void; onDone: () => void }) {
+function PoolDialog(props: { pool: Pool; classes: readonly DhcpClass[]; /** The scope of a DHCPv6 pool: such a pool admits no classes. */ v6?: Scope | undefined; onClose: () => void; onDone: () => void }) {
   const pool = untrack(() => props.pool);
   const [settings] = createResource(() => getSettings());
   const serverLease = () => (settings.error ? SERVER_LEASE : (settings.latest?.lease ?? SERVER_LEASE));
@@ -116,6 +116,9 @@ function PoolDialog(props: { pool: Pool; classes: readonly DhcpClass[]; /** A po
           errors={leaseErrors()}
           serverWords={t("dhcp.pool.lease_inherit_help")}
         />
+        <Show when={!inherit()}>
+          <PreferredCut preferred={props.v6?.v6?.preferred_secs} valid={secsOf(lease().default)} />
+        </Show>
         <Show when={errorFor(errors(), "lease")}>
           <span class="help bad" data-testid="field-error" data-field="lease">
             {errorFor(errors(), "lease")}
@@ -241,7 +244,7 @@ export function PoolsTab(props: { scope: Scope }) {
       <Show when={dialog()} keyed>
         {(d) =>
           d.kind === "edit" ? (
-            <PoolDialog pool={d.pool} classes={classList()} v6={isV6(props.scope)} onClose={() => close(false)} onDone={() => close(true)} />
+            <PoolDialog pool={d.pool} classes={classList()} v6={isV6(props.scope) ? props.scope : undefined} onClose={() => close(false)} onDone={() => close(true)} />
           ) : d.kind === "options" ? (
             <OptionSetDialog
               owner={`pool:${d.pool.range}`}

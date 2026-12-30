@@ -5,7 +5,7 @@
 // the scope's policies that set a boot file per client type, with a dialog that adds one (a class,
 // a policy and its option 67).
 import { A } from "@solidjs/router";
-import { createEffect, createResource, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Show } from "solid-js";
 import { createLiveQuery, latest } from "../../api/live";
 import { ApiError, errorMessage } from "../../api/problem";
 import { Icon } from "../../components/Icon";
@@ -14,6 +14,7 @@ import { toast } from "../../components/toast";
 import { t } from "../../i18n";
 import { mayWriteDhcp } from "../access";
 import { getOptionSet, listClasses, listPolicies, putOptionSet, type DhcpClass, type OptionSet, type Policy, type Scope } from "../api";
+import { unseen } from "../model";
 import { dhcpPaths } from "../paths";
 import { conditionWords } from "../words";
 import { AddBootDialog, problemMessage } from "./AddBootDialog";
@@ -38,12 +39,28 @@ function fieldOfError(err: unknown): BootField | undefined {
   return Number.isInteger(code) ? fieldOfCode(code) : undefined;
 }
 
+/** A read that failed, with the button that reads again. */
+function ReadAgain(props: { error: unknown; busy: boolean; testid: string; onRetry: () => void }) {
+  return (
+    <Show when={props.error}>
+      <ErrorNotice error={props.error} />
+      <div>
+        <button type="button" class="btn sm" disabled={props.busy} data-testid={props.testid} onClick={() => props.onRetry()}>
+          {t("common.action.retry")}
+        </button>
+      </div>
+    </Show>
+  );
+}
+
 /** One input of the form: its label, what it is for, and where its value comes from while it is empty. */
 function BootInput(props: {
   field: BootField;
   value: string;
   /** The server's text for this option; undefined when the server sets none or could not be read. */
   server: string | undefined;
+  /** Whether the field shows a stored text that holds something it cannot show. */
+  hidden: boolean;
   /** Whether the server's option set was read, so that "none" can be said. */
   serverKnown: boolean;
   error: string | undefined;
@@ -64,7 +81,7 @@ function BootInput(props: {
         autocomplete="off"
         inputmode={props.field === "pxe_reboot" ? "numeric" : undefined}
         aria-invalid={props.error ? "true" : undefined}
-        aria-describedby={`dhcp-f-${id()}-help`}
+        aria-describedby={props.hidden ? `dhcp-f-${id()}-help dhcp-f-${id()}-hidden` : `dhcp-f-${id()}-help`}
         data-testid={`field-${id()}`}
         onInput={(e) => props.onInput(e.currentTarget.value)}
       />
@@ -76,6 +93,11 @@ function BootInput(props: {
       <span class="help" id={`dhcp-f-${id()}-help`}>
         {t(`dhcp.boot.hint.${props.field}`)}
       </span>
+      <Show when={props.hidden}>
+        <span class="help" id={`dhcp-f-${id()}-hidden`} data-testid="boot-hidden" data-field={id()}>
+          {t("dhcp.boot.hidden")}
+        </span>
+      </Show>
       <Show when={empty() && props.serverKnown}>
         <span class="help" data-testid="boot-inherited" data-field={id()} data-server={props.server ?? ""}>
           {props.server !== undefined ? t("dhcp.boot.inherited", { value: props.server }) : t("dhcp.boot.inherited_none")}
@@ -147,12 +169,16 @@ function BootForm(props: { scope: Scope }) {
     }
   };
 
+  /** The stored texts, to tell the fields that nobody has changed. */
+  const stored = createMemo(() => draftOfSet(latest(set)?.values ?? []));
+
   const input = (field: BootField) => (
     <BootInput
       field={field}
       value={draft()[field]}
       server={serverDraft()?.[field] || undefined}
       serverKnown={serverDraft() !== undefined}
+      hidden={draft()[field] === stored()[field] && unseen(draft()[field])}
       error={errors()[field]}
       readOnly={!writable() || busy()}
       onInput={(value) => setDraft((d) => ({ ...d, [field]: value }))}
@@ -160,7 +186,7 @@ function BootForm(props: { scope: Scope }) {
   );
 
   return (
-    <Show when={latest(set)} fallback={<ErrorNotice error={set.error} />}>
+    <Show when={latest(set)} fallback={<ReadAgain error={set.error} busy={set.loading} testid="boot-retry" onRetry={() => void refetch()} />}>
       <form class="dhcp-form boot-form" data-testid="boot-form" novalidate onSubmit={(e) => void save(e)}>
         <div class="field-row">
           {input("next_server")}
@@ -210,7 +236,7 @@ function BootPolicies(props: { scope: Scope }) {
 
   return (
     <>
-      <ErrorNotice error={query.value.error} />
+      <ReadAgain error={query.value.error} busy={query.value.loading} testid="boot-policies-retry" onRetry={query.refetch} />
       <Show when={data()}>
         <Show
           when={rows().length > 0}

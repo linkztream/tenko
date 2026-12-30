@@ -1,10 +1,12 @@
 // The dialog that reserves an address in DHCP (docs/dhcp.md, section 12.1), opened from the IPAM
 // address page, the address list's row menu and the lease list. A reservation is derived from
-// IPAM's rows, so the dialog collects them: the host (the address's, the lease's client's, or a
-// new one with a name prefilled from the address's DNS name, the lease's host name or what the
-// observations saw), the interface (one of the host's, or a new one), the MAC address (prefilled
-// from the interface, the lease the dialog was opened from or, where no lease is, the observations)
-// and an optional client identifier, and the status (an active address stays active). Before the
+// IPAM's rows, so the dialog collects them: the host (the address's, the lease's client's, one that
+// the person finds by its name or MAC address, or a new one with a name prefilled from the address's
+// DNS name, the lease's host name or what the observations saw), the interface (one of the host's,
+// or a new one), the MAC address (prefilled from the interface, the lease the dialog was opened from
+// or, where no lease is, the observations; a host that has it already is offered, never chosen)
+// and an optional client identifier (what the dialog fills in belongs to one device and stays behind
+// when another one is chosen), and the status (an active address stays active). Before the
 // save it says in sentences what will change, and asks when another device has the address: the
 // save is tried as a dry run first. An address inside a DHCP pool is reserved as any other: the
 // pool keeps it for its client (IPAM-23). The save is one request (`POST /addresses/{id}/reserve`, or
@@ -15,6 +17,7 @@
 import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, on, Show } from "solid-js";
 import { api } from "../../api/client";
+import { latest } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import { ApiError, isApiError } from "../../api/problem";
 import type { AddressRow, Host, Interface } from "../../api/types";
@@ -23,19 +26,23 @@ import { Dialog } from "../../components/Dialog";
 import { ErrorNotice, Notice } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { getSubject } from "../../discovery/api";
+import { hostsWithMac } from "../../hosts/byMac";
 import { t, tDynamic } from "../../i18n";
 import { containsIp, parseCidr, parseIp } from "../../ipam/ip";
 import { warningText, writeQuery } from "../../ipam/plan/describe";
 import { PlanDialog, type SendOptions } from "../../ipam/plan/PlanDialog";
 import { listScopes, type Scope } from "../api";
-import type { Lease } from "../leases/model";
-import { clientIdOf, clientMac, macOf } from "../leases/model";
+import { leaseHolder } from "../leases/api";
+import { TextFilter } from "../leases/Filters";
+import { clientIdOf, colons, holds, macOf, type Lease } from "../leases/model";
+import { checkMac } from "../model";
 import { describedBy, Field } from "../Parts";
 import { dhcpPaths } from "../paths";
 import HostReservations, { optional, roleServes } from "./HostReservations";
 import {
   DEFAULT_INTERFACE,
   draftProblems,
+  identityFields,
   macPrefill,
   namePrefill,
   preview,
@@ -77,9 +84,9 @@ interface Loaded {
   hosts: HostChoice[];
   leaseMac: string | undefined;
   leaseClientId: string | undefined;
+  /** Whether the lease's client identity is a guess of a takeover: it is not filled in as the device's own. */
+  guessed: boolean;
   leaseHostname: string | undefined;
-  /** The device that has the address now, when the person may read leases. */
-  holder: string | undefined;
   observedMac: string | undefined;
   observedName: string | undefined;
 }
@@ -92,10 +99,30 @@ function localized(args: Readonly<Record<string, string>> | undefined): Record<s
   return out;
 }
 
+const hostWords = (h: HostChoice) => t("dhcp.reserve.host_option", { name: h.name, mode: tDynamic(`dhcp.reserve.mode.${h.mode}`) ?? h.mode });
+
 /** The IPAM address with this value in the VRF, with its host. */
 async function findAddress(ip: string, vrf: string): Promise<AddressRow | undefined> {
   const page = await api.get("/api/v1/addresses", { query: { q: ip, vrf, expand: "host", limit: 50 } });
   return page.items.find((a) => a.ip === ip && !a.meta.deleted);
+}
+
+/** How many hosts the search shows: enough to choose from, and never the whole list. */
+const FOUND_LIMIT = 8;
+
+/** Whether a reservation can go to the host. */
+const inUse = (h: Host) => !h.meta.deleted && !h.decommissioned;
+
+/** The hosts whose name holds the text, or that have it as a MAC address; `retired` is a decommissioned one when no other has it. */
+async function findHosts(text: string): Promise<{ hosts: readonly HostChoice[]; more: boolean; mac?: string; retired?: string | undefined }> {
+  const mac = checkMac(text);
+  if (mac) {
+    const all = await hostsWithMac(mac);
+    const hosts = all.filter(inUse);
+    return { hosts, more: false, mac, retired: hosts.length === 0 ? all.find((h) => !h.meta.deleted)?.name : undefined };
+  }
+  const page = await api.get("/api/v1/hosts", { query: { q: text, limit: FOUND_LIMIT } });
+  return { hosts: page.items, more: !!page.next_cursor };
 }
 
 async function load(source: ReserveSource): Promise<Loaded> {
@@ -104,11 +131,11 @@ async function load(source: ReserveSource): Promise<Loaded> {
   const address = source.address ?? (await optional(findAddress(ip, vrf)));
   const prefix = address?.prefix ?? place.prefix;
   const signal = new AbortController().signal;
-  const [scopes, serving, current, observed, leaseHost] = await Promise.all([
+  const [scopes, serving, held, observed, leaseHost] = await Promise.all([
     listScopes(),
     optional(roleServes(signal)),
-    // null: no lease; undefined: not known.
-    lease ?? api.get("/api/v1/dhcp/leases/{addr}", { path: { addr: ip }, query: { vrf } }).catch((err: unknown) => (isApiError(err, "dhcp.lease.not_found") ? null : undefined)),
+    // A lease that could not be read may hold the address.
+    lease ? true : api.get("/api/v1/dhcp/leases/{addr}", { path: { addr: ip }, query: { vrf } }).then(holds, (err: unknown) => !isApiError(err, "dhcp.lease.not_found")),
     optional(getSubject(ip)),
     lease?.host ? optional(api.get("/api/v1/hosts/{id}", { path: { id: lease.host } })) : Promise.resolve(undefined),
   ]);
@@ -117,7 +144,10 @@ async function load(source: ReserveSource): Promise<Loaded> {
   if (own) hosts.push({ id: own.id, name: own.name, mode: own.mode });
   if (leaseHost && !leaseHost.meta.deleted && !hosts.some((h) => h.id === leaseHost.id)) hosts.push({ id: leaseHost.id, name: leaseHost.name, mode: leaseHost.mode });
   // Never the device that has the address: a quick yes would reserve it for the old one.
-  const seen = lease || (current === null && !address?.interface) ? observed?.summary : undefined;
+  const guessed = lease?.adopted?.guessed ?? false;
+  // The guess is 01 and what the old server stored, which is the MAC address when it is six octets.
+  const stored = guessed ? /^01([0-9a-f]{12})$/i.exec(lease?.client?.client_id ?? "")?.[1] : undefined;
+  const seen = lease || (!held && !address?.interface) ? observed?.summary : undefined;
   return {
     ip,
     vrf,
@@ -126,11 +156,10 @@ async function load(source: ReserveSource): Promise<Loaded> {
     serving: serving ?? false,
     hosts,
     leaseMac: macOf(lease?.client),
-    leaseClientId: lease ? clientIdOf(lease.client) : undefined,
+    leaseClientId: guessed ? undefined : clientIdOf(lease?.client),
+    guessed,
     leaseHostname: lease?.hostname ?? undefined,
-    // A DHCPv6 row that is abandoned names the client that declined, not the device.
-    holder: current && (current.family === "v4" || current.state === "active") ? [current.hostname, clientMac(current)].filter(Boolean).join(" ") : undefined,
-    observedMac: seen?.macs[0],
+    observedMac: seen?.macs[0] ?? (stored && colons(stored)),
     observedName: seen?.names[0],
   };
 }
@@ -138,7 +167,8 @@ async function load(source: ReserveSource): Promise<Loaded> {
 export default function ReserveDialog(props: { source: ReserveSource; onClose: () => void; onDone?: (result: ReserveResponse) => void }) {
   const [loaded] = createResource(() => load(props.source));
   const [done, setDone] = createSignal<ReserveResponse>();
-  const ip = () => placeOf(props.source).ip;
+  // What was reserved, which can be another address than the one the dialog was opened from.
+  const ip = () => done()?.address?.ip ?? placeOf(props.source).ip;
   return (
     <Dialog label={t("dhcp.reserve.title", { ip: ip() })} onClose={props.onClose} class="dialog wide dhcp-dialog" testid="dialog-reserve">
       <h2 class="dialog-title">{t("dhcp.reserve.title", { ip: ip() })}</h2>
@@ -218,20 +248,82 @@ function Reserved(props: { result: ReserveResponse; onClose: () => void }) {
 function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => void; onSaved: (result: ReserveResponse) => void }) {
   // eslint-disable-next-line solid/reactivity -- read once: the parent mounts the form anew (keyed) for new data
   const data = props.data;
-  const [draft, setDraft] = createSignal<ReserveDraft>({
+  const opened = data.hosts[0]?.id ?? "new";
+  const device = { mac: macPrefill({ leaseMac: data.leaseMac, observedMac: data.observedMac }), clientId: data.leaseClientId ?? "" };
+  /** What the person chose and typed; `iface` is empty until the interfaces of the host are read. */
+  const [form, setForm] = createSignal<Omit<ReserveDraft, "mac" | "clientId"> & { mac: string | undefined; clientId: string | undefined }>({
     ip: data.ip,
-    host: data.hosts[0]?.id ?? "new",
+    host: opened,
     newHost: namePrefill({ dnsName: data.address?.dns_name, leaseHostname: data.leaseHostname, observedName: data.observedName }),
     iface: "",
     newInterface: DEFAULT_INTERFACE,
-    mac: macPrefill({ interfaceMac: data.address?.interface_detail?.mac, leaseMac: data.leaseMac, observedMac: data.observedMac }),
-    clientId: data.leaseClientId ?? "",
+    mac: undefined,
+    clientId: undefined,
     status: statusPrefill(data.address?.status),
   });
-  const set = <K extends keyof ReserveDraft>(key: K, value: ReserveDraft[K]) => setDraft((d) => ({ ...d, [key]: value }));
+  const set = <K extends keyof ReserveDraft>(key: K, value: ReserveDraft[K]) => setForm((f) => ({ ...f, [key]: value }));
+
+  // A memo of the host alone, so that typing in the other fields keeps the interface options as they are.
+  const hostId = createMemo(() => form().host);
+  const [interfaces] = createResource(
+    () => (hostId() !== "new" ? hostId() : undefined),
+    async (host) => (await fetchAll<Interface>("/api/v1/hosts/{id}/interfaces", { path: { id: host } })).items.filter((i) => !i.meta.deleted),
+  );
+  const choices = createMemo((): InterfaceChoice[] =>
+    hostId() === "new" ? [] : (latest(interfaces) ?? []).map((i) => ({ id: i.id, name: i.name, mac: i.mac ?? null, client_id: i.client_id ?? null, windows_key: i.windows_key ?? null })),
+  );
+  /** The interface chosen; until the interfaces are read, the one the address is on. */
+  const chosen = createMemo((): InterfaceChoice | undefined => {
+    const own = data.address?.interface_detail;
+    if (form().iface === "" && own && form().host === data.address?.host?.id) return { id: own.id, name: own.name, mac: own.mac ?? null, client_id: null };
+    return choices().find((i) => i.id === form().iface);
+  });
+  const draft = createMemo((): ReserveDraft => {
+    const f = form();
+    // Nothing is filled in for another host before its interfaces are read.
+    const from = f.iface === "" && f.host !== opened ? { mac: "", clientId: "" } : device;
+    return { ...f, ...identityFields(f, chosen(), from) };
+  });
   const [checked, setChecked] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<unknown>();
+
+  // The hosts on offer: those with the MAC address of the field first, then the address's, the lease's and those found.
+  const [known, setKnown] = createSignal<readonly HostChoice[]>(data.hosts);
+  const mac = createMemo(() => checkMac(draft().mac));
+  const [owners] = createResource(mac, async (value) => ({ mac: value, hosts: (await optional(hostsWithMac(value)))?.filter(inUse) }));
+  /** The answer for the MAC address of the field; its hosts are undefined when they could not be read. */
+  const owned = () => (owners.latest?.mac === mac() ? owners.latest : undefined);
+  const macHosts = createMemo((): readonly HostChoice[] => owned()?.hosts ?? []);
+  const hosts = createMemo(() => [...new Map([...macHosts(), ...known()].map((h) => [h.id, h])).values()]);
+
+  const [search, setSearch] = createSignal("");
+  const [found] = createResource(() => search() || undefined, findHosts);
+  let hostSelect!: HTMLSelectElement;
+  /** Chooses a host: what the person typed stays; an empty field, and the device's own MAC address typed again, does not count as typed. */
+  const choose = (host: HostChoice | undefined, withMac?: string) => {
+    if (host) setKnown((list) => (list.some((h) => h.id === host.id) ? list : [...list, host]));
+    setForm((f) => ({ ...f, host: host?.id ?? "new", iface: "", mac: withMac ?? (f.mac && checkMac(f.mac) !== device.mac ? f.mac : undefined), clientId: f.clientId || undefined }));
+  };
+  /** Chooses an interface: its own values take the place of an empty field, and of a MAC address that is the same. */
+  const chooseInterface = (pick: InterfaceChoice | undefined) =>
+    setForm((f) => ({
+      ...f,
+      iface: pick?.id ?? "new",
+      mac: pick?.mac && (!f.mac || checkMac(f.mac) === pick.mac) ? undefined : f.mac,
+      clientId: pick?.client_id && !f.clientId ? undefined : f.clientId,
+    }));
+  const chooseFound = (host: HostChoice, withMac?: string) => {
+    // The host that is chosen already stays as it is; the MAC address it was found by says which interface.
+    const iface = host.id === form().host && withMac ? choices().find((i) => i.mac === withMac) : undefined;
+    if (host.id !== form().host) choose(host, withMac);
+    else if (iface) {
+      set("mac", iface.mac ?? "");
+      chooseInterface(iface);
+    }
+    setSearch("");
+    hostSelect.focus();
+  };
 
   // From a lease the address may change: the IPAM address of what is typed, read when the field is left.
   const [committedIp, setCommittedIp] = createSignal(data.ip);
@@ -241,27 +333,19 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   );
   const address = () => (props.fromLease && committedIp() !== data.ip ? typed.latest : data.address);
 
-  // A memo of the host alone, so that typing in the other fields keeps the interface options as they are.
-  const hostId = createMemo(() => draft().host);
-  const [interfaces] = createResource(
-    () => (hostId() !== "new" ? hostId() : undefined),
-    async (host) => (await fetchAll<Interface>("/api/v1/hosts/{id}/interfaces", { path: { id: host } })).items.filter((i) => !i.meta.deleted),
-  );
-  const choices = createMemo((): InterfaceChoice[] =>
-    hostId() === "new" ? [] : (interfaces.latest ?? []).map((i) => ({ id: i.id, name: i.name, mac: i.mac ?? null, client_id: i.client_id ?? null, windows_key: i.windows_key ?? null })),
-  );
-
-  // The interface the dialog starts with for a host: the address's on that host, else its only one, else a new one.
+  // The interface the dialog starts with for a host: the one with the MAC address of the field, or of the device
+  // when nothing is typed, else the address's on that host, else its only one, else a new one.
   createEffect(
     on(choices, (list) => {
       const current = draft().iface;
       if (current !== "" && (current === "new" || list.some((i) => i.id === current))) return;
       if (draft().host !== "new" && interfaces.state !== "ready") return;
-      const own = list.find((i) => i.id === address()?.interface);
-      const pick = own ?? (list.length === 1 ? list[0] : undefined);
-      set("iface", pick?.id ?? "new");
-      // An interface with a client identifier keeps it unless the lease gave one.
-      if (pick?.client_id && draft().clientId === "") set("clientId", pick.client_id);
+      const wanted = mac() ?? checkMac(device.mac);
+      const pick = list.find((i) => wanted !== null && i.mac === wanted) ?? list.find((i) => i.id === address()?.interface) ?? (list.length === 1 ? list[0] : undefined);
+      chooseInterface(pick);
+      // Another host with several interfaces, none of them the device's: the person says which. The device the
+      // dialog was opened for does not become a new interface of that host by itself.
+      if (!pick && list.length > 0 && draft().host !== opened) setForm((f) => ({ ...f, mac: f.mac ?? "", clientId: f.clientId ?? "" }));
     }),
   );
 
@@ -273,7 +357,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     return {
       address: a ? { id: a.id, ip: a.ip, vrf: a.vrf, status: a.status, interface: a.interface } : undefined,
       vrf: data.vrf,
-      hosts: data.hosts,
+      hosts: hosts(),
       interfaces: choices(),
       scope: { cidr: s.cidr, enabled: s.enabled !== false },
       serving: data.serving,
@@ -296,9 +380,10 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     const c = ctx();
     return c ? preview(draft(), c) : [];
   });
-  const blocked = () => !ctx() || outside() || (draft().host !== "new" && interfaces.loading);
+  const blocked = () => !ctx() || outside() || (draft().host !== "new" && (interfaces.loading || !!interfaces.error));
 
-  const [asking, setAsking] = createSignal(false);
+  /** The box that asks, with the device that has the address, when it is known. */
+  const [asking, setAsking] = createSignal<{ holder: string | undefined }>();
   const send = (o: SendOptions): Promise<ReserveResponse> => {
     const request = reserveRequest(draft(), ctx()!);
     const query = writeQuery(o.dryRun, o.acknowledge);
@@ -319,7 +404,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     setError(undefined);
     try {
       const tried = await send({ dryRun: true, acknowledge: [] });
-      if (tried.warnings.some((w) => ASKS.includes(w.code))) setAsking(true);
+      if (tried.warnings.some((w) => ASKS.includes(w.code))) setAsking({ holder: await leaseHolder(ipNow(), data.vrf) });
       else saved(await send({ dryRun: false, acknowledge: [] }));
     } catch (err) {
       setError(err);
@@ -374,11 +459,11 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
       </Show>
 
       <Field id="reserve-host" label={t("dhcp.reserve.field.host")}>
-        <select id="dhcp-f-reserve-host" class="select" data-testid="field-reserve-host" onChange={(e) => setDraft((d) => ({ ...d, host: e.currentTarget.value, iface: "" }))}>
-          <For each={data.hosts}>
+        <select ref={hostSelect} id="dhcp-f-reserve-host" class="select" data-testid="field-reserve-host" onChange={(e) => choose(hosts().find((h) => h.id === e.currentTarget.value))}>
+          <For each={hosts()}>
             {(h) => (
               <option value={h.id} selected={draft().host === h.id}>
-                {t("dhcp.reserve.host_option", { name: h.name, mode: tDynamic(`dhcp.reserve.mode.${h.mode}`) ?? h.mode })}
+                {hostWords(h)}
               </option>
             )}
           </For>
@@ -387,6 +472,38 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
           </option>
         </select>
       </Field>
+      <div>
+        {/* Enter searches; it does not send the form. */}
+        <div onKeyDown={(e) => e.key === "Enter" && e.preventDefault()}>
+          <TextFilter id="reserve-find" label={t("dhcp.reserve.find")} help={t("dhcp.reserve.find_help")} value={search()} onCommit={setSearch} />
+        </div>
+        <ErrorNotice error={found.error} />
+        <div class="reserve-found" role="status">
+          <Show when={search() !== "" && latest(found)}>
+            {(result) => (
+              <>
+                <For each={result().hosts}>
+                  {(h) => (
+                    <button type="button" class="btn sm" data-testid="reserve-found" data-key={h.name} onClick={() => chooseFound(h, result().mac)}>
+                      {hostWords(h)}
+                    </button>
+                  )}
+                </For>
+                <Show when={result().hosts.length === 0}>
+                  <span class="muted" data-testid={result().retired ? "reserve-find-retired" : "reserve-find-none"}>
+                    {result().retired ? t("dhcp.reserve.find_retired", { host: result().retired! }) : t("dhcp.reserve.find_none")}
+                  </span>
+                </Show>
+                <Show when={result().more}>
+                  <span class="muted" data-testid="reserve-find-more">
+                    {t("dhcp.reserve.find_more")}
+                  </span>
+                </Show>
+              </>
+            )}
+          </Show>
+        </div>
+      </div>
       <Show when={draft().host === "new"}>
         <Field id="reserve-new-host" label={t("dhcp.reserve.field.new_host")} error={word(shown("host_name"))}>
           <input
@@ -403,7 +520,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
         </Field>
       </Show>
       <Field id="reserve-iface" label={t("dhcp.reserve.field.interface")}>
-        <select id="dhcp-f-reserve-iface" class="select" disabled={draft().host === "new"} data-testid="field-reserve-iface" onChange={(e) => set("iface", e.currentTarget.value)}>
+        <select id="dhcp-f-reserve-iface" class="select" disabled={draft().host === "new"} data-testid="field-reserve-iface" onChange={(e) => chooseInterface(choices().find((i) => i.id === e.currentTarget.value))}>
           <For each={choices()}>
             {(i) => (
               <option value={i.id} selected={draft().iface === i.id}>
@@ -416,6 +533,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
           </option>
         </select>
       </Field>
+      <ErrorNotice error={draft().host !== "new" && interfaces.error} />
       <Show when={draft().iface === "new" || draft().host === "new"}>
         <Field id="reserve-new-iface" label={t("dhcp.reserve.field.new_interface")} error={word(shown("interface_name"))}>
           <input
@@ -428,6 +546,11 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
             onInput={(e) => set("newInterface", e.currentTarget.value)}
           />
         </Field>
+      </Show>
+      <Show when={data.guessed}>
+        <Notice kind="info" testid="reserve-guessed">
+          {t("dhcp.reserve.guessed")}
+        </Notice>
       </Show>
       <Field id="reserve-mac" label={t("dhcp.reserve.field.mac")} error={word(shown("mac") ?? shown("identity"))} help={t("dhcp.reserve.field.mac_help")}>
         <input
@@ -443,6 +566,21 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
           onInput={(e) => set("mac", e.currentTarget.value)}
         />
       </Field>
+      <Show when={owned() && !owned()?.hosts}>
+        <p class="muted" role="status" data-testid="reserve-mac-unread">
+          {t("dhcp.reserve.mac_unread")}
+        </p>
+      </Show>
+      <For each={macHosts().filter((h) => h.id !== draft().host)}>
+        {(h) => (
+          <Notice kind="info" role="status" testid="reserve-mac-host">
+            {t("dhcp.reserve.mac_on_host", { host: h.name })}{" "}
+            <button type="button" class="btn sm" onClick={() => chooseFound(h, mac() ?? undefined)}>
+              {t("dhcp.reserve.use_host", { host: h.name })}
+            </button>
+          </Notice>
+        )}
+      </For>
       <Field id="reserve-client-id" label={t("dhcp.reserve.field.client_id")} error={word(shown("client_id"))} help={t("dhcp.reserve.field.client_id_help")}>
         <input
           id="dhcp-f-reserve-client-id"
@@ -487,14 +625,16 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
       </section>
 
       <Show when={asking()}>
-        <PlanDialog
-          title={t("dhcp.reserve.title", { ip: ipNow() })}
-          confirmLabel={t("dhcp.reserve.anyway")}
-          intro={<Show when={ipNow() === data.ip && data.holder}>{(device) => <p data-testid="reserve-holder">{t("dhcp.reserve.holder", { device: device() })}</p>}</Show>}
-          send={send}
-          onDone={saved}
-          onClose={() => setAsking(false)}
-        />
+        {(box) => (
+          <PlanDialog
+            title={t("dhcp.reserve.title", { ip: ipNow() })}
+            confirmLabel={t("dhcp.reserve.anyway")}
+            intro={<Show when={box().holder}>{(device) => <p data-testid="reserve-holder">{t("dhcp.reserve.holder", { device: device() })}</p>}</Show>}
+            send={send}
+            onDone={saved}
+            onClose={() => setAsking(undefined)}
+          />
+        )}
       </Show>
       <ErrorNotice error={error()} />
       <Show when={error() instanceof ApiError && (error() as ApiError).status === 412}>

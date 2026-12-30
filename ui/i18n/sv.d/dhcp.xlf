@@ -1114,6 +1114,10 @@
       <unit id="dhcp.policy.field.order_help">
         <segment><source>Lowest first. Empty: after the last policy of the scope.</source><target>Lägst först. Tomt: efter omfångets sista princip.</target></segment>
       </unit>
+      <unit id="dhcp.policy.field.order_help_edit">
+        <notes><note category="description">Help under the order of a policy that exists. The page works out the last place itself, so two people can get the same one.</note></notes>
+        <segment><source>Lowest first. Empty: after the last policy of the scope. If somebody adds a policy at the same moment, both can get the same order.</source><target>Lägst först. Tomt: efter omfångets sista princip. Om någon lägger till en princip i samma stund kan båda få samma ordning.</target></segment>
+      </unit>
       <unit id="dhcp.policy.field.enabled">
         <segment><source>The policy applies</source><target>Principen gäller</target></segment>
       </unit>
@@ -1607,7 +1611,7 @@
         <segment><source>This address or this client is reserved twice.</source><target>Adressen eller klienten är reserverad två gånger.</target></segment>
       </unit>
       <unit id="errors.dhcp.reservation.leased">
-        <segment><source>{ip} is in use by another device, until {until} at the latest. {family, select, v6 {The other device leaves at its next renewal. The new device gets {ip} at its first renewal after {until}.} other {If you reserve it anyway, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to {ip} at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.}}</source><target>{ip} används av en annan enhet, längst till {until}. {family, select, v6 {Den andra enheten lämnar adressen vid sin nästa förnyelse. Den nya enheten får {ip} vid sin första förnyelse efter {until}.} other {Reserverar du den ändå kan den andra enheten inte förnya den. Den nya enheten behåller eller får en annan adress så länge. Den flyttar till {ip} vid sin nästa förnyelse efter att den andra enheten har lämnat adressen. I ett omfång som inte är auktoritativt behåller båda enheterna det de har tills deras egna lån går ut, så det kan ta en lånetid till.}}</target></segment>
+        <segment><source>{ip} is in use by another device, until {until} at the latest. {family, select, v6 {The other device leaves at its next renewal. The new device gets {ip} at its first renewal after {until}.} other {Once it is reserved, the other device cannot renew it. The new device keeps or gets another address meanwhile. It moves to {ip} at its next renewal after the other device has left. In a scope that is not authoritative both devices keep what they have until their own leases end, so it can take one more lease time.}}</source><target>{ip} används av en annan enhet, längst till {until}. {family, select, v6 {Den andra enheten lämnar adressen vid sin nästa förnyelse. Den nya enheten får {ip} vid sin första förnyelse efter {until}.} other {När den är reserverad kan den andra enheten inte förnya den. Den nya enheten behåller eller får en annan adress så länge. Den flyttar till {ip} vid sin nästa förnyelse efter att den andra enheten har lämnat adressen. I ett omfång som inte är auktoritativt behåller båda enheterna det de har tills deras egna lån går ut, så det kan ta en lånetid till.}}</target></segment>
       </unit>
       <unit id="errors.dhcp.store_refused">
         <segment><source>The store refused the lease write. Try again shortly.</source><target>Lagret nekade skrivningen av lånet. Försök igen om en stund.</target></segment>
@@ -1702,6 +1706,22 @@
       </unit>
       <unit id="dhcp.lease.reserved">
         <segment><source>Reserved</source><target>Reserverad</target></segment>
+      </unit>
+      <unit id="dhcp.lease.adopted">
+        <notes><note category="description">Tag on a lease that a takeover made from a lease of the DHCP server before Tenko.</note></notes>
+        <segment><source>Taken over</source><target>Övertaget</target></segment>
+      </unit>
+      <unit id="dhcp.lease.guessed">
+        <notes><note category="description">Tag in place of the MAC address on a lease taken over whose client identity is a guess.</note></notes>
+        <segment><source>Identity guessed</source><target>Gissad identitet</target></segment>
+      </unit>
+      <unit id="dhcp.leases.adopted_note">
+        <notes><note category="description">Above the lease list, once, while a listed lease has the tag Taken over.</note></notes>
+        <segment><source>Taken over: the lease comes from the DHCP server that Tenko replaced. The device keeps its address.</source><target>Övertaget: lånet kommer från DHCP-servern som Tenko ersatte. Enheten behåller sin adress.</target></segment>
+      </unit>
+      <unit id="dhcp.leases.guessed_note">
+        <notes><note category="description">Above the lease list, once, while a listed lease has the tag Identity guessed.</note></notes>
+        <segment><source>Identity guessed: the old server did not tell how the device identifies itself, so Tenko guessed. The device keeps its address while the lease runs. To reserve the address, use the MAC address of the device.</source><target>Gissad identitet: den gamla servern talade inte om hur enheten identifierar sig, så Tenko gissade. Enheten behåller sin adress så länge lånet löper. Använd enhetens MAC-adress om du reserverar adressen.</target></segment>
       </unit>
       <unit id="dhcp.lease.history_link">
         <segment><source>Show the history of this address</source><target>Visa historiken för adressen</target></segment>

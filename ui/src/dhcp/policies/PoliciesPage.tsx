@@ -264,7 +264,7 @@ function PolicyDialog(props: {
             </Field>
           </div>
           <div class="field-row">
-            <Field id="order" label={t("dhcp.policy.field.order")} error={errorFor(errors(), "order")} help={t("dhcp.policy.field.order_help")}>
+            <Field id="order" label={t("dhcp.policy.field.order")} error={errorFor(errors(), "order")} help={t(item ? "dhcp.policy.field.order_help_edit" : "dhcp.policy.field.order_help")}>
               <input
                 id="dhcp-f-order"
                 class="input mono"
