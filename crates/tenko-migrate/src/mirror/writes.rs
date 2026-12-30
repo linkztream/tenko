@@ -402,6 +402,47 @@ mod tests {
         assert_eq!(hosts(&ipam).await, ["dhcp-192-0-2-12", "h0", "h1", "h2"]);
     }
 
+    /// A warning of the plan stops no write. The rows never take the address of a person's host
+    /// (`Context::classify`); this write does, and the plan warns that it does.
+    #[tokio::test]
+    async fn a_warning_of_the_plan_stops_no_write() {
+        let (ipam, prefix) = ipam(16 * 1024 * 1024, 1_000).await;
+        let interface = tenko_core::InterfaceId::generate();
+        let theirs: Vec<IpamCommand> = serde_json::from_value(json!([
+            { "op": "create_host", "args": { "name": "nas01", "mode": "unmanaged",
+                "interfaces": [{ "id": interface, "name": "eth0" }] } },
+            { "op": "create_address", "args": { "ip": "192.0.2.10", "interface": interface } }
+        ]))
+        .expect("commands");
+        (ipam
+            .execute(&theirs, &person(), &PlanOptions::default())
+            .await)
+            .expect("a host");
+        let reserved = scope(1);
+        assert!(
+            writes_of(&ipam, prefix, &reserved).await.is_empty(),
+            "a person decides about the address of an unmanaged host"
+        );
+
+        let row = Box::new(reserved.1.reservations[0].clone());
+        let change = reservations::Change::Create(HostName::new("h0").expect("a name"), row);
+        let view = ipam.view(None).await.expect("a view");
+        let write = write(view.as_ref(), change).expect("commands");
+        let options = PlanOptions {
+            reservation: write.check.into_iter().collect(),
+            ..PlanOptions::default()
+        };
+        let plan = tenko_ipam::plan(view.as_ref(), &person(), &options, &write.commands);
+        let codes: Vec<_> = (plan.expect("a plan").warnings.into_iter())
+            .map(|warning| warning.code)
+            .collect();
+        assert_eq!(codes, ["dhcp.reservation.other_host"]);
+        apply(&person(), &ipam, (prefix, true), vec![write])
+            .await
+            .expect("written");
+        assert_eq!(hosts(&ipam).await, ["h0", "nas01"]);
+    }
+
     /// One write per run host that goes: its address, interface and host deletions travel
     /// together, so a chunk that fails leaves the host whole, never an empty run host that no
     /// later row cleans up. Here a person changes the second host between the plan and the
