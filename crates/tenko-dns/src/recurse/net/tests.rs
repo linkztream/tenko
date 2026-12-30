@@ -5,16 +5,30 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU16, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
+use tenko_core::dns::DnsName;
 use tokio::{
     net::{TcpListener, UdpSocket},
     task::JoinHandle,
 };
 
 use super::*;
+use crate::{
+    cache::Failures,
+    infra::Infra,
+    metrics,
+    recurse::{Engine, EngineSettings, Question, Resolved, hints},
+    recursion::{
+        AddressOrigin, Minimization, Outbound, RecursionSettings, WorkBudget,
+        failure::{FAILURE_BOUND, FAILURE_MAX},
+    },
+};
 
 const CLIENT: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const OLD_COOKIE: [u8; 16] = [0x10; 16];
@@ -58,8 +72,13 @@ fn query_to(server: SocketAddr, qname: &[u8]) -> AuthorityQuery<'_> {
         server_cookie: None,
         fresh_port: true,
         deadline: in_ms(3_000),
+        clock: in_ms(30_000),
+        sent: &SENT,
     }
 }
+
+/// The count of the queries, for the tests that read the server's log instead.
+static SENT: AtomicU16 = AtomicU16::new(0);
 
 fn in_ms(ms: u64) -> Instant {
     Instant::now() + Duration::from_millis(ms)
@@ -157,9 +176,10 @@ enum Via {
     Tcp,
 }
 
-/// A query the scripted server received.
+/// A query a scripted server received.
 #[derive(Clone)]
 struct Seen {
+    server: IpAddr,
     via: Via,
     from: SocketAddr,
     query: Vec<u8>,
@@ -167,9 +187,10 @@ struct Seen {
 
 type Handler = Arc<dyn Fn(&Seen) -> Vec<Vec<u8>> + Send + Sync>;
 
-/// A server on 127.0.0.1 answering on one port over UDP and TCP; the handler gives the
+/// Servers on 127.0.0.1 and up answering on one port over UDP and TCP; the handler gives the
 /// messages (zero or more) to write for each query.
 struct Lab {
+    /// The first server.
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
     tasks: Vec<JoinHandle<()>>,
@@ -203,89 +224,136 @@ fn record(log: &Mutex<Vec<Seen>>, seen: &Seen) {
 }
 
 async fn lab(handler: impl Fn(&Seen) -> Vec<Vec<u8>> + Send + Sync + 'static) -> Lab {
+    fleet(1, Duration::ZERO, true, handler).await
+}
+
+/// `count` servers, each answer held for `hold`; without `tcp` nothing listens there.
+async fn fleet(
+    count: u8,
+    hold: Duration,
+    tcp: bool,
+    handler: impl Fn(&Seen) -> Vec<Vec<u8>> + Send + Sync + 'static,
+) -> Lab {
     let handler: Handler = Arc::new(handler);
     let log = Arc::new(Mutex::new(Vec::new()));
-    let (mut tcp_error, mut udp_error) = (None, None);
+    let mut error = None;
     // A port from the shared pool, checked for both protocols: an ephemeral UDP port can lie in
     // a range Windows excludes for TCP, and the ephemeral allocator walks such a range in order.
-    for _ in 0..20 {
-        let addr = SocketAddr::from(([127, 0, 0, 1], tenko_core::testing::free_port().release()));
-        let (udp, tcp) = match (UdpSocket::bind(addr).await, TcpListener::bind(addr).await) {
-            (Ok(udp), Ok(tcp)) => (udp, tcp),
-            (udp, tcp) => {
-                (tcp_error, udp_error) = (tcp.err().or(tcp_error), udp.err().or(udp_error));
-                continue;
+    'ports: for _ in 0..20 {
+        let port = tenko_core::testing::free_port().release();
+        let mut sockets = Vec::new();
+        for last in 1..=count {
+            let addr = SocketAddr::from(([127, 0, 0, last], port));
+            match (UdpSocket::bind(addr).await, TcpListener::bind(addr).await) {
+                (Ok(udp), Ok(tcp)) => sockets.push((addr.ip(), udp, tcp)),
+                (udp, tcp) => {
+                    error = tcp.err().or(udp.err());
+                    continue 'ports;
+                }
             }
-        };
-        let udp_task = {
-            let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; MAX_MESSAGE_LEN];
-                loop {
-                    let (len, from) = match udp.recv_from(&mut buf).await {
-                        Ok(got) => got,
-                        // Windows reports an ICMP error of an earlier send on the next read.
-                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
-                            continue;
-                        }
-                        Err(_) => return,
-                    };
-                    let seen = Seen {
-                        via: Via::Udp,
-                        from,
-                        query: buf[..len].to_vec(),
-                    };
-                    record(&log, &seen);
-                    for reply in handler(&seen) {
-                        let _ = udp.send_to(&reply, from).await;
-                    }
-                }
-            })
-        };
-        let tcp_task = {
-            let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
-            tokio::spawn(async move {
-                loop {
-                    let Ok((mut stream, from)) = tcp.accept().await else {
-                        return;
-                    };
-                    let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
-                    tokio::spawn(async move {
-                        loop {
-                            let mut prefix = [0u8; 2];
-                            if stream.read_exact(&mut prefix).await.is_err() {
-                                return;
-                            }
-                            let mut query = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
-                            if stream.read_exact(&mut query).await.is_err() {
-                                return;
-                            }
-                            let seen = Seen {
-                                via: Via::Tcp,
-                                from,
-                                query,
-                            };
-                            record(&log, &seen);
-                            for reply in handler(&seen) {
-                                let len = u16::try_from(reply.len()).expect("a short reply");
-                                let mut framed = len.to_be_bytes().to_vec();
-                                framed.extend_from_slice(&reply);
-                                if stream.write_all(&framed).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                }
-            })
-        };
+        }
+        let mut tasks = Vec::new();
+        for (server, udp, listener) in sockets {
+            tasks.push(tokio::spawn(serve_udp(
+                server,
+                udp,
+                hold,
+                Arc::clone(&handler),
+                Arc::clone(&log),
+            )));
+            if tcp {
+                tasks.push(tokio::spawn(serve_tcp(
+                    server,
+                    listener,
+                    hold,
+                    Arc::clone(&handler),
+                    Arc::clone(&log),
+                )));
+            }
+        }
         return Lab {
-            addr,
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
             seen: log,
-            tasks: vec![udp_task, tcp_task],
+            tasks,
         };
     }
-    panic!("no free port for the scripted server: tcp {tcp_error:?}, udp {udp_error:?}");
+    panic!("no free port for the scripted servers: {error:?}");
+}
+
+async fn serve_udp(
+    server: IpAddr,
+    udp: UdpSocket,
+    hold: Duration,
+    handler: Handler,
+    log: Arc<Mutex<Vec<Seen>>>,
+) {
+    let mut buf = vec![0u8; MAX_MESSAGE_LEN];
+    loop {
+        let (len, from) = match udp.recv_from(&mut buf).await {
+            Ok(got) => got,
+            // Windows reports an ICMP error of an earlier send on the next read.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                continue;
+            }
+            Err(_) => return,
+        };
+        let seen = Seen {
+            server,
+            via: Via::Udp,
+            from,
+            query: buf[..len].to_vec(),
+        };
+        record(&log, &seen);
+        // test-lint: allow sleep the round trip of the scripted server
+        tokio::time::sleep(hold).await;
+        for reply in handler(&seen) {
+            let _ = udp.send_to(&reply, from).await;
+        }
+    }
+}
+
+async fn serve_tcp(
+    server: IpAddr,
+    tcp: TcpListener,
+    hold: Duration,
+    handler: Handler,
+    log: Arc<Mutex<Vec<Seen>>>,
+) {
+    loop {
+        let Ok((mut stream, from)) = tcp.accept().await else {
+            return;
+        };
+        let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
+        tokio::spawn(async move {
+            loop {
+                let mut prefix = [0u8; 2];
+                if stream.read_exact(&mut prefix).await.is_err() {
+                    return;
+                }
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
+                if stream.read_exact(&mut query).await.is_err() {
+                    return;
+                }
+                let seen = Seen {
+                    server,
+                    via: Via::Tcp,
+                    from,
+                    query,
+                };
+                record(&log, &seen);
+                // test-lint: allow sleep the round trip of the scripted server
+                tokio::time::sleep(hold).await;
+                for reply in handler(&seen) {
+                    let len = u16::try_from(reply.len()).expect("a short reply");
+                    let mut framed = len.to_be_bytes().to_vec();
+                    framed.extend_from_slice(&reply);
+                    if stream.write_all(&framed).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn authority() -> (NetAuthority, Arc<ServerTable>) {
@@ -772,9 +840,13 @@ async fn badcookie_twice_is_an_error() {
     let error = net
         .exchange(&query_to(lab.addr, &qname), &mut answer)
         .await
-        .expect_err("BADCOOKIE after the retry");
+        .expect_err("BADCOOKIE after the retries");
     assert_eq!(error, AuthorityError::BadCookie);
-    assert_eq!(lab.seen().len(), 2, "one retry");
+    assert_eq!(
+        vias(&lab),
+        [Via::Udp, Via::Udp, Via::Tcp],
+        "one retry on each transport"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1046,5 +1118,578 @@ async fn an_exchange_without_a_fresh_port_may_reuse_the_socket_of_the_set() {
         net.socket_counts(),
         (0, 0),
         "the fresh-port set was not used"
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Servers that refuse a cookie
+
+/// Server cookies that hold for the port they were sent to: with another one the answer is
+/// BADCOOKIE and a new cookie, without one it is an answer.
+fn bound_to_the_port(seen: &Seen) -> Vec<Vec<u8>> {
+    let sent = query_cookie(&seen.query).expect("a cookie in the query");
+    let [high, low] = seen.from.port().to_be_bytes();
+    let good = [high, low, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a];
+    let refused = sent.len() > 8 && sent[8..] != good;
+    vec![
+        Reply {
+            rcode: if refused { BADCOOKIE } else { 0 },
+            answer: !refused,
+            options: Some(cookie_option(&sent[..8], &good)),
+            ..Reply::default()
+        }
+        .to(&seen.query),
+    ]
+}
+
+/// BADCOOKIE with a new cookie, whatever cookie was sent; without one when none was.
+fn refused(seen: &Seen) -> Vec<Vec<u8>> {
+    let cookie = query_cookie(&seen.query).map(|sent| cookie_option(&sent[..8], &NEW_COOKIE));
+    vec![
+        Reply {
+            rcode: BADCOOKIE,
+            options: Some(cookie.unwrap_or_default()),
+            ..Reply::default()
+        }
+        .to(&seen.query),
+    ]
+}
+
+fn vias(lab: &Lab) -> Vec<Via> {
+    lab.seen().iter().map(|seen| seen.via).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_bound_to_the_port_is_asked_again_from_that_port() {
+    let lab = lab(bound_to_the_port).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let query = AuthorityQuery {
+        server_cookie: Some(server_cookie(&OLD_COOKIE)),
+        ..query_to(lab.addr, &qname)
+    };
+    let mut answer = Vec::new();
+    for round in 1..=4 {
+        let exchange = net
+            .exchange(&query, &mut answer)
+            .await
+            .expect("the retry from the same port is answered");
+        assert_eq!(exchange.transport, AuthorityTransport::Udp);
+        assert_eq!(full_rcode(&answer), Some(0));
+        assert_eq!(lab.seen().len(), 2 * round, "two queries an exchange");
+    }
+    let seen = lab.seen();
+    assert!(
+        seen.chunks(2).all(|pair| pair[0].from == pair[1].from),
+        "the retry leaves from the port of the refused query"
+    );
+    assert!(
+        seen.chunks(2)
+            .any(|pair| pair[0].query[..2] != pair[1].query[..2]),
+        "with a new id"
+    );
+    assert_ne!(seen[0].from, seen[2].from, "the next exchange has its own");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_refused_twice_is_asked_once_over_tcp() {
+    let lab = lab(|seen| match seen.via {
+        Via::Udp => refused(seen),
+        Via::Tcp => answer_with_a_cookie(seen),
+    })
+    .await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let mut answer = Vec::new();
+    let exchange = net
+        .exchange(&query_to(lab.addr, &qname), &mut answer)
+        .await
+        .expect("TCP answers");
+    assert_eq!(exchange.transport, AuthorityTransport::Tcp);
+    assert!(!exchange.truncated, "no mark of a server that truncates");
+    assert_eq!(full_rcode(&answer), Some(0));
+    assert_eq!(vias(&lab), [Via::Udp, Via::Udp, Via::Tcp]);
+    let mut newest = CLIENT.to_vec();
+    newest.extend_from_slice(&NEW_COOKIE);
+    assert_eq!(query_cookie(&lab.seen()[2].query), Some(newest));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_refused_twice_without_tcp_is_a_refused_cookie() {
+    let lab = fleet(1, Duration::ZERO, false, refused).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let mut answer = Vec::new();
+    let error = net
+        .exchange(&query_to(lab.addr, &qname), &mut answer)
+        .await
+        .expect_err("nothing answers over TCP");
+    assert_eq!(
+        error,
+        AuthorityError::BadCookie,
+        "not an unreachable server"
+    );
+    assert_eq!(vias(&lab), [Via::Udp, Via::Udp]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exchange_ends_at_its_third_query_whatever_the_server_mixes() {
+    #[derive(Debug, Clone, Copy)]
+    enum Says {
+        BadCookie,
+        FormErr,
+        Truncated,
+    }
+    const ALL: [Says; 3] = [Says::BadCookie, Says::FormErr, Says::Truncated];
+    let script: Arc<Mutex<Vec<Says>>> = Arc::default();
+    let says = Arc::clone(&script);
+    let lab = lab(move |seen| {
+        let mut says = says.lock().unwrap_or_else(PoisonError::into_inner);
+        let reply = match says.pop() {
+            Some(Says::BadCookie) => return refused(seen),
+            Some(Says::FormErr) => Reply {
+                rcode: FORMERR,
+                ..Reply::default()
+            },
+            Some(Says::Truncated) => Reply {
+                tc: true,
+                ..Reply::default()
+            },
+            None => Reply::answer(),
+        };
+        vec![reply.to(&seen.query)]
+    })
+    .await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let mut wrong = Vec::new();
+    for first in ALL {
+        for second in ALL {
+            for third in ALL {
+                let mix = [first, second, third];
+                *script.lock().unwrap_or_else(PoisonError::into_inner) =
+                    mix.iter().rev().copied().collect();
+                let before = lab.seen().len();
+                let mut answer = Vec::new();
+                let result = net.exchange(&query_to(lab.addr, &qname), &mut answer).await;
+                let sent = lab.seen().len() - before;
+                let cut = result.is_ok_and(|exchange| {
+                    exchange.transport == AuthorityTransport::Udp
+                        && wire::parse_header(&answer).is_some_and(|header| header.tc)
+                });
+                if sent > 3 || cut {
+                    wrong.push(format!("{mix:?}: {sent} sent, truncated answer {cut}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(
+        lab.tasks.iter().filter(|task| task.is_finished()).count(),
+        0,
+        "the scripted server answered to the end"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_cookie_retry_keeps_its_port() {
+    let lab = lab(|seen| match query_cookie(&seen.query) {
+        Some(sent) if sent.len() == 8 => refused(seen),
+        // The retry with the new cookie: this server takes no EDNS after all.
+        Some(_) => vec![
+            Reply {
+                rcode: FORMERR,
+                ..Reply::default()
+            }
+            .to(&seen.query),
+        ],
+        None => vec![Reply::answer().to(&seen.query)],
+    })
+    .await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let mut answer = Vec::new();
+    net.exchange(&query_to(lab.addr, &qname), &mut answer)
+        .await
+        .expect("answered without EDNS");
+    let ports: Vec<u16> = lab.seen().iter().map(|seen| seen.from.port()).collect();
+    assert_eq!(ports.len(), 3);
+    assert_eq!(ports[0], ports[1], "the cookie retry");
+    assert_ne!(ports[1], ports[2], "the retry without EDNS: a fresh port");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tcp_step_after_a_refused_cookie_has_an_attempt_of_its_own() {
+    // Three round trips and the connection against a server a second away: the first two end
+    // within the attempt's three seconds, the third after them.
+    let lab = fleet(1, Duration::from_millis(1_100), true, |seen| {
+        match seen.via {
+            Via::Udp => refused(seen),
+            Via::Tcp => answer_with_a_cookie(seen),
+        }
+    })
+    .await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let mut answer = Vec::new();
+    let exchange = net
+        .exchange(&query_to(lab.addr, &qname), &mut answer)
+        .await
+        .expect("TCP answers in its own time");
+    assert_eq!(exchange.transport, AuthorityTransport::Tcp);
+}
+
+/// BADCOOKIE over UDP, silence over TCP.
+fn refused_then_silent(seen: &Seen) -> Vec<Vec<u8>> {
+    match seen.via {
+        Via::Udp => refused(seen),
+        Via::Tcp => Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silence_over_tcp_after_two_refusals_is_a_refused_cookie() {
+    let lab = lab(refused_then_silent).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let query = AuthorityQuery {
+        deadline: in_ms(1_000),
+        ..query_to(lab.addr, &qname)
+    };
+    let mut answer = Vec::new();
+    let error = net
+        .exchange(&query, &mut answer)
+        .await
+        .expect_err("nothing answers over TCP");
+    assert_eq!(error, AuthorityError::BadCookie);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tcp_step_after_a_refused_cookie_never_passes_the_resolution_s_clock() {
+    let lab = lab(refused_then_silent).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let query = AuthorityQuery {
+        deadline: in_ms(60_000),
+        clock: in_ms(1_500),
+        ..query_to(lab.addr, &qname)
+    };
+    let started = Instant::now();
+    let mut answer = Vec::new();
+    let error = net
+        .exchange(&query, &mut answer)
+        .await
+        .expect_err("nothing answers over TCP");
+    assert_eq!(error, AuthorityError::Timeout, "the server is not blamed");
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+// ---------------------------------------------------------------------------------------
+// The same through the engine
+
+/// The engine over the first `count` servers of `lab`, all of them the servers of
+/// `example.test`; an attempt to a server not measured has half of `timeout`.
+fn engine(lab: &Lab, count: u8, timeout: Duration) -> Arc<Engine<NetAuthority>> {
+    engine_within(lab, count, timeout, WorkBudget::DEFAULT.wall)
+}
+
+/// As [`engine`], a resolution within `wall`.
+fn engine_within(
+    lab: &Lab,
+    count: u8,
+    timeout: Duration,
+    wall: Duration,
+) -> Arc<Engine<NetAuthority>> {
+    let settings = EngineSettings {
+        recursion: RecursionSettings {
+            outbound: Outbound::V4,
+            minimization: Minimization::Off,
+            timeout,
+            budget: WorkBudget {
+                wall,
+                ..WorkBudget::DEFAULT
+            },
+            ..RecursionSettings::default()
+        },
+        local_zones_except: vec![name("test")],
+        authority_port: lab.addr.port(),
+        ..EngineSettings::default()
+    };
+    let (net, servers) = authority();
+    let engine = Engine::new(
+        net,
+        Arc::new(Infra::default()),
+        servers,
+        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
+        hints::parse(". 3600000 NS a.root.test.\na.root.test. 3600000 A 127.0.0.1\n")
+            .expect("hints"),
+        &settings,
+    );
+    let now = Instant::now();
+    let hosts: Vec<DnsName> = (1..=count)
+        .map(|last| name(&format!("ns{last}.example.test")))
+        .collect();
+    for (last, host) in (1..=count).zip(&hosts) {
+        let address = IpAddr::from([127, 0, 0, last]);
+        engine
+            .infra()
+            .put_addresses(host, &[(address, 3_600)], AddressOrigin::Glue, now);
+    }
+    engine
+        .infra()
+        .put_cut(&name("example.test"), hosts, 3_600, now);
+    Arc::new(engine)
+}
+
+fn name(text: &str) -> DnsName {
+    DnsName::new(text).expect("name")
+}
+
+/// Every server of `engine` holds a server cookie that is no longer good.
+fn plant_dead_cookies(engine: &Engine<NetAuthority>, count: u8) {
+    for last in 1..=count {
+        engine.infra().update_server(
+            IpAddr::from([127, 0, 0, last]),
+            Instant::now(),
+            &mut |state| state.cookie = Some(server_cookie(&OLD_COOKIE)),
+        );
+    }
+}
+
+/// A question of its own for each `n`. The figures of the servers are forgotten first: an
+/// attempt then has its long time again, whatever the load of the machine.
+async fn ask(engine: &Arc<Engine<NetAuthority>>, n: usize) -> Arc<Resolved> {
+    engine.servers().clear();
+    let qname = name(&format!("n{n}.example.test")).to_wire();
+    engine
+        .resolve(Question {
+            qname: &qname,
+            qtype: A,
+            qclass: IN,
+            view: None,
+        })
+        .await
+}
+
+/// The exchanges counted as `badcookie`, over UDP and over TCP. The counters are
+/// process-wide: nextest runs each test in a process of its own.
+fn refusals_counted() -> (u64, u64) {
+    let counted = |tcp| {
+        metrics::AUTHORITY_QUERY_COUNTER
+            .get(metrics::authority_index(tcp, "badcookie").expect("series"))
+    };
+    (counted(false), counted(true))
+}
+
+/// Ten seconds: five for an attempt.
+const PATIENT: Duration = Duration::from_secs(10);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zone_whose_cookies_hold_for_a_port_answers_every_question() {
+    let lab = lab(bound_to_the_port).await;
+    let engine = engine(&lab, 1, PATIENT);
+    let mut costs = Vec::new();
+    for n in 0..4 {
+        let before = lab.seen().len();
+        let resolved = ask(&engine, n).await;
+        assert_eq!(resolved.rcode, 0, "question {n}: {:?}", resolved.outcome);
+        costs.push(lab.seen().len() - before);
+    }
+    // A cookie that was refused is not kept: the next question goes without.
+    assert_eq!(costs, [1, 2, 1, 2]);
+    assert_eq!(refusals_counted(), (2, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_server_asked_answers_when_every_server_refuses_its_cookie() {
+    let lab = fleet(5, Duration::ZERO, true, bound_to_the_port).await;
+    let engine = engine(&lab, 5, PATIENT);
+    plant_dead_cookies(&engine, 5);
+    let resolved = ask(&engine, 0).await;
+    let seen = lab.seen();
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].server, seen[1].server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_met_with_silence_is_not_sent_again() {
+    let queries = AtomicUsize::new(0);
+    let lab = lab(move |seen| match queries.fetch_add(1, Ordering::SeqCst) {
+        1 => Vec::new(),
+        _ => answer_with_a_cookie(seen),
+    })
+    .await;
+    let engine = engine(&lab, 1, Duration::from_millis(600));
+    assert_eq!(ask(&engine, 0).await.rcode, 0);
+    ask(&engine, 1).await;
+    let sent: Vec<usize> = lab
+        .seen()
+        .iter()
+        .take(3)
+        .map(|seen| query_cookie(&seen.query).expect("a cookie").len())
+        .collect();
+    assert_eq!(
+        sent,
+        [8, 24, 8],
+        "the client cookie alone after the silence"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_badcookie_without_a_cookie_plants_nothing() {
+    let lab = lab(|seen| {
+        vec![
+            Reply {
+                rcode: BADCOOKIE,
+                options: Some(Vec::new()),
+                ..Reply::default()
+            }
+            .to(&seen.query),
+        ]
+    })
+    .await;
+    let engine = engine(&lab, 1, PATIENT);
+    plant_dead_cookies(&engine, 1);
+    let resolved = ask(&engine, 0).await;
+    assert_eq!(resolved.rcode, 2);
+    assert_eq!(lab.seen().len(), 1, "not retried");
+    assert_eq!(engine.infra().server(lab.ip(), Instant::now()).cookie, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_demands_cookies_costs_one_query_once_it_is_known() {
+    let lab = lab(|seen| {
+        let sent = query_cookie(&seen.query).expect("a cookie in the query");
+        if sent[8..] == NEW_COOKIE {
+            answer_with_a_cookie(seen)
+        } else {
+            refused(seen)
+        }
+    })
+    .await;
+    let engine = engine(&lab, 1, PATIENT);
+    let mut costs = Vec::new();
+    for n in 0..3 {
+        let before = lab.seen().len();
+        assert_eq!(ask(&engine, n).await.rcode, 0);
+        costs.push(lab.seen().len() - before);
+    }
+    assert_eq!(costs, [2, 1, 1]);
+    assert_eq!(
+        refusals_counted(),
+        (0, 0),
+        "no cookie of the server's was refused"
+    );
+    // A server asked over TCP alone that no longer takes the kept cookie.
+    plant_dead_cookies(&engine, 1);
+    engine
+        .infra()
+        .update_server(lab.ip(), Instant::now(), &mut |state| state.tcp_only = true);
+    assert_eq!(ask(&engine, 3).await.rcode, 0);
+    assert_eq!(refusals_counted(), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_refuses_over_tcp_too_is_done_for_the_question() {
+    let lab = lab(refused).await;
+    let engine = engine(&lab, 1, PATIENT);
+    let resolved = ask(&engine, 0).await;
+    assert_eq!(resolved.rcode, 2);
+    assert_eq!(vias(&lab), [Via::Udp, Via::Udp, Via::Tcp]);
+    assert_eq!(
+        usize::from(resolved.subqueries),
+        lab.seen().len(),
+        "every query of a failed exchange is counted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_server_is_asked_after_one_that_refuses_every_cookie() {
+    let refuser = IpAddr::from([127, 0, 0, 1]);
+    let lab = fleet(2, Duration::ZERO, true, move |seen| {
+        if seen.server == refuser {
+            refused(seen)
+        } else {
+            answer_with_a_cookie(seen)
+        }
+    })
+    .await;
+    let engine = engine(&lab, 2, PATIENT);
+    // One choice in 16 is made at random: twenty questions meet the refuser.
+    let mut met = 0;
+    for n in 0..20 {
+        let before = lab.seen().len();
+        assert_eq!(ask(&engine, n).await.rcode, 0, "question {n}");
+        let seen = lab.seen();
+        let of = |server: bool| {
+            seen[before..]
+                .iter()
+                .filter(|seen| (seen.server == refuser) == server)
+                .count()
+        };
+        assert!(matches!(of(true), 0 | 3), "{} to the refuser", of(true));
+        assert_eq!(of(false), 1);
+        met += of(true) / 3;
+    }
+    assert!(met > 0, "the refuser was asked");
+}
+
+/// The most one exchange can be made to send: a refused cookie, a truncated answer, FORMERR
+/// over TCP, and there an answer that is not ours.
+fn drawn_out(seen: &Seen) -> Vec<Vec<u8>> {
+    let cookie = query_cookie(&seen.query);
+    let reply = match (seen.via, cookie) {
+        (Via::Udp, Some(sent)) if sent[8..] != NEW_COOKIE => return refused(seen),
+        (Via::Udp, _) => Reply {
+            tc: true,
+            ..Reply::default()
+        },
+        (Via::Tcp, Some(_)) => Reply {
+            rcode: FORMERR,
+            ..Reply::default()
+        },
+        (Via::Tcp, None) => Reply {
+            id: Some(!wire::parse_header(&seen.query).expect("a header").id),
+            ..Reply::answer()
+        },
+    };
+    vec![reply.to(&seen.query)]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resolution_sends_its_budget_and_two_at_most_whatever_the_servers_do() {
+    for (what, handler) in [
+        ("refuse every cookie", refused as fn(&Seen) -> Vec<Vec<u8>>),
+        ("draw every exchange out", drawn_out),
+    ] {
+        let lab = fleet(13, Duration::ZERO, true, handler).await;
+        let engine = engine(&lab, 13, PATIENT);
+        let resolved = ask(&engine, 0).await;
+        let sent = lab.seen().len();
+        println!("one resolution, 13 servers that {what}: {sent} queries");
+        assert_eq!(resolved.rcode, 2, "{what}");
+        assert!(
+            sent <= usize::from(WorkBudget::DEFAULT.queries) + 2,
+            "{what}: {sent} sent"
+        );
+        assert_eq!(usize::from(resolved.subqueries), sent, "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_resolution_s_clock_ends_the_tcp_step_and_blames_no_server() {
+    let lab = fleet(1, Duration::from_millis(600), true, refused_then_silent).await;
+    // An attempt of two seconds, the two refusals 1.2 of them; TCP could go on to 3.2.
+    let (timeout, wall) = (Duration::from_secs(4), Duration::from_millis(2_500));
+    let engine = engine_within(&lab, 1, timeout, wall);
+    let started = Instant::now();
+    let resolved = ask(&engine, 0).await;
+    assert_eq!(resolved.rcode, 2);
+    assert!(started.elapsed() >= Duration::from_millis(2_400));
+    assert_eq!(vias(&lab), [Via::Udp, Via::Udp, Via::Tcp]);
+    assert_eq!(
+        engine.servers().figures(lab.ip(), Instant::now()).failures,
+        0
     );
 }

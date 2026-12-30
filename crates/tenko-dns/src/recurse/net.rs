@@ -13,9 +13,13 @@
 //!   [`AuthorityError::Malformed`] `"0x20"`.
 //! - **The ladder**: FORMERR or NOTIMP to a query with EDNS (and no OPT in the answer) is
 //!   asked once more without EDNS; a truncated UDP answer is asked again over TCP (RFC 7766,
-//!   RFC 9210); BADCOOKIE is asked once more with the server cookie it carried (RFC 7873
-//!   section 5.3); a timeout is never a reason to drop EDNS (RFC 8906).
-//! - **TCP**: a connection per exchange, length-prefixed, within the deadline.
+//!   RFC 9210); BADCOOKIE is asked once more with the server cookie it carried, from the
+//!   port of the refused query (some servers bind their cookies to it), and refused again
+//!   once over TCP (RFC 7873 section 5.3); a timeout is never a reason to drop EDNS
+//!   (RFC 8906). At most [`EXCHANGE_QUERIES`] queries, whatever the server mixes.
+//! - **TCP**: a connection per exchange, length-prefixed, within the deadline; after a
+//!   refused cookie within the time of an attempt of its own, which the resolution's clock
+//!   ends.
 //! - **Cookies**: an answer to a query with a client cookie whose cookie option carries
 //!   another client cookie is not ours (RFC 7873 section 5.3): ignored on UDP, malformed on
 //!   TCP.
@@ -30,10 +34,10 @@ use tokio::{
 use super::message;
 use crate::{
     infra::ServerTable,
-    outbound::{AnswerCheck, UdpSockets, check_answer, random_u16},
+    outbound::{AnswerCheck, Pooled, UdpSockets, check_answer, random_u16},
     recursion::{
         Authority, AuthorityError, AuthorityQuery, AuthorityTransport, Exchange, ServerCookie,
-        authority::AUTHORITY_UDP_SIZE,
+        authority::{AUTHORITY_UDP_SIZE, EXCHANGE_QUERIES},
     },
     wire::{self, HEADER_LEN, MAX_MESSAGE_LEN, OPTION_COOKIE, TYPE_OPT},
 };
@@ -183,11 +187,14 @@ enum Got {
 }
 
 impl NetAuthority {
+    /// One query over UDP, from the socket `held` when there is one; the socket of a refused
+    /// cookie is held for the retry.
     async fn udp(
         &self,
         query: &AuthorityQuery<'_>,
         sent: &[u8],
         answer: &mut Vec<u8>,
+        held: &mut Option<Pooled>,
     ) -> Result<Got, AuthorityError> {
         let server = query.server;
         let sockets = if query.fresh_port {
@@ -195,10 +202,13 @@ impl NetAuthority {
         } else {
             self.reused
         };
-        let pooled = sockets
-            .take(server)
-            .await
-            .map_err(|_| AuthorityError::Unreachable("no local UDP socket"))?;
+        let pooled = match held.take() {
+            Some(pooled) => pooled,
+            None => sockets
+                .take(server)
+                .await
+                .map_err(|_| AuthorityError::Unreachable("no local UDP socket"))?,
+        };
         let socket = pooled.socket();
         socket
             .send_to(sent, server)
@@ -234,7 +244,11 @@ impl NetAuthority {
                         continue;
                     }
                     answer.truncate(len);
-                    sockets.give(pooled, server);
+                    if full_rcode(answer) == Some(BADCOOKIE) {
+                        *held = Some(pooled);
+                    } else {
+                        sockets.give(pooled, server);
+                    }
                     let truncated = wire::parse_header(answer).is_some_and(|header| header.tc);
                     return Ok(if truncated {
                         Got::Truncated
@@ -250,6 +264,7 @@ impl NetAuthority {
         query: &AuthorityQuery<'_>,
         sent: &[u8],
         answer: &mut Vec<u8>,
+        deadline: Instant,
     ) -> Result<(), AuthorityError> {
         let exchange = async {
             let mut stream = TcpStream::connect(query.server)
@@ -288,7 +303,7 @@ impl NetAuthority {
             answer_cookie(answer, query.client_cookie).map_err(AuthorityError::Malformed)?;
             Ok(())
         };
-        tokio::time::timeout_at(tokio::time::Instant::from_std(query.deadline), exchange)
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), exchange)
             .await
             .map_err(|_| AuthorityError::Timeout)?
     }
@@ -300,19 +315,42 @@ impl Authority for NetAuthority {
         query: &AuthorityQuery<'_>,
         answer: &mut Vec<u8>,
     ) -> Result<Exchange, AuthorityError> {
+        let attempt = query.deadline.saturating_duration_since(Instant::now());
         let mut edns = query.edns;
         let mut tcp = query.tcp;
         let mut truncated = false;
         let mut server_cookie = query.server_cookie;
-        let mut cookie_retried = false;
+        let mut refusals = 0u8;
         let mut edns_retried = false;
+        let mut held = None;
         let mut sent = Vec::with_capacity(HEADER_LEN + query.qname.len() + 64);
+        let mut queries = 0;
         loop {
+            queries += 1;
+            let last = queries == EXCHANGE_QUERIES;
             build(&mut sent, random_u16(), query, edns, server_cookie);
+            query.count();
             let started = Instant::now();
             if tcp {
-                Self::tcp(query, &sent, answer).await?;
-            } else if let Got::Truncated = self.udp(query, &sent, answer).await? {
+                let deadline = if refusals > 0 {
+                    (started + attempt).min(query.clock)
+                } else {
+                    query.deadline
+                };
+                let result = Self::tcp(query, &sent, answer, deadline).await;
+                // Refused twice and no answer over TCP: the cookie is what the server
+                // refuses, unless the resolution's clock ended the wait.
+                if refusals > 1
+                    && (matches!(result, Err(AuthorityError::Unreachable(_)))
+                        || matches!(result, Err(AuthorityError::Timeout)) && deadline < query.clock)
+                {
+                    return Err(AuthorityError::BadCookie);
+                }
+                result?;
+            } else if let Got::Truncated = self.udp(query, &sent, answer, &mut held).await? {
+                if last {
+                    return Err(AuthorityError::Malformed("truncated to the last query"));
+                }
                 truncated = true;
                 tcp = true;
                 continue;
@@ -320,7 +358,7 @@ impl Authority for NetAuthority {
             let rtt = started.elapsed();
             let rcode = full_rcode(answer).ok_or(AuthorityError::Malformed("the answer"))?;
             let has_opt = opt_of(answer).is_some();
-            if edns && !has_opt && (rcode == FORMERR || rcode == NOTIMP) && !edns_retried {
+            if edns && !has_opt && (rcode == FORMERR || rcode == NOTIMP) && !last {
                 edns = false;
                 edns_retried = true;
                 continue;
@@ -331,11 +369,13 @@ impl Authority for NetAuthority {
                 None
             };
             if rcode == BADCOOKIE {
-                if cookie_retried || cookie.is_none() {
+                // Over TCP one retry, as over UDP; there is no third transport.
+                if cookie.is_none() || last || (tcp && refusals > 0) {
                     return Err(AuthorityError::BadCookie);
                 }
-                cookie_retried = true;
+                refusals += 1;
                 server_cookie = cookie;
+                tcp |= refusals > 1;
                 continue;
             }
             return Ok(Exchange {
@@ -349,6 +389,7 @@ impl Authority for NetAuthority {
                 truncated,
                 rtt,
                 server_cookie: cookie,
+                cookie_refused: refusals > 0 && query.server_cookie.is_some(),
             });
         }
     }

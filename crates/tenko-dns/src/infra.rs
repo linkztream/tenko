@@ -221,6 +221,10 @@ impl InfraCache for Infra {
         id
     }
 
+    fn remove_cut(&self, zone: &DnsName) {
+        self.lock().cuts.remove(zone);
+    }
+
     fn set_ds(&self, zone: &DnsName, ds: DsState) {
         if let Some(entry) = self.lock().cuts.get_mut(zone) {
             entry.value.ds = ds;

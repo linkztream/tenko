@@ -4,7 +4,8 @@
 //! profile `recursion`) spread over servers of their own, so that every referral of the
 //! Internet happens: the root at .10, the TLD `test` at .20, `example.test` at .30 with the
 //! children the E36 cases need, BIND's copy of `example.test` at .2 (the target of the lame
-//! delegation), the quirk servers at .11, .12, .13 and .14, `elsewhere.test` at .41 and a silent
+//! delegation), the quirk servers at .11, .12, .13 and .14, `elsewhere.test` at .41, `ring1.test`
+//! and `ring2.test` (`half1` and `half2`), each served by a host of the other, at .51 and .52, and a silent
 //! server at .250 for the TLD `unreachable`. The addresses are 203.0.113.0/24.
 //!
 //! Every case starts from a primed engine with nothing else learned and records the queries
@@ -82,6 +83,8 @@ const OPTLESS: u8 = 12;
 const CASE: u8 = 13;
 const TRUNCATE: u8 = 14;
 const ELSEWHERE: u8 = 41;
+const RING1: u8 = 51;
+const RING2: u8 = 52;
 const ATTACKER: u8 = 66;
 const SILENT: u8 = 250;
 // WP10.3: the server that is not RFC 8020 clean.
@@ -112,7 +115,27 @@ fn lab() -> MemAuthority {
         .record(name("example.test"), 3600, ns("ns.example.test"))
         .record(name("ns.example.test"), 3600, glue(ZONE))
         .record(name("elsewhere.test"), 3600, ns("ns.elsewhere.test"))
-        .record(name("ns.elsewhere.test"), 3600, glue(ELSEWHERE));
+        .record(name("ns.elsewhere.test"), 3600, glue(ELSEWHERE))
+        // Each the other's name server, with glue.
+        .record(name("ring1.test"), 3600, ns("ns.ring2.test"))
+        .record(name("ns.ring2.test"), 3600, glue(RING1))
+        .record(name("ring2.test"), 3600, ns("ns.ring1.test"))
+        .record(name("ns.ring1.test"), 3600, glue(RING2))
+        // The same, but neither zone knows the name of its server.
+        .record(name("half1.test"), 3600, ns("ns.half2.test"))
+        .record(name("ns.half2.test"), 3600, glue(RING1))
+        .record(name("half2.test"), 3600, ns("ns.half1.test"))
+        .record(name("ns.half1.test"), 3600, glue(RING2))
+        // A server in the zone itself, and no glue for it.
+        .record(name("noglue.test"), 3600, ns("ns.noglue.test"))
+        // Each server found through the next zone alone, and no glue for any of them.
+        .record(name("both.test"), 3600, ns("host.far1.test"))
+        .record(name("both.test"), 3600, ns("ns.far2.test"))
+        .record(name("far1.test"), 3600, ns("ns.far2.test"))
+        .record(name("far2.test"), 3600, ns("ns.far3.test"))
+        .record(name("far3.test"), 3600, ns("ns2.elsewhere.test"))
+        // A name of its own below a name that is no delegation.
+        .record(name("www.flat.test"), 300, a([192, 0, 2, 20]));
     let mut example = zone("example.test", "ns.example.test")
         .record(name("ns.example.test"), 3600, glue(ZONE))
         .record(name("www.example.test"), 300, a([192, 0, 2, 1]))
@@ -159,6 +182,10 @@ fn lab() -> MemAuthority {
             ns("ns.tc.quirk.example.test"),
         )
         .record(name("ns.tc.quirk.example.test"), 3600, glue(TRUNCATE))
+        // A delegation to a name that does not exist.
+        .record(name("dead.example.test"), 3600, ns("gone.elsewhere.test"))
+        // A delegation to a name whose own server is silent.
+        .record(name("mute.example.test"), 3600, ns("host.unreachable"))
         // A delegation whose name server is outside the bailiwick.
         .record(name("oob.example.test"), 3600, ns("ns.elsewhere.test"))
         // WP10.3: a server that answers NXDOMAIN for its empty non-terminals.
@@ -210,11 +237,9 @@ fn lab() -> MemAuthority {
         3600,
         glue(ATTACKER),
     );
-    let elsewhere = zone("elsewhere.test", "ns.elsewhere.test").record(
-        name("ns.elsewhere.test"),
-        3600,
-        glue(ELSEWHERE),
-    );
+    let elsewhere = zone("elsewhere.test", "ns.elsewhere.test")
+        .record(name("ns.elsewhere.test"), 3600, glue(ELSEWHERE))
+        .record(name("ns2.elsewhere.test"), 3600, glue(ELSEWHERE));
     let oob = zone("oob.example.test", "ns.elsewhere.test").record(
         name("www.oob.example.test"),
         300,
@@ -235,7 +260,59 @@ fn lab() -> MemAuthority {
         .serve(lab_ip(ZONE), poison)
         .serve(lab_ip(ELSEWHERE), elsewhere)
         .serve(lab_ip(ELSEWHERE), oob)
+        .serve(
+            lab_ip(ELSEWHERE),
+            zone("both.test", "ns.far2.test").record(
+                name("www.both.test"),
+                300,
+                a([192, 0, 2, 25]),
+            ),
+        )
+        .serve(
+            lab_ip(ELSEWHERE),
+            zone("far1.test", "ns.far2.test").record(name("host.far1.test"), 3600, glue(ELSEWHERE)),
+        )
+        .serve(
+            lab_ip(ELSEWHERE),
+            zone("far2.test", "ns.far3.test").record(name("ns.far2.test"), 3600, glue(ELSEWHERE)),
+        )
+        .serve(
+            lab_ip(ELSEWHERE),
+            zone("far3.test", "ns2.elsewhere.test").record(
+                name("ns.far3.test"),
+                3600,
+                glue(ELSEWHERE),
+            ),
+        )
         .serve(lab_ip(BIND), bind)
+        .serve(
+            lab_ip(RING1),
+            zone("ring1.test", "ns.ring2.test")
+                .record(name("ns.ring1.test"), 3600, glue(RING2))
+                .record(name("www.ring1.test"), 300, a([192, 0, 2, 21])),
+        )
+        .serve(
+            lab_ip(RING1),
+            zone("half1.test", "ns.half2.test").record(
+                name("www.half1.test"),
+                300,
+                a([192, 0, 2, 23]),
+            ),
+        )
+        .serve(
+            lab_ip(RING2),
+            zone("half2.test", "ns.half1.test").record(
+                name("www.half2.test"),
+                300,
+                a([192, 0, 2, 24]),
+            ),
+        )
+        .serve(
+            lab_ip(RING2),
+            zone("ring2.test", "ns.ring1.test")
+                .record(name("ns.ring2.test"), 3600, glue(RING1))
+                .record(name("www.ring2.test"), 300, a([192, 0, 2, 22])),
+        )
         .serve(
             lab_ip(NO_EDNS),
             quirk("noedns.quirk.example.test", "ns.noedns.quirk.example.test"),
@@ -964,7 +1041,9 @@ async fn ipv6_addresses_without_a_route_are_marked_and_skipped() {
     lab.clear_log();
     let resolved = engine.resolve(question(&qname, types::A)).await;
     assert_eq!(resolved.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
-    assert_eq!(lab.asked().len(), 0);
+    // A zone without an address of the family in force: its parent is asked for it again.
+    assert_eq!(sent(&lab), [to(ROOT, "test"), to(TLD, "example.test")]);
+    assert_eq!(engine.infra().server(v6, Instant::now()).last_failure, None);
 }
 
 #[tokio::test]
@@ -2054,4 +2133,393 @@ async fn two_runs_that_need_each_other_end_without_waiting_on_each_other() {
         );
     }
     assert!(engine.joins.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// A cut that outlives every address of its servers
+
+/// A primed engine that has asked for `names`, and its log empty.
+async fn warmed(lab: &Arc<MemAuthority>, names: &[&str]) -> Arc<Lab> {
+    let engine = primed(lab).await;
+    for qname in names {
+        let resolved = engine.resolve(question(&wire_name(qname), types::A)).await;
+        assert_eq!(resolved.rcode, 0, "{qname}");
+    }
+    lab.clear_log();
+    engine
+}
+
+/// Ends the addresses of `hosts`; the cuts they serve live on, as with glue whose TTL is
+/// shorter than the NS set's.
+fn end_addresses(engine: &Lab, hosts: &[impl AsRef<str>]) {
+    for host in hosts {
+        engine.infra().flush(Some(&name(host.as_ref())));
+    }
+}
+
+/// The queries sent, each the last octet of the server and the name.
+fn sent(lab: &MemAuthority) -> Vec<(u8, String)> {
+    lab.asked()
+        .iter()
+        .map(|asked| {
+            let IpAddr::V4(server) = asked.server else {
+                panic!("the lab is IPv4");
+            };
+            (server.octets()[3], asked.qname.as_str().to_owned())
+        })
+        .collect()
+}
+
+fn to(server: u8, qname: &str) -> (u8, String) {
+    (server, qname.to_owned())
+}
+
+async fn resolve_a(engine: &Arc<Lab>, qname: &str) -> Arc<Resolved> {
+    engine.resolve(question(&wire_name(qname), types::A)).await
+}
+
+#[tokio::test]
+async fn a_zone_whose_own_servers_lost_their_addresses_is_renewed_by_its_parent() {
+    let lab = Arc::new(lab());
+    let engine = warmed(&lab, &["alias.example.test"]).await;
+    end_addresses(&engine, &["ns.example.test"]);
+    // What lives on of the other family helps nobody here.
+    engine.infra().put_addresses(
+        &name("ns.example.test"),
+        &[("2001:db8::53".parse().expect("address"), 3600)],
+        AddressOrigin::Glue,
+        Instant::now(),
+    );
+    let resolved = resolve_a(&engine, "www.example.test").await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    assert_eq!(
+        sent(&lab),
+        [to(TLD, "example.test"), to(ZONE, "www.example.test")]
+    );
+    // The zone is whole again.
+    lab.clear_log();
+    assert_eq!(resolve_a(&engine, "big.example.test").await.rcode, 0);
+    assert_eq!(sent(&lab), [to(ZONE, "big.example.test")]);
+}
+
+#[tokio::test]
+async fn the_parent_of_a_zone_without_addresses_sees_what_a_fresh_walk_sends() {
+    let lab = Arc::new(lab());
+    let qname = "www.a.b.broken.example.test";
+    let engine = warmed(&lab, &["www.c.broken.example.test"]).await;
+    end_addresses(&engine, &["ns.broken.example.test"]);
+    assert_eq!(resolve_a(&engine, qname).await.rcode, 0);
+    let seen = asked_of(&lab, ZONE);
+    // The same question from an engine that knows the parent's cut alone.
+    lab.clear_log();
+    let fresh = warmed(&lab, &["www.example.test"]).await;
+    assert_eq!(resolve_a(&fresh, qname).await.rcode, 0);
+    assert_eq!(seen, asked_of(&lab, ZONE));
+    assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+#[tokio::test]
+async fn two_zones_that_serve_each_other_come_back_through_their_parents_glue() {
+    let lab = Arc::new(lab());
+    // In the second ring the glue is all there is: neither zone knows its server's name.
+    let zones = ["ring1.test", "ring2.test", "half1.test", "half2.test"];
+    let engine = warmed(
+        &lab,
+        &[
+            "www.ring1.test",
+            "www.ring2.test",
+            "www.half1.test",
+            "www.half2.test",
+        ],
+    )
+    .await;
+    end_addresses(&engine, &zones.map(|zone| format!("ns.{zone}")));
+    for zone in ["ring1.test", "half1.test"] {
+        let resolved = resolve_a(&engine, &format!("www.{zone}")).await;
+        assert_eq!(resolved.rcode, 0, "{zone}: {:?}", resolved.outcome);
+    }
+    for zone in zones {
+        let asked = asked_of(&lab, TLD)
+            .iter()
+            .filter(|name| *name == zone)
+            .count();
+        assert!(asked <= 1, "{zone}: {:?}", sent(&lab));
+    }
+}
+
+#[tokio::test]
+async fn two_zones_that_serve_each_other_without_glue_cost_their_parent_one_query_each() {
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    let first = resolve_a(&engine, "www.loop.example.test").await;
+    assert_eq!((first.rcode, lab.asked().len()), (2, 4), "as before");
+    lab.clear_log();
+    engine.flush_failures(None);
+    let again = resolve_a(&engine, "www.loop.example.test").await;
+    assert_eq!(again.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
+    let mut seen = sent(&lab);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            to(ZONE, "loop.example.test"),
+            to(ZONE, "loop2.example.test")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn servers_outside_the_zone_are_looked_up_and_their_own_zone_is_renewed() {
+    // The measured case: the servers' own zone lost its addresses with them. One server
+    // outside is enough: the rest may lie in the zone itself.
+    for servers in [
+        &["ns.elsewhere.test"][..],
+        &["ns.elsewhere.test", "ns.oob.example.test"],
+    ] {
+        let lab = Arc::new(lab());
+        let engine = warmed(&lab, &["www.oob.example.test"]).await;
+        engine.infra().put_cut(
+            &name("oob.example.test"),
+            servers.iter().map(|server| name(server)).collect(),
+            3600,
+            Instant::now(),
+        );
+        end_addresses(&engine, servers);
+        let qname = wire_name("www.oob.example.test");
+        let resolved = engine.resolve(question(&qname, types::AAAA)).await;
+        assert_eq!(resolved.rcode, 0, "{servers:?}: {:?}", resolved.outcome);
+        assert_eq!(
+            sent(&lab),
+            [
+                to(TLD, "elsewhere.test"),
+                to(ELSEWHERE, "ns.elsewhere.test"),
+                to(ELSEWHERE, "www.oob.example.test"),
+            ],
+            "{servers:?}: the zone's own parent is not asked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn servers_whose_names_are_gone_are_replaced_by_the_parents_word() {
+    let lab = Arc::new(lab());
+    let engine = warmed(&lab, &["ns.elsewhere.test", "www.example.test"]).await;
+    engine.infra().put_cut(
+        &name("oob.example.test"),
+        vec![name("gone.elsewhere.test")],
+        3600,
+        Instant::now(),
+    );
+    let resolved = resolve_a(&engine, "www.oob.example.test").await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    assert_eq!(
+        sent(&lab),
+        [
+            to(ELSEWHERE, "gone.elsewhere.test"),
+            to(ZONE, "oob.example.test"),
+            to(ELSEWHERE, "www.oob.example.test"),
+        ]
+    );
+    // The parent names the same dead server: nothing is asked twice.
+    lab.clear_log();
+    let dead = resolve_a(&engine, "www.dead.example.test").await;
+    assert_eq!(dead.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
+    let first = sent(&lab);
+    lab.clear_log();
+    engine.flush_failures(None);
+    let again = resolve_a(&engine, "www.dead.example.test").await;
+    assert_eq!(again.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
+    let mut seen = sent(&lab);
+    seen.reverse();
+    assert_eq!(seen, first, "the parent, once, after the lookup");
+    assert_eq!(first.len(), 2);
+}
+
+#[tokio::test]
+async fn a_name_server_the_parent_names_again_is_not_looked_up_again() {
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    resolve_a(&engine, "www.mute.example.test").await;
+    lab.clear_log();
+    engine.flush_failures(None);
+    let again = resolve_a(&engine, "www.mute.example.test").await;
+    assert_eq!(again.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
+    let attempts = usize::from(WorkBudget::DEFAULT.attempts);
+    let mut expected = vec![to(SILENT, "host.unreachable"); attempts];
+    expected.push(to(ZONE, "mute.example.test"));
+    assert_eq!(sent(&lab), expected);
+}
+
+#[tokio::test]
+async fn a_name_server_that_was_out_of_reach_deep_in_a_lookup_is_looked_up_nearer() {
+    // Under the first server, three lookups down, no lookup is left for the last of the
+    // chain; the second server is one step nearer.
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    let resolved = resolve_a(&engine, "www.both.test").await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+}
+
+#[tokio::test]
+async fn one_resolution_asks_for_a_delegation_once_and_never_after_its_referral() {
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    // The walk that meets the referral has nothing more to ask the parent.
+    let resolved = resolve_a(&engine, "www.noglue.test").await;
+    assert_eq!(resolved.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
+    assert_eq!(sent(&lab), [to(ROOT, "test"), to(TLD, "noglue.test")]);
+    // Held (RFC 9520), then one question to the parent again.
+    lab.clear_log();
+    assert_eq!(resolve_a(&engine, "www.noglue.test").await.rcode, 2);
+    assert_eq!(sent(&lab), []);
+    engine.flush_failures(None);
+    assert_eq!(resolve_a(&engine, "www.noglue.test").await.rcode, 2);
+    assert_eq!(sent(&lab), [to(TLD, "noglue.test")]);
+}
+
+#[tokio::test]
+async fn names_under_a_zone_without_addresses_cost_the_parent_what_a_missing_name_does() {
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    resolve_a(&engine, "www.noglue.test").await;
+    for n in 0..5 {
+        lab.clear_log();
+        resolve_a(&engine, &format!("n{n}.missing{n}.test")).await;
+        let missing = asked_of(&lab, TLD).len();
+        lab.clear_log();
+        assert_eq!(
+            resolve_a(&engine, &format!("n{n}.noglue.test")).await.rcode,
+            2
+        );
+        assert_eq!(sent(&lab), [to(TLD, "noglue.test")]);
+        assert!(missing >= 1, "a name that does not exist costs {missing}");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_parent_of_a_zone_without_addresses_gets_its_attempts_once() {
+    let lab = Arc::new(lab());
+    let engine = warmed(&lab, &["www.example.test"]).await;
+    end_addresses(&engine, &["ns.example.test", "ns.test"]);
+    engine.infra().put_addresses(
+        &name("ns.test"),
+        &[(lab_ip(SILENT), 3600)],
+        AddressOrigin::Glue,
+        Instant::now(),
+    );
+    let resolved = resolve_a(&engine, "alias.example.test").await;
+    assert_eq!(resolved.ede(), Some(ExtendedError::NO_REACHABLE_AUTHORITY));
+    let attempts = usize::from(WorkBudget::DEFAULT.attempts);
+    assert_eq!(sent(&lab), vec![to(SILENT, "example.test"); attempts]);
+    assert!(
+        engine
+            .infra()
+            .cut(&name("example.test"), Instant::now())
+            .is_some(),
+        "nobody said that the zone is gone"
+    );
+}
+
+#[tokio::test]
+async fn a_zone_the_parent_no_longer_delegates_is_forgotten() {
+    // The parent says NXDOMAIN, or answers the name itself.
+    for (zone, qname, rcode) in [
+        ("gone.test", "www.gone.test", 3),
+        ("flat.test", "www.flat.test", 0),
+        ("flat.test", "txt.flat.test", 3),
+    ] {
+        let lab = Arc::new(lab());
+        let engine = warmed(&lab, &["www.example.test"]).await;
+        let host = format!("ns.{zone}");
+        engine
+            .infra()
+            .put_cut(&name(zone), vec![name(&host)], 3600, Instant::now());
+        let resolved = resolve_a(&engine, qname).await;
+        assert_eq!(resolved.rcode, rcode, "{qname}: {:?}", resolved.outcome);
+        assert_eq!(
+            engine.infra().cut(&name(zone), Instant::now()),
+            None,
+            "{qname}"
+        );
+        // An address found later serves no zone the parent has taken back.
+        engine.infra().put_addresses(
+            &name(&host),
+            &[(lab_ip(ATTACKER), 3600)],
+            AddressOrigin::Authoritative,
+            Instant::now(),
+        );
+        let later = resolve_a(&engine, &format!("later.{zone}")).await;
+        assert_eq!(later.rcode, 3, "{zone}: {:?}", later.outcome);
+    }
+}
+
+#[tokio::test]
+async fn a_parent_without_addresses_is_renewed_by_its_own_parent_up_to_the_hints() {
+    let lab = Arc::new(lab());
+    let engine = warmed(&lab, &["alias.example.test"]).await;
+    let walk = [
+        to(ROOT, "test"),
+        to(TLD, "example.test"),
+        to(ZONE, "www.example.test"),
+    ];
+    end_addresses(&engine, &["ns.example.test", "ns.test"]);
+    let resolved = resolve_a(&engine, "www.example.test").await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    assert_eq!(sent(&lab), walk);
+    // The root's servers as well: the hints, and a priming at once.
+    lab.clear_log();
+    end_addresses(&engine, &["ns.example.test", "ns.test", "a.root.test"]);
+    assert!(!engine.priming_due(Instant::now()));
+    let resolved = resolve_a(&engine, "www.example.test").await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    assert_eq!(sent(&lab), walk);
+    assert!(engine.priming_due(Instant::now()));
+    // The hints stay in use until the priming.
+    assert!(
+        engine
+            .infra()
+            .cut(&DnsName::root(), Instant::now())
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn an_address_without_a_route_keeps_no_zone_from_being_renewed() {
+    // Under `auto` on a node without IPv6: the A record of the server ended first.
+    let mut auto = settings();
+    auto.recursion.outbound = Outbound::Auto;
+    let v6: IpAddr = "2001:db8::53".parse().expect("address");
+    for (host, qname, renewed) in [
+        (
+            "ns.example.test",
+            "www.example.test",
+            &[to(TLD, "example.test")][..],
+        ),
+        (
+            "ns.elsewhere.test",
+            "www.oob.example.test",
+            &[
+                to(TLD, "elsewhere.test"),
+                to(ELSEWHERE, "ns.elsewhere.test"),
+            ],
+        ),
+    ] {
+        let lab = Arc::new(lab());
+        let engine = engine_with(&lab, &auto);
+        engine.prime().await.expect("primed");
+        assert_eq!(resolve_a(&engine, qname).await.rcode, 0, "{qname}");
+        end_addresses(&engine, &[host]);
+        engine.infra().put_addresses(
+            &name(host),
+            &[(v6, 3600)],
+            AddressOrigin::Glue,
+            Instant::now(),
+        );
+        lab.clear_log();
+        let wire = wire_name(qname);
+        let resolved = engine.resolve(question(&wire, types::AAAA)).await;
+        assert_eq!(resolved.rcode, 0, "{qname}: {:?}", resolved.outcome);
+        let seen = sent(&lab);
+        assert_eq!(seen[..seen.len() - 1], *renewed, "{qname}");
+    }
 }

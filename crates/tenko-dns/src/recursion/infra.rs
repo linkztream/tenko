@@ -335,6 +335,9 @@ pub trait InfraCache: Send + Sync {
     /// and its DS state.
     fn put_cut(&self, zone: &DnsName, servers: Vec<DnsName>, ttl: u32, now: Instant) -> CutId;
 
+    /// Forgets the cut of exactly `zone`: its parent no longer delegates it.
+    fn remove_cut(&self, zone: &DnsName);
+
     /// Sets the DNSSEC state of `zone`'s cut.
     fn set_ds(&self, zone: &DnsName, ds: DsState);
 

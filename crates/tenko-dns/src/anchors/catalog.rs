@@ -11,7 +11,7 @@ use std::{
 
 use tenko_core::{
     Revision, Timestamp,
-    dns::{DnsName, NegativeTrustAnchor, TrustAnchor},
+    dns::{AnchorData, DnsName, NegativeTrustAnchor, TrustAnchor},
 };
 
 use crate::{catalog::Catalog, recursion::TrustAnchors};
@@ -39,8 +39,9 @@ impl CatalogAnchors {
     }
 
     /// Takes the rows of `catalog` when they changed since the last refresh; returns
-    /// `None` when nothing changed, else the zones whose negative trust anchors came or
-    /// went (the cached answers under them are stale).
+    /// `None` when nothing changed, else the zones below which the cached answers no longer
+    /// stand: whose negative trust anchors came or went, and whose trust anchor came, went
+    /// or trusts other keys.
     pub fn refresh(&self, catalog: &Catalog) -> Option<Vec<DnsName>> {
         let revision = catalog.anchors_revision();
         {
@@ -69,15 +70,29 @@ impl CatalogAnchors {
         if !changed {
             return None;
         }
-        let mut nta_zones: Vec<DnsName> = snapshot
+        let trusted = |anchors: &HashMap<DnsName, Arc<TrustAnchor>>, zone: &DnsName| {
+            anchors.get(zone).map(|anchor| {
+                let keys = anchor.trusted().map(|key| key.data.clone());
+                keys.collect::<Vec<AnchorData>>()
+            })
+        };
+        let mut zones: Vec<DnsName> = snapshot
             .ntas
             .iter()
             .chain(ntas.iter())
             .filter(|nta| !snapshot.ntas.contains(nta) || !ntas.contains(nta))
-            .map(|nta| nta.zone.clone())
+            .map(|nta| &nta.zone)
+            .chain(
+                snapshot
+                    .anchors
+                    .keys()
+                    .chain(anchors.keys())
+                    .filter(|zone| trusted(&snapshot.anchors, zone) != trusted(&anchors, zone)),
+            )
+            .cloned()
             .collect();
-        nta_zones.sort();
-        nta_zones.dedup();
+        zones.sort();
+        zones.dedup();
         snapshot.root_tags = anchors
             .get(&DnsName::root())
             .map(|anchor| anchor.trusted().map(|key| key.key_tag).collect())
@@ -85,7 +100,7 @@ impl CatalogAnchors {
         snapshot.anchors = anchors;
         snapshot.ntas = ntas;
         snapshot.generation += 1;
-        Some(nta_zones)
+        Some(zones)
     }
 
     /// The key tags of the root's trusted keys (the RFC 8509 sentinel and the RFC 8145

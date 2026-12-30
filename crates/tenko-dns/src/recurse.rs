@@ -35,6 +35,12 @@
 //!    sub-queries through the same walk, at most 3, 2, 1, 0 lookups at the depths 0, 1, 2,
 //!    3 (Unbound's fetch policy) and at most `budget_depth` levels; a lookup that needs
 //!    itself is a loop and the cut has no reachable server (extended error 22).
+//! 7. *Renewed*: a cut can outlive every address of its servers (glue with a shorter TTL
+//!    than the NS set). When the servers lie in the zone itself, or the lookup of their
+//!    addresses found none, the walk goes back to the closest cut above, whose referral
+//!    renews both; the root comes back from the hints. One resolution asks for a zone's
+//!    delegation once, and never for one whose referral it followed. When the parent no
+//!    longer delegates the zone, the cut is forgotten.
 //!
 //! **The work budget** (REC-Q12, [`WorkBudget`]): queries sent (sub-queries and the
 //! retries of the fallback ladder included), CNAME and DNAME links, the depth of the
@@ -51,7 +57,8 @@
 //! `timeout_ms`. Each exchange carries 0x20 (unless the server broke it twice: then lower
 //! case for the infrastructure TTL; a mismatch is retried in lower case at once), EDNS with
 //! 1,232 octets and DO (unless the server is known to answer FORMERR to it), the client
-//! cookie of this node for the server and the server cookie it sent last.
+//! cookie of this node for the server and the server cookie it sent last, unless the server
+//! refused one or the last exchange failed.
 //!
 //! **Priming** (RFC 8109, [`Engine::prime`]): at start, before the root's NS set expires,
 //! after a change of the hints file and after a flush, `./NS` is asked of the hints'
@@ -76,7 +83,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -428,6 +435,17 @@ impl Resolved {
         }
     }
 
+    /// The extended error of a failed validation that the failure cache held.
+    pub fn bogus(&self) -> Option<ExtendedError> {
+        match self.outcome {
+            Outcome::Failed {
+                cause: FailureCause::Bogus(ede),
+                ..
+            } => Some(ede),
+            _ => None,
+        }
+    }
+
     /// Whether the answer cache may keep it.
     pub fn cacheable(&self) -> bool {
         matches!(self.outcome, Outcome::Answered | Outcome::Local)
@@ -468,10 +486,13 @@ pub type Leaves = dyn Fn(&[u8]) -> bool + Send + Sync;
 struct Work {
     budget: WorkBudget,
     deadline: Instant,
-    sent: u16,
+    /// The queries sent, which each exchange counts as it sends them.
+    sent: AtomicU16,
     lower_case: Vec<IpAddr>,
     /// The name-server lookups in progress, for the loop check.
     stack: Vec<Vec<u8>>,
+    /// The zones whose referral the resolution followed, or went back to the parent for.
+    referred: Vec<Vec<u8>>,
     /// The CNAME and DNAME links followed.
     links: u8,
 }
@@ -481,9 +502,10 @@ impl Work {
         Self {
             budget,
             deadline: now + budget.wall,
-            sent: 0,
+            sent: AtomicU16::new(0),
             lower_case: Vec::new(),
             stack: Vec::new(),
+            referred: Vec::new(),
             links: 0,
         }
     }
@@ -492,15 +514,14 @@ impl Work {
         if now >= self.deadline {
             return Err(FailureCause::Budget(BudgetBound::Time));
         }
-        if self.sent >= self.budget.queries {
+        if self.sent() >= self.budget.queries {
             return Err(FailureCause::Budget(BudgetBound::Queries));
         }
         Ok(())
     }
 
-    /// Counts `queries` sent against the resolution's budget.
-    fn spend(&mut self, queries: u16) {
-        self.sent = self.sent.saturating_add(queries);
+    fn sent(&self) -> u16 {
+        self.sent.load(Ordering::Relaxed)
     }
 }
 
@@ -901,6 +922,7 @@ impl<A: Authority> Engine<A> {
             (self.servers.down(*address, started), srtt)
         });
         let root = DnsName::root().to_wire();
+        let sent = AtomicU16::new(0);
         let mut buf = Vec::new();
         for address in addresses.into_iter().take(PRIMING_TRIES) {
             let now = Instant::now();
@@ -918,16 +940,19 @@ impl<A: Authority> Engine<A> {
                 server_cookie: state.cookie,
                 fresh_port: self.settings.fresh_port,
                 deadline: now + timeout,
+                clock: now + 2 * timeout,
+                sent: &sent,
             };
             let result = self.authority.exchange(&query, &mut buf).await;
             let exchange = match result {
                 Ok(exchange) => exchange,
                 Err(error) => {
+                    self.forget_cookie(&query);
                     self.note_error(address, &error, timeout, query.tcp);
                     continue;
                 }
             };
-            self.note_exchange(address, &exchange);
+            self.note_exchange(&query, &exchange);
             let Some(parsed) = message::parse(&buf) else {
                 continue;
             };
@@ -1161,7 +1186,7 @@ impl<A: Authority> Engine<A> {
                 border.as_ref().map(|border| &*border.leaves),
             )
             .await;
-        let subqueries = work.sent;
+        let subqueries = work.sent();
         self.counters
             .subqueries
             .fetch_add(u64::from(subqueries), Ordering::Relaxed);
@@ -1435,8 +1460,56 @@ impl<A: Authority> Engine<A> {
         None
     }
 
+    /// Whether an address of `server` of a family in force is known, and under `auto` not
+    /// one marked as without a route.
+    fn has_address(&self, server: &DnsName, now: Instant) -> bool {
+        let auto = self.settings.outbound == Outbound::Auto;
+        self.infra.name_server(server, now).is_some_and(|known| {
+            known.addresses.iter().any(|known| {
+                self.family_allowed(known.address)
+                    && !(auto && self.infra.server(known.address, now).is_unreachable(now))
+            })
+        })
+    }
+
+    /// Whether `cut` outlived every address of its servers and this resolution has not had
+    /// its referral: only the parent (for the root, the hints) can bring it back.
+    fn stranded(&self, cut: &ZoneCut, zone: &[u8], work: &Work, now: Instant) -> bool {
+        !work.referred.iter().any(|referred| referred == zone)
+            && !cut
+                .servers
+                .iter()
+                .any(|server| self.has_address(server, now))
+            && (!cut.zone.is_root()
+                || self
+                    .hints()
+                    .addresses()
+                    .any(|(_, address)| self.family_allowed(address)))
+    }
+
+    /// The cut a walk goes on from when `cut` is stranded: the closest one above, with the
+    /// zone noted in `left`; for the root the hints, with a priming due at once; `cut` as it
+    /// is now when a lookup inside the walk had its referral.
+    fn renewal(&self, cut: &ZoneCut, work: &mut Work, left: &mut Vec<DnsName>) -> Option<ZoneCut> {
+        let zone = cut.zone.to_wire();
+        let now = Instant::now();
+        if work.referred.contains(&zone) {
+            return self.closest_cut(&zone, types::NS, now);
+        }
+        if cut.zone.is_root() {
+            self.infra.remove_cut(&cut.zone);
+        } else {
+            left.push(cut.zone.clone());
+        }
+        // DS is the parent's: the search starts above the zone.
+        let above = self.closest_cut(&zone, types::DS, now);
+        work.referred.push(zone);
+        above
+    }
+
     /// Walks from the closest cut down to the server that answers `name`/`qtype`, asking
     /// each cut's servers only for the labels they need (WP10.3, RFC 9156).
+    #[allow(clippy::too_many_lines, reason = "one walk, from cut to cut")]
     async fn walk(
         &self,
         name: &[u8],
@@ -1449,6 +1522,11 @@ impl<A: Authority> Engine<A> {
             .ok_or(FailureCause::NoReachableAuthority)?;
         // WP10.3: QNAME minimization.
         let mut labels = Minimizer::new(self.settings.minimization, name, qtype);
+        // The stranded zones the walk went back from and no referral has confirmed since.
+        let mut left: Vec<DnsName> = Vec::new();
+        // The servers of those zones whose lookup found no address: the parent may name them
+        // again. Of this walk alone: a walk nearer the question has more lookups left.
+        let mut failed: Vec<DnsName> = Vec::new();
         loop {
             let zone = cut.zone.to_wire();
             let now = Instant::now();
@@ -1461,27 +1539,33 @@ impl<A: Authority> Engine<A> {
                 self.count_minimization(0);
             }
             let mut step = self
-                .ask_zone(&cut, &zone, asked, asked_type, depth, work, shorter)
+                .ask_zone(
+                    &cut,
+                    &zone,
+                    asked,
+                    asked_type,
+                    depth,
+                    work,
+                    &mut failed,
+                    shorter,
+                )
                 .await?;
             if shorter {
                 match &step {
-                    Step::Referral(_) => {}
+                    None | Some(Step::Referral(_)) => {}
                     // Strict: a name below a name that does not exist does not exist
                     // either (RFC 8020), and nothing falls back.
-                    Step::Negative { rcode: 3, .. }
-                        if self.settings.minimization == Minimization::Strict =>
-                    {
-                        return Ok((step, cut));
-                    }
+                    Some(Step::Negative { rcode: 3, .. })
+                        if self.settings.minimization == Minimization::Strict => {}
                     // Relaxed: the full name, for this zone; a server that denied a name
                     // whose descendant exists, or failed on the shorter question, is not
                     // asked minimized again for the infrastructure TTL.
-                    Step::Negative { rcode: 3, .. } | Step::Lame(_) => {
+                    Some(Step::Negative { rcode: 3, .. } | Step::Lame(_)) => {
                         self.count_minimization(1);
                         step = self
-                            .ask_zone(&cut, &zone, name, qtype, depth, work, false)
+                            .ask_zone(&cut, &zone, name, qtype, depth, work, &mut failed, false)
                             .await?;
-                        if !matches!(step, Step::Negative { rcode: 3, .. }) {
+                        if !matches!(step, None | Some(Step::Negative { rcode: 3, .. })) {
                             tracing::debug!(zone = %cut.zone, "a server broke on a minimized question: the full name for the zone from now on");
                             self.count_minimization(2);
                             self.infra.set_minimize_fallback(
@@ -1498,7 +1582,19 @@ impl<A: Authority> Engine<A> {
                     }
                 }
             }
+            let Some(step) = step else {
+                cut = self
+                    .renewal(&cut, work, &mut left)
+                    .ok_or(FailureCause::NoReachableAuthority)?;
+                labels.restart();
+                continue;
+            };
             let Step::Referral(referral) = step else {
+                // Answered from above a stranded cut: the parent no longer delegates the
+                // zone, and its word holds for later questions too.
+                for zone in &left {
+                    self.infra.remove_cut(zone);
+                }
                 return Ok((step, cut));
             };
             let now = Instant::now();
@@ -1531,6 +1627,8 @@ impl<A: Authority> Engine<A> {
                     self.infra.put_addresses(host, &found, origin, now);
                 }
             }
+            left.retain(|zone| *zone != child);
+            work.referred.push(referral.zone.clone());
             let id = self.infra.put_cut(&child, hosts.clone(), ttl, now);
             labels.referred(&referral.zone);
             cut = self.infra.cut(&child, now).unwrap_or(ZoneCut {
@@ -1617,7 +1715,9 @@ impl<A: Authority> Engine<A> {
         pool.first().map(|(_, _, address)| *address)
     }
 
-    /// Asks `cut`'s servers for `name`/`qtype` until one gives an answer that is not lame.
+    /// Asks `cut`'s servers for `name`/`qtype` until one gives an answer that is not lame;
+    /// `None` when the cut is [`Engine::stranded`] and to be renewed, with the servers whose
+    /// lookup found no address in `failed`: those in there are not looked up.
     /// A lame answer to a `minimized` question under relaxed minimization ends the step
     /// without marking the server: the walk asks the full name instead (WP10.3).
     #[allow(
@@ -1632,8 +1732,9 @@ impl<A: Authority> Engine<A> {
         qtype: u16,
         depth: u8,
         work: &mut Work,
+        failed: &mut Vec<DnsName>,
         minimized: bool,
-    ) -> Result<Step, FailureCause> {
+    ) -> Result<Option<Step>, FailureCause> {
         let mut fetched: Vec<DnsName> = Vec::new();
         // Whether every attempt of this step failed for want of a route (extended error
         // 23) rather than a server's fault (22).
@@ -1647,8 +1748,25 @@ impl<A: Authority> Engine<A> {
             work.check(now)?;
             let candidates = self.candidates(cut, work, &attempts, now);
             let Some(address) = self.choose(&candidates, now, work.deadline) else {
-                if self.fetch_addresses(cut, depth, work, &mut fetched).await? {
+                let stranded = self.stranded(cut, zone, work, now);
+                // The address of a server in the zone itself comes with the referral only.
+                let inside = || {
+                    cut.servers
+                        .iter()
+                        .all(|server| name::is_within(&server.to_wire(), zone))
+                };
+                if stranded && inside() {
+                    return Ok(None);
+                }
+                if self
+                    .fetch_addresses(cut, depth, work, failed, &mut fetched)
+                    .await?
+                {
                     continue;
+                }
+                if stranded {
+                    failed.append(&mut fetched);
+                    return Ok(None);
                 }
                 return Err(if network_only && asked {
                     FailureCause::Network
@@ -1667,6 +1785,12 @@ impl<A: Authority> Engine<A> {
                     network_only = false;
                 }
                 Err(AuthorityError::Unreachable(_)) => {}
+                Err(AuthorityError::BadCookie) => {
+                    // Refused on both transports: done for this question (RFC 9520
+                    // section 3.1).
+                    attempts.insert(address, work.budget.attempts);
+                    network_only = false;
+                }
                 Err(_) => network_only = false,
                 Ok(tcp) => {
                     network_only = false;
@@ -1681,7 +1805,7 @@ impl<A: Authority> Engine<A> {
                             if minimized && self.settings.minimization == Minimization::Relaxed =>
                         {
                             self.count_authority(tcp, "lame");
-                            return Ok(step);
+                            return Ok(Some(step));
                         }
                         Step::Lame(reason) => {
                             self.count_authority(tcp, "lame");
@@ -1694,11 +1818,11 @@ impl<A: Authority> Engine<A> {
                         }
                         Step::Referral(_) => {
                             self.count_authority(tcp, "referral");
-                            return Ok(step);
+                            return Ok(Some(step));
                         }
                         _ => {
                             self.count_authority(tcp, "ok");
-                            return Ok(step);
+                            return Ok(Some(step));
                         }
                     }
                 }
@@ -1718,13 +1842,14 @@ impl<A: Authority> Engine<A> {
         }
     }
 
-    /// Looks up the addresses of `cut`'s servers that have none, within the fetch policy;
-    /// returns whether some were found.
+    /// Looks up the addresses of `cut`'s servers that have none and are not in `failed`,
+    /// within the fetch policy; returns whether some were found.
     async fn fetch_addresses(
         &self,
         cut: &ZoneCut,
         depth: u8,
         work: &mut Work,
+        failed: &[DnsName],
         fetched: &mut Vec<DnsName>,
     ) -> Result<bool, FailureCause> {
         let allowed = usize::from(work.budget.lookups_at(depth));
@@ -1735,16 +1860,8 @@ impl<A: Authority> Engine<A> {
         let waiting: Vec<DnsName> = cut
             .servers
             .iter()
-            .filter(|server| !fetched.contains(server))
-            .filter(|server| {
-                // No address of a family in force.
-                self.infra.name_server(server, now).is_none_or(|known| {
-                    !known
-                        .addresses
-                        .iter()
-                        .any(|address| self.family_allowed(address.address))
-                })
-            })
+            .filter(|server| !fetched.contains(server) && !failed.contains(server))
+            .filter(|server| !self.has_address(server, now))
             .filter(|server| !work.stack.contains(&server.to_wire()))
             .cloned()
             .collect();
@@ -1840,18 +1957,17 @@ impl<A: Authority> Engine<A> {
             server_cookie: state.cookie,
             fresh_port: self.settings.fresh_port,
             deadline,
+            clock: work.deadline,
+            sent: &work.sent,
         };
-        work.spend(1);
         let result = self.authority.exchange(&query, buf).await;
         match result {
             Ok(exchange) => {
-                // The ladder's retries are queries too.
-                let extra = u16::from(exchange.truncated) + u16::from(exchange.edns_retried);
-                work.spend(extra);
-                self.note_exchange(address, &exchange);
+                self.note_exchange(&query, &exchange);
                 Ok(exchange.transport == AuthorityTransport::Tcp)
             }
             Err(error) => {
+                self.forget_cookie(&query);
                 if matches!(error, AuthorityError::Malformed("0x20")) {
                     // Retry this server in lower case at once; two strikes and it is asked
                     // so for the infrastructure TTL.
@@ -1865,7 +1981,9 @@ impl<A: Authority> Engine<A> {
                     self.count_authority(query.tcp, "malformed");
                     return Err(error);
                 }
-                if matches!(error, AuthorityError::Timeout) && deadline < now + timeout {
+                if matches!(error, AuthorityError::Timeout)
+                    && (deadline < now + timeout || Instant::now() >= work.deadline)
+                {
                     // The resolution's clock, not the server's own time-out, ended the
                     // wait: that proves nothing about the server, so no failure for every
                     // resolution; the exchange is still counted, and the time waited
@@ -1887,7 +2005,8 @@ impl<A: Authority> Engine<A> {
     }
 
     /// What an answered exchange taught about the server.
-    fn note_exchange(&self, address: IpAddr, exchange: &crate::recursion::Exchange) {
+    fn note_exchange(&self, query: &AuthorityQuery<'_>, exchange: &crate::recursion::Exchange) {
+        let address = query.server.ip();
         let now = Instant::now();
         self.servers.answered(address, exchange.rtt, now);
         let tcp_only = self.servers.truncation(address, exchange.truncated, now);
@@ -1897,9 +2016,13 @@ impl<A: Authority> Engine<A> {
             if exchange.truncated {
                 self.count_authority(false, "tc");
             }
+            if exchange.cookie_refused {
+                self.count_authority(query.tcp, "badcookie");
+            }
         }
         let cookie = exchange.server_cookie;
         let (edns, edns_retried) = (exchange.edns, exchange.edns_retried);
+        let refused = exchange.cookie_refused || edns_retried;
         self.infra.update_server(address, now, &mut |state| {
             // Any other answer without OPT leaves the state: a validator that dropped DO on
             // it would fail every signed zone on the server.
@@ -1908,7 +2031,11 @@ impl<A: Authority> Engine<A> {
             } else if edns_retried {
                 state.edns = EdnsSupport::No;
             }
-            if cookie.is_some() {
+            // A cookie outlives only an exchange that accepted it: after a refusal the next
+            // query carries the client cookie alone.
+            if refused {
+                state.cookie = None;
+            } else if cookie.is_some() {
                 state.cookie = cookie;
             }
             if tcp_only {
@@ -1916,6 +2043,16 @@ impl<A: Authority> Engine<A> {
             }
             state.unreachable_until = None;
         });
+    }
+
+    /// Forgets the server cookie that `query` carried in an exchange that failed.
+    fn forget_cookie(&self, query: &AuthorityQuery<'_>) {
+        if query.server_cookie.is_some() {
+            self.infra
+                .update_server(query.server.ip(), Instant::now(), &mut |state| {
+                    state.cookie = None;
+                });
+        }
     }
 
     /// What a failed exchange taught about the server.
@@ -2199,6 +2336,12 @@ impl<'a> Minimizer<'a> {
             name::suffix(self.name, self.labels - child),
             minimized_type(self.qtype),
         )
+    }
+
+    /// Back to the start, for a walk that goes on from a cut further up.
+    pub fn restart(&mut self) {
+        self.child = 0;
+        self.count = 0;
     }
 
     /// A referral to `zone`: the next step adds labels from it.

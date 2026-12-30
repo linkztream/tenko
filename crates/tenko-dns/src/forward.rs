@@ -2355,10 +2355,11 @@ async fn housekeeping(shared: Arc<Shared>, stop: CancellationToken) {
         }
         // WP10.2: the anchors follow the rows, the key table's gauge is set, and the
         // signaling query goes once a day.
-        if let Some(nta_zones) = shared.anchors.refresh(&shared.catalog.load()) {
+        if let Some(zones) = shared.anchors.refresh(&shared.catalog.load()) {
             // The zone states made under the old anchors (the key table and the DS slots
-            // of the infrastructure cache) are forgotten, and so are the answers cached
-            // under a negative trust anchor that came or went.
+            // of the infrastructure cache) are forgotten, and so are the answers below a
+            // zone whose anchor or negative trust anchor changed, those on their way too:
+            // no bogus answer would replace them before their stale window ends.
             if let Some(validator) = &shared.validator {
                 validator.flush(None);
             }
@@ -2366,10 +2367,8 @@ async fn housekeeping(shared: Arc<Shared>, stop: CancellationToken) {
                 infra.flush(None);
             }
             shared.forward_infra.flush(None);
-            if let Some(cache) = &shared.cache {
-                for zone in &nta_zones {
-                    cache.flush(Some(&zone.to_wire()));
-                }
+            if !zones.is_empty() {
+                shared.flush_gated(Some(&zones), None);
             }
         }
         if let Some(engine) = &shared.engine {
@@ -2579,7 +2578,9 @@ enum Outcome {
     Upstream(Vec<u8>, Option<Validation>),
     // WP10.1: the engine's answer, a failure with its extended error included.
     Recursed(Arc<Resolved>, Option<Validation>),
-    Stale,
+    /// The entry kept in the cache, with the extended error of the failed validation that it
+    /// answers for.
+    Stale(Option<ExtendedError>),
     Failed,
 }
 
@@ -2625,19 +2626,29 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
         (Some(cache), Some(key)) => cache.has_stale(key, now),
         _ => false,
     };
+    // A failed validation the entry outlives: until its hold ends nothing is asked.
+    let held = match (&shared.cache, &key) {
+        (Some(cache), Some(key)) => cache.held(key, Instant::now()),
+        _ => None,
+    };
     // WP10.1: the engine resolves a recursing route; a failure answers a stale entry when
     // there is one.
     let engine = shared
         .engine
         .clone()
         .filter(|_| shared.recurses(&catalog, &route, query.view));
-    let outcome = if let Some(engine) = engine {
+    let mut outcome = if let Some(ede) = held {
+        Outcome::Stale(Some(ede))
+    } else if let Some(engine) = engine {
         let scope = route.denial_scope(query.view);
         let (resolved, validation) = shared
             .recurse(&engine, &question, key.as_ref(), scope, chain)
             .await;
-        if u16::from(resolved.rcode) == rcode::SERVFAIL && has_stale(Instant::now()) {
-            Outcome::Stale
+        if u16::from(resolved.rcode) == rcode::SERVFAIL
+            && resolved.bogus().is_none()
+            && has_stale(Instant::now())
+        {
+            Outcome::Stale(None)
         } else {
             Outcome::Recursed(resolved, validation)
         }
@@ -2646,7 +2657,7 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
             Err(error) => {
                 tracing::debug!(%error, "a forwarded query has no usable upstream");
                 if has_stale(Instant::now()) {
-                    Outcome::Stale
+                    Outcome::Stale(None)
                 } else {
                     Outcome::Failed
                 }
@@ -2655,7 +2666,7 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
                 let now = Instant::now();
                 let stale = has_stale(now);
                 if stale && set.all_down(now) {
-                    Outcome::Stale
+                    Outcome::Stale(None)
                 } else if stale {
                     let mut task = tokio::spawn(Arc::clone(shared).fetch(
                         set,
@@ -2668,10 +2679,10 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
                     tokio::select! {
                         joined = &mut task => match joined {
                             Ok(Ok((answer, validation))) => Outcome::Upstream(answer, validation),
-                            _ => Outcome::Stale,
+                            _ => Outcome::Stale(None),
                         },
                         // The upstream query goes on and refreshes the entry when it answers.
-                        () = tokio::time::sleep(shared.settings.stale_budget) => Outcome::Stale,
+                        () = tokio::time::sleep(shared.settings.stale_budget) => Outcome::Stale(None),
                     }
                 } else if let Ok((answer, validation)) = Arc::clone(shared)
                     .fetch(
@@ -2689,7 +2700,7 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
                     shared.count(|counters| &counters.timeouts);
                     // An entry may have come in from another query meanwhile.
                     if has_stale(Instant::now()) {
-                        Outcome::Stale
+                        Outcome::Stale(None)
                     } else {
                         Outcome::Failed
                     }
@@ -2697,6 +2708,25 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
             }
         }
     };
+    // The client whose query met a failed validation gets the entry that outlives it, one
+    // with CD only when there is no new data. A limit of the client query is no such fault.
+    let bogus = match &outcome {
+        Outcome::Upstream(_, Some(validation)) | Outcome::Recursed(_, Some(validation))
+            if validation.state == SecurityState::Bogus
+                && !validation.is_limit()
+                && !request.cd =>
+        {
+            Some(validation.ede.unwrap_or(ExtendedError::DNSSEC_BOGUS))
+        }
+        Outcome::Recursed(resolved, _) => resolved.bogus(),
+        _ => None,
+    };
+    if bogus.is_some()
+        && let (Some(cache), Some(key)) = (&shared.cache, &key)
+        && cache.stands(key, Instant::now())
+    {
+        outcome = Outcome::Stale(bogus);
+    }
     let max_len = if query.transport == QueryTransport::Udp {
         request.udp_len(shared.settings.udp_size)
     } else {
@@ -2734,7 +2764,7 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
     // sentinel may refuse a secure A or AAAA answer; the log gets both.
     let validation = match &outcome {
         Outcome::Upstream(_, validation) | Outcome::Recursed(_, validation) => *validation,
-        Outcome::Stale | Outcome::Failed => None,
+        Outcome::Stale(_) | Outcome::Failed => None,
     };
     let (state, validation_ede) = validation
         .map_or((SecurityState::Unvalidated, None), |validation| {
@@ -2745,7 +2775,8 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
             .or_else(|| resolved.ede())
             .map(ExtendedError::code),
         Outcome::Upstream(..) => validation_ede.map(ExtendedError::code),
-        Outcome::Stale | Outcome::Failed => None,
+        Outcome::Stale(ede) => ede.map(ExtendedError::code),
+        Outcome::Failed => None,
     };
     let sentinel_refused =
         shared.sentinel_refuses(request.qname.as_wire(), request.qtype, request.cd, state);
@@ -2773,7 +2804,7 @@ async fn handle(shared: &Arc<Shared>, submitted: Submitted) {
             }
             written
         }
-        Outcome::Stale => match (&shared.cache, &key) {
+        Outcome::Stale(_) => match (&shared.cache, &key) {
             (Some(cache), Some(key)) => {
                 let written = cache.answer_stale(key, Instant::now(), &client, &mut out);
                 if written.is_some() {

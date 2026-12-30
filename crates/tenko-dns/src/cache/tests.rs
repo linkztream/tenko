@@ -1023,3 +1023,141 @@ fn an_answer_with_more_alias_names_than_kept_is_not_cached() {
     });
     assert!(!cache.insert(&key("n0.example.test", A), &message, Instant::now(), None));
 }
+
+// ---------------------------------------------------------------------------------------
+// A bogus answer beside an entry that still stands
+
+const BOGUS: Verdict = Verdict {
+    state: SecurityState::Bogus,
+    ede: Some(ExtendedError::DNSKEY_MISSING),
+    signature_expiry: None,
+    max_ttl: Some(5),
+};
+
+fn state(state: SecurityState) -> Verdict {
+    Verdict {
+        state,
+        ..Verdict::UNVALIDATED
+    }
+}
+
+/// What a client gets from the cache: from a hit, else from a stale entry; the RCODE and the
+/// TTL of the first record.
+fn served(cache: &Cache, key: &CacheKey, now: Instant) -> Option<(u8, Option<u32>)> {
+    let asked = query("www.example.test", A, None);
+    let mut out = Vec::new();
+    let rcode = match cache.answer(key, now, &client(&asked, None, 512), &mut out) {
+        Hit::Fresh { rcode, .. } => Some(rcode),
+        _ => cache.answer_stale(key, now, &client(&asked, None, 512), &mut out),
+    };
+    rcode.map(|rcode| (rcode, ttls(&out).first().copied()))
+}
+
+fn window_of_600() -> Cache {
+    Cache::new(CacheSettings {
+        entries: 100,
+        stale: Duration::from_secs(600),
+        ..CacheSettings::default()
+    })
+}
+
+#[test]
+fn a_bogus_answer_never_replaces_an_entry_that_still_stands() {
+    let good = upstream("www.example.test", A, 0, &[a(1, 300)], &[], false);
+    let other = upstream("www.example.test", A, 0, &[a(66, 300)], &[], false);
+    let missing = upstream("www.example.test", A, 3, &[], &[soa(300, 60)], false);
+    let key = key("www.example.test", A);
+    for kept in [
+        SecurityState::Secure,
+        SecurityState::Insecure,
+        SecurityState::Unvalidated,
+    ] {
+        let cache = window_of_600();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        assert!(cache.insert_with(&key, &good, start, None, &state(kept)));
+        // Inside its TTL, as when a prefetch meets the fault.
+        assert!(!cache.insert_with(&key, &other, at(100), None, &BOGUS));
+        assert_eq!(
+            served(&cache, &key, at(101)),
+            Some((0, Some(199))),
+            "{kept:?}"
+        );
+        // Ended, inside the stale window; and again, which does not make the window longer.
+        for secs in [400, 890] {
+            assert!(!cache.insert_with(&key, &other, at(secs), None, &BOGUS));
+            assert_eq!(
+                served(&cache, &key, at(secs + 1)),
+                Some((0, Some(STALE_TTL))),
+                "{kept:?} at {secs}"
+            );
+        }
+        assert_eq!(served(&cache, &key, at(900)), None, "{kept:?}");
+        // The next answer that is not bogus replaces it, a denial too.
+        assert!(cache.insert_with(&key, &missing, at(895), None, &state(kept)));
+        assert_eq!(
+            served(&cache, &key, at(896)),
+            Some((3, Some(59))),
+            "{kept:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bogus_answer_replaces_an_entry_whose_window_or_signatures_have_ended() {
+    let good = upstream("www.example.test", A, 0, &[a(1, 300)], &[], false);
+    let key = key("www.example.test", A);
+    let signed_for = |secs| Verdict {
+        signature_expiry: Some(SystemTime::now() + Duration::from_secs(secs)),
+        ..state(SecurityState::Secure)
+    };
+    for (what, verdict, secs) in [
+        (
+            "the stale window is over",
+            state(SecurityState::Secure),
+            900,
+        ),
+        ("the signatures have expired", signed_for(200), 250),
+    ] {
+        let cache = window_of_600();
+        let start = Instant::now();
+        assert!(cache.insert_with(&key, &good, start, None, &verdict));
+        let later = start + Duration::from_secs(secs);
+        assert!(
+            cache.insert_with(&key, &good, later, None, &BOGUS),
+            "{what}"
+        );
+        assert_eq!(served(&cache, &key, later), Some((2, None)), "{what}");
+    }
+}
+
+#[test]
+fn a_bogus_entry_past_its_hold_is_never_stale() {
+    let cache = window_of_600();
+    let now = Instant::now();
+    let good = upstream("www.example.test", A, 0, &[a(1, 300)], &[], false);
+    let key = key("www.example.test", A);
+    assert!(cache.insert_with(&key, &good, now, None, &BOGUS));
+    let later = now + Duration::from_secs(6);
+    assert!(!cache.has_stale(&key, later));
+    assert_eq!(served(&cache, &key, later), None);
+    assert_eq!(cache.purge(later), 1);
+}
+
+#[test]
+fn a_failed_validation_holds_the_next_prefetch_back() {
+    let cache = window_of_600();
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    let good = upstream("www.example.test", A, 0, &[a(1, 300)], &[], false);
+    let key = key("www.example.test", A);
+    assert!(cache.insert_with(&key, &good, start, None, &state(SecurityState::Secure)));
+    served(&cache, &key, at(280));
+    assert_eq!(cache.take_prefetch().len(), 1);
+    // The prefetch meets the fault, held for five seconds.
+    cache.insert_with(&key, &good, at(281), None, &BOGUS);
+    served(&cache, &key, at(285));
+    assert_eq!(cache.take_prefetch().len(), 0, "held");
+    assert_eq!(served(&cache, &key, at(286)), Some((0, Some(14))));
+    assert_eq!(cache.take_prefetch().len(), 1, "asked again after the hold");
+}

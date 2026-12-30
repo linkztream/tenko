@@ -3,6 +3,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::atomic::AtomicU16,
     time::{Duration, Instant},
 };
 
@@ -105,8 +106,12 @@ fn query(server: u8, qname: &[u8], qtype: u16, edns: bool) -> AuthorityQuery<'_>
         server_cookie: None,
         fresh_port: true,
         deadline: Instant::now() + Duration::from_secs(1),
+        clock: Instant::now() + Duration::from_secs(30),
+        sent: &SENT,
     }
 }
+
+static SENT: AtomicU16 = AtomicU16::new(0);
 
 async fn ask(
     authority: &MemAuthority,

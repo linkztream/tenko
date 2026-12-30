@@ -8,14 +8,18 @@
 //! cookie and the server cookie it knows (RFC 7873, RFC 9018); TCP when the UDP answer is
 //! truncated (RFC 7766); one retry without EDNS when the server answers FORMERR or NOTIMP
 //! to it (RFC 6891 section 6.2.2, never on a timeout); one retry with the new server
-//! cookie on BADCOOKIE. What it learned goes back in the [`Exchange`], and the engine
-//! writes it into the infrastructure cache.
+//! cookie on BADCOOKIE, and TCP when that is refused too; at most [`EXCHANGE_QUERIES`]
+//! queries in all. What it learned goes back in the [`Exchange`], and the engine writes it
+//! into the infrastructure cache.
 
 use std::{
     collections::HashMap,
     future::Future,
     net::{IpAddr, SocketAddr},
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU16, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,6 +30,9 @@ use crate::tree::canonical_cmp;
 /// The one EDNS UDP size of queries to authorities (DNS flag day 2020): no step to 4,096
 /// or 512.
 pub const AUTHORITY_UDP_SIZE: u16 = 1_232;
+
+/// The queries of one exchange at most, whatever the server answers.
+pub const EXCHANGE_QUERIES: u8 = 3;
 
 /// The transport an exchange ended on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,10 +120,26 @@ pub struct AuthorityQuery<'a> {
     pub fresh_port: bool,
     /// The answer must be in before this.
     pub deadline: Instant,
+    /// When the resolution's clock ends: a TCP step after a refused cookie has the time of
+    /// an attempt of its own, past `deadline` but never past this.
+    pub clock: Instant,
+    /// Counts the queries of the exchange, also of one that fails.
+    pub sent: &'a AtomicU16,
+}
+
+impl AuthorityQuery<'_> {
+    /// Counts one query.
+    pub fn count(&self) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// What an exchange learned about the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one exchange"
+)]
 pub struct Exchange {
     /// The transport of the answer.
     pub transport: AuthorityTransport,
@@ -131,6 +154,8 @@ pub struct Exchange {
     pub rtt: Duration,
     /// The server cookie of the answer, when it sent one.
     pub server_cookie: Option<ServerCookie>,
+    /// The server refused the server cookie of the query (BADCOOKIE).
+    pub cookie_refused: bool,
 }
 
 /// Why an exchange gave no answer.
@@ -145,7 +170,7 @@ pub enum AuthorityError {
     /// The answer does not match the query (id, question, 0x20 case) or does not parse.
     #[error("the authority's answer is malformed: {0}")]
     Malformed(&'static str),
-    /// BADCOOKIE again after the retry with the new cookie.
+    /// BADCOOKIE without a new cookie, or again after the retries with it.
     #[error("the authority refused the cookie")]
     BadCookie,
 }
@@ -170,7 +195,7 @@ pub trait Authority: Send + Sync {
     /// # Errors
     ///
     /// [`AuthorityError`] for a timeout, an unreachable server, a malformed answer or a
-    /// cookie refused twice.
+    /// refused cookie.
     fn exchange<'a>(
         &'a self,
         query: &'a AuthorityQuery<'a>,
@@ -356,19 +381,19 @@ impl MemAuthority {
 
     fn note(
         &self,
-        server: IpAddr,
+        query: &AuthorityQuery<'_>,
         qname: &DnsName,
-        qtype: u16,
         transport: AuthorityTransport,
         edns: bool,
     ) {
+        query.count();
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Asked {
-                server,
+                server: query.server.ip(),
                 qname: qname.clone(),
-                qtype,
+                qtype: query.qtype,
                 transport,
                 edns,
             });
@@ -388,6 +413,7 @@ impl MemAuthority {
             .get(&server)
             .cloned()
         else {
+            query.count();
             return Err(AuthorityError::Unreachable("no such server"));
         };
         let quirks = state.quirks;
@@ -399,7 +425,7 @@ impl MemAuthority {
             AuthorityTransport::Udp
         };
         let mut edns = query.edns;
-        self.note(server, &qname, query.qtype, transport, edns);
+        self.note(query, &qname, transport, edns);
         if quirks.silent {
             return Err(AuthorityError::Timeout);
         }
@@ -410,7 +436,7 @@ impl MemAuthority {
         let edns_retried = quirks.formerr_on_edns && edns;
         if edns_retried {
             edns = false;
-            self.note(server, &qname, query.qtype, transport, edns);
+            self.note(query, &qname, transport, edns);
         }
         if quirks.optless_nxdomain && edns {
             Built::empty(3, true).encode(query, false, out);
@@ -421,13 +447,14 @@ impl MemAuthority {
                 truncated: false,
                 rtt: quirks.rtt,
                 server_cookie: None,
+                cookie_refused: false,
             });
         }
         let mut truncated = false;
         if quirks.truncate_udp && transport == AuthorityTransport::Udp {
             truncated = true;
             transport = AuthorityTransport::Tcp;
-            self.note(server, &qname, query.qtype, transport, edns);
+            self.note(query, &qname, transport, edns);
         }
         let rcode = if quirks.refuse {
             Some(5)
@@ -448,7 +475,7 @@ impl MemAuthority {
             // The real exchange gets TC and asks again over TCP.
             truncated = true;
             transport = AuthorityTransport::Tcp;
-            self.note(server, &qname, query.qtype, transport, edns);
+            self.note(query, &qname, transport, edns);
         }
         Ok(Exchange {
             transport,
@@ -457,6 +484,7 @@ impl MemAuthority {
             truncated,
             rtt: quirks.rtt,
             server_cookie: quirks.cookie.filter(|_| edns),
+            cookie_refused: false,
         })
     }
 }

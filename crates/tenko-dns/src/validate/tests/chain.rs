@@ -888,7 +888,11 @@ async fn a_deleted_negative_trust_anchor_is_validated_again() {
     data.ntas.insert(nta.id, nta.clone());
     let catalog = Catalog::build(&data);
     let anchors = CatalogAnchors::new();
-    assert_eq!(anchors.refresh(&catalog), Some(vec![nta.zone.clone()]));
+    assert_eq!(
+        anchors.refresh(&catalog),
+        Some(vec![DnsName::root(), nta.zone.clone()]),
+        "the root's anchor comes as well"
+    );
     let (validation, _) = lab
         .ask_with(&anchors, "www.bogus.example.test", A, false)
         .await;

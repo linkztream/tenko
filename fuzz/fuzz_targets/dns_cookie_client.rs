@@ -1,6 +1,6 @@
 #![no_main]
 
-use std::time::Instant;
+use std::{sync::atomic::AtomicU16, time::Instant};
 
 use libfuzzer_sys::fuzz_target;
 use tenko_dns::{
@@ -32,6 +32,8 @@ fuzz_target!(|data: &[u8]| {
         server_cookie: server,
         fresh_port: true,
         deadline: Instant::now(),
+        clock: Instant::now(),
+        sent: &AtomicU16::new(0),
     };
     let mut out = Vec::new();
     build(&mut out, 0x1234, &query, true, server);

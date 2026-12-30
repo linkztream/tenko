@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU16, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -33,7 +33,7 @@ use crate::{
     codec::{Codec, DomainCodec},
     feed::DnsData,
     forward::{ForwardSettings, Forwarder, RecursionDefault, RecursionPolicy, ValidationSettings},
-    log::{QueryLogEntry, QueryLogSink},
+    log::{QueryLogEntry, QueryLogSink, Resolution},
     pool::UpstreamSpec,
     recurse::{EngineSettings, Question, message::types::DS},
     recursion::{
@@ -42,7 +42,7 @@ use crate::{
         validator::{FetchError, Fetched},
     },
     respond::{ForwardQuery, ForwardSink, Intake, IntakeQuery, ReplyPath},
-    validate::EngineFetch,
+    validate::{EngineFetch, chain::DNSKEY},
     wire,
 };
 
@@ -87,9 +87,20 @@ enum Forged {
     Rcode(u8),
 }
 
+/// What happens to every question for a DNSKEY set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyFault {
+    /// SERVFAIL.
+    Fails,
+    /// The answer is held this long.
+    Late(Duration),
+}
+
 /// What the lab does besides answering from its zones.
 #[derive(Debug, Clone, Default)]
 struct Script {
+    /// The fault of the DNSKEY sets, which a test turns on and off.
+    keys: Arc<std::sync::Mutex<Option<KeyFault>>>,
     /// The forged answers to A at these names (lower-case wire form).
     forged: Vec<(Vec<u8>, Forged)>,
     /// Every answer to DS is held this long.
@@ -107,8 +118,22 @@ impl Script {
         }
     }
 
+    fn key_fault(&self, qtype: u16) -> Option<KeyFault> {
+        (qtype == DNSKEY)
+            .then(|| {
+                *self
+                    .keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .flatten()
+    }
+
     /// The forged answer to `qtype` at `qname`, if any.
     fn forged_for(&self, qname: &[u8], qtype: u16) -> Option<&Forged> {
+        if self.key_fault(qtype) == Some(KeyFault::Fails) {
+            return Some(&Forged::Rcode(2));
+        }
         let lower = qname.to_ascii_lowercase();
         self.forged
             .iter()
@@ -118,6 +143,9 @@ impl Script {
 
     /// Waits as the script holds an answer to `qtype` at `qname`.
     async fn hold(&self, qname: &[u8], qtype: u16) {
+        if let Some(KeyFault::Late(hold)) = self.key_fault(qtype) {
+            tokio::time::sleep(hold).await;
+        }
         if qtype != DS {
             return;
         }
@@ -270,6 +298,8 @@ async fn authority_answer(
         server_cookie: None,
         fresh_port: false,
         deadline: Instant::now() + Duration::from_secs(1),
+        clock: Instant::now() + Duration::from_secs(30),
+        sent: &AtomicU16::new(0),
     };
     let mut out = Vec::new();
     lab.exchange(&asked, &mut out).await.ok()?;
@@ -331,9 +361,16 @@ fn upstream(harness: Harness, script: Arc<Script>) -> SocketAddr {
     address
 }
 
-/// The query log's entries: name (lower-case wire form), type, RCODE, validation state and
-/// extended error.
-type Entry = (Vec<u8>, u16, u16, Option<SecurityState>, Option<u16>);
+/// The query log's entries: name (lower-case wire form), type, RCODE, validation state,
+/// extended error and how the answer was found.
+type Entry = (
+    Vec<u8>,
+    u16,
+    u16,
+    Option<SecurityState>,
+    Option<u16>,
+    Option<Resolution>,
+);
 
 /// A query log that keeps its entries.
 #[derive(Default)]
@@ -350,6 +387,7 @@ impl QueryLogSink for Logged {
                 entry.rcode,
                 entry.validation,
                 entry.ede,
+                entry.resolution,
             ));
     }
 
@@ -419,6 +457,16 @@ fn recursing(
     rules: &[ForwardRule],
     caps: ValidationCaps,
 ) -> Node {
+    let (settings, hints) = recursing_settings(port, budget, caps);
+    start(settings, catalog(keys, rules), Some(hints))
+}
+
+/// The settings of [`recursing`] and the directory of its hints file.
+fn recursing_settings(
+    port: u16,
+    budget: WorkBudget,
+    caps: ValidationCaps,
+) -> (ForwardSettings, tempfile::TempDir) {
     let hints = tempfile::tempdir().expect("a directory");
     let path = hints.path().join("root.hints");
     std::fs::write(
@@ -454,7 +502,7 @@ fn recursing(
         }),
         ..ForwardSettings::default()
     };
-    start(settings, catalog(keys, rules), Some(hints))
+    (settings, hints)
 }
 
 /// The node forwarding to `upstream`, under `rules`.
@@ -469,7 +517,16 @@ fn forwarding_with(
     rules: &[ForwardRule],
     caps: ValidationCaps,
 ) -> Node {
-    let settings = ForwardSettings {
+    start(
+        forwarding_settings(upstream, caps),
+        catalog(keys, rules),
+        None,
+    )
+}
+
+/// The settings of [`forwarding_with`].
+fn forwarding_settings(upstream: SocketAddr, caps: ValidationCaps) -> ForwardSettings {
+    ForwardSettings {
         upstreams: vec![UpstreamSpec {
             address: upstream,
             transport: ForwardTransport::Plain,
@@ -485,8 +542,7 @@ fn forwarding_with(
             ..ValidationSettings::default()
         }),
         ..ForwardSettings::default()
-    };
-    start(settings, catalog(keys, rules), None)
+    }
 }
 
 /// A query with RD and AD, EDNS 1232; CD when `cd`.
@@ -1164,4 +1220,5 @@ async fn the_sub_queries_of_an_honest_cold_validation() {
     assert!(wrong.is_empty(), "honest answers not judged: {wrong:?}");
 }
 
+mod kept;
 mod limits;

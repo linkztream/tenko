@@ -35,7 +35,12 @@
 //!   entry when a new one does not fit, so the cache never holds more than `entries`.
 //! - **Serve-stale** (RFC 8767): an expired entry stays until `stale` has passed; the
 //!   forwarder answers from it ([`Cache::answer_stale`]) with a TTL of [`STALE_TTL`] when
-//!   the upstreams fail or are slower than the stale budget, and refreshes it.
+//!   the upstreams fail or are slower than the stale budget, and refreshes it. A bogus entry
+//!   is a failure held, never stale data.
+//! - **A bogus answer never replaces an entry that still stands**: one that is not bogus, is
+//!   inside its lifetime or the stale window and whose own signatures have not expired. The
+//!   failure is held with the entry ([`Cache::held`]), and the next answer that is not bogus
+//!   replaces it.
 //! - **Prefetch**: a hit on an entry that has been asked before and has less than a tenth
 //!   of its lifetime left queues its key once ([`Cache::take_prefetch`]); the forwarder
 //!   asks the upstream again before the entry expires.
@@ -344,6 +349,9 @@ struct Entry {
     /// The other names of the alias chain, lowercase wire form one after another
     /// ([`chain_names`]); empty for an answer without an alias.
     names: Box<[u8]>,
+    /// The failed validation the entry has outlived last: until when it is held, in the
+    /// cache's seconds, and its extended error.
+    failed: (u32, ExtendedError),
 }
 
 impl Entry {
@@ -371,6 +379,21 @@ impl Entry {
 
     fn fresh(&self, now: u32) -> bool {
         self.age(now) < self.ttl
+    }
+
+    /// Whether the entry may answer: fresh, or data that ended less than `stale` ago.
+    fn usable(&self, now: u32, stale: u32) -> bool {
+        let stale = if self.state == SecurityState::Bogus {
+            0
+        } else {
+            stale
+        };
+        self.age(now) < self.ttl.saturating_add(stale)
+    }
+
+    /// Whether a bogus answer leaves the entry in its place.
+    fn stands(&self, now: u32, stale: u32) -> bool {
+        self.state != SecurityState::Bogus && self.usable(now, stale) && now < self.signature_expiry
     }
 
     /// Whether the entry of the name `qname` is at or below `suffix`, by its name or by a
@@ -577,6 +600,11 @@ impl Cache {
         u32::try_from(now.saturating_duration_since(self.epoch).as_secs()).unwrap_or(u32::MAX)
     }
 
+    /// The stale window in seconds.
+    fn stale(&self) -> u32 {
+        u32::try_from(self.settings.stale.as_secs()).unwrap_or(u32::MAX)
+    }
+
     fn shard(&self, key: &[u8]) -> &Mutex<Shard> {
         let mut hasher = self.hasher.build_hasher();
         hasher.write(key);
@@ -642,6 +670,7 @@ impl Cache {
             entry.hits = entry.hits.saturating_add(1);
             let prefetch = self.settings.prefetch
                 && !entry.prefetching
+                && now >= entry.failed.0
                 && entry.hits >= 1
                 && entry.ttl >= PREFETCH_MIN_TTL
                 && (entry.ttl - age) * 10 <= entry.ttl;
@@ -675,14 +704,13 @@ impl Cache {
         out: &mut Vec<u8>,
     ) -> Option<u8> {
         let now = self.secs(now);
-        let stale = u32::try_from(self.settings.stale.as_secs()).unwrap_or(u32::MAX);
         let mut shard = Self::lock(self.shard(key.as_bytes()));
         let index = *shard.map.get(key.as_bytes())?;
         let entry = shard.slots[index as usize].entry.as_mut()?;
-        let age = entry.age(now);
-        if age >= entry.ttl.saturating_add(stale) {
+        if !entry.usable(now, self.stale()) {
             return None;
         }
+        let age = entry.age(now);
         let ttl = entry.ttl;
         if entry.fresh(now) {
             render(&entry.stored(), client, out, true, |original| {
@@ -695,14 +723,32 @@ impl Cache {
 
     /// Whether an entry of `key` could answer stale now.
     pub fn has_stale(&self, key: &CacheKey, now: Instant) -> bool {
-        let now = self.secs(now);
-        let stale = u32::try_from(self.settings.stale.as_secs()).unwrap_or(u32::MAX);
+        self.peek(key, now, |entry, now| entry.usable(now, self.stale()))
+            .unwrap_or(false)
+    }
+
+    /// Whether the entry of `key` outlives a failed validation (see the module
+    /// documentation) and answers in place of the bogus answer.
+    pub fn stands(&self, key: &CacheKey, now: Instant) -> bool {
+        self.peek(key, now, |entry, now| entry.stands(now, self.stale()))
+            .unwrap_or(false)
+    }
+
+    /// The extended error of a failed validation that the entry of `key` outlives and that is
+    /// still held: the entry answers, and no query is sent (RFC 9520 section 3.4).
+    pub fn held(&self, key: &CacheKey, now: Instant) -> Option<ExtendedError> {
+        self.peek(key, now, |entry, now| {
+            (now < entry.failed.0 && entry.stands(now, self.stale())).then_some(entry.failed.1)
+        })
+        .flatten()
+    }
+
+    /// `f` of the entry of `key` and of `now` in the cache's seconds.
+    fn peek<T>(&self, key: &CacheKey, now: Instant, f: impl FnOnce(&Entry, u32) -> T) -> Option<T> {
         let shard = Self::lock(self.shard(key.as_bytes()));
-        shard
-            .map
-            .get(key.as_bytes())
-            .and_then(|index| shard.slots[*index as usize].entry.as_ref())
-            .is_some_and(|entry| entry.age(now) < entry.ttl.saturating_add(stale))
+        let index = shard.map.get(key.as_bytes())?;
+        let entry = shard.slots[*index as usize].entry.as_ref()?;
+        Some(f(entry, self.secs(now)))
     }
 
     /// Stores the upstream answer `message` for `key`, asked through `rule`, as
@@ -719,7 +765,8 @@ impl Cache {
     }
 
     /// Stores the answer `message` for `key`, asked through `rule`, with the validator's
-    /// `verdict` (recursion plan section 2.2). Returns whether it was cached.
+    /// `verdict` (recursion plan section 2.2). Returns whether it was cached: a bogus answer
+    /// is not while the entry of `key` still stands, it is held with that entry instead.
     pub fn insert_with(
         &self,
         key: &CacheKey,
@@ -728,16 +775,31 @@ impl Cache {
         rule: Option<ForwardRuleId>,
         verdict: &Verdict,
     ) -> bool {
-        let Some(entry) = self.entry(message, self.secs(now), rule, verdict) else {
+        let now = self.secs(now);
+        let entry = self.entry(message, now, rule, verdict);
+        let mut shard = Self::lock(self.shard(key.as_bytes()));
+        let known = shard.map.get(key.as_bytes()).copied();
+        if verdict.state == SecurityState::Bogus
+            && let Some(index) = known
+            && let Some(kept) = shard.slots[index as usize].entry.as_mut()
+            && kept.stands(now, self.stale())
+        {
+            kept.failed = (
+                now.saturating_add(verdict.max_ttl.unwrap_or(0)),
+                verdict.ede.unwrap_or(ExtendedError::DNSSEC_BOGUS),
+            );
+            kept.prefetching = false;
+            return false;
+        }
+        let Some(entry) = entry else {
             return false;
         };
         let cost = entry.cost(key.as_bytes().len());
-        let mut shard = Self::lock(self.shard(key.as_bytes()));
         if cost > shard.byte_cap {
             return false;
         }
         let (mut entries, mut bytes) = (0isize, 0isize);
-        if let Some(&index) = shard.map.get(key.as_bytes()) {
+        if let Some(index) = known {
             bytes -= isize::try_from(shard.remove(index)).unwrap_or(0);
             entries -= 1;
         }
@@ -844,6 +906,7 @@ impl Cache {
             rrsig_offsets: layout.skips.into_boxed_slice(),
             strip_safe: layout.strip_safe,
             names,
+            failed: (0, ExtendedError::DNSSEC_BOGUS),
         })
     }
 
@@ -927,7 +990,6 @@ impl Cache {
     /// without it).
     pub fn purge(&self, now: Instant) -> usize {
         let now = self.secs(now);
-        let stale = u32::try_from(self.settings.stale.as_secs()).unwrap_or(u32::MAX);
         let mut removed = 0usize;
         let mut freed = 0usize;
         for shard in &*self.shards {
@@ -940,7 +1002,7 @@ impl Cache {
                     shard.slots[*index as usize]
                         .entry
                         .as_ref()
-                        .is_some_and(|entry| entry.age(now) >= entry.ttl.saturating_add(stale))
+                        .is_some_and(|entry| !entry.usable(now, self.stale()))
                 })
                 .collect();
             for index in doomed {
