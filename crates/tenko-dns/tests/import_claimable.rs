@@ -893,6 +893,54 @@ async fn an_approval_is_refused_when_a_target_got_a_dhcid_since() {
     assert_eq!(listed(&preview), ["22.2.0.192.in-addr.arpa/PTR"]);
 }
 
+/// A reverse file imported again closes a PTR record that the first import left open, when its
+/// target got a DHCID since: the preview names it with the reason, and the record becomes static
+/// with the data it had. One whose target has none stays open.
+#[tokio::test]
+async fn a_second_import_closes_an_open_pointer_to_a_name_that_got_a_dhcid() {
+    let lab = lab();
+    let forward = lab.zone(APEX).await;
+    let reverse = lab.zone(REVERSE).await;
+    let addresses = "\
+d1   [AGE:1] 900 A 192.0.2.21
+ws01 [AGE:1] 900 A 192.0.2.22
+";
+    lab.import(&forward, addresses, ClaimRequest::default())
+        .await
+        .expect("import");
+    let file = "\
+21 [AGE:1] 900 PTR d1.corp.example.test.
+22 [AGE:1] 900 PTR ws01.corp.example.test.
+";
+    let (to_d1, to_ws01) = ("21.2.0.192.in-addr.arpa", "22.2.0.192.in-addr.arpa");
+    let preview = lab.preview(&reverse, file, ClaimRequest::default()).await;
+    lab.import(&reverse, file, approve(&preview, ClaimRule::default()))
+        .await
+        .expect("import");
+    let open = lab.stored(&reverse, to_d1, Rtype::PTR).await.expect("PTR");
+    assert_eq!(open.origin, Origin::Ad);
+    let other = lab.stored(&reverse, to_ws01, Rtype::PTR).await;
+    assert_eq!(other.as_ref().expect("PTR").origin, Origin::Ad);
+
+    let dhcid = "d1 [AGE:1] 900 DHCID AAAB+03X+2Y7qeagOFnj8sPQMGm93fZjKcNqyL42BfqGH+8=\n";
+    let with_dhcid = format!("{addresses}{dhcid}");
+    lab.import(&forward, &with_dhcid, ClaimRequest::default())
+        .await
+        .expect("import");
+
+    let preview = lab.preview(&reverse, file, ClaimRequest::default()).await;
+    assert_eq!(listed(&preview), [format!("{to_ws01}/PTR")]);
+    let kept = (format!("{to_d1}/PTR"), HeldReason::OtherData);
+    assert_eq!(held(&preview), BTreeMap::from([kept]));
+    lab.import(&reverse, file, approve(&preview, ClaimRule::default()))
+        .await
+        .expect("import");
+    let closed = lab.stored(&reverse, to_d1, Rtype::PTR).await.expect("PTR");
+    assert_eq!(closed.origin, Origin::Manual);
+    assert_eq!((closed.ttl, closed.rdata), (open.ttl, open.rdata));
+    assert_eq!(lab.stored(&reverse, to_ws01, Rtype::PTR).await, other);
+}
+
 /// A name with a line that could not be read is not offered, whatever the line was and
 /// wherever it stands: the name holds more in the file than the import brings.
 #[tokio::test]
