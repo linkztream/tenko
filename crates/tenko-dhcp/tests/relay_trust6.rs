@@ -186,6 +186,38 @@ fn an_inner_relay_leaves_the_report_when_a_link_local_prefix_trusts_it_and_a_sen
     assert_eq!(refused(&world), [IpAddr::V6(sender)]);
 }
 
+/// The relay to trust is the outermost one that is not, also when it names no link and the
+/// refusal comes at a listed relay below it.
+#[test]
+fn the_report_names_the_outermost_relay_that_is_not_trusted() {
+    let duid = duid_ll(mac(11));
+    let (unlisted, listed) = (addr("2001:db8:1::3"), addr("2001:db8:1::2"));
+    let chain = relayed(
+        &solicit(&duid),
+        &[
+            (LINK2, addr("fe80::1"), None),
+            (Ipv6Addr::UNSPECIFIED, listed, None),
+            (LINK1, unlisted, None),
+        ],
+        None,
+    );
+    let refused = |world: &World6| {
+        let report = world.guard.relay_report(Some(&world.image));
+        let entries = report.refused.iter();
+        entries.map(|r| (r.source, r.relay)).collect::<Vec<_>>()
+    };
+    let mut relays = vec!["2001:db8:ff::1/128", "2001:db8:1::2/128"];
+    let mut world = World6::trusting(DhcpProfile::Home, Some(&relays));
+    let (answer, _) = world.exchange(&chain);
+    assert_eq!(answer.action, Action6::Drop(DropReason::UntrustedRelay));
+    assert_eq!(refused(&world), [(IpAddr::V6(unlisted), IpAddr::V6(LINK2))]);
+    // Listing the relay it names is what serves the client.
+    relays.push("2001:db8:1::3/128");
+    world.image = World6::trusting(DhcpProfile::Home, Some(&relays)).image;
+    assert!(served(&mut world, &chain));
+    assert!(refused(&world).is_empty());
+}
+
 fn net(text: &str) -> ipnet::IpNet {
     text.parse().expect("a prefix")
 }

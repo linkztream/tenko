@@ -240,7 +240,8 @@ pub struct RefusedRelay {
     /// peer address its enclosing relay recorded).
     pub source: IpAddr,
     /// The relay address the request named: `giaddr`, or the link address of the refused
-    /// DHCPv6 relay; for a client, the `ciaddr` it named.
+    /// DHCPv6 relay, of a relay below it when that one named none; for a client, the
+    /// `ciaddr` it named.
     pub relay: IpAddr,
     /// For a trusted relay refused because its data selected a scope outside its links,
     /// and for a client: that scope's network. None for a sender that is not trusted.
@@ -356,7 +357,8 @@ pub struct RelayWarning {
     pub code: &'static str,
     /// What it means and what to do, in English.
     pub detail: String,
-    /// `senders` (the refused senders, comma-separated), `refused` (refusals in all),
+    /// `senders` (the refused senders, comma-separated), `refused` (refusals in all; for
+    /// [`UNTRUSTED`] and [`LINK_REFUSED`] those of the senders the log holds),
     /// `networks` (the relayed networks and their relays), `links` (the links refused),
     /// `relays` (the relays that may name every link).
     pub params: BTreeMap<String, String>,
@@ -607,11 +609,9 @@ impl RelayReport {
                 networks.join(", ")
             )
         } else {
-            let total: u64 = refused
-                .iter()
-                .map(|refused| refused.count)
-                .sum::<u64>()
-                .saturating_add(self.unlogged);
+            // Without `unlogged`: it cannot tell whose refusals it holds, nor lose a relay's
+            // when that is trusted.
+            let total: u64 = refused.iter().map(|refused| refused.count).sum();
             let senders = refused
                 .iter()
                 .take(NAMED)
@@ -794,8 +794,8 @@ impl RelayLog {
         self.relays.note(source, relay, None, false, now);
     }
 
-    /// Notes a refusal of the inner DHCPv6 relay `peer`, which named `relay` and is not
-    /// trusted.
+    /// Notes a refusal of the inner DHCPv6 relay `peer`, which is not trusted; it, or a
+    /// relay below it, named `relay`.
     pub fn refuse_inner(&self, peer: IpAddr, relay: IpAddr, now: Timestamp) {
         self.relays.note(peer, relay, None, true, now);
     }
@@ -1102,6 +1102,12 @@ mod tests {
         assert_eq!(report.refused[0].count, 5);
         assert!(report.unlogged >= 100 - (MAX_REFUSED as u64 - 1));
         assert!(report.untrusted());
+
+        // The others are trusted now: the row counts the refusals of the sender it names.
+        log.forget_trusted(|refused| refused.source != known);
+        let rows = log.report(true, false).warnings();
+        assert_eq!((rows.len(), rows[0].code), (1, UNTRUSTED));
+        assert_eq!(rows[0].params["refused"], "5");
     }
 
     #[test]

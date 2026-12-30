@@ -310,7 +310,8 @@ pub fn select<'a>(
 /// of a lightweight relay of RFC 6221) is passed through with its data ignored, unless its
 /// peer address is trusted too: an operator whose relays have lightweight relays below them
 /// lists the link-local prefix `fe80::/10`, which never makes a link-local sender an
-/// outermost relay. A refused relay goes to the relay log.
+/// outermost relay. The first relay that is not trusted goes to the relay log when the
+/// message is refused: the one to list, whatever stands below it.
 ///
 /// # Errors
 ///
@@ -333,14 +334,14 @@ pub fn relays_trusted(
         return Err(DropReason::UntrustedRelay);
     }
     let mut trusted = 1;
-    let mut open = true;
+    let mut untrusted = None;
     let mut outer = outermost;
     for inner in chain.relays().skip(1) {
         let peer = outer.peer_address();
-        if open && trusts(peer) {
+        if untrusted.is_none() && trusts(peer) {
             trusted += 1;
         } else {
-            open = false;
+            let peer = *untrusted.get_or_insert(peer);
             if !inner.link_address().is_unspecified() {
                 let named = IpAddr::V6(inner.link_address());
                 ctx.guard

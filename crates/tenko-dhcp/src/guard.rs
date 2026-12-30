@@ -202,7 +202,8 @@ impl Guard {
         self.relays.refuse(sender, relay, now);
     }
 
-    /// Notes that the inner DHCPv6 relay at `peer`, which named `relay`, was refused.
+    /// Notes that the inner DHCPv6 relay at `peer` was refused; it, or a relay below it,
+    /// named `relay`.
     pub fn refuse_inner_relay(&self, peer: IpAddr, relay: IpAddr, now: Timestamp) {
         self.relays.refuse_inner(peer, relay, now);
     }
