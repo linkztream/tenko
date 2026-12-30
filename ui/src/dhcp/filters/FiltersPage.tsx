@@ -4,7 +4,7 @@
 // here the way the server checks it: six hexadecimal octets, `*` for any octet, or a prefix
 // ending in `*`.
 import { createSignal, Show, untrack } from "solid-js";
-import { createLiveQuery, latest } from "../../api/live";
+import { createLiveQuery, kept } from "../../api/live";
 import { ApiError, errorMessage } from "../../api/problem";
 import { ConfirmDialog, Dialog } from "../../components/Dialog";
 import { Icon } from "../../components/Icon";
@@ -147,7 +147,7 @@ export default function FiltersPage() {
     },
   });
   const blocked = () => unavailable(query.value.error);
-  const filters = () => latest(query);
+  const filters = kept(query);
   const close = (changed: boolean) => {
     setDialog(null);
     if (changed) query.refetch();

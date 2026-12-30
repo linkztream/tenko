@@ -54,6 +54,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - An open dialog on the page of a host or of an address, and **Add a boot file**, stays with what you typed when the page behind it cannot be read again.
 - The **Settings** of a DHCP scope show the shared network that the scope is in. The field could say **None**, and then the scope could not be taken out of the network there. They no longer state or fill in lease times of the server that could not be read, and neither do the DHCPv6 tab, a new scope, a pool and a policy.
 - The page of a reserved host no longer says **No reservation possible** when its interface has a client identifier in place of a MAC address, as a reservation taken over from Windows has.
+- The lists of DHCP scopes, shared networks, classes, filters and policies and of DNS zones keep their rows when they cannot be read again. They went empty beside the error.
 
 ## [0.0.17] - 2026-12-30
 

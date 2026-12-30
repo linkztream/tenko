@@ -4,7 +4,7 @@
 // confirmation shows the server's message.
 import { A } from "@solidjs/router";
 import { createResource, createSignal, For, Show, untrack } from "solid-js";
-import { createLiveQuery, latest } from "../api/live";
+import { createLiveQuery, kept } from "../api/live";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
 import { ErrorNotice } from "../components/Notice";
@@ -149,7 +149,7 @@ export default function SharedNetworksPage() {
   const [scopes] = createResource(async () => (await listScopes()).items);
   const cidrOf = (prefix: string) => (scopes.error ? undefined : scopes.latest?.find((s) => s.prefix === prefix)?.cidr) ?? prefix;
   const blocked = () => unavailable(query.value.error);
-  const networks = () => latest(query);
+  const networks = kept(query);
   const close = (changed: boolean) => {
     setDialog(null);
     if (changed) query.refetch();

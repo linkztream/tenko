@@ -12,8 +12,14 @@ import AuditPage from "../audit/AuditPage";
 import { bridgeMockEvents } from "../audit/testkit";
 import { signInAlex } from "../auth/account/testkit";
 import { setSessionForTest } from "../auth/session";
+import ClassesPage from "../dhcp/classes/ClassesPage";
+import FiltersPage from "../dhcp/filters/FiltersPage";
+import PoliciesPage from "../dhcp/policies/PoliciesPage";
+import ScopesPage from "../dhcp/ScopesPage";
+import SharedNetworksPage from "../dhcp/SharedNetworksPage";
 import ViewsPage from "../dns/views/ViewsPage";
 import ZonePage from "../dns/ZonePage";
+import ZonesPage from "../dns/ZonesPage";
 import IpamView from "../ipam/IpamView";
 import ReconcileView from "../ipam/reconcile/ReconcileView";
 import { chooseVrf } from "../ipam/scope";
@@ -295,5 +301,30 @@ describe("the DNS pages", () => {
     records.over();
     fireEvent.click(within(form).getByTestId("zone-ns-retry"));
     await waitFor(() => expect(within(form).getByTestId<HTMLInputElement>("field-name_servers").value).not.toBe(""));
+  });
+});
+
+describe("a list whose later read fails", () => {
+  it.each([
+    ["dhcp-scopes", ScopesPage, "/dhcp/scopes", "dhcp"],
+    ["dhcp-networks", SharedNetworksPage, "/dhcp/shared-networks", "dhcp"],
+    ["dhcp-classes", ClassesPage, "/dhcp/classes", "dhcp"],
+    ["dhcp-filters", FiltersPage, "/dhcp/filters", "dhcp"],
+    ["dhcp-policies", PoliciesPage, "/dhcp/policies", "dhcp"],
+    ["dns-zones", ZonesPage, "/dns/zones", "dns"],
+  ] as const)("%s: keeps its rows beside the error, and Try again reads it", async (id, page, route, topic) => {
+    stopBridge = bridgeMockEvents();
+    renderRoute(page, { url: route, path: route });
+    const list = await grid(id);
+    await waitFor(() => expect(rows(list).length).toBeGreaterThan(0));
+    const before = rows(list).map((r) => r.dataset.key);
+    const read = failing(`/api/v1${route}`);
+    recordEvent(topic, {});
+    await within(list).findByTestId("error-notice");
+    expect(rows(list).map((r) => r.dataset.key)).toEqual(before);
+    read.over();
+    tryAgain(list);
+    await waitFor(() => expect(within(list).queryByTestId("error-notice")).toBeNull());
+    expect(rows(list).map((r) => r.dataset.key)).toEqual(before);
   });
 });

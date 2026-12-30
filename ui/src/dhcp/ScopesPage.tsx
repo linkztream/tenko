@@ -5,7 +5,7 @@
 // notice.
 import { A, useNavigate } from "@solidjs/router";
 import { createSignal, Show } from "solid-js";
-import { createLiveQuery, latest } from "../api/live";
+import { createLiveQuery, kept } from "../api/live";
 import { Icon } from "../components/Icon";
 import { PageHead } from "../components/PageHead";
 import { DataGrid } from "../grid/DataGrid";
@@ -32,7 +32,7 @@ export default function ScopesPage() {
     },
   });
   const blocked = () => unavailable(query.value.error);
-  const scopes = () => latest(query);
+  const scopes = kept(query);
   const close = (changed: boolean) => {
     setDialog(null);
     if (changed) query.refetch();

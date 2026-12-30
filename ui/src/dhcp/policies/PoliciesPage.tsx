@@ -6,7 +6,7 @@
 // DDNS settings; delete. The DHCP engine matches clients to these classes and policies.
 import { A } from "@solidjs/router";
 import { createMemo, createResource, createSignal, For, Index, Show, untrack } from "solid-js";
-import { createLiveQuery, latest } from "../../api/live";
+import { createLiveQuery, kept, latest } from "../../api/live";
 import { ConfirmDialog, Dialog } from "../../components/Dialog";
 import { Icon } from "../../components/Icon";
 import { ErrorNotice, Notice, ReadAgain } from "../../components/Notice";
@@ -438,7 +438,8 @@ export default function PoliciesPage() {
   const className = (id: string) => classList().find((c) => c.id === id)?.name ?? id;
   const cidrOf = (prefix: string) => scopeList().find((s) => s.prefix === prefix)?.cidr ?? prefix;
   const blocked = () => unavailable(query.value.error);
-  const ordered = createMemo(() => policyOrder(latest(query) ?? [], cidrOf));
+  const policies = kept(query);
+  const ordered = createMemo(() => policyOrder(policies() ?? [], cidrOf));
   const close = (changed: boolean) => {
     setDialog(null);
     if (changed) query.refetch();
@@ -518,7 +519,7 @@ export default function PoliciesPage() {
             rowKey={(p) => p.name}
             rowLabel={(p) => p.name}
             loading={query.value.loading}
-            initial={latest(query) === undefined && !query.value.error}
+            initial={policies() === undefined && !query.value.error}
             error={query.value.error}
             onRetry={query.refetch}
             onOpen={(p) => (mayWriteDhcp() ? setDialog({ kind: "edit", item: p }) : undefined)}

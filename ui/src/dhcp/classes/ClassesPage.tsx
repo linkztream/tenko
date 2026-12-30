@@ -4,7 +4,7 @@
 // editor, delete; a class that is named is not deleted, and the confirmation shows the server's
 // message.
 import { createSignal, For, Show, untrack } from "solid-js";
-import { createLiveQuery, latest } from "../../api/live";
+import { createLiveQuery, kept } from "../../api/live";
 import { ConfirmDialog, Dialog } from "../../components/Dialog";
 import { Icon } from "../../components/Icon";
 import { ErrorNotice } from "../../components/Notice";
@@ -163,7 +163,7 @@ export default function ClassesPage() {
     },
   });
   const blocked = () => unavailable(query.value.error);
-  const classes = () => latest(query);
+  const classes = kept(query);
   const close = (changed: boolean) => {
     setDialog(null);
     if (changed) query.refetch();

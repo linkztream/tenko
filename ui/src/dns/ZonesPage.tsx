@@ -4,7 +4,7 @@
 // not built yet) or the module is switched off, the page says so and offers no action.
 import { useNavigate, useSearchParams } from "@solidjs/router";
 import { createMemo, createResource, createSignal, For, onCleanup, Show } from "solid-js";
-import { createLiveQuery, latest } from "../api/live";
+import { createLiveQuery, kept } from "../api/live";
 import { Icon } from "../components/Icon";
 import { PageHead } from "../components/PageHead";
 import { DataGrid } from "../grid/DataGrid";
@@ -68,7 +68,7 @@ export default function ZonesPage() {
       return { value: page.items, revision: page.revision };
     },
   });
-  const zones = () => latest(query);
+  const zones = kept(query);
   const origins = useOrigins(zones);
   const rows = createMemo(() => {
     const needle = applied().trim().toLowerCase();
