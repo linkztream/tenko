@@ -9,7 +9,7 @@ import { http, HttpResponse } from "msw";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { audit } from "../../api/mock/audit-store";
-import { ADDRESS_IDS, HOST_IDS, INTERFACE_IDS, ipamState } from "../../api/mock/ipam/api";
+import { ADDRESS_IDS, HOST_IDS, INTERFACE_IDS, IPAM_IDS, ipamState } from "../../api/mock/ipam/api";
 import { failing, hold, server } from "../../api/mock/node";
 import { dhcpLeaseState, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import { paths } from "../../app/paths";
@@ -842,11 +842,11 @@ describe("from the lease list", () => {
 
   it("knows the address typed also when more addresses than a page name it in their description", async () => {
     const { address } = ipamState().data;
-    const printer = address.get(ADDRESS_IDS["192.0.2.30"] as string)!;
+    const ups = [...address.values()].find((row) => row.ip === "192.0.2.250")!;
     // In front of it in the list, which is by address.
-    for (let i = 0; i < 60; i += 1) address.set(`behind-${i}`, { ...printer, id: `behind-${i}`, ip: `192.0.0.${i}`, meta: { ...printer.meta, description: "behind 192.0.2.30" } });
+    for (let i = 0; i < 60; i += 1) address.set(`behind-${i}`, { ...ups, id: `behind-${i}`, ip: `192.0.2.${180 + i}`, meta: { ...ups.meta, description: "behind 192.0.2.250" } });
     const d = await reserveLease("192.0.2.104");
-    fireEvent.input(field(d, "reserve-ip"), { target: { value: "192.0.2.30" } });
+    fireEvent.input(field(d, "reserve-ip"), { target: { value: "192.0.2.250" } });
     fireEvent.change(field(d, "reserve-ip"));
     await waitFor(() => expect(sentences(d).filter((key) => key.startsWith("dhcp.reserve.will.address"))).toEqual(["address_bound", "address_kept"].map((k) => `dhcp.reserve.will.${k}`)));
   });
@@ -863,7 +863,7 @@ describe("from the lease list", () => {
     // An address that IPAM holds, then one that it does not.
     type("192.0.2.30");
     await waitFor(() => expect(sentence(d, "dhcp.reserve.will.address_bound")).toContain("192.0.2.30"));
-    const late = hold("get", "/api/v1/addresses", { when: (url) => url.searchParams.get("within") === "192.0.2.88" });
+    const late = hold("get", "/api/v1/addresses", { when: (url) => url.searchParams.get("within") === "192.0.2.88" && url.searchParams.get("vrf") === IPAM_IDS.vrf.default });
     type("192.0.2.88");
     await waitFor(() => expect(late.held()).toBe(1));
     // Nobody knows yet whether the save creates it.
