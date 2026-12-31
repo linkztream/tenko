@@ -1,0 +1,5 @@
+# The released script is stored and checked out byte for byte: ASCII with CRLF line ends,
+# so that a copy pasted into a file has the release digest (CI checks it).
+Move-Dhcp.ps1 -text whitespace=cr-at-eol
+# The file for Tenko's page as Windows PowerShell writes it, compared byte for byte.
+tests/fixtures/tenko-prepare.json -text whitespace=cr-at-eol

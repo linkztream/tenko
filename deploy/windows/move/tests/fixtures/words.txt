@@ -1,0 +1,135 @@
+# What the guide shows, word for word. <...> is filled in by the guide. A line that begins with ? is there only when there is
+# something to say. A line of three dots stands for further lines of the value above it.
+== B2
+This prepares only. Every device keeps its address.
+Network <net> "<name>", <N> devices. Windows servers: <W1> (this one) and <W2>.
+Are these the network and the two servers? [y/N]
+== B5
+Windows will stop giving out <first> to <last> (<size> addresses, nobody has one now).
+Later Tenko gives them to devices that are new. Every device you have keeps its address.
+Until the move Windows has <F> other free addresses for new devices.
+Set these addresses aside? [y/N]
+== B8
+Windows deletes DNS names that nobody has renewed for some days (often 14).
+While Tenko gives the addresses, nobody renews the names of phones and things.
+The clean-up stops on <servers>, for ALL their DNS zones, until YOU turn it on again
+at the end of the move. This script does not do that by itself.
+Stop the clean-up? [y/N]
+== B10
+A way home normally takes the DNS names of devices away for a while. It does not, if each
+device's address is reserved in Windows some days before the move.
+Doing it now takes each name away until the device renews: at most half a lease (<half>).
+A Windows PC that is set not to register its own name does not get it back by itself: see the page.
+Reserve all <N> addresses now? [y/N]
+== B9
+IN TENKO, BEFORE THE EVENING (also in <folder>\tenko-side.txt)
+?Tenko 0.0.20 or later: DHCP, Scopes, Move from Windows, choose tenko-prepare.json. It does points 1 and 2.
+?tenko-prepare.json is not written: <why>. Do points 1 and 2 by hand.
+ 1. IPAM: network <net>. In it ONE range with the role DHCP pool: <first> to <last>.
+ 2. DHCP, a scope for <net>: "Serve clients" OFF. "Authoritative" OFF. All three lease times
+    <lease>. Names in DNS off. These options: <options>
+...
+ 3. The machine that runs Tenko has an address in <net>, or a relay sends to it: see the page.
+ 4. The scope's Settings, "Requests from this network", shows a request.
+ 5. Import: pins-preview.csv, only to the preview: <N> to create, 0 to update. Then discard it.
+== C1
+READY FOR THE EVENING.
+ Q = quit, change nothing (Enter)     M = move now: shows what happens, then asks once more
+== C2
+FIRST LOOK IN TENKO. Sign in there now.
+ 1. DHCP, Scopes, <net>: the scope says Inactive. Its only pool is <first> to <last>.
+ 2. Its Settings, "Requests from this network": a request from today.
+    None? Turn the network of one device off and on.
+ 3. pins-preview.csv has been through Import, to the preview: 0 to update.
+Is one of them not so: press Enter. Nothing is changed.
+
+WHEN YOU TYPE MOVE
+ Both Windows servers stop giving addresses, for all <N> devices. It takes about 20 seconds.
+ Stay signed in until this window says WINDOWS IS SILENT. Signing out stops it halfway.
+ Devices keep the address they have. You then have 30 minutes to make Tenko serve.
+ You can always go home. After this step that takes the DNS names of devices away,
+ for up to most of a lease (<lease>).
+WRITE THIS LINE DOWN OR TAKE A PICTURE. It is the way home, on <W1> or <W2>, also when Tenko is dead:
+ <short>
+Type MOVE to begin:
+== C2 all reserved
+ Devices keep the address they have. You then have 30 minutes to make Tenko serve.
+ You can always go home. Going home then takes no DNS names away.
+WRITE THIS LINE DOWN OR TAKE A PICTURE. It is the way home, on <W1> or <W2>, also when Tenko is dead:
+== C3
+WINDOWS IS SILENT since <time>, <N> devices.  <W1>: silent.  <W2>: silent.
+?Tenko not serving by <deadline>: go home (H).
+?Tenko serves already? Then skip 1 to 3, and delete nothing.
+? [OLD PIN]   FIRST delete these hosts in Tenko, with what they contain: <old>
+? [LEFT OUT]  These get a new address, once: <left>
+ 1. In Tenko, Import: pins.csv (its folder opens now). It must say
+    to create + unchanged = <N>, and to update 0. Then Apply.
+ 2. DHCP, Scopes, <net>, Settings: tick "Serve clients". Save.
+ 3. Turn the network of two devices off and on. BOTH must appear in Tenko, DHCP, Leases.
+    An address on the device itself proves nothing.
+H = go home to Windows    Q = close this window. Windows stays silent.
+== C3 on Q
+A device that you reserve in Tenko from now on is unknown to Windows. Going home gives it a new
+address, once, unless also.csv has it: see the page. Turn your alarm for DHCP on again.
+?<clean-up off since>: the page, "The end of the move"<end>
+ <short>
+== C4
+Nothing has moved. Windows serves on <W1> and <W2>. The reason: <reason>
+== C5b
+A MOVE IS OPEN since <time>, but <W2> ANSWERS DEVICES. Tenko and <W2> may both serve.
+See the page, "A server woke up".
+== C5b on
+A MOVE IS OPEN since <time>, but <W2> IS ON. Tenko and <W2> may both serve.
+See the page, "A server woke up".
+== C5c
+A MOVE IS OPEN since <time>. <W1>: silent. <W2>: not known (<reason>).
+Tenko serves already: leave it as it is. Tenko does not serve: do not import, go home.
+== C5d
+A MOVE WAS BEGUN <time> and not finished. Perhaps NOBODY SERVES.
+Do not import, do not tick "Serve clients". Go home.
+== C5 question
+H = go home to Windows    Q = close this window, change nothing
+== C7 first
+Tenko serves this network already? Then turn nothing on.
+== C7
+<W1> ANSWERS NOBODY, and no move is open. Turn it on, in this window:
+? powershell -NoProfile -Command "<service>Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer<end>"
+? powershell -NoProfile -Command "Set-DhcpServerv4Binding -ComputerName <W1> -InterfaceAlias '<card>' -BindingState 1"
+== C7 then
+Then start this again.
+ <short>
+== D3
+Tenko never got a list from this evening, so no DNS name is lost on the way home.
+== D4
+GOING HOME TO WINDOWS. One device without an address is no reason: turn its network off and on,
+and look for it in Tenko, DHCP, Leases. Go home when several devices get none.
+
+FIRST make Tenko silent:
+ Its page works:  DHCP, Scopes, <net>, Settings: take away "Serve clients". Save.
+                  Tenko's other networks go on.
+ It does not:     turn off the machine that runs Tenko. ALL its networks stop, also those that
+                  Windows never had. Start it again only without its network cable, and take away
+                  "Serve clients" before the cable goes in.
+ Proof:           on a Windows PC, ipconfig /renew must END WITH an error. A phone proves nothing.
+Then this takes about one minute. DNS names of devices are away for up to most of a lease.
+Type TENKO IS OFF to go on:
+== D6
+<W2> <what>. Go home with <W1> alone?
+ y = <W2> has NO POWER, or is shown above as answering nobody. <W1> then answers nobody for about
+     two minutes, and serves alone after that. When <W2> is back, start this again.
+ N = anything else (Enter). <W2> runs and cannot be read: turn it off first, then start this again.
+     <W2> is restarting: wait for it, then start this again.
+== D7 both
+WINDOWS SERVES AGAIN: <W1> and <W2>.
+== D7 one
+<W1> SERVES ALONE. <W2> is not home yet: when it is back, start this again.
+== D7 none
+NOT KNOWN THAT ANYBODY SERVES. Do not go to bed. See the page, "One server is dead".
+== D7 then
+Try a Windows PC: ipconfig /renew must end WITHOUT an error. Turn another device's network off and on.
+They get none: on each server Restart-Service DHCPServer, wait two minutes, try again.
+== P2
+A step runs already: <step>, since <time>, on <server>. Its words follow. Nothing new is started.
+== P3
+Never type the switches named above. Mend the reason, then start this again:
+ <short>

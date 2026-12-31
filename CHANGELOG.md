@@ -4,6 +4,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Added
+
+- A guide moves a network from two Windows DHCP servers in failover to Tenko, and home again: `Move-Dhcp.ps1`, a file of the release. You paste one line on one of the servers, answer yes or no, and every known device keeps its address. The way home does not need Tenko. Read `deploy/windows/move/README.md` first; the line stands last in the release notes on GitHub.
+
 ## [0.0.18] - 2026-12-31
 
 ### Added

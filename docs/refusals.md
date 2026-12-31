@@ -1,7 +1,8 @@
 # Refusals
 
 Every refusal an operator can meet when Tenko is installed, updated, started, run as a
-privileged command, or when the Windows takeover script checks its host and reads the domain.
+privileged command, when the Windows takeover script checks its host and reads the domain, or
+when the script that moves a network from two Windows DHCP servers guides an administrator.
 The rule each one is measured against is in `CONTRIBUTING.md`, "Non-negotiable rules", item 7:
 **refuse** where the control holds a real boundary at that moment, **fix** where the project
 owns the setting, **warn** where the control can only detect a state that could be used later.
@@ -119,6 +120,33 @@ All exit with status 1 before anything changes.
 | `Get-TkNodeName` | "the node's name … is on the deny list"; "the name … is taken in <domain>" | Tenko's name in the domain | `wpad`, `isatap`, `localhost`, or a name an account or SPN holds | refuse | another name implied | yes |
 | `Resolve-TkRunObject` | "… exists and carries neither the SID nor the mark of this run: it is not used and never removed" (and its siblings: created under the quota, another owner, other writers) | the run's account, computer object, group policy object | an object the run did not make, or one others could change | refuse | none | unverified |
 | `Select-TkMirrorHost` | "the domain has no member server for the exporter; a controller is never the mirror host"; "WinRM does not answer on <host>, port 5985" | the mirror host | no member server; no Kerberos WinRM session to it | refuse | none | add a member server; under tiered administration see below |
+
+## Windows move script (`deploy/windows/move/Move-Dhcp.ps1`)
+
+What the guide itself refuses. None of these changes anything in DHCP. The steps it starts have
+refusals of their own, which say what to mend; [the page](../deploy/windows/move/README.md) has
+the places they point to.
+
+| Where | Code or first words | Object | Refused | Class | Fix printed | Way through |
+|---|---|---|---|---|---|---|
+| the first line of the release notes (`build/New-MoveNotes.ps1`) | "Nothing was run. The SHA-256 of Move-Dhcp.ps1 is …, and the release has …" | the script in `%ProgramFiles%\TenkoMove` | a digest other than the release's; a file that was there is never written over | refuse | both digests; the release notes and the page say when to delete the file, and when to keep it | yes |
+| the first line | "Copy Move-Dhcp.ps1 to … first."; "Open the Command Prompt as administrator. …" | the release page; the folder | no network; no right to write there | refuse | the step | yes |
+| `#Requires`, "how it was started", "which way" | Windows' own sentence; "A step needs both -Scope and -Prefix. …"; "this file runs from …, a real folder that only administrators can write" | the window; the parameters; the script's own folder | not elevated, PowerShell 7; a parameter without the network; another folder | refuse | the missing parameters, or none for the guide; the right folder | yes |
+| `Protect-Folder` | "… is a link. This line takes it away, in the Command Prompt: …" | the folder `TenkoMove`, on either server | a link | refuse | `rmdir "<folder>"`, then the first line, which checks the file | yes |
+| `Protect-Folder` | "<account> may write in …. This line mends it, in the Command Prompt: …" | the folder and the script in it, on either server | a writer other than `SYSTEM`, Administrators, Windows' installer and the inherited `CREATOR OWNER`. The signed-in account's own right is taken back, and that is said | refuse | `icacls "<folder>" /reset /T & icacls "<folder>" /inheritance:r /grant …`, then the first line | yes |
+| `Read-Network` | "… has … active networks. This moves exactly one"; "… shares … in failover with …. It must be one"; "the partner of … is written '…' in the failover pair" | the DHCP service of this server | not one active network, not one partner, a partner that is no plain computer name | refuse | the fact | no: the script moves one network of one pair |
+| `Read-Network` | "the DHCP service on … does not answer: …"; "the partner of … is …. Windows knows the partner by an address. …" | the same | the service is off or refuses, and the partner is not known yet; a pair made with an address, which the steps refuse too | refuse | Windows' reason, and to start on the other server when a move is open; make the pair with the name | yes |
+| `Show-Off` | "<server> ANSWERS NOBODY, and no move is open. …" | the DHCP service and the cards of both servers | a service that is stopped or disabled, or cards that are off, with port 67 shut | refuse | the lines that turn that server on, unless Tenko serves the network already. The guide does not run them | yes |
+| `Send-File` | "<server> does not answer, or refuses this account: …"; "<server> does not take the file: …" | the partner | remoting or the administrative share refuses, or it is dead | refuse | Windows' reason, and if this server answers devices | yes |
+| `Read-Look` | "the pool is … on …, and … on …"; "no move is open, and not known to answer devices: …" | the two DHCP servers | two different pools; a server that serves nobody already | refuse | make them equal in Windows; the page's "One server is dead" | yes |
+| `Find-T`, `New-Plan` | "the move was prepared on <server>, …"; "too few addresses of the pool are free on both servers: …"; "…\plan.json cannot be read back" | the plan; the pool | a second plan; no free run of two addresses; a plan that the disk does not give back | refuse | start it on that server; none; the file | yes for the first and the last |
+| `Assert-NoMain` | "Tenko will give … to … to new devices, and a router or a DNS server of Windows' options stands there: …" | the options 3 and 6; the addresses for Tenko | an address that Tenko would give to a new device beside the machine that has it | refuse | keep it out in Windows; when the addresses are kept out already, the page's "Taking the preparations back" first | yes |
+| `Add-T` | "These addresses are in use, though Windows does not know it: …" | the addresses for Tenko | a device that answers there. The plan is deleted | refuse | keep them out in Windows: DHCP, the scope, *Address Pool*, *New Exclusion Range* | yes |
+| `Add-Early` | "<server> does not answer any more: …" | the DHCP service, while every device is reserved | a server that stops in the middle. A device that it refuses is named, and stops nothing | refuse | Windows' reason; the next start goes on | yes |
+| `Start-Evening` | "… and … do not both keep … to … out" | the exclusion on both servers | addresses that Windows can give out while Tenko does | refuse | the fact; the next start keeps them out again | yes |
+| `Show-Evening` | "a folder evening is open, but no note in it can be read. …" | `evening\note.json` on both servers | a move that is open and cannot be read | refuse | copy the note from the other server, or the page's "That does not work either" | yes |
+| `Write-Log` | "…\log.txt cannot be written: …" | the log | before the evening alone; while a move is open it is said, and the guide goes on | refuse | Windows' reason | yes |
+| `Open-Lock` | "a step runs already on <server>. Nothing is changed" | `step.lock` on both servers | a second step beside one that runs | refuse | none needed: the guide shows the words of that step to its end, and reads everything anew | yes |
 
 ## Open against the rule
 

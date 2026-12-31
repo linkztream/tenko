@@ -1098,6 +1098,8 @@ proxy_port = 4011
 
 **If you have already switched a network, you can leave it with Tenko: while the old server's scope stays deactivated, only Tenko gives out addresses there. If you go back, go back by section 17.6 and in its order. The gateway's setting alone is not enough, and never set the old server back to a snapshot or a backup: two devices can get one address.**
 
+**From two Windows DHCP servers in failover, use the script instead of this section:** `Move-Dhcp.ps1`, a file of the release, moves one network to Tenko and home again. It finds everything in Windows, asks before it changes anything, and deactivates no scope. [Its page](../deploy/windows/move/README.md) has the whole course.
+
 The procedure of exit criterion E23 (WP8.7, decisions P3-Q5 and P3-Q18) and of check E80a of the Windows takeover: the reference home network runs DHCPv4 through one Tenko node for all four of its networks. For E23 and so for the Phase 3 exit, one network without clients that depend on Active Directory (an IoT network) is enough (the owner's decision of 2026-11-20); the four networks are the cut-over of the takeover, E80a of [windows-takeover-plan.md](plans/windows-takeover-plan.md). The gateway relays each network to the node's address, giaddr (and option 82 where the gateway adds it) selects the scope, the clients keep their addresses across the switch, options 6 and 42 reach them, and the way back is section 17.6 (DHCP-01, DHCP-02, DHCP-04, DHCP-15). Until the gateway relays to the node, nothing in the network changes; the old DHCP server stays installed with its scopes deactivated until the cut-over has held for a while.
 
 Every name and address below is a placeholder. Put in your own:
