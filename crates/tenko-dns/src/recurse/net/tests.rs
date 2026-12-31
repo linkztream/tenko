@@ -1483,14 +1483,14 @@ async fn ask_as_measured(engine: &Arc<Engine<NetAuthority>>, n: usize) -> Arc<Re
         .await
 }
 
-/// The exchanges counted as `badcookie`, over UDP and over TCP. The counters are
+/// The exchanges counted as `outcome`, over UDP and over TCP. The counters are
 /// process-wide: nextest runs each test in a process of its own.
-fn refusals_counted() -> (u64, u64) {
-    let counted = |tcp| {
+fn counted(outcome: &str) -> (u64, u64) {
+    let over = |tcp| {
         metrics::AUTHORITY_QUERY_COUNTER
-            .get(metrics::authority_index(tcp, "badcookie").expect("series"))
+            .get(metrics::authority_index(tcp, outcome).expect("series"))
     };
-    (counted(false), counted(true))
+    (over(false), over(true))
 }
 
 /// Ten seconds: five for an attempt.
@@ -1509,7 +1509,7 @@ async fn a_zone_whose_cookies_hold_for_a_port_answers_every_question() {
     }
     // A cookie that was refused is not kept: the next question goes without.
     assert_eq!(costs, [1, 2, 1, 2]);
-    assert_eq!(refusals_counted(), (2, 0));
+    assert_eq!(counted("badcookie"), (2, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1590,7 +1590,7 @@ async fn a_server_that_demands_cookies_costs_one_query_once_it_is_known() {
     }
     assert_eq!(costs, [2, 1, 1]);
     assert_eq!(
-        refusals_counted(),
+        counted("badcookie"),
         (0, 0),
         "no cookie of the server's was refused"
     );
@@ -1600,7 +1600,7 @@ async fn a_server_that_demands_cookies_costs_one_query_once_it_is_known() {
         .infra()
         .update_server(lab.ip(), Instant::now(), &mut |state| state.tcp_only = true);
     assert_eq!(ask(&engine, 3).await.rcode, 0);
-    assert_eq!(refusals_counted(), (0, 1));
+    assert_eq!(counted("badcookie"), (0, 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1892,6 +1892,7 @@ async fn a_missing_cookie_that_tcp_does_not_settle_is_a_malformed_answer() {
             sends_cookies: true,
             ..query_to(lab.addr, &qname)
         };
+        let started = Instant::now();
         let mut answer = Vec::new();
         let result = net.exchange(&query, &mut answer).await;
         assert_eq!(
@@ -1899,6 +1900,9 @@ async fn a_missing_cookie_that_tcp_does_not_settle_is_a_malformed_answer() {
             Some(AuthorityError::Malformed("no cookie")),
             "{what}"
         );
+        // TCP has an attempt of three seconds, not half of the clock's thirty.
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "{what}: {took:?}");
     }
 }
 
@@ -2143,6 +2147,7 @@ async fn a_name_is_not_lost_to_a_tcp_answer_that_settles_nothing() {
             "{what}: the next question"
         );
     }
+    assert_eq!(counted("malformed"), (3, 0), "one for each, over UDP");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2308,6 +2313,16 @@ async fn priming_follows_the_rules_of_a_missing_cookie() {
         assert_eq!(root(&unsettled), [name("udp.root.test")]);
         assert_eq!(vias(&lab), expected);
     }
+
+    // Nothing is known about the root server: its BADCOOKIE alone makes a cookie due.
+    let lab = self::lab(by_transport(refuses_first, |seen| {
+        root_set(seen, "tcp.root.test")
+    }))
+    .await;
+    let unknown = engine(&lab, 1, PATIENT);
+    unknown.prime().await.expect("the root answers over TCP");
+    assert_eq!(root(&unknown), [name("tcp.root.test")]);
+    assert_eq!(vias(&lab), [Via::Udp, Via::Udp, Via::Tcp]);
 }
 
 /// How a server answers the client cookie alone, a server cookie and a query without EDNS
