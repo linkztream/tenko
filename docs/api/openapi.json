@@ -77706,6 +77706,17 @@
             ],
             "description": "Free text."
           },
+          "dns_reverse": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DnsReverse",
+                "description": "Whether Tenko keeps the reverse zone (plan section 2.6); the automatic default when\nabsent."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "oneOf": [
               {

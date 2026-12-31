@@ -99,6 +99,7 @@ async fn existing_network(env: &Env, cx: &RequestCtx) -> PrefixId {
         site: None,
         alarm: None,
         alloc: None,
+        dns_reverse: None,
         tags: BTreeSet::default(),
         custom: BTreeMap::default(),
         description: Some("the home network".to_owned()),

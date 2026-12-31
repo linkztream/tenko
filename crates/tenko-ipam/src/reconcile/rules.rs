@@ -1202,6 +1202,7 @@ fn outside(snapshot: &Snapshot) -> Vec<Candidate> {
                     site: None,
                     alarm: None,
                     alloc: None,
+                    dns_reverse: None,
                     tags: discovered_tag(),
                     custom: BTreeMap::new(),
                     description: None,

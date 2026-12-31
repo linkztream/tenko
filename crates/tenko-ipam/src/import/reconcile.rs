@@ -709,6 +709,7 @@ impl<'a> Reconciler<'a> {
                     site,
                     alarm,
                     alloc: prefix.alloc,
+                    dns_reverse: None,
                     tags,
                     custom,
                     description: prefix.description.clone(),

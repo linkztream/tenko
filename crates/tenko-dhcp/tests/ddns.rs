@@ -3333,6 +3333,7 @@ async fn at_the_index_format_a_name_the_ipam_planner_indexed_is_skipped() {
             site: None,
             alarm: None,
             alloc: None,
+            dns_reverse: None,
             tags: std::collections::BTreeSet::new(),
             custom: std::collections::BTreeMap::new(),
             description: None,

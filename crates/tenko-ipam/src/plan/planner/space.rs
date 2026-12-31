@@ -316,7 +316,7 @@ impl Planner<'_> {
             site: input.site,
             alarm,
             alloc: input.alloc.unwrap_or_default(),
-            dns_reverse: None,
+            dns_reverse: input.dns_reverse,
             meta,
         };
         self.nibble_warning(&prefix);
@@ -1417,6 +1417,7 @@ impl Planner<'_> {
             site: alloc.site,
             alarm: alloc.alarm,
             alloc: None,
+            dns_reverse: None,
             tags: alloc.tags.clone(),
             custom: alloc.custom.clone(),
             description: alloc.description.clone(),

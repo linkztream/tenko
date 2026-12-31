@@ -372,6 +372,7 @@ impl MirrorService {
                 site: None,
                 alarm: None,
                 alloc: None,
+                dns_reverse: None,
                 tags: BTreeSet::new(),
                 custom: std::collections::BTreeMap::new(),
                 description: None,

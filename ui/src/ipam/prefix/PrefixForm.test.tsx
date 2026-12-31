@@ -49,10 +49,38 @@ describe("prefix form: create", () => {
     expect(await screen.findByText("Created prefix 2001:db8:0:40::/62")).toBeTruthy();
   });
 
-  it("has no reverse-zone setting: a new prefix has none to set", async () => {
-    renderRoute(() => <PrefixForm vrf={vrf()} onDone={() => {}} onClose={() => {}} />);
+  it.each(["", "managed", "off"])("sends the reverse-zone setting %j with the new network, and the default not at all", async (setting) => {
+    const writes = recordWrites();
+    const done = vi.fn();
+    renderRoute(() => <PrefixForm vrf={vrf()} onDone={done} onClose={() => {}} />);
     await screen.findByTestId("dialog-prefix-form");
+    const select = screen.getByTestId("prefix-dns-reverse") as HTMLSelectElement;
+    expect(select.value).toBe("");
+    expect([...select.options].map((o) => o.textContent)).toEqual(["Default", "Managed", "Off"]);
+    expect(noteOf("prefix-dns-reverse")).toMatch(/as soon as its tenant has a forward zone/);
+    typeInto("field-cidr", "203.0.113.224/27");
+    choose("prefix-dns-reverse", setting);
+    submitForm();
+    await confirmPlan();
+    await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+    const sent = applied(writes());
+    expect(sent.map((w) => [w.method, w.body?.dns_reverse])).toEqual([["POST", setting || undefined]]);
+    expect(byCidr("203.0.113.224/27")?.dns_reverse).toBe(setting || undefined);
+  });
+
+  it("has no reverse-zone setting for a new supernet, and sends none that was chosen before", async () => {
+    const writes = recordWrites();
+    const done = vi.fn();
+    renderRoute(() => <PrefixForm vrf={vrf()} onDone={done} onClose={() => {}} />);
+    await screen.findByTestId("dialog-prefix-form");
+    typeInto("field-cidr", "203.0.113.224/27");
+    choose("prefix-dns-reverse", "off");
+    choose("field-role", "supernet");
     expect(screen.queryByTestId("prefix-dns-reverse")).toBeNull();
+    submitForm();
+    await confirmPlan();
+    await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+    expect(applied(writes())[0]?.body).not.toHaveProperty("dns_reverse");
   });
 
   it("submits with Enter", async () => {

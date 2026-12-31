@@ -20118,6 +20118,7 @@ export interface components {
             };
             /** @description Free text. */
             description?: string | null;
+            dns_reverse?: components["schemas"]["DnsReverse"] | null;
             id?: components["schemas"]["PrefixId"] | null;
             role?: components["schemas"]["PrefixRole"] | null;
             site?: components["schemas"]["SiteId"] | null;

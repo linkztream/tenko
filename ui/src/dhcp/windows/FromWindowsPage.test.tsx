@@ -328,13 +328,12 @@ describe("Prepare", () => {
     expectPrepared();
     const { id } = network()!;
     expect(writes().map((w) => [w.method, w.url, w.body])).toEqual([
-      ["POST", "/api/v1/prefixes", { cidr: CONTENT.network, role: "network", description: "Office" }],
-      ["PATCH", `/api/v1/prefixes/${id}`, { dns_reverse: "off" }],
+      ["POST", "/api/v1/prefixes", { cidr: CONTENT.network, role: "network", description: "Office", dns_reverse: "off" }],
       ["POST", `/api/v1/prefixes/${id}/ranges`, { ...CONTENT.pool, role: "dhcp_pool" }],
       ["POST", "/api/v1/dhcp/scopes", { prefix: id, enabled: false, lease: LEASE, authoritative: false, ddns: { enabled: false } }],
       ["PUT", `/api/v1/dhcp/option-sets/scope%3A${id}`, { values: CONTENT.options }],
     ]);
-    expect(writes().map((w) => w.ifMatch)).toEqual([null, expect.stringMatching(/^"\d+"$/), null, null, '"0"']);
+    expect(writes().map((w) => w.ifMatch)).toEqual([null, null, null, '"0"']);
     expect(screen.queryByTestId("windows-prepare")).toBeNull();
     expect(document.activeElement).toBe(screen.getByTestId("windows-prepared").parentElement);
     expect(await axeViolations(view.container)).toEqual([]);
@@ -357,7 +356,7 @@ describe("Prepare", () => {
     await press();
     await press();
     await screen.findByTestId("windows-prepared");
-    expect(writes()).toHaveLength(5);
+    expect(writes()).toHaveLength(4);
     expectPrepared();
   });
 
@@ -387,6 +386,9 @@ describe("Prepare", () => {
     await press();
     await screen.findByTestId("windows-prepared");
     expect(writes()).toHaveLength(left);
+    // A network that Tenko has is changed as the page saw it.
+    const change = { url: `/api/v1/prefixes/${prefix.id}`, body: { dns_reverse: "off" }, ifMatch: expect.stringMatching(/^"\d+"$/) };
+    expect(writes().filter((w) => w.method === "PATCH")).toEqual(has.includes("network") ? [] : [expect.objectContaining(change)]);
     expect(screen.queryByTestId("error-notice")).toBeNull();
     expectPrepared();
   });

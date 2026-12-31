@@ -67,8 +67,8 @@ export function PrefixForm(props: {
   const siteChoices = useSiteChoices();
   const kind = () => kindWord("prefix");
 
-  // Only networks have reverse zones; the setting is for an edit of one.
-  const showReverse = () => original?.role === "network" && role() !== "supernet";
+  // Only networks have reverse zones; a new prefix without a role is one unless it contains others.
+  const showReverse = () => original?.role !== "supernet" && role() !== "supernet";
 
   const network = createMemo(() => checkNetwork(cidr()));
   const alarm = createMemo(() => checkAlarm(warn(), crit()));
@@ -141,6 +141,7 @@ export function PrefixForm(props: {
   const createBody = (): PrefixInput => {
     const net = network();
     const a = alarm();
+    const rev = reverse();
     return {
       cidr: net.ok ? formatCidr(net.cidr) : cidr().trim(),
       vrf: vrf.id,
@@ -151,6 +152,7 @@ export function PrefixForm(props: {
       ...(vlan() !== "" ? { vlan: vlan() } : {}),
       ...(site() !== "" ? { site: site() } : {}),
       ...(a.ok && a.alarm ? { alarm: a.alarm } : {}),
+      ...(showReverse() && rev !== "" ? { dns_reverse: rev } : {}),
       ...(tags().length > 0 ? { tags: tags() } : {}),
       ...(Object.keys(custom()).length > 0 ? { custom: custom() } : {}),
     };

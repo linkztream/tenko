@@ -14,8 +14,8 @@ use tenko_core::{
     RequestCtx, Revision, SiteId, SystemComponent, TenantId, VlanId, VrfId,
     codec::encode_key,
     ipam::{
-        Address, AssignmentMode, CustomKind, CustomValue, FieldKey, Host, Prefix, PrefixRole,
-        Range, RangeRole, Site, Status, Tag, Tenant, UtilizationAlarm, Vrf,
+        Address, AssignmentMode, CustomKind, CustomValue, DnsReverse, FieldKey, Host, Prefix,
+        PrefixRole, Range, RangeRole, Site, Status, Tag, Tenant, UtilizationAlarm, Vrf,
     },
 };
 use tenko_ipam::{
@@ -2426,6 +2426,41 @@ async fn tags_are_counted_and_disappear_with_a_soft_delete() {
         3,
         "edge on the VRF, staging on the prefix, prod on the address"
     );
+}
+
+/// A create with the reverse-zone setting stores what a create and a patch store, on a network
+/// and on a supernet, in one history entry.
+#[tokio::test]
+async fn a_create_takes_the_reverse_setting_as_a_patch_does() {
+    for role in ["network", "supernet"] {
+        for setting in [None, Some(DnsReverse::Managed), Some(DnsReverse::Off)] {
+            let (service, _) = service();
+            let [one, two] = [PrefixId::generate(), PrefixId::generate()];
+            let create = |id, cidr, setting: Option<DnsReverse>| {
+                let input = serde_json::json!({
+                    "id": id, "cidr": cidr, "role": role, "dns_reverse": setting
+                });
+                IpamCommand::CreatePrefix(serde_json::from_value(input).expect("input"))
+            };
+            run(&service, vec![create(one, "192.0.2.0/24", setting)]).await;
+            run(&service, vec![create(two, "198.51.100.0/24", None)]).await;
+            let patch = PrefixPatch {
+                dns_reverse: Some(setting),
+                ..PrefixPatch::default()
+            };
+            run(&service, vec![update_prefix(two, patch)]).await;
+            for id in [one, two] {
+                let stored: Prefix = fetch(&service, id).await;
+                assert_eq!(stored.dns_reverse, setting, "{role}");
+            }
+            let history = history_of(&service, one.into()).await;
+            assert_eq!(history.len(), 1, "{role} {setting:?}");
+            assert_eq!(history[0].action, ChangeAction::Create);
+            let after = serde_json::to_value(&history[0].after).expect("json");
+            let shown = after["data"].get("dns_reverse");
+            assert_eq!(shown, setting.map(|s| serde_json::json!(s)).as_ref());
+        }
+    }
 }
 
 // ----- idempotency, If-Match, history, audit and dry runs --------------------------------------

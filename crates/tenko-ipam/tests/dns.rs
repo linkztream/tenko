@@ -245,6 +245,33 @@ async fn the_reverse_setting_decides_and_ipv6_prefixes_use_nibbles() {
     assert_eq!(names, ["1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"]);
 }
 
+/// `off` in the create holds from the start: whether the tenant's forward zone is there before
+/// the network or comes later, no run makes the reverse zone.
+#[tokio::test]
+async fn a_network_created_with_off_gets_no_reverse_zone() {
+    for zone_first in [true, false] {
+        let lab = lab().await;
+        if zone_first {
+            lab.zone("example.test").await;
+        }
+        let input = serde_json::json!({ "cidr": "192.0.2.0/24", "dns_reverse": "off" });
+        let input = serde_json::from_value(input).expect("input");
+        run(&lab.ipam, vec![IpamCommand::CreatePrefix(input)]).await;
+        lab.network("198.51.100.0/24").await;
+        if !zone_first {
+            lab.zone("example.test").await;
+        }
+        actuate(&lab).await;
+        let view = lab.zones.view(None).await.expect("view");
+        let made = ["2.0.192.in-addr.arpa", "100.51.198.in-addr.arpa"].map(|apex| {
+            ZoneService::zone_by_name(view.as_ref(), &name(apex))
+                .expect("zones")
+                .is_some()
+        });
+        assert_eq!(made, [false, true], "the forward zone first: {zone_first}");
+    }
+}
+
 #[tokio::test]
 async fn a_small_network_in_a_served_parent_gets_the_rfc_2317_glue() {
     let lab = lab().await;

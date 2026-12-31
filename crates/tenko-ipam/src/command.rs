@@ -250,6 +250,10 @@ meta_input_fields! {
         /// Next-free policy (IPAM-07); lowest first when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub alloc: Option<AllocPolicy>,
+        /// Whether Tenko keeps the reverse zone (plan section 2.6); the automatic default when
+        /// absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dns_reverse: Option<DnsReverse>,
     }
 }
 
@@ -914,6 +918,7 @@ mod tests {
                 site: None,
                 alarm: None,
                 alloc: None,
+                dns_reverse: None,
                 tags: BTreeSet::new(),
                 custom: BTreeMap::new(),
                 description: Some("lab".to_owned()),
@@ -940,6 +945,8 @@ mod tests {
         let json = serde_json::to_value(&commands).expect("json");
         assert_eq!(json[0]["op"], "create_prefix");
         assert_eq!(json[0]["args"]["cidr"], "192.0.2.0/24");
+        // Left out, not null: an idempotency key covers this text, also across an upgrade.
+        assert_eq!(json[0]["args"].get("dns_reverse"), None);
         let back: Vec<IpamCommand> = serde_json::from_value(json).expect("json");
         assert_eq!(back, commands);
         let back: Vec<IpamCommand> = from_cbor(&to_cbor(&commands).expect("cbor")).expect("cbor");

@@ -284,8 +284,10 @@ export async function makeDhcpScope(parts: ScopeParts, has: MadeParts, made?: (n
   return scope;
 }
 
-async function createNetwork({ network, description }: ScopeParts): Promise<Prefix> {
-  const created = await api.post("/api/v1/prefixes", { body: { cidr: network, role: "network", ...(description ? { description } : {}) } });
+async function createNetwork({ network, description, reverseOff }: ScopeParts): Promise<Prefix> {
+  const created = await api.post("/api/v1/prefixes", {
+    body: { cidr: network, role: "network", ...(description ? { description } : {}), ...(reverseOff ? { dns_reverse: "off" } : {}) },
+  });
   if (!created.item) throw new Error("no prefix in the answer");
   return created.item;
 }

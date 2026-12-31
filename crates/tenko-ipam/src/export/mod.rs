@@ -804,6 +804,7 @@ mod tests {
             site: None,
             alarm: None,
             alloc: None,
+            dns_reverse: None,
             tags: BTreeSet::new(),
             custom: BTreeMap::new(),
             description: None,

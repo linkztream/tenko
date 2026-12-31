@@ -33,6 +33,8 @@ import type { Workspace } from "./workspace";
 
 const ROLES: readonly PrefixRole[] = ["supernet", "network"];
 const POLICIES: readonly AllocPolicy[] = ["lowest", "highest"];
+type DnsReverse = NonNullable<Prefix["dns_reverse"]>;
+const REVERSE: readonly DnsReverse[] = ["managed", "off"];
 const MIN_LEASE_SECS = 60;
 
 function ref(kind: ObjectRef["kind"], id: string): ObjectRef {
@@ -170,6 +172,7 @@ interface NewPrefix {
   site?: string | null | undefined;
   alarm?: UtilizationAlarm | null | undefined;
   alloc?: AllocPolicy | undefined;
+  dnsReverse?: DnsReverse | undefined;
   meta: MetaInput;
 }
 
@@ -191,6 +194,7 @@ function insertPrefix(ws: Workspace, input: NewPrefix): Prefix {
     site: input.site ?? null,
     alarm: input.alarm ?? null,
     alloc: input.alloc ?? "lowest",
+    ...(input.dnsReverse ? { dns_reverse: input.dnsReverse } : {}),
     meta: ws.makeMeta("prefix", input.meta),
   };
   nibbleWarning(ws, prefix);
@@ -210,6 +214,7 @@ export function createPrefix(ws: Workspace, args: Json): ObjectRef {
     "cidr",
     "custom",
     "description",
+    "dns_reverse",
     "id",
     "role",
     "site",
@@ -227,11 +232,12 @@ export function createPrefix(ws: Workspace, args: Json): ObjectRef {
   const site = b.uuid("site");
   const alarm = b.alarm();
   const alloc = b.oneOf<AllocPolicy>("alloc", POLICIES);
+  const dnsReverse = b.oneOf<DnsReverse>("dns_reverse", REVERSE);
   const meta = readMeta(b);
   b.done();
   checkHostBits(net);
   if (!net) throw new Error("unreachable");
-  const prefix = insertPrefix(ws, { id, vrf, cidr: net.cidr, role, status, vlan, site, alarm, alloc, meta });
+  const prefix = insertPrefix(ws, { id, vrf, cidr: net.cidr, role, status, vlan, site, alarm, alloc, dnsReverse, meta });
   return ref("prefix", prefix.id);
 }
 
@@ -300,8 +306,8 @@ export function updatePrefix(ws: Workspace, args: Json): ObjectRef {
   ]);
   const net = readCidr(patch, "cidr", false);
   const role = patch.oneOf<PrefixRole>("role", ROLES);
-  // `null` returns to the default (the key is dropped); only networks have reverse zones.
-  const dnsReverse = patch.nullableOneOf<NonNullable<Prefix["dns_reverse"]>>("dns_reverse", ["managed", "off"]);
+  // `null` returns to the default (the key is dropped).
+  const dnsReverse = patch.nullableOneOf<DnsReverse>("dns_reverse", REVERSE);
   const status = patch.oneOf<Status>("status", STATUSES);
   const vlan = patch.nullUuid("vlan");
   const site = patch.nullUuid("site");
@@ -345,18 +351,8 @@ export function updatePrefix(ws: Workspace, args: Json): ObjectRef {
   }
   if (alarm !== undefined) after.alarm = alarm;
   if (alloc !== undefined) after.alloc = alloc;
-  if (dnsReverse !== undefined) {
-    if (dnsReverse !== null && nextRole !== "network") {
-      throw new Problem("ipam.prefix.dns_reverse_role", {
-        status: 409,
-        detail: `${after.cidr} is a supernet, only networks have reverse zones`,
-        params: { cidr: after.cidr },
-        errors: [fieldError("dns_reverse", "ipam.prefix.dns_reverse_role")],
-      });
-    }
-    if (dnsReverse === null) delete after.dns_reverse;
-    else after.dns_reverse = dnsReverse;
-  }
+  if (dnsReverse === null) delete after.dns_reverse;
+  else if (dnsReverse !== undefined) after.dns_reverse = dnsReverse;
   ws.patchMeta("prefix", after.meta, meta);
   if (moved) nibbleWarning(ws, after);
   ws.finishUpdate("prefix", before, after);

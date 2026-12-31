@@ -126,10 +126,10 @@ test("a network is prepared from the file, and a device gets its lease time and 
 
 test("the browser closed after any request, and the same file again, end at the same place", async ({ context, api, signedIn }) => {
   void signedIn;
-  // With a forward zone Tenko makes the reverse zone of a new network by itself, unless its setting is off.
+  // With a forward zone Tenko makes the reverse zone of a new network by itself, unless it is made with the setting off.
   await api.post("/dns/zones", { name: "example.test", kind: "primary", serial: "counter", soa: { mname: "ns1.example.test", rname: "hostmaster.example.test" }, name_servers: ["ns1.example.test"] });
   const zones = async () => (await api.get<{ items: { name: string }[] }>("/dns/zones")).items.map((zone) => zone.name);
-  const networks = ["192.0.2.0/26", "192.0.2.64/26", "192.0.2.128/26", "192.0.2.192/26"];
+  const networks = ["192.0.2.0/26", "192.0.2.64/26", "192.0.2.128/26"];
   for (const [done, network] of networks.entries()) {
     const host = done * 64;
     const change = { network, pool: { first: `192.0.2.${host + 20}`, last: `192.0.2.${host + 40}` } };
@@ -150,18 +150,27 @@ test("the browser closed after any request, and the same file again, end at the 
     expect(writes).toBe(done + 1);
 
     const again = await context.newPage();
-    if (done === 0) await expect.poll(zones).toHaveLength(2);
     await choose(again, change);
     await expect(again.getByTestId("windows-prepare")).toBeVisible();
-    await expect(again.getByTestId("windows-differences").locator('[data-key="reverse_off"]')).toHaveCount(done === 0 ? 1 : 0);
+    await expect(again.getByTestId("windows-differences").locator('[data-key="reverse_off"]')).toHaveCount(0);
     await again.getByTestId("windows-prepare").click();
     await expect(again.getByTestId("windows-prepared")).toBeVisible();
     await expectPrepared(api, network, change.pool);
     await again.close();
   }
-  // The zone that Tenko had made before the setting was off stays, as the page said. Another network can
-  // have got one too: Tenko looks on its own clock, also between the two requests that make a network.
-  expect(await zones()).toContain("0/26.2.0.192.in-addr.arpa");
+
+  // A network that somebody made without the setting has its zone by then, and the zone stays, as the page
+  // says. The run that made it saw the networks above too: none of them got one, not even an empty one.
+  const bare = { network: "192.0.2.192/26", pool: { first: "192.0.2.212", last: "192.0.2.232" } };
+  await api.post("/prefixes", { cidr: bare.network, description: "Office" });
+  await expect.poll(zones).toContain("192/26.2.0.192.in-addr.arpa");
+  const tab = await context.newPage();
+  await choose(tab, bare);
+  await expect(tab.getByTestId("windows-differences").locator('[data-key="reverse_off"]')).toBeVisible();
+  await tab.getByTestId("windows-prepare").click();
+  await expect(tab.getByTestId("windows-prepared")).toBeVisible();
+  await expectPrepared(api, bare.network, bare.pool);
+  expect((await zones()).sort()).toEqual(["192/26.2.0.192.in-addr.arpa", "example.test"]);
 });
 
 test("another pool and other options are named, and stay as they are", async ({ page, api, signedIn }) => {

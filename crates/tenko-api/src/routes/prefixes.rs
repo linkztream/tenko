@@ -1969,6 +1969,47 @@ mod tests {
         other.assert_problem(422, "ipam.idempotency_mismatch");
     }
 
+    #[tokio::test]
+    async fn create_takes_the_reverse_zone_setting() {
+        let api = Api::new();
+        let off = json!({ "cidr": "192.0.2.0/24", "dns_reverse": "off" });
+        let shown = api.post("/prefixes?dry_run=true", &off).await;
+        shown.assert_status(StatusCode::OK);
+        assert_eq!(shown.item()["dns_reverse"], "off");
+        let unknown = json!({ "cidr": "192.0.2.0/24", "dns_reverse": "on" });
+        api.post("/prefixes", &unknown)
+            .await
+            .assert_problem(400, "sys.invalid_request");
+        api.get("/prefixes").await.assert_no_items();
+
+        let key = [("idempotency-key", "prefix-reverse-0001")];
+        let send = |body: &Value| {
+            let (router, body) = (api.router.clone(), body.to_string());
+            async move { call(&router, "POST", "/prefixes", &key, Some(body)).await }
+        };
+        let created = send(&off).await;
+        created.assert_status(StatusCode::CREATED);
+        assert_eq!(created.item()["dns_reverse"], "off");
+        let read = api.get(&format!("/prefixes/{}", created.id())).await;
+        assert_eq!(read.body, *created.item());
+        let again = send(&off).await;
+        again.assert_status(StatusCode::OK);
+        assert_eq!(again.body["replayed"], true);
+        for other in [json!("managed"), Value::Null] {
+            send(&json!({ "cidr": "192.0.2.0/24", "dns_reverse": other }))
+                .await
+                .assert_problem(422, "ipam.idempotency_mismatch");
+        }
+
+        // Absent and `null` are the default, which the answer leaves out.
+        for body in [
+            json!({ "cidr": "198.51.100.0/24" }),
+            json!({ "cidr": "203.0.113.0/24", "dns_reverse": null }),
+        ] {
+            assert_eq!(api.prefix(&body).await.get("dns_reverse"), None);
+        }
+    }
+
     // ----- prefixes: update and delete ----------------------------------------------------
 
     #[tokio::test]

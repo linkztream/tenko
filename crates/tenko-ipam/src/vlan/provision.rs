@@ -582,17 +582,14 @@ async fn compute(
         site: target.site,
         alarm: None,
         alloc: None,
+        dns_reverse: None,
         tags: BTreeSet::new(),
         custom: BTreeMap::new(),
         description: new.description.clone(),
     });
     let mut commands = Vec::new();
-    if let Some(input) = &create {
-        commands.push(IpamCommand::CreateVlan(input.clone()));
-    }
-    if let Some(input) = &prefix {
-        commands.push(IpamCommand::CreatePrefix(input.clone()));
-    }
+    commands.extend(create.clone().map(IpamCommand::CreateVlan));
+    commands.extend(prefix.clone().map(IpamCommand::CreatePrefix));
     let plan = if commands.is_empty() {
         None
     } else {

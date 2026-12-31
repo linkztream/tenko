@@ -222,6 +222,7 @@ impl World {
                     site: None,
                     alarm: None,
                     alloc: None,
+                    dns_reverse: None,
                     tags: BTreeSet::new(),
                     custom: BTreeMap::new(),
                     description: None,
@@ -600,6 +601,29 @@ async fn a_create_that_now_collides_is_a_conflict_with_the_planners_code() {
     assert!(world.queue.is_empty().expect("empty"));
 }
 
+/// The file of the queue and the record of the settled change both carry the setting.
+#[tokio::test]
+async fn a_queued_create_keeps_the_reverse_setting() {
+    let world = World::new().await;
+    let id = tenko_core::PrefixId::generate();
+    let input = serde_json::json!({
+        "id": id, "vrf": world.vrf, "cidr": "198.51.100.0/24", "dns_reverse": "off"
+    });
+    let input: PrefixInput = serde_json::from_value(input).expect("input");
+    let commands = vec![IpamCommand::CreatePrefix(input)];
+    let item = world.item(1, SummaryAction::Create, commands.clone()).await;
+    world.queue.add(&item).expect("add");
+    let report = world.drainer(None).drain().await.expect("drain");
+    assert_eq!(report.applied, vec![item.id]);
+    let prefix = query::get::<tenko_core::ipam::Prefix>(world.view().await.as_ref(), id);
+    assert_eq!(
+        prefix.expect("prefix").dns_reverse,
+        Some(tenko_core::ipam::DnsReverse::Off)
+    );
+    let (change, _) = world.record(item.id).await.expect("record");
+    assert_eq!(change.commands, commands);
+}
+
 #[tokio::test]
 async fn lost_rights_turn_the_item_into_a_conflict_and_apply_nothing() {
     let world = World::new().await;
@@ -669,6 +693,7 @@ async fn a_drain_without_the_anchors_index_refuses_resizing_a_prefix_with_a_dhcp
             site: None,
             alarm: None,
             alloc: None,
+            dns_reverse: None,
             tags: BTreeSet::new(),
             custom: BTreeMap::new(),
             description: None,
