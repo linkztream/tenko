@@ -2,6 +2,7 @@
 // through the grid's list source): the release of a lease, this server's node and the state of
 // its `dhcp` role.
 import { api } from "../../api/client";
+import { isApiError } from "../../api/problem";
 import { clientMac, type Lease, type NodeStatus } from "./model";
 import { newQuery } from "./overview";
 
@@ -14,13 +15,20 @@ export function releaseLease(lease: Pick<Lease, "addr" | "vrf">, reason: string)
   });
 }
 
-/** The device that has the address on lease, by its name and MAC address; undefined when it is not known or the person may not read leases. */
-export async function leaseHolder(addr: string, vrf: string): Promise<string | undefined> {
-  const lease = await api.get("/api/v1/dhcp/leases/{addr}", { path: { addr }, query: { vrf } }).catch(() => undefined);
+/** The lease of the address; null when it has none, undefined when it is not known or the person may not read leases. */
+export function leaseAt(addr: string, vrf: string): Promise<Lease | null | undefined> {
+  return api.get("/api/v1/dhcp/leases/{addr}", { path: { addr }, query: { vrf } }).catch((err: unknown) => (isApiError(err, "dhcp.lease.not_found") ? null : undefined));
+}
+
+/** The device that has the address on lease, by its name and MAC address; undefined when it is not known. */
+export function deviceOf(lease: Lease | null | undefined): string | undefined {
   // A DHCPv6 row that is abandoned names the client that declined, not the device.
   if (!lease || (lease.family === "v6" && lease.state !== "active")) return undefined;
   return [lease.hostname, clientMac(lease)].filter(Boolean).join(" ") || undefined;
 }
+
+/** The device that has the address on lease now. */
+export const leaseHolder = async (addr: string, vrf: string) => deviceOf(await leaseAt(addr, vrf));
 
 /** The id of this server's node, or undefined when it has none. */
 export async function thisNode(signal?: AbortSignal): Promise<number | undefined> {

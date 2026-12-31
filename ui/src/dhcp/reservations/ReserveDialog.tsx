@@ -33,7 +33,7 @@ import { containsIp, parseCidr, parseIp } from "../../ipam/ip";
 import { warningText, writeQuery } from "../../ipam/plan/describe";
 import { PlanDialog, type SendOptions } from "../../ipam/plan/PlanDialog";
 import { listScopes, type Scope } from "../api";
-import { leaseHolder } from "../leases/api";
+import { deviceOf, leaseAt } from "../leases/api";
 import { TextFilter } from "../leases/Filters";
 import { clientIdOf, colons, holds, macOf, type Lease } from "../leases/model";
 import { checkMac } from "../model";
@@ -55,6 +55,7 @@ import {
   type InterfaceChoice,
   type ReserveContext,
   type ReserveDraft,
+  type ReserveInput,
   type ReserveResponse,
   type ReserveStatus,
   windowsSame,
@@ -76,6 +77,9 @@ const placeOf = (s: ReserveSource) => s.address ?? s.at ?? { ip: s.lease?.addr ?
 const HELD: readonly string[] = ["dhcp.reservation.leased", "ipam.address.abandoned"];
 /** It asks also when DHCP gives the device another reserved address of the network, or another host has the address. */
 const ASKED: readonly string[] = [...HELD, "dhcp.reservation.duplicate", "dhcp.reservation.other_host"];
+
+/** The client of an active lease, as a request names it; null when no lease is active, undefined when that is not known. */
+const leasedTo = (lease: Lease | null | undefined) => lease && (lease.state === "active" ? (lease.client?.client_id ?? lease.client?.chaddr ?? lease.duid) : null);
 
 /** What the dialog reads once when it opens. */
 interface Loaded {
@@ -398,12 +402,21 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
 
   /** The box that asks, with the device that has the address, when it is known. */
   const [asking, setAsking] = createSignal<{ holder: string | undefined }>();
-  const send = (o: SendOptions): Promise<ReserveResponse> => {
+  let holder: string | undefined;
+  /** The address and its lease as the last preview showed them: the server refuses a yes to anything else. */
+  let seen: ReserveInput["expect"];
+  const send = async (o: SendOptions): Promise<ReserveResponse> => {
     const request = reserveRequest(draft(), ctx()!);
     const query = writeQuery(o.dryRun, o.acknowledge);
-    return request.address
-      ? api.post("/api/v1/addresses/{id}/reserve", { path: { id: request.address }, query, body: request.body })
-      : api.post("/api/v1/addresses/reserve", { query, body: request.body });
+    const [row, lease] = o.dryRun ? await Promise.all([findAddress(ipNow(), data.vrf), leaseAt(ipNow(), data.vrf)]) : [];
+    if (o.dryRun) seen = { address: row?.id ?? null, interface: row?.interface ?? null, leased_to: leasedTo(lease) };
+    const body = { ...request.body, expect: seen };
+    const result = await (request.address
+      ? api.post("/api/v1/addresses/{id}/reserve", { path: { id: request.address }, query, body })
+      : api.post("/api/v1/addresses/reserve", { query, body }));
+    if (o.dryRun) holder = result.warnings.some((w) => HELD.includes(w.code)) ? deviceOf(lease) : undefined;
+    if (asking()) setAsking({ holder });
+    return result;
   };
   const saved = (result: ReserveResponse) => {
     toast({ kind: "ok", title: t("dhcp.reserve.saved", { ip: result.address?.ip ?? ipNow(), host: result.host?.name ?? "" }) });
@@ -418,12 +431,12 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     setError(undefined);
     try {
       const tried = await send({ dryRun: true, acknowledge: [] });
-      const codes = tried.warnings.map((w) => w.code);
-      const held = codes.some((code) => HELD.includes(code));
-      if (codes.some((code) => ASKED.includes(code))) setAsking({ holder: held ? await leaseHolder(ipNow(), data.vrf) : undefined });
+      if (tried.warnings.some((w) => ASKED.includes(w.code))) setAsking({ holder });
       else saved(await send({ dryRun: false, acknowledge: [] }));
     } catch (err) {
-      setError(err);
+      // The address changed on the way: the box shows the plan as it is now.
+      if (isApiError(err, "ipam.plan.stale")) setAsking({ holder: undefined });
+      else setError(err);
     } finally {
       setBusy(false);
     }

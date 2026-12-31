@@ -164,6 +164,8 @@ describe("from the address page", () => {
       mac: "00:00:5e:00:53:1e",
       client_id: "0100005e00531e",
       status: "active",
+      // What the preview was made of.
+      expect: { address: ADDRESS_IDS["192.0.2.30"], interface: INTERFACE_IDS["printer-1"], leased_to: null },
     });
     const data = ipamState().data;
     expect(data.host.get(HOST_IDS["printer-1"] as string)?.mode).toBe("reserved");
@@ -390,7 +392,8 @@ describe("a host that is registered already", () => {
     expect(within(box).getByTestId("reserve-holder").textContent).toContain(LAPTOP_MAC);
     await confirmPlan();
     await within(d).findByTestId("reserve-done");
-    expect(applied(writes()).map((w) => w.body)).toEqual([{ ip: "192.0.2.104", vrf: expect.any(String), host: HOST_IDS[TV], interface: INTERFACE_IDS[TV], mac: TV_MAC, status: "active" }]);
+    const seen = { address: null, interface: null, leased_to: LAPTOP_ID.replaceAll(":", "") };
+    expect(applied(writes()).map((w) => w.body)).toEqual([{ ip: "192.0.2.104", vrf: expect.any(String), host: HOST_IDS[TV], interface: INTERFACE_IDS[TV], mac: TV_MAC, status: "active", expect: seen }]);
     expect(ipamState().data.interface.get(INTERFACE_IDS[TV] as string)).toMatchObject({ mac: TV_MAC, client_id: null });
   });
 
@@ -790,6 +793,96 @@ describe("from the lease list", () => {
     expect(said).toContain("192.0.2.30 is in use by another device");
     expect(within(box).getByTestId("reserve-holder").textContent).toBe("The other device: old-box 00:00:5e:00:53:77.");
     expect(screen.getAllByTestId("dialog-plan")).toHaveLength(1);
+  });
+
+  /** Moves the address of printer-1 to the interface of another host, or off every one, as another person does. */
+  function movePrinterAddress(to: string | null) {
+    const { address } = ipamState().data;
+    const id = ADDRESS_IDS["192.0.2.30"] as string;
+    address.set(id, { ...address.get(id)!, interface: to && (INTERFACE_IDS[to] as string) });
+  }
+  const text = (box: HTMLElement, id: string) => within(box).queryByTestId(id)?.textContent;
+
+  it("does not take a yes for what the box did not show, but asks again with the plan as it is now", async () => {
+    const writes = recordWrites();
+    const d = await printerDialog();
+    const box = await takeFromPrinter(d);
+    await within(box).findByTestId("plan-preview");
+    // The address goes to another host, and a device gets it on lease, while the box is open.
+    movePrinterAddress("laptop-ak");
+    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.30" });
+    await confirmPlan();
+    await within(box).findByText("The data changed since the preview. This is a new preview.");
+    await waitFor(() => expect(text(box, "plan-warnings")).toContain("192.0.2.30 is taken from laptop-ak."));
+    expect(text(box, "plan-warnings")).toContain("192.0.2.30 is in use by another device");
+    expect(text(box, "reserve-holder")).toBe("The other device: old-box 00:00:5e:00:53:77.");
+    // Another client gets the lease: the interface is the same, and the yes is refused again.
+    grantMockLease({ mac: "00:00:5e:00:53:78", hostname: "new-box", addr: "192.0.2.30" });
+    await confirmPlan();
+    await waitFor(() => expect(text(box, "reserve-holder")).toBe("The other device: new-box 00:00:5e:00:53:78."));
+    expect([...ipamState().data.host.values()].some((h) => h.name === "scanner-1")).toBe(false);
+    // What the person typed stays.
+    expect([field(d, "reserve-new-host").value, field(d, "reserve-mac").value]).toEqual(["scanner-1", "02:00:5e:10:00:99"]);
+
+    // The same client's renewal is no change.
+    grantMockLease({ mac: "00:00:5e:00:53:78", hostname: "new-box", addr: "192.0.2.30" });
+    await confirmPlan();
+    await within(d).findByTestId("reserve-done");
+    const sent = applied(writes()).map((call) => call.body?.expect);
+    const address = ADDRESS_IDS["192.0.2.30"];
+    expect(sent).toEqual([
+      { address, interface: INTERFACE_IDS["printer-1"], leased_to: null },
+      { address, interface: INTERFACE_IDS["laptop-ak"], leased_to: "0100005e005377" },
+      { address, interface: INTERFACE_IDS["laptop-ak"], leased_to: "0100005e005378" },
+    ]);
+  });
+
+  it("asks after all when the address gets a device between the preview and the save", async () => {
+    const d = await printerDialog();
+    const save = hold("post", "/api/v1/addresses/:id/reserve", { once: true, when: (url) => !url.searchParams.has("dry_run") });
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await waitFor(() => expect(save.held()).toBe(1));
+    expect(screen.queryByTestId("dialog-plan")).toBeNull();
+    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.30" });
+    save.release();
+    const box = await screen.findByTestId("dialog-plan");
+    await waitFor(() => expect(text(box, "reserve-holder")).toBe("The other device: old-box 00:00:5e:00:53:77."));
+    expect(printerMode()).toBe("static");
+    await confirmPlan();
+    await within(d).findByTestId("reserve-done");
+    expect(printerMode()).toBe("reserved");
+  });
+
+  it("takes no address that IPAM got while the box was open for the new one of the box", async () => {
+    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.88" });
+    const writes = recordWrites();
+    const d = await reserveLease("192.0.2.88");
+    fireEvent.input(field(d, "reserve-mac"), { target: { value: "02:00:5e:10:00:88" } });
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    const box = await screen.findByTestId("dialog-plan");
+    await within(box).findByTestId("plan-preview");
+    const { address } = ipamState().data;
+    const row = address.get(ADDRESS_IDS["192.0.2.30"] as string)!;
+    const id = "00000000-0000-7000-8000-000000000088";
+    address.set(id, { ...row, id, ip: "192.0.2.88", interface: null });
+    await confirmPlan();
+    await within(box).findByText("The data changed since the preview. This is a new preview.");
+    expect(address.get(id)?.interface).toBeNull();
+    await confirmPlan();
+    await within(d).findByTestId("reserve-done");
+    expect(applied(writes()).map((call) => (call.body?.expect as { address: string | null }).address)).toEqual([null, id]);
+  });
+
+  it("leaves the lease out for an account that may not read it, and still saves", async () => {
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
+    const writes = recordWrites();
+    server.use(http.get("/api/v1/dhcp/leases/:addr", () => HttpResponse.json({ type: "about:blank", status: 403, code: "auth.out_of_scope", title: "", detail: "", params: {} }, { status: 403 })));
+    const d = await printerDialog();
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    const box = await confirmPlan();
+    expect(text(box, "reserve-holder")).toBeUndefined();
+    await within(d).findByTestId("reserve-done");
+    expect(applied(writes())[0]?.body?.expect).toEqual({ address: ADDRESS_IDS["192.0.2.30"], interface: INTERFACE_IDS["printer-1"] });
   });
 
   it("asks when a leased address is reserved for another device than the lease's", async () => {

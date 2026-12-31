@@ -25,10 +25,11 @@ import type { Workspace } from "./ipam/workspace";
 import { ok, Problem } from "./reply";
 import { route } from "./route";
 import { dhcpState } from "./routes-dhcp";
+import { dhcpLeaseState } from "./routes-dhcp-leases";
 import { mockUpdates } from "./routes-updates";
 import { randomId } from "./util";
 
-const MEMBERS = ["ip", "vrf", "host", "new_host", "interface", "new_interface", "mac", "client_id", "status"] as const;
+const MEMBERS = ["ip", "vrf", "host", "new_host", "interface", "new_interface", "mac", "client_id", "status", "expect"] as const;
 
 function invalid(field: string, detail: string): Problem {
   return new Problem("ipam.validation", { status: 400, detail, params: { field }, errors: [{ field, code: "ipam.validation" }] });
@@ -178,6 +179,15 @@ function commandsOf(addressId: string | null, body: Json): Planned {
   if (ifaceId && newIface) throw invalid("new_interface", "name an existing interface or a new one, not both");
   const mac = macOf(text(body, "mac"));
   const clientId = clientIdOf(body.client_id);
+
+  // What the caller saw of the address and its lease; a member that is left out is not compared.
+  const vrf = address?.vrf ?? text(body, "vrf") ?? defaultVrf();
+  const lease = dhcpLeaseState().leases.find((l) => l.vrf === vrf && l.state === "active" && sameAddr(l.addr, ip));
+  const now: Json = { address: address?.id ?? null, interface: address?.interface ?? null, leased_to: lease?.client?.client_id ?? lease?.client?.chaddr ?? lease?.duid ?? null };
+  for (const [name, seen] of Object.entries((body.expect ?? {}) as Json)) {
+    if (!(name in now)) throw new Problem("sys.invalid_request", { status: 400, detail: `unknown field \`${name}\``, params: { part: "body" } });
+    if (now[name] !== seen) throw new Problem("ipam.plan.stale", { status: 409, detail: `${ip} or its lease changed since the plan was made; preview again` });
+  }
 
   const bound = address?.interface ? live(data.interface.get(address.interface)) : undefined;
   const boundHost = bound ? live(data.host.get(bound.host)) : undefined;

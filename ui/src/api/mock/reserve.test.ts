@@ -79,6 +79,29 @@ describe("reserving an address", () => {
     expect((await reserve(created.item?.id as string, { new_host: "scanner-2", mac: "02:00:5e:10:00:78" })).warnings).toEqual([]);
   });
 
+  it("refuses, on both routes and in the dry run, what the caller saw of the address when it is no longer so", async () => {
+    const id = ADDRESS_IDS["192.0.2.30"] as string;
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
+    const on = ipamState().data.address.get(id)?.interface ?? null;
+    const now = { address: id, interface: on, leased_to: "0100005e005377" };
+    const body = { new_host: "scanner-1", mac: "02:00:5e:10:00:30" };
+    const send = [
+      (expect: object, dryRun: boolean) => reserve(id, { ...body, expect }, dryRun),
+      (expect: object, dryRun: boolean) => api.post("/api/v1/addresses/reserve", { query: dryRun ? { dry_run: true } : undefined, body: { ...body, ip: "192.0.2.30", expect } as never }),
+    ];
+    for (const post of send) {
+      for (const dryRun of [true, false]) {
+        for (const wrong of [{ address: null }, { interface: null }, { leased_to: null }, { leased_to: "0100005e005378" }]) {
+          const err = await refusal(() => post({ ...now, ...wrong }, dryRun));
+          expect([err.status, err.code], JSON.stringify(wrong)).toEqual([409, "ipam.plan.stale"]);
+        }
+      }
+      expect((await refusal(() => post({ lease: null }, true))).code).toBe("sys.invalid_request");
+      for (const right of [now, {}, { interface: on }]) expect((await post(right, true)).dry_run).toBe(true);
+    }
+    expect((await reserve(id, { ...body, expect: now })).host?.name).toBe("scanner-1");
+  });
+
   it("creates the address of the value route and refuses a viewer", async () => {
     const result = await api.post("/api/v1/addresses/reserve", { body: { ip: "192.0.2.79", new_host: "laptop2", mac: "02:00:5e:10:00:79" } as never });
     expect(result.address?.ip).toBe("192.0.2.79");
