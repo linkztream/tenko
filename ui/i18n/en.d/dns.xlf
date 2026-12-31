@@ -2239,7 +2239,7 @@
         <segment><source>Hosts and keys that match one of these lists may ask for a transfer of the zone.</source></segment>
       </unit>
       <unit id="dns.transfer.windows_secondary">
-        <notes><note category="description">In the transfer settings of a zone, and in the dialog of a new SVCB, HTTPS or CAA record when the zone may be transferred.</note></notes>
+        <notes><note category="description">In the transfer settings of a zone, and, when the zone may be transferred, in the dialog of a new SVCB, HTTPS or CAA record and in the preview of a zone file import that brings one.</note></notes>
         <segment><source>A Windows DNS server cannot fetch a zone that holds SVCB, HTTPS or CAA records. It then has none of the zone, not even its other records. Measured on Windows Server build 26100.</source></segment>
       </unit>
       <unit id="dns.transfer.deny_wins">
