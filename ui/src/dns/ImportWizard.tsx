@@ -10,7 +10,7 @@ import { createLiveQuery, latest } from "../api/live";
 import { ApiError } from "../api/problem";
 import { decodeSegment, paths } from "../app/paths";
 import { Icon } from "../components/Icon";
-import { ErrorNotice, Notice } from "../components/Notice";
+import { ErrorNotice, Notice, ReadAgain } from "../components/Notice";
 import { PageHead } from "../components/PageHead";
 import { formatNumber, t, tDynamic } from "../i18n";
 import { JobStateChip } from "../jobs/StateChip";
@@ -237,6 +237,7 @@ export default function ImportWizard() {
           </For>
         </ol>
         <div class="import-body">
+          <ReadAgain error={zoneError()} busy={zoneQuery.value.loading} testid="import-zone-retry" onRetry={zoneQuery.refetch} />
           <Show when={zoneFileError()} fallback={<ErrorNotice error={error()} />}>
             {(err) => (
               <Notice kind="bad" role="alert" testid="error-notice" code={err().code}>

@@ -7,7 +7,7 @@ import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DNS_IDS, exportZoneFile, type DnsRrSet } from "../api/mock/dns-model";
-import { server } from "../api/mock/node";
+import { failing, server } from "../api/mock/node";
 import { dnsState } from "../api/mock/routes-dns";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
@@ -118,6 +118,20 @@ describe("the zone file import", () => {
     const report = await screen.findByTestId("import-preview-report");
     expect(within(report).getAllByTestId("import-type").map((r) => r.dataset.key)).toEqual(["CAA"]);
     expect(within(report).queryByTestId("import-windows-secondary")).toBeNull();
+  });
+
+  it("says when the zone could not be read, and warns of a Windows secondary once it is read", async () => {
+    const zone = failing(`*/api/v1/dns/zones/${ZONE}`);
+    open();
+    await paste('$ORIGIN example.test.\nnew IN CAA 0 issue "ca.example.test"\n');
+    fireEvent.click(screen.getByTestId("import-preview"));
+    await screen.findByTestId("import-preview-report");
+    expect(screen.queryByTestId("import-windows-secondary")).toBeNull();
+    expect(screen.getByTestId("error-notice").dataset.code).toBe("sys.store.storage");
+    zone.over();
+    fireEvent.click(screen.getByTestId("import-zone-retry"));
+    expect(await screen.findByTestId("import-windows-secondary")).toBeTruthy();
+    expect(screen.queryByTestId("error-notice")).toBeNull();
   });
 
   it("says on which line a file does not parse", async () => {

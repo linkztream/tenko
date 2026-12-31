@@ -17,6 +17,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The DHCP pages say where to switch on the DHCP role, where to add a listener, what the server has when **Authoritative** follows it, and what to write between two values of an option.
 - The preview of an import that would change nothing says so and offers nothing to apply. It fits a phone, and the lease list has the DHCPv6 columns only where there is DHCPv6.
 - The findings open from the status bar and the start page when the Discovery module is off too. **Updates** points to the box for a file when only the download is blocked.
+- The page of a zone file import says when Tenko could not read the zone.
 
 ## [0.0.19] - 2027-01-01
 
