@@ -12,6 +12,7 @@ import { db } from "../../api/mock/db";
 import { DHCP_IDS } from "../../api/mock/dhcp-model";
 import { server } from "../../api/mock/node";
 import { nodeStatusOf } from "../../api/mock/dhcp-leases-model";
+import { dhcpState } from "../../api/mock/routes-dhcp";
 import { dhcpLeaseState, docMac, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
@@ -64,6 +65,22 @@ function problem(status: number, code: string): Response {
 }
 
 describe("the leases", () => {
+  it("has the columns of DHCPv6 only where there is some: a scope of it, or a lease", async () => {
+    const columns = () => within(screen.getByTestId(`grid-${GRID}`)).getAllByRole("columnheader").map((h) => h.dataset.col).filter(Boolean);
+    const v4 = ["addr", "state", "mac", "name", "scope", "ends", "reserved", "relay"];
+    const all = ["addr", "family", "kind", "state", "mac", "duid", "name", "scope", "peer", "address_lease", "ends", "reserved", "relay"];
+    const [scopes, leases] = [dhcpState().scopes, dhcpLeaseState().leases];
+    const only = <T extends { family?: string | null }>(list: T[]) => list.filter((x) => x.family !== "v6");
+    for (const [s, l, shown] of [[only(scopes), only(leases), v4], [scopes, only(leases), all], [only(scopes), leases, all]] as const) {
+      dhcpState().scopes = [...s];
+      dhcpLeaseState().leases = [...l];
+      const view = open();
+      await loaded(GRID);
+      await waitFor(() => expect(columns()).toEqual(shown));
+      view.unmount();
+    }
+  });
+
   it("lists every lease with its state, client, name, network, end and relay", async () => {
     const view = open();
     await loaded(GRID);

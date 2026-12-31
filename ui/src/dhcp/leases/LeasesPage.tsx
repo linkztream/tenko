@@ -30,6 +30,7 @@ import { formatDateTime, formatRelative, t } from "../../i18n";
 import { mayWriteDhcp } from "../access";
 import { listScopes, type Scope } from "../api";
 import { DhcpNav } from "../DhcpNav";
+import { isV6 } from "../model";
 import { DhcpProblem, unavailable } from "../Parts";
 import { mayReserveIn } from "../reservations/gate";
 import { SelectFilter, TextFilter } from "./Filters";
@@ -66,6 +67,9 @@ import "./leases.css";
 const ENDS: Intl.DateTimeFormatOptions = { dateStyle: "short", timeStyle: "medium" };
 
 const ReserveDialog = lazy(() => import("../reservations/ReserveDialog"));
+
+/** What says something only where there is DHCPv6: elsewhere these columns push the state and the device out of sight on a phone. */
+const V6_COLUMNS: ReadonlySet<string> = new Set(["family", "kind", "duid", "peer", "address_lease"]);
 
 /** The names of reserved hosts by id, read once per page. */
 const hostNames = new Map<string, Promise<string | undefined>>();
@@ -364,6 +368,9 @@ export default function LeasesPage() {
     },
   ];
 
+  const v6 = createMemo<boolean>((seen) => seen || scopeList().some(isV6) || list.rows().some((l) => l.family === "v6"), false);
+  const shownColumns = createMemo(() => (v6() ? columns : columns.filter((c) => !V6_COLUMNS.has(c.id))));
+
   const actions: RowAction<Lease>[] = [
     { id: "history", label: () => t("dhcp.do.history"), run: (l) => navigate(historyHref(l.addr)) },
     { id: "reserve", label: () => t("dhcp.lease.reserve"), hidden: (l) => !mayReserveLease(l), run: (l) => setReserving(l) },
@@ -520,7 +527,7 @@ export default function LeasesPage() {
             label={t("dhcp.leases.title")}
             noSelection
             statusBar={false}
-            columns={columns}
+            columns={shownColumns()}
             rows={list.rows()}
             rowId={leaseKey}
             rowKey={(l) => l.addr}
