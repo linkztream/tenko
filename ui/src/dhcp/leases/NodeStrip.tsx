@@ -30,6 +30,12 @@ export function NodeStrip() {
     const read = shown();
     return read ? deafOf(read, activeFamilies(read)) : [];
   };
+  // For a reason that the server gives; a family without a listener has its own words.
+  const limited = () => {
+    const read = shown();
+    return read?.unready && roleState(read) === "limited";
+  };
+  const unreachable = () => shown()?.unready === "dhcp_scope_unreachable";
   return (
     <>
       <Switch>
@@ -107,20 +113,19 @@ export function NodeStrip() {
       <Show when={shown()}>
         {(node) => (
           <>
-            {/* Why the role answers nobody, or not a family that has active scopes, as the page of a scope says it. */}
-            <Show when={deaf().length > 0}>
+            {/* Why a new device gets no address, and why the role answers nobody, or not a family that has active scopes, as the page of a scope says it. */}
+            <Show when={limited() || deaf().length > 0}>
               <div class="dhcp-strip-note">
+                <Show when={limited()}>
+                  <Notice kind="warn" testid="strip-limited">
+                    {unreachable()
+                      ? tx("dhcp.strip.unreachable", { settings: settingsLink() })
+                      : tx("dhcp.strip.limited", { start: <A href={paths.dashboard()}>{t("shell.nav.dashboard")}</A> })}
+                  </Notice>
+                </Show>
                 <Index each={deaf()}>{(found) => <DeafNotice why={found().why} node={node()} v6={found().v6} all />}</Index>
-                <WhereListener why={deaf()[0]?.why} />
-              </div>
-            </Show>
-            <Show when={roleState(node()) === "limited" && node().unready}>
-              <div class="dhcp-strip-note">
-                <Notice kind="warn" testid="strip-limited">
-                  {node().unready === "dhcp_scope_unreachable"
-                    ? tx("dhcp.strip.unreachable", { settings: settingsLink() })
-                    : tx("dhcp.strip.limited", { start: <A href={paths.dashboard()}>{t("shell.nav.dashboard")}</A> })}
-                </Notice>
+                {/* A scope that nothing reaches lacks a listener too: a direct one. */}
+                <WhereListener why={unreachable() ? "no_listener" : deaf()[0]?.why} />
               </div>
             </Show>
             <RaPanel node={node()} />

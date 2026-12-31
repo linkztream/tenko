@@ -394,20 +394,23 @@ describe("the leases", () => {
     it("says why a role that runs gives a new device no address, with the way to the page that helps", async () => {
       const status = nodeStatusOf(dhcpLeaseState(), 1);
       const unreachable = "A new device gets no address: no listed relay agent and no direct listener reaches an active scope. List the relay agent under DHCP settings, or add a direct listener.";
-      for (const [unready, words, href] of [
-        ["dhcp_scope_unreachable", unreachable, "/settings/dhcp"],
-        ["store_disk_reserve", "A new device may get no address now. The page Dashboard says why.", "/"],
+      for (const [rest, words, href, deaf, where] of [
+        [{ listeners6, unready: "dhcp_scope_unreachable" }, unreachable, "/settings/dhcp", 0, 1],
+        // Beside a family without a listener: where one is made stands once for both.
+        [{ unready: "dhcp_scope_unreachable" }, unreachable, "/settings/dhcp", 1, 1],
+        [{ listeners6, unready: "store_disk_reserve" }, "A new device may get no address now. The page Dashboard says why.", "/", 0, 0],
         // A reason of a newer server is no green mark either.
-        ["dhcp_other", "A new device may get no address now. The page Dashboard says why.", "/"],
+        [{ listeners6, unready: "dhcp_other" }, "A new device may get no address now. The page Dashboard says why.", "/", 0, 0],
       ] as const) {
-        server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, unready })));
+        server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, ...rest })));
         const view = open();
         const notice = await screen.findByTestId("strip-limited");
         const link = within(notice).getByRole("link");
         expect([notice.textContent, link.getAttribute("href")]).toEqual([words, href]);
+        expect([screen.queryAllByTestId("heard-deaf").length, screen.queryAllByText("To add a listener,", { exact: false }).length]).toEqual([deaf, where]);
         // The strip is read again and again: the link keeps the focus.
         link.focus();
-        server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, unready, revision: 4242 })));
+        server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, ...rest, revision: 4242 })));
         document.dispatchEvent(new Event("visibilitychange"));
         await waitFor(() => expect(screen.getByTestId("strip-revision").textContent).toContain("4,242"));
         expect(document.activeElement).toBe(link);
