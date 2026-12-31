@@ -1,6 +1,6 @@
 // Row P1 of the page Move from Windows: what is not the file, or a part of it, is refused with the
 // name of the field, whoever wrote it; and the bytes that Windows PowerShell 5.1 writes are read.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { addressesOf, readMoveFile } from "./file";
 import { CONTENT, moveFile } from "./testkit";
 
@@ -63,13 +63,19 @@ describe("P1: a file that is not read", () => {
     expect(await readMoveFile(new File([wide], "tenko-prepare.json"))).toEqual(UNREAD);
   });
 
+  it("is refused in the ANSI of Windows, which would show another name", async () => {
+    const [before, after] = JSON.stringify({ ...CONTENT, name: "?" }).split("?") as [string, string];
+    expect(await readMoveFile(new File([before, new Uint8Array([0xe5]), after], "tenko-prepare.json"))).toEqual(UNREAD);
+  });
+
   it("is refused by its size, before its content is read", async () => {
     const good = JSON.stringify(CONTENT);
     const full = moveFile(good.padEnd(256 * 1024, " "));
     expect((await readMoveFile(full)).file).toBeDefined();
     const large = moveFile(good.padEnd(256 * 1024 + 1, " "));
-    large.arrayBuffer = () => Promise.reject(new Error("it was read"));
+    const read = vi.spyOn(large, "arrayBuffer");
     expect(await readMoveFile(large)).toEqual(UNREAD);
+    expect(read).not.toHaveBeenCalled();
   });
 
   it.each(Object.keys(CONTENT))("names the field %s when it is missing", async (name) => {

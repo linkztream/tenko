@@ -19,7 +19,7 @@ import { signInScopedOperator, signInWithRoles } from "../../auth/scope-testkit"
 import { session, setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import { createScope, getOptionSet, putOptionSet, updateScope, type OptionValueInput, type ScopeCreate } from "../api";
-import { givenValues, recordIfMatch } from "../testkit";
+import { dhcpChanges, givenValues, recordIfMatch } from "../testkit";
 import FromWindowsPage from "./FromWindowsPage";
 import { CONTENT, moveFile } from "./testkit";
 
@@ -231,7 +231,7 @@ describe("Prepare", () => {
     ]);
     expect(writes().at(-1)!.ifMatch).toBe('"0"');
     expect(screen.queryByTestId("windows-prepare")).toBeNull();
-    expect(document.activeElement?.contains(screen.getByTestId("windows-prepared"))).toBe(true);
+    expect(document.activeElement).toBe(screen.getByTestId("windows-prepared").parentElement);
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
@@ -261,10 +261,12 @@ describe("Prepare", () => {
     ["the network without its reverse DNS", ["bare network"], 4, "Tenko has the network. Prepare makes the rest."],
     ["the pool", ["network", "pool"], 2, "Tenko has the network and the pool. Prepare makes the rest."],
     ["the scope", ["network", "pool", "scope"], 1, "Tenko has the network, the pool, and the scope. Prepare makes the rest."],
+    ["all, and somebody deleted the pool", ["network", "scope", "options"], 1, "Tenko has the network, the scope, and the options. Prepare makes the rest."],
   ])("P5: goes on where it stopped after %s", async (_, has, left, words) => {
     const prefix = await givenNetwork(has.includes("network") ? "off" : null);
     if (has.includes("pool")) await givenRange(prefix);
     if (has.includes("scope")) await givenScope(prefix);
+    if (has.includes("options")) await givenOptions(`scope:${prefix.id}`, VALUES);
     const writes = recordIfMatch();
     open();
     choose();
@@ -272,6 +274,7 @@ describe("Prepare", () => {
     await press();
     await screen.findByTestId("windows-prepared");
     expect(writes()).toHaveLength(left);
+    expect(screen.queryByTestId("error-notice")).toBeNull();
     expectPrepared();
   });
 
@@ -311,6 +314,38 @@ describe("Prepare", () => {
     scopes.over();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await screen.findByTestId("windows-prepare");
+  });
+
+  it("says no longer that all is prepared when a later read fails", async () => {
+    const announce = dhcpChanges();
+    open();
+    choose();
+    await press();
+    await screen.findByTestId("windows-prepared");
+    failing("/api/v1/dhcp/scopes");
+    announce("dhcp.scopes");
+    await screen.findByTestId("error-notice");
+    expect(screen.queryByTestId("windows-prepared")).toBeNull();
+    expect(screen.queryByTestId("windows-prepare")).toBeNull();
+  });
+
+  it("reads again after a change of the configuration, and not after a lease", async () => {
+    const announce = dhcpChanges();
+    open();
+    choose();
+    await screen.findByTestId("windows-prepare");
+    const asked = vi.spyOn(globalThis, "fetch");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      announce();
+      vi.advanceTimersByTime(60_000);
+      expect(asked).not.toHaveBeenCalled();
+      announce("dhcp.scopes");
+      vi.advanceTimersByTime(60_000);
+      expect(asked).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

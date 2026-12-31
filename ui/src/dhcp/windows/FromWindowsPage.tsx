@@ -26,6 +26,8 @@ function Network(props: { file: MoveFile }) {
   const file = untrack(() => props.file);
   const query = createLiveQuery({
     topics: ["dhcp", "ipam"],
+    // A lease changes nothing here, and on a busy server there is always one.
+    relevant: ({ data: { tables } }) => !Array.isArray(tables) || tables.some((table) => !/^dhcp\.(leases|history)/.test(String(table))),
     fetch: async (signal) => {
       const value = await look(file, signal);
       return { value, revision: value.revision };
@@ -39,8 +41,8 @@ function Network(props: { file: MoveFile }) {
   let result!: HTMLElement;
 
   const scope = () => found()?.has.scope;
-  // Of an answer that may be old nobody says that all is done.
-  const state = () => (found()?.state === "done" && (query.value.error || old()) ? undefined : found()?.state);
+  // Unknown while the answer may be old.
+  const state = () => (query.value.error || old() ? undefined : found()?.state);
   const newDevices = () => (scope() ? !scope()!.restricted : (chosen() ?? !restrictedByDefault(session()?.profile ?? "hardened")));
   const made = () => (["prefix", "pool", "scope", "options"] as const).filter((part) => found()?.has[part]).map((part) => t(`dhcp.windows.part.${part}`));
   const others = () => found()?.carried.filter((o) => o.code !== 3 && o.code !== 6) ?? [];
@@ -53,7 +55,6 @@ function Network(props: { file: MoveFile }) {
   });
 
   const run = async () => {
-    if (busy()) return;
     setBusy(true);
     setError(undefined);
     try {
@@ -113,7 +114,7 @@ function Network(props: { file: MoveFile }) {
             <A href={scope() ? dhcpPaths.scope(scope()!.prefix, "options") : dhcpPaths.options()}>{t("dhcp.windows.left_link")}</A>
           </Notice>
         </Show>
-        <Show when={state() !== "serving" && (found()?.differences.length ?? 0) > 0}>
+        <Show when={state() && state() !== "serving" && found()!.differences.length > 0}>
           <Notice kind={state() === "stops" ? "bad" : "info"} title={state() === "stops" ? t("dhcp.windows.stops") : t("dhcp.windows.notes")} testid="windows-differences">
             <ul>
               <For each={found()!.differences}>
@@ -165,8 +166,6 @@ export default function FromWindowsPage() {
   const error = () => read()?.problem && t(`dhcp.windows.check.${read()!.problem!.kind}`, { field: read()!.problem!.field ?? "" });
   const choose = async (input: HTMLInputElement) => {
     if (input.files?.[0]) setRead(await readMoveFile(input.files[0]));
-    // The same file can be chosen again.
-    input.value = "";
   };
   return (
     <div class="page dhcp-page" data-testid="page-dhcp-windows">
@@ -184,6 +183,8 @@ export default function FromWindowsPage() {
               aria-invalid={error() ? "true" : undefined}
               aria-describedby={describedBy("file", error(), "help")}
               data-testid="field-file"
+              // A file of the same name can be chosen again: it is another one when the script has run again.
+              onClick={(e) => (e.currentTarget.value = "")}
               onChange={(e) => void choose(e.currentTarget)}
             />
           </Field>

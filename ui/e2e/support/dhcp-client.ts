@@ -52,8 +52,10 @@ const NAK = 6;
 
 const OPT_HOST_NAME = 12;
 const OPT_REQUESTED_ADDRESS = 50;
+const OPT_LEASE_TIME = 51;
 const OPT_MESSAGE_TYPE = 53;
 const OPT_SERVER_ID = 54;
+const OPT_PARAMETER_LIST = 55;
 const OPT_CLIENT_ID = 61;
 const OPT_SUBNET_SELECTION = 118;
 const OPT_END = 255;
@@ -88,6 +90,10 @@ interface Request {
   network: string;
   /** For a REQUEST: the offered address and the server identifier of the OFFER. */
   requested?: { address: Buffer; server: Buffer };
+  /** The lease time the device asks for, in seconds (option 51). */
+  leaseSecs?: number;
+  /** The options the device asks for (option 55). */
+  asks?: readonly number[];
 }
 
 /** A BOOTREQUEST of a relay agent forwarding a client's message. */
@@ -109,6 +115,8 @@ export function buildRequest(request: Request): Buffer {
     ...(request.requested
       ? [option(OPT_REQUESTED_ADDRESS, request.requested.address), option(OPT_SERVER_ID, request.requested.server)]
       : []),
+    ...(request.leaseSecs === undefined ? [] : [option(OPT_LEASE_TIME, Buffer.from(request.leaseSecs.toString(16).padStart(8, "0"), "hex"))]),
+    ...(request.asks ? [option(OPT_PARAMETER_LIST, Buffer.from(request.asks))] : []),
     Buffer.from([OPT_END]),
   ];
   const packet = Buffer.concat([head, MAGIC, ...options]);
@@ -150,6 +158,8 @@ export interface DoraOptions {
   network: string;
   /** Per step; default 10 s. */
   timeoutMs?: number;
+  leaseSecs?: number;
+  asks?: readonly number[];
 }
 
 /** The relay agent: owns the UDP socket the server answers to. */
@@ -227,14 +237,18 @@ export class RelayClient {
 
   /** DISCOVER, OFFER, REQUEST, ACK for one client; the address the server leased. */
   async dora(options: DoraOptions): Promise<string> {
-    const timeout = options.timeoutMs ?? STEP_TIMEOUT_MS;
+    return (await this.ack(options)).yiaddr;
+  }
+
+  /** The same exchange; the ACK, with the options it carries. */
+  async ack({ timeoutMs, ...client }: DoraOptions): Promise<Reply> {
+    const timeout = timeoutMs ?? STEP_TIMEOUT_MS;
     const xid = randomBytes(4);
-    const base = { xid, mac: options.mac, hostname: options.hostname, network: options.network };
+    const base = { ...client, xid };
     const offer = await this.exchange(buildRequest({ ...base, type: DISCOVER }), xid, [OFFER], timeout);
     const server = offer.options.get(OPT_SERVER_ID);
     if (!server) throw new Error("the OFFER carries no server identifier");
     const address = ipv4Bytes(offer.yiaddr);
-    const ack = await this.exchange(buildRequest({ ...base, type: REQUEST, requested: { address, server } }), xid, [ACK], timeout);
-    return ack.yiaddr;
+    return this.exchange(buildRequest({ ...base, type: REQUEST, requested: { address, server } }), xid, [ACK], timeout);
   }
 }

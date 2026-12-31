@@ -48,12 +48,12 @@ export function recordIfMatch(): () => SentWrite[] {
       .filter((call) => call.method !== "GET");
 }
 
-/** Watches the subscriptions of what is mounted after it; the function it returns announces a DHCP change to them, such as a lease. */
-export function dhcpChanges(): () => void {
+/** Watches the subscriptions of what is mounted after it; the function it returns announces a DHCP change to them, a lease unless it names another table. */
+export function dhcpChanges(): (table?: string) => void {
   const subscribe = vi.spyOn(events, "subscribe");
-  return () => {
+  return (table = "dhcp.leases") => {
     const revision = db.revision + 100_000;
-    const event: ApiEvent = { topic: "dhcp", type: "dhcp", objects: [], deleted: [], revision, data: { tables: ["dhcp.leases"], revision } };
+    const event: ApiEvent = { topic: "dhcp", type: "dhcp", objects: [], deleted: [], revision, data: { tables: [table], revision } };
     for (const [topic, handler] of subscribe.mock.calls) if (topic === "dhcp") handler(event);
   };
 }
