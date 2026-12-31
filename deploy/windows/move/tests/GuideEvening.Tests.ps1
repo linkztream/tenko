@@ -50,7 +50,7 @@ Describe 'P2: the lock' {
     $before = Get-Windows; try { $r = Guide @{ Net = 'y'; Home = 'Q' } -On $from } finally { if ($h) { $h.Close() } }
     Assert-Words $r 'P2' @{ step = 'Silence'; server = $s }; Assert-Order $r.Text 'A step runs already', $kept.lines[0], $kept.lines[-2], 'WINDOWS IS SILENT'; @($r.Steps | Where-Object Go) | Should -BeNullOrEmpty; Get-Windows | Should -Be $before }
   It 'P2 five minutes without a new word: E ends the step that runs on this server' {
-    Get-Running; $i = [Diagnostics.ProcessStartInfo]::new("$env:SystemRoot\System32\cmd.exe", '/d /c pause'); $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardInput = $true; $i.RedirectStandardOutput = $true
+    Get-Running; $i = [Diagnostics.ProcessStartInfo]::new("$env:SystemRoot\System32\ping.exe", '-n 3600 127.0.0.1'); $i.UseShellExecute = $false; $i.CreateNoWindow = $true      # a program that lives for an hour, whatever its input is
     $global:dummy = [Diagnostics.Process]::Start($i); $script:h = Hold W1 ($kept.lock -replace "\b$PID\b", $dummy.Id); [IO.File]::WriteAllLines($kept.words, [string[]]$kept.lines[0..1])
     $global:hang = 'another'; $global:spy = { if ($h -and $dummy.HasExited) { $h.Close(); $script:h = $null } }; $start = $late; $global:onAsk = { param($q) if ($q -eq 'E') { $script:waited = $late - $start } }
     try { $r = Guide @{ E = 'E'; Home = 'Q'; Net = 'y' }; $r.Asked | Should -Contain 'E' -Because $r.Text; $dummy.HasExited | Should -BeTrue; $waited.TotalMinutes | Should -BeGreaterOrEqual 4.9; $waited.TotalMinutes | Should -BeLessThan 7; $r.Asked | Should -Contain 'Home' }
