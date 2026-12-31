@@ -13,7 +13,7 @@ use std::{
 use tenko_core::{
     AuthStrength, ImportId, PrefixId, Principal, RequestCtx, SessionId, UserId,
     dhcp::{Scope, tables::SCOPES},
-    ipam::{AssignmentMode, PrefixRole, RangeRole, Stamp},
+    ipam::{AssignmentMode, DnsReverse, PrefixRole, RangeRole, Stamp},
     testing::wait_until_async,
 };
 use tenko_ipam::{
@@ -69,8 +69,8 @@ fn env() -> Env {
     }
 }
 
-/// The network, its pool of new addresses, and the scope with "Serve clients" and
-/// "Authoritative" off.
+/// The network without a reverse zone, its pool of new addresses, and the scope with "Serve
+/// clients" and "Authoritative" off.
 async fn network_before_the_move(env: &Env, cx: &RequestCtx) {
     let id = PrefixId::generate();
     let prefix = PrefixInput {
@@ -83,6 +83,7 @@ async fn network_before_the_move(env: &Env, cx: &RequestCtx) {
         site: None,
         alarm: None,
         alloc: None,
+        dns_reverse: Some(DnsReverse::Off),
         tags: BTreeSet::default(),
         custom: BTreeMap::default(),
         description: None,
