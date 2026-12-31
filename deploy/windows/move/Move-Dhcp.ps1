@@ -662,8 +662,8 @@ A Windows PC that is set not to register its own name does not get it back by it
     try {
       if (-not $no.Contains($d.Address)) {      # asked just before its first reservation: with many devices this loop takes minutes, and Windows serves meanwhile. Of both, for one can know it later than the other
         $rows = @(foreach ($s in $here, $partner) {
-          $ask = { Get-DhcpServerv4Lease -ComputerName $s -IPAddress $d.Address -ErrorAction SilentlyContinue }; $row = @(& $ask)
-          if (-not $row) { try { $null = Get-Pool $s } catch { throw "STOP, $s does not answer any more: $_" }; $row = @(& $ask) }      # it has no row, or it missed the question: that looks the same, so it is asked once more
+          $row = @(Get-DhcpServerv4Lease -ComputerName $s -IPAddress $d.Address -ErrorAction SilentlyContinue)
+          if (-not $row) { try { $row = @(Get-DhcpServerv4Lease -ComputerName $s -ScopeId $Scope -AllLeases | Where-Object { "$($_.IPAddress)" -eq $d.Address }) } catch { throw "STOP, $s does not answer any more: $_" } }      # no row, or the question was missed: that looks the same above. Here no row is no error
           $row | Where-Object { "$($_.AddressState)" -eq 'Active' } })
         $other = @($rows | Where-Object { "$($_.ClientId)" -ne $d.Client -and (-not $_.LeaseExpiryTime -or $_.LeaseExpiryTime -gt (Get-Date)) })      # an ended lease can still read Active
         $no[$d.Address] = $other -or -not @($rows | Where-Object { "$($_.ClientId)" -eq $d.Client }); if ($no[$d.Address]) { continue }      # its device has it no more: left for the next start
@@ -916,7 +916,7 @@ function Step-Guide {
   if (-not $plan) { $plan = New-Plan $look; if (-not $plan) { Say 'Nothing is changed.'; return } }
   $script:First = $plan.first; $script:Last = $plan.last; Remove-Item -LiteralPath "$dir\tenko-prepare.json" -ErrorAction SilentlyContinue      # an older one says what was
   Assert-NoMain $look $First $Last; if (-not (Test-T)) { Add-T }
-  Say ''; Stop-CleanUp; Add-Early; if (Test-Evening) { throw $anew }      # another guide typed MOVE while a question stood
+  Say ''; if (Test-Evening) { throw $anew }; Stop-CleanUp; if (Test-Evening) { throw $anew }; Add-Early; if (Test-Evening) { throw $anew }      # another guide typed MOVE while a question stood
   Show-TenkoSide $look $found.Name; Start-Evening
 }
 function Start-Guide {
