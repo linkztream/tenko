@@ -85,6 +85,14 @@ test("a network is prepared from the file, and a device gets its lease time and 
   await expect(page.getByTestId("windows-made")).toBeVisible();
   expect((await api.get<Schemas["Page_Prefix"]>("/prefixes")).items).toEqual([]);
 
+  // The field shows its file, and lets go of it on the way to another: one of the same name, too.
+  const field = page.getByTestId("field-file");
+  await expect(field).toHaveValue(/tenko-prepare\.json$/);
+  const chooser = page.waitForEvent("filechooser");
+  await field.click();
+  await chooser;
+  await expect(field).toHaveValue("");
+
   await page.getByTestId("windows-prepare").click();
   await expect(page.getByTestId("windows-prepared")).toBeVisible();
   const prefix = await expectPrepared(api, FILE.network, FILE.pool);
