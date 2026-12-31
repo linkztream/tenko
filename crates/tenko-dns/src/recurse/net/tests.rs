@@ -1788,7 +1788,7 @@ fn know_cookies(engine: &Engine<NetAuthority>, count: u8) {
         engine.infra().update_server(
             IpAddr::from([127, 0, 0, last]),
             Instant::now(),
-            &mut |state| state.sends_cookies = true,
+            &mut |state| state.sends_cookies = Some(true),
         );
     }
 }
@@ -2002,7 +2002,7 @@ async fn a_tcp_answer_without_a_cookie_ends_the_demand() {
     let resolved = ask(&engine, 0).await;
     assert_eq!(address_in(&resolved.message), Some(RIGHT.to_vec()));
     let state = engine.infra().server(lab.ip(), Instant::now());
-    assert_eq!((state.cookie, state.sends_cookies), (None, false));
+    assert_eq!((state.cookie, state.sends_cookies), (None, Some(false)));
     assert_eq!(ask(&engine, 1).await.rcode, 0);
     assert_eq!(
         vias(&lab),
@@ -2069,19 +2069,20 @@ async fn a_udp_answer_without_a_cookie_does_not_end_the_demand() {
     assert_eq!(ask(&engine, 0).await.rcode, 0);
     assert_eq!(vias(&lab), [Via::Udp], "nothing was due when it was asked");
     let state = engine.infra().server(lab.ip(), Instant::now());
-    assert!(state.sends_cookies);
+    assert_eq!(state.sends_cookies, Some(true));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_is_not_lost_to_a_badcookie_and_a_missing_cookie_without_tcp() {
     let lab = fleet(1, Duration::ZERO, false, refused_then_plain).await;
     let engine = engine(&lab, 1, PATIENT);
-    for n in 0..2 {
+    // Two and the TCP that is refused, then the same two by the rules without cookies; the
+    // next question by those rules at once.
+    for (n, cost) in [4, 2].into_iter().enumerate() {
         let before = lab.seen().len();
         let resolved = ask(&engine, n).await;
         assert_eq!(resolved.rcode, 0, "question {n}: {:?}", resolved.outcome);
-        // Two and the TCP that is refused, then the same two by the rules without cookies.
-        assert_eq!(lab.seen().len() - before, 4, "question {n}");
+        assert_eq!(lab.seen().len() - before, cost, "question {n}");
         assert_eq!(failures(&engine, lab.ip()), 0);
     }
 }
@@ -2102,7 +2103,7 @@ async fn a_name_is_not_lost_to_a_tcp_answer_that_settles_nothing() {
         let now = Instant::now();
         let state = engine.infra().server(lab.ip(), now);
         assert!(!state.is_lame(&name("example.test"), now), "{what}");
-        assert_eq!((state.cookie, state.sends_cookies), (None, false));
+        assert_eq!((state.cookie, state.sends_cookies), (None, Some(false)));
         let before = lab.seen().len();
         assert_eq!(ask(&engine, 1).await.rcode, 0, "{what}");
         assert_eq!(
@@ -2153,7 +2154,7 @@ async fn a_lookup_cut_to_one_attempt_has_room_for_the_query_without_the_demand()
     let host = name("ns.other.test");
     infra.put_addresses(&host, &[(third, 3_600)], AddressOrigin::Glue, now);
     infra.put_cut(&name("other.test"), vec![host], 3_600, now);
-    infra.update_server(third, now, &mut |state| state.sends_cookies = true);
+    infra.update_server(third, now, &mut |state| state.sends_cookies = Some(true));
     // An attempt at it has the longest time, two seconds: all of the lookup's.
     let far = Duration::from_millis(500);
     engine.servers().answered(third, far, now);
@@ -2262,21 +2263,27 @@ async fn priming_follows_the_rules_of_a_missing_cookie() {
     assert_eq!(root(&settled), [name("tcp.root.test")]);
     assert_eq!(vias(&lab), [Via::Udp, Via::Tcp]);
 
-    let lab = self::lab(by_transport(
-        |seen| root_set(seen, "udp.root.test"),
-        not_ours,
-    ))
-    .await;
-    let unsettled = engine(&lab, 1, PATIENT);
-    know_cookies(&unsettled, 1);
-    unsettled.prime().await.expect_err("the one root server");
-    assert_eq!(failures(&unsettled, lab.ip()), 0, "no failure is noted");
-    unsettled
-        .prime()
-        .await
-        .expect("the next run asks as before");
-    assert_eq!(root(&unsettled), [name("udp.root.test")]);
-    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp, Via::Udp]);
+    let answers: Says = |seen| root_set(seen, "udp.root.test");
+    let refuses_first: Says = |seen| match query_cookie(&seen.query) {
+        Some(sent) if sent.len() == 8 => refused(seen),
+        _ => root_set(seen, "udp.root.test"),
+    };
+    for (udp, expected) in [
+        (answers, vec![Via::Udp, Via::Tcp, Via::Udp]),
+        (refuses_first, vec![Via::Udp, Via::Tcp, Via::Udp, Via::Udp]),
+    ] {
+        let lab = self::lab(by_transport(udp, not_ours)).await;
+        let unsettled = engine(&lab, 1, PATIENT);
+        know_cookies(&unsettled, 1);
+        unsettled.prime().await.expect_err("the one root server");
+        assert_eq!(failures(&unsettled, lab.ip()), 0, "no failure is noted");
+        unsettled
+            .prime()
+            .await
+            .expect("the next run asks as before");
+        assert_eq!(root(&unsettled), [name("udp.root.test")]);
+        assert_eq!(vias(&lab), expected);
+    }
 }
 
 /// How a server answers the client cookie alone, a server cookie and a query without EDNS
@@ -2333,7 +2340,12 @@ async fn what_resolves_without_the_demand_resolves_with_it() {
             *resolves = net.exchange(&query, &mut answer).await.is_ok()
                 && full_rcode(&answer) == Some(NOERROR);
         }
-        for (known, cookie) in [(false, None), (true, None), (true, kept)] {
+        for (known, cookie) in [
+            (None, None),
+            (Some(false), None),
+            (Some(true), None),
+            (Some(true), kept),
+        ] {
             if !resolves[0] || (cookie.is_some() && !resolves[1]) {
                 continue;
             }
@@ -2347,7 +2359,7 @@ async fn what_resolves_without_the_demand_resolves_with_it() {
             checked += 1;
             if ask(&engine, 0).await.rcode != 0 {
                 let these = these.map(|(what, _)| what);
-                lost.push(format!("{these:?}, known {known}, kept {cookie:?}"));
+                lost.push(format!("{these:?}, known {known:?}, kept {cookie:?}"));
             }
         }
     }

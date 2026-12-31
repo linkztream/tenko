@@ -119,8 +119,8 @@ pub struct AuthorityQuery<'a> {
     pub server_cookie: Option<ServerCookie>,
     /// The server is known to send cookies: a UDP answer without one is not used.
     pub sends_cookies: bool,
-    /// Take a UDP answer without a cookie all the same, also from a server that sends
-    /// them: TCP did not settle the missing cookie of the exchange before.
+    /// Take a UDP answer without a cookie all the same, also after a BADCOOKIE: the server
+    /// is known to send none, or TCP did not settle the missing cookie of the exchange before.
     pub cookie_optional: bool,
     /// Bind a fresh source port for this exchange (`[dns.recursion] fresh_port_per_query`).
     pub fresh_port: bool,

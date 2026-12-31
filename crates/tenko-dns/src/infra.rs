@@ -152,7 +152,7 @@ impl Infra {
                 || !state.lame.is_empty()
                 || state.unreachable_until.is_some()
                 || state.cookie.is_some()
-                || state.sends_cookies
+                || state.sends_cookies.is_some()
                 || state.tcp_only
                 || state.edns != crate::recursion::infra::EdnsSupport::Unknown
         });

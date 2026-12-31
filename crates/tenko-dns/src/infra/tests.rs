@@ -115,13 +115,15 @@ fn cuts_names_and_servers_keep_the_contract() {
 }
 
 #[test]
-fn a_server_that_sends_cookies_is_remembered_after_its_cookie_is_dropped() {
+fn whether_a_server_sends_cookies_is_remembered_after_its_cookie_is_dropped() {
     let infra = Infra::new(InfraBounds::HOME);
     let now = Instant::now();
-    infra.update_server(v4(40), now, &mut |state| state.sends_cookies = true);
+    infra.update_server(v4(40), now, &mut |state| state.sends_cookies = Some(true));
+    infra.update_server(v4(41), now, &mut |state| state.sends_cookies = Some(false));
     let later = now + Duration::from_secs(3_600);
     assert_eq!(infra.purge(later), 0, "there is something left to remember");
-    assert!(infra.server(v4(40), later).sends_cookies);
+    assert_eq!(infra.server(v4(40), later).sends_cookies, Some(true));
+    assert_eq!(infra.server(v4(41), later).sends_cookies, Some(false));
 }
 
 #[test]

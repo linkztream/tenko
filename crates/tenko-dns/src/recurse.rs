@@ -59,9 +59,7 @@
 //! case for the infrastructure TTL; a mismatch is retried in lower case at once), EDNS with
 //! 1,232 octets and DO (unless the server is known to answer FORMERR to it), the client
 //! cookie of this node for the server and the server cookie it sent last, unless the server
-//! refused one or the last exchange failed. A UDP answer without a cookie from a server that
-//! sends them is settled over TCP; when it is not, the resolution asks that server once more
-//! without the demand, at the cost of no attempt.
+//! refused one or the last exchange failed.
 //!
 //! **Priming** (RFC 8109, [`Engine::prime`]): at start, before the root's NS set expires,
 //! after a change of the hints file and after a flush, `./NS` is asked of the hints'
@@ -951,8 +949,8 @@ impl<A: Authority> Engine<A> {
                 mix_case: false,
                 client_cookie: Some(self.client_cookie(address)),
                 server_cookie: state.cookie,
-                sends_cookies: state.sends_cookies,
-                cookie_optional: false,
+                sends_cookies: state.sends_cookies == Some(true),
+                cookie_optional: state.sends_cookies == Some(false),
                 fresh_port: self.settings.fresh_port,
                 deadline: now + timeout,
                 clock: now + 2 * timeout,
@@ -2021,8 +2019,9 @@ impl<A: Authority> Engine<A> {
             mix_case: mix,
             client_cookie: Some(self.client_cookie(address)),
             server_cookie: state.cookie,
-            sends_cookies: state.sends_cookies,
-            cookie_optional: work.cookie_optional.contains(&address),
+            sends_cookies: state.sends_cookies == Some(true),
+            cookie_optional: state.sends_cookies == Some(false)
+                || work.cookie_optional.contains(&address),
             fresh_port: self.settings.fresh_port,
             deadline,
             clock: work.deadline,
@@ -2115,8 +2114,10 @@ impl<A: Authority> Engine<A> {
             } else if cookie.is_some() {
                 state.cookie = cookie;
             }
-            // No UDP answer clears it: that one can be forged.
-            state.sends_cookies = cookie.is_some() || (state.sends_cookies && !none_over_tcp);
+            // A UDP answer without one tells nothing: that one can be forged.
+            if cookie.is_some() || none_over_tcp {
+                state.sends_cookies = Some(cookie.is_some());
+            }
             if tcp_only {
                 state.tcp_only = true;
             }
@@ -2139,9 +2140,10 @@ impl<A: Authority> Engine<A> {
         let now = Instant::now();
         self.count_authority(tcp, error.outcome());
         if *error == AuthorityError::Malformed("no cookie") {
-            // The server answered: no failure, but it is no longer known to send cookies.
-            self.infra
-                .update_server(address, now, &mut |state| state.sends_cookies = false);
+            // The server answered: no failure, but it counts as one that sends no cookies.
+            self.infra.update_server(address, now, &mut |state| {
+                state.sends_cookies = Some(false);
+            });
             return;
         }
         self.servers.failed(address, timeout, now);
