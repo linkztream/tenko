@@ -72,7 +72,7 @@ const agoWords = (last: string) => t("dhcp.heard.ago", { ago: formatRelative(las
 const noneWords = (row: HeardScope) => t("dhcp.heard.none", { since: formatDateTime(row.since, TIME) });
 
 /** Where a listener is made, which no page does. */
-function WhereListener(props: { why: Deaf | undefined }) {
+export function WhereListener(props: { why: Deaf | undefined }) {
   return (
     <Show when={props.why === "not_serving" || props.why === "no_listener"}>
       <p class="muted">{t("dhcp.heard.where_listener")}</p>

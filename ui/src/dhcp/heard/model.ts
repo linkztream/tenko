@@ -19,7 +19,9 @@ function down(node: NodeStatus): Deaf | undefined {
 /** What this server's role does for the devices: a role that runs answers nobody while every scope it could answer for is inactive. */
 export function roleState(node: NodeStatus): "serving" | "inactive" | "not_serving" {
   if (down(node)) return "not_serving";
-  return node.unready === "dhcp_no_scope" ? "inactive" : "serving";
+  if (node.unready !== "dhcp_no_scope") return "serving";
+  // The server says the same of a scope that is active in a family without a listener.
+  return node.scopes + (node.scopes6 ?? 0) > 0 ? "not_serving" : "inactive";
 }
 
 /** Why this server hears no request of a family now; undefined while it listens. */

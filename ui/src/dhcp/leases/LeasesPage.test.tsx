@@ -340,6 +340,9 @@ describe("the leases", () => {
         // The page of the scope says that a part of the role has stopped.
         [{ unready: "dhcp_worker_ended" }, "not_serving", "Not serving", "tag conflict"],
         [{ serving: false, listeners: [], unready: "dhcp_no_listener" }, "not_serving", "Not serving", "tag conflict"],
+        // The page of the scope says that it is active, and that its family has no listener.
+        [{ scopes: 0, unready: "dhcp_no_scope" }, "not_serving", "Not serving", "tag conflict"],
+        [{ scopes6: 0, listeners: [], listeners6: [{ address: "2001:db8:0:10::10", mode: "relay", port: 547, workers: 1 }], unready: "dhcp_no_scope" }, "not_serving", "Not serving", "tag conflict"],
         // Leases are answered for the time that they have left; the next tag says what is refused.
         [{ accepting: false, unready: "dhcp_store_refused" }, "serving", "Serving", "tag ok"],
       ] as const) {
@@ -347,10 +350,29 @@ describe("the leases", () => {
         const view = open();
         const tagged = await screen.findByTestId("strip-serving");
         expect([tagged.dataset.key, tagged.textContent, tagged.className]).toEqual([key, word, tag]);
-        // Why the role answers nobody stands below, in the words of the page of a scope.
-        expect(screen.queryByTestId("heard-deaf")?.dataset.key).toBe(rest.unready === "dhcp_worker_ended" ? "worker_ended" : "serving" in rest ? "not_serving" : undefined);
         view.unmount();
       }
+    });
+
+    it("says below why the role answers nobody, and where a listener is made when that is what is missing", async () => {
+      const status = nodeStatusOf(dhcpLeaseState(), 1);
+      const where = "To add a listener,";
+      for (const [rest, words, listener] of [
+        [{ unready: "dhcp_worker_ended" }, "A part of the DHCP role on node 1 has stopped. Restart the service.", false],
+        [{ serving: false, listeners: [], unready: "dhcp_no_listener" }, "The DHCP role on node 1 has no listener or has stopped, so it answers no DHCP request.", true],
+        [{ scopes: 0, unready: "dhcp_no_scope" }, "This server has no DHCPv6 listener, so it hears no request from the DHCPv6 networks.", true],
+        [{ scopes6: 0, listeners: [], unready: "dhcp_no_scope" }, "This server has no DHCPv4 listener, so it hears no request from the DHCPv4 networks.", true],
+      ] as const) {
+        server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, ...rest })));
+        const view = open();
+        const deaf = await screen.findByTestId("heard-deaf");
+        expect([deaf.textContent, screen.queryAllByText(where, { exact: false }).length]).toEqual([words, listener ? 1 : 0]);
+        view.unmount();
+      }
+      server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, scopes: 0, scopes6: 0, unready: "dhcp_no_scope" })));
+      open();
+      await screen.findByTestId("dhcp-strip");
+      expect(screen.queryByTestId("heard-deaf")).toBeNull();
     });
 
     it("says that the node does not run the DHCP role", async () => {
