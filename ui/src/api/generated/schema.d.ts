@@ -22032,13 +22032,18 @@ export interface components {
         };
         /** @description What the caller of a reservation saw of the address; a member left out is not compared. */
         ReserveExpect: {
-            /** @description The address in IPAM; `null`: IPAM did not hold it. */
+            /**
+             * @description The address, also when the path names it by its identifier: that one can have got another
+             *     address since. `null`: IPAM did not hold the address.
+             * @example 192.0.2.20
+             */
             address?: string | null;
             /** @description The interface that the address was on; `null`: none. */
             interface?: string | null;
             /**
              * @description The client that had the address on lease, by `GET /dhcp/leases/{addr}`: the `client_id`
-             *     of its `client`, else the `chaddr`; for DHCPv6 its `duid`. `null`: no `active` lease.
+             *     of its `client`, else the `chaddr`; for DHCPv6 its `duid`. Empty: the address is
+             *     `abandoned`, so no client has it. `null`: neither an `active` nor an `abandoned` lease.
              * @example 00005e005301
              */
             leased_to?: string | null;

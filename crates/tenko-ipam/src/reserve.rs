@@ -127,18 +127,20 @@ pub struct ReserveInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReserveExpect {
-    /// The address in IPAM; `null`: IPAM did not hold it.
+    /// The address, also when the path names it by its identifier: that one can have got another
+    /// address since. `null`: IPAM did not hold the address.
     #[serde(default, deserialize_with = "nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<String>, nullable)]
-    pub address: Option<Option<AddressId>>,
+    #[schema(value_type = Option<String>, nullable, example = "192.0.2.20")]
+    pub address: Option<Option<IpAddr>>,
     /// The interface that the address was on; `null`: none.
     #[serde(default, deserialize_with = "nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, nullable)]
     pub interface: Option<Option<InterfaceId>>,
     /// The client that had the address on lease, by `GET /dhcp/leases/{addr}`: the `client_id`
-    /// of its `client`, else the `chaddr`; for DHCPv6 its `duid`. `null`: no `active` lease.
+    /// of its `client`, else the `chaddr`; for DHCPv6 its `duid`. Empty: the address is
+    /// `abandoned`, so no client has it. `null`: neither an `active` nor an `abandoned` lease.
     #[serde(default, deserialize_with = "nullable")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, nullable, example = "00005e005301")]
@@ -148,8 +150,8 @@ pub struct ReserveExpect {
 impl ReserveExpect {
     /// Refuses with `ipam.plan.stale` when `address`, the live row at `ip`, is not the one seen.
     pub(crate) fn check_address(&self, ip: IpAddr, address: Option<&Address>) -> IpamResult<()> {
-        let (id, on) = (address.map(|at| at.id), address.and_then(|at| at.interface));
-        let same = self.address.is_none_or(|seen| seen == id)
+        let (at, on) = (address.map(|at| at.ip), address.and_then(|at| at.interface));
+        let same = self.address.is_none_or(|seen| seen == at)
             && self.interface.is_none_or(|seen| seen == on);
         same.then_some(())
             .ok_or_else(|| IpamError::changed(format!("the address {ip}")))

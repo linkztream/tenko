@@ -10,8 +10,8 @@
 // save it says in sentences what will change, and asks when another device or another host has the
 // address or the device gets another reserved address in the network: the save is tried as a dry run first. An
 // address inside a DHCP pool is reserved as any other: the pool keeps it for its client (IPAM-23).
-// The save is one request (`POST /addresses/{id}/reserve`, or `POST /addresses/reserve` for an
-// address IPAM does not hold yet) that writes every row in one batch, so a refusal changes nothing.
+// The save is one request (`POST /addresses/reserve`) that writes every row in one batch, so a refusal
+// changes nothing. It says what the box showed, and the server refuses it when that is no longer so.
 // Afterwards the dialog shows the reservation as the host page does, with the scope and the host.
 // Callers show the dialog only to principals who may write IPAM in the address's prefix and DHCP,
 // for an address in a prefix with a scope.
@@ -78,8 +78,11 @@ const HELD: readonly string[] = ["dhcp.reservation.leased", "ipam.address.abando
 /** It asks also when DHCP gives the device another reserved address of the network, or another host has the address. */
 const ASKED: readonly string[] = [...HELD, "dhcp.reservation.duplicate", "dhcp.reservation.other_host"];
 
-/** The client of an active lease, as a request names it; null when no lease is active, undefined when that is not known. */
-const leasedTo = (lease: Lease | null | undefined) => lease && (lease.state === "active" ? (lease.client?.client_id ?? lease.client?.chaddr ?? lease.duid) : null);
+/** Which client has the address, as a request says it: empty for an abandoned address, null when no lease holds it, undefined when that is not known. */
+const leasedTo = (lease: Lease | null | undefined) => {
+  if (lease?.state === "active") return lease.client?.client_id ?? lease.client?.chaddr ?? lease.duid;
+  return lease && (holds(lease) ? "" : null);
+};
 
 /** What the dialog reads once when it opens. */
 interface Loaded {
@@ -372,7 +375,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     if (!s) return undefined;
     const a = address();
     return {
-      address: a ? { id: a.id, ip: a.ip, vrf: a.vrf, status: a.status, interface: a.interface } : undefined,
+      address: a ? { ip: a.ip, vrf: a.vrf, status: a.status, interface: a.interface } : undefined,
       vrf: data.vrf,
       hosts: hosts(),
       interfaces: choices(),
@@ -400,22 +403,16 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   });
   const blocked = () => !ctx() || outside() || unread() || (draft().host !== "new" && (interfaces.loading || !!interfaces.error));
 
-  /** The box that asks, with the device that has the address, when it is known. */
-  const [asking, setAsking] = createSignal<{ holder: string | undefined }>();
-  let holder: string | undefined;
+  /** Whether the box asks, and the device that has the address, when it is known. */
+  const [asking, setAsking] = createSignal(false);
+  const [holder, setHolder] = createSignal<string>();
   /** The address and its lease as the last preview showed them: the server refuses a yes to anything else. */
   let seen: ReserveInput["expect"];
   const send = async (o: SendOptions): Promise<ReserveResponse> => {
-    const request = reserveRequest(draft(), ctx()!);
-    const query = writeQuery(o.dryRun, o.acknowledge);
     const [row, lease] = o.dryRun ? await Promise.all([findAddress(ipNow(), data.vrf), leaseAt(ipNow(), data.vrf)]) : [];
-    if (o.dryRun) seen = { address: row?.id ?? null, interface: row?.interface ?? null, leased_to: leasedTo(lease) };
-    const body = { ...request.body, expect: seen };
-    const result = await (request.address
-      ? api.post("/api/v1/addresses/{id}/reserve", { path: { id: request.address }, query, body })
-      : api.post("/api/v1/addresses/reserve", { query, body }));
-    if (o.dryRun) holder = result.warnings.some((w) => HELD.includes(w.code)) ? deviceOf(lease) : undefined;
-    if (asking()) setAsking({ holder });
+    if (o.dryRun) seen = { address: row?.ip ?? null, interface: row?.interface ?? null, leased_to: leasedTo(lease) };
+    const result = await api.post("/api/v1/addresses/reserve", { query: writeQuery(o.dryRun, o.acknowledge), body: { ...reserveRequest(draft(), ctx()!), expect: seen } });
+    if (o.dryRun) setHolder(result.warnings.some((w) => HELD.includes(w.code)) ? deviceOf(lease) : undefined);
     return result;
   };
   const saved = (result: ReserveResponse) => {
@@ -431,11 +428,11 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     setError(undefined);
     try {
       const tried = await send({ dryRun: true, acknowledge: [] });
-      if (tried.warnings.some((w) => ASKED.includes(w.code))) setAsking({ holder });
+      if (tried.warnings.some((w) => ASKED.includes(w.code))) setAsking(true);
       else saved(await send({ dryRun: false, acknowledge: [] }));
     } catch (err) {
       // The address changed on the way: the box shows the plan as it is now.
-      if (isApiError(err, "ipam.plan.stale")) setAsking({ holder: undefined });
+      if (isApiError(err, "ipam.plan.stale")) setAsking(true);
       else setError(err);
     } finally {
       setBusy(false);
@@ -655,16 +652,14 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
       </section>
 
       <Show when={asking()}>
-        {(box) => (
-          <PlanDialog
-            title={t("dhcp.reserve.title", { ip: ipNow() })}
-            confirmLabel={t("dhcp.reserve.anyway")}
-            intro={<Show when={box().holder}>{(device) => <p data-testid="reserve-holder">{t("dhcp.reserve.holder", { device: device() })}</p>}</Show>}
-            send={send}
-            onDone={saved}
-            onClose={() => setAsking(undefined)}
-          />
-        )}
+        <PlanDialog
+          title={t("dhcp.reserve.title", { ip: ipNow() })}
+          confirmLabel={t("dhcp.reserve.anyway")}
+          intro={<Show when={holder()}>{(device) => <p data-testid="reserve-holder">{t("dhcp.reserve.holder", { device: device() })}</p>}</Show>}
+          send={send}
+          onDone={saved}
+          onClose={() => setAsking(false)}
+        />
       </Show>
       <ErrorNotice error={error()} />
       <Show when={error() instanceof ApiError && (error() as ApiError).status === 412}>

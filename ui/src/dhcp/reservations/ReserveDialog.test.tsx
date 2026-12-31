@@ -156,16 +156,18 @@ describe("from the address page", () => {
       .map(([input, init]) => ({ url: new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, "http://localhost"), method: (init?.method ?? "GET").toUpperCase(), body: init?.body }))
       .filter((c) => c.method !== "GET");
     // The save is tried as a dry run first; nobody else has the address, so nothing is asked.
-    const path = `POST /api/v1/addresses/${ADDRESS_IDS["192.0.2.30"]}/reserve`;
+    const path = "POST /api/v1/addresses/reserve";
     expect(writes.map((w) => `${w.method} ${w.url.pathname}${w.url.search}`)).toEqual([`${path}?dry_run=true`, path]);
     expect(JSON.parse(String(writes[1]?.body))).toEqual({
+      ip: "192.0.2.30",
+      vrf: IPAM_IDS.vrf.default,
       host: HOST_IDS["printer-1"],
       interface: INTERFACE_IDS["printer-1"],
       mac: "00:00:5e:00:53:1e",
       client_id: "0100005e00531e",
       status: "active",
       // What the preview was made of.
-      expect: { address: ADDRESS_IDS["192.0.2.30"], interface: INTERFACE_IDS["printer-1"], leased_to: null },
+      expect: { address: "192.0.2.30", interface: INTERFACE_IDS["printer-1"], leased_to: null },
     });
     const data = ipamState().data;
     expect(data.host.get(HOST_IDS["printer-1"] as string)?.mode).toBe("reserved");
@@ -829,7 +831,7 @@ describe("from the lease list", () => {
     await confirmPlan();
     await within(d).findByTestId("reserve-done");
     const sent = applied(writes()).map((call) => call.body?.expect);
-    const address = ADDRESS_IDS["192.0.2.30"];
+    const address = "192.0.2.30";
     expect(sent).toEqual([
       { address, interface: INTERFACE_IDS["printer-1"], leased_to: null },
       { address, interface: INTERFACE_IDS["laptop-ak"], leased_to: "0100005e005377" },
@@ -837,9 +839,46 @@ describe("from the lease list", () => {
     ]);
   });
 
+  /** Holds the next preview, or the next save, of a reservation. */
+  const holdReserve = (dryRun: boolean) => hold("post", "/api/v1/addresses/reserve", { once: true, when: (url) => url.searchParams.has("dry_run") === dryRun });
+
+  it("does not take a yes for one address for the address that its row has now", async () => {
+    const writes = recordWrites();
+    const d = await printerDialog();
+    const box = await takeFromPrinter(d);
+    await within(box).findByTestId("plan-preview");
+    // The printer was set to another address by hand, and somebody says so in IPAM.
+    const { address } = ipamState().data;
+    const id = ADDRESS_IDS["192.0.2.30"] as string;
+    address.set(id, { ...address.get(id)!, ip: "192.0.2.50" });
+    await confirmPlan();
+    await within(box).findByText("The data changed since the preview. This is a new preview.");
+    // Nobody has the address any longer.
+    await waitFor(() => expect(within(box).getByTestId("plan-preview")).toBeTruthy());
+    expect(text(box, "plan-warnings")).toBeUndefined();
+    await confirmPlan();
+    const done = await within(d).findByTestId("reserve-done");
+    expect(within(done).getByTestId("reserve-saved").textContent).toBe("192.0.2.30 is reserved for scanner-1.");
+    expect(address.get(id)).toMatchObject({ ip: "192.0.2.50", interface: INTERFACE_IDS["printer-1"] });
+    expect(applied(writes()).map((call) => (call.body?.expect as { address: string | null }).address)).toEqual(["192.0.2.30", null]);
+  });
+
+  it("asks again when a device answered at the address while the box was open", async () => {
+    const d = await printerDialog();
+    const box = await takeFromPrinter(d);
+    await within(box).findByTestId("plan-preview");
+    grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
+    Object.assign(dhcpLeaseState().leases.find((l) => l.addr === "192.0.2.30")!, { state: "abandoned", client: { htype: 0, chaddr: "" }, mac: undefined });
+    await confirmPlan();
+    await waitFor(() => expect(text(box, "plan-warnings")).toContain("A device answered at 192.0.2.30"));
+    expect(printerMode()).toBe("static");
+    await confirmPlan();
+    await within(d).findByTestId("reserve-done");
+  });
+
   it("asks after all when the address gets a device between the preview and the save", async () => {
     const d = await printerDialog();
-    const save = hold("post", "/api/v1/addresses/:id/reserve", { once: true, when: (url) => !url.searchParams.has("dry_run") });
+    const save = holdReserve(false);
     fireEvent.click(within(d).getByTestId("form-submit"));
     await waitFor(() => expect(save.held()).toBe(1));
     expect(screen.queryByTestId("dialog-plan")).toBeNull();
@@ -870,7 +909,7 @@ describe("from the lease list", () => {
     expect(address.get(id)?.interface).toBeNull();
     await confirmPlan();
     await within(d).findByTestId("reserve-done");
-    expect(applied(writes()).map((call) => (call.body?.expect as { address: string | null }).address)).toEqual([null, id]);
+    expect(applied(writes()).map((call) => (call.body?.expect as { address: string | null }).address)).toEqual([null, "192.0.2.88"]);
   });
 
   it("leaves the lease out for an account that may not read it, and still saves", async () => {
@@ -882,7 +921,7 @@ describe("from the lease list", () => {
     const box = await confirmPlan();
     expect(text(box, "reserve-holder")).toBeUndefined();
     await within(d).findByTestId("reserve-done");
-    expect(applied(writes())[0]?.body?.expect).toEqual({ address: ADDRESS_IDS["192.0.2.30"], interface: INTERFACE_IDS["printer-1"] });
+    expect(applied(writes())[0]?.body?.expect).toEqual({ address: "192.0.2.30", interface: INTERFACE_IDS["printer-1"] });
   });
 
   it("asks when a leased address is reserved for another device than the lease's", async () => {
@@ -976,7 +1015,7 @@ describe("from the lease list", () => {
     // It is taken from printer-1, so the box asks.
     await confirmPlan();
     await within(d).findByTestId("reserve-done");
-    expect(writes()[0]?.url).toContain(`/api/v1/addresses/${ADDRESS_IDS["192.0.2.30"]}/reserve`);
+    expect(writes()[0]?.body).toMatchObject({ ip: "192.0.2.30", expect: { address: "192.0.2.30" } });
   });
 
   it("knows the address typed also when more addresses than a page name it in their description", async () => {

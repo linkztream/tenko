@@ -18,7 +18,7 @@ import {
 } from "./reserve";
 
 const ctx = (extra: Partial<ReserveContext> = {}): ReserveContext => ({
-  address: { id: "a1", ip: "192.0.2.30", vrf: "v1", status: "active", interface: "i1" },
+  address: { ip: "192.0.2.30", vrf: "v1", status: "active", interface: "i1" },
   vrf: "v1",
   hosts: [{ id: "h1", name: "printer-1", mode: "static" }],
   interfaces: [{ id: "i1", name: "eth0", mac: "02:00:5e:10:00:01", client_id: null }],
@@ -120,23 +120,20 @@ describe("the checks", () => {
 });
 
 describe("the request", () => {
-  it("names the existing host and interface of an IPAM address", () => {
-    expect(reserveRequest(draft(), ctx())).toEqual({
-      address: "a1",
-      body: { host: "h1", interface: "i1", mac: "02:00:5e:10:00:01", status: "active" },
-    });
+  it("names an address that IPAM holds by its value, with the existing host and interface", () => {
+    expect(reserveRequest(draft(), ctx())).toEqual({ ip: "192.0.2.30", vrf: "v1", host: "h1", interface: "i1", mac: "02:00:5e:10:00:01", status: "active" });
   });
 
-  it("names the address by value when IPAM does not hold it, with a new host and interface", () => {
+  it("names an address that IPAM does not hold as typed, with a new host and interface", () => {
     const d = draft({ ip: "192.0.2.21", host: "new", newHost: "laptop", iface: "new", newInterface: "wlan0", clientId: "01:02" });
     expect(reserveRequest(d, ctx({ address: undefined, interfaces: [] }))).toEqual({
-      body: { ip: "192.0.2.21", vrf: "v1", new_host: "laptop", new_interface: "wlan0", mac: "02:00:5e:10:00:01", client_id: "0102", status: "active" },
+      ip: "192.0.2.21", vrf: "v1", new_host: "laptop", new_interface: "wlan0", mac: "02:00:5e:10:00:01", client_id: "0102", status: "active",
     });
   });
 
   it("clears the interface's client identifier when the field is emptied", () => {
     const c = ctx({ interfaces: [{ id: "i1", name: "eth0", mac: "02:00:5e:10:00:01", client_id: "0102" }] });
-    expect(reserveRequest(draft(), c).body.client_id).toBeNull();
+    expect(reserveRequest(draft(), c).client_id).toBeNull();
   });
 });
 
@@ -157,7 +154,7 @@ describe("the sentences", () => {
   });
 
   it("say that a MAC address is replaced, the address moves and the scope is disabled", () => {
-    const c = ctx({ address: { id: "a1", ip: "192.0.2.30", vrf: "v1", status: "planned", interface: null }, scope: { cidr: "192.0.2.0/24", enabled: false } });
+    const c = ctx({ address: { ip: "192.0.2.30", vrf: "v1", status: "planned", interface: null }, scope: { cidr: "192.0.2.0/24", enabled: false } });
     const sentences = preview(draft({ mac: "02:00:5e:10:00:09", status: "active" }), c);
     expect(sentences.map((s) => s.key)).toEqual([
       "dhcp.reserve.will.host_mode",
@@ -190,7 +187,7 @@ describe("the Windows key typed again", () => {
     expect(keys(d, ctx())).not.toContain("dhcp.reserve.will.windows_key_replaced");
     // Without a MAC address or a client identifier the save changes nothing, and the key stays.
     expect(keys(draft({ mac: "", clientId: "" }), windows)).not.toContain("dhcp.reserve.will.windows_key_replaced");
-    expect(reserveRequest(d, windows).body).toEqual({ host: "h1", interface: "i1", mac: "02:00:5e:10:00:01", client_id: "0102005e100001", status: "active" });
-    expect(reserveRequest(draft({ clientId: "" }), windows).body).not.toHaveProperty("client_id");
+    expect(reserveRequest(d, windows)).toMatchObject({ host: "h1", interface: "i1", mac: "02:00:5e:10:00:01", client_id: "0102005e100001", status: "active" });
+    expect(reserveRequest(draft({ clientId: "" }), windows)).not.toHaveProperty("client_id");
   });
 });

@@ -798,6 +798,46 @@ async fn a_reservation_holds_for_the_interface_and_the_client_that_the_caller_sa
     }
 }
 
+/// The row of an address keeps its identifier and its interface when it gets another address: a yes
+/// for the one does not reserve the other. By the value nothing is there any longer.
+#[tokio::test]
+async fn a_yes_for_an_address_does_not_reserve_the_one_that_its_row_has_now() {
+    for (net, was, now) in [
+        ("192.0.2.0/24", "192.0.2.20", "192.0.2.50"),
+        ("2001:db8:1::/64", "2001:db8:1::20", "2001:db8:1::50"),
+    ] {
+        let api = Api::new();
+        let prefix = api.make_prefix(None, net).await;
+        add_scope(&api, prefix).await;
+        let [port, _] = two_ports(&api).await;
+        let id = address(&api, &json!({ "ip": was, "interface": port })).await;
+        let new = json!({
+            "new_host": "dev20", "mac": "02:00:5e:10:00:20",
+            "expect": { "address": was, "interface": port, "leased_to": null }
+        });
+        for id in [Some(id.as_str()), None] {
+            let (path, body) = request(was, id, &new);
+            let dry = api.post(&format!("{path}?dry_run=true"), &body).await;
+            dry.assert_json(200);
+        }
+        let moved = json!({ "ip": now });
+        let moved = api.patch(&format!("/addresses/{id}"), None, &moved).await;
+        moved.assert_json(200);
+        for id in [Some(id.as_str()), None] {
+            let (path, body) = request(was, id, &new);
+            for query in ["?dry_run=true", ""] {
+                let path = format!("{path}{query}");
+                assert_stale(&api.post(&path, &body).await, &path);
+            }
+        }
+        // Who sees the new address may reserve it.
+        let (path, mut body) = request(now, Some(&id), &new);
+        body["expect"]["address"] = json!(now);
+        let reply = api.post(&path, &body).await;
+        assert_eq!(reply.assert_json(200).body["address"]["ip"], now);
+    }
+}
+
 /// The address went to a reserved host, or lost its interface when the request names no host:
 /// what the caller saw is gone, and that is the answer, not the refusal of the plan it would be.
 #[tokio::test]
@@ -836,23 +876,30 @@ async fn an_address_that_moved_is_refused_as_stale_before_anything_else() {
 
 /// A renewal by the same client is no change, whatever it says beside its identifier. A lease that
 /// ended, that was declined or whose row is gone is one, and so is another client with the same
-/// hardware address.
+/// hardware address, and a device that answered at an address that nobody had on lease.
 #[tokio::test]
 async fn a_renewed_lease_is_no_change_and_an_ended_one_is() {
     let (api, prefix) = network(true).await;
     let mut n = 10;
     // Each case: the client identifier and the state of the row now; whether the yes still holds.
-    // The caller saw the lease of the client identifier `ff01`, or of the MAC address alone.
+    // The caller saw the lease of the client identifier `ff01`, or of the MAC address alone, an
+    // address that no lease held, or an abandoned one, which no client has.
     for (seen, id, state, holds) in [
-        ("ff01", Some("ff01"), "active", true),
-        ("ff01", Some("ff02"), "active", false),
-        ("ff01", None, "active", false),
-        ("ff01", Some("ff01"), "expired", false),
-        ("ff01", Some("ff01"), "released", false),
-        ("ff01", Some("ff01"), "abandoned", false),
-        ("ff01", None, "gone", false),
-        ("00005e005399", None, "active", true),
-        ("00005e005399", Some("ff01"), "active", false),
+        (json!("ff01"), Some("ff01"), "active", true),
+        (json!("ff01"), Some("ff02"), "active", false),
+        (json!("ff01"), None, "active", false),
+        (json!("ff01"), Some("ff01"), "expired", false),
+        (json!("ff01"), Some("ff01"), "released", false),
+        (json!("ff01"), Some("ff01"), "abandoned", false),
+        (json!("ff01"), None, "gone", false),
+        (json!("00005e005399"), None, "active", true),
+        (json!("00005e005399"), Some("ff01"), "active", false),
+        (json!("00005e005399"), None, "abandoned", false),
+        (Value::Null, None, "abandoned", false),
+        (Value::Null, None, "expired", true),
+        (json!(""), None, "abandoned", true),
+        (json!(""), None, "active", false),
+        (json!(""), None, "gone", false),
     ] {
         for by_value in [false, true] {
             n += 1;
@@ -900,24 +947,34 @@ async fn a_renewed_lease_is_no_change_and_an_ended_one_is() {
     }
 }
 
-/// The same for DHCPv6: the lease ends with the state of its row, and comes back with it.
+/// The same for DHCPv6: the lease ends with the state of its row, and comes back with it. The row of
+/// an abandoned address still names the client that declined it, which does not have it.
 #[tokio::test]
 async fn a_dhcpv6_lease_that_ended_is_a_change_until_the_client_has_it_again() {
     let api = Api::new();
     let prefix = api.make_prefix(None, "2001:db8:1::/64").await;
     add_scope(&api, prefix).await;
     let ip = "2001:db8:1::20";
-    let body = json!({
-        "ip": ip, "new_host": "dev20", "mac": "02:00:5e:10:00:20",
-        "expect": { "leased_to": "0003000100005e005399" }
+    let mut body = json!({
+        "ip": ip, "new_host": "dev20", "mac": "02:00:5e:10:00:20"
     });
-    for state in ["active", "expired", "released", "abandoned", "active"] {
+    let client = json!("0003000100005e005399");
+    for (state, now) in [
+        ("active", client.clone()),
+        ("expired", Value::Null),
+        ("released", Value::Null),
+        ("abandoned", json!("")),
+        ("active", client.clone()),
+    ] {
         lease_at(&api, prefix, ip, "00005e005399", state).await;
-        let reply = api.post("/addresses/reserve?dry_run=true", &body).await;
-        if state == "active" {
-            reply.assert_json(200);
-        } else {
-            assert_stale(&reply, state);
+        for seen in [client.clone(), Value::Null, json!("")] {
+            body["expect"] = json!({ "leased_to": seen });
+            let reply = api.post("/addresses/reserve?dry_run=true", &body).await;
+            if seen == now {
+                reply.assert_json(200);
+            } else {
+                assert_stale(&reply, &format!("{state} seen as {seen}"));
+            }
         }
     }
 }
@@ -937,16 +994,14 @@ async fn a_yes_to_a_new_address_takes_no_row_that_came_since() {
         });
         let dry = api.post(&format!("{path}?dry_run=true"), &body).await;
         dry.assert_json(200);
-        let id = address(&api, &json!({ "ip": ip, "interface": on })).await;
+        address(&api, &json!({ "ip": ip, "interface": on })).await;
         for query in ["?dry_run=true", ""] {
             let path = format!("{path}{query}");
             assert_stale(&api.post(&path, &body).await, &path);
         }
-        // Another address that had the number, since deleted.
         body["expect"]["interface"] = json!(on);
-        body["expect"]["address"] = json!(super::super::tenancy::testkit::unknown_id());
         assert_stale(&api.post(path, &body).await, path);
-        body["expect"]["address"] = json!(id);
+        body["expect"]["address"] = json!(ip);
         api.post(path, &body).await.assert_json(200);
     }
     let body = json!({
@@ -973,7 +1028,7 @@ async fn what_the_caller_does_not_say_is_not_compared() {
         Value::Null,
         json!({}),
         json!({ "interface": port }),
-        json!({ "address": id }),
+        json!({ "address": "192.0.2.30" }),
         json!({ "leased_to": "00:00:5e:00:53:99" }),
     ] {
         let mut body = new.clone();

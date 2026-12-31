@@ -1,7 +1,6 @@
 // The pure part of the dialog that reserves an address in DHCP (docs/dhcp.md, section 12.1): what
 // the dialog prefills from IPAM, the lease and the observations, the request it sends
-// (`POST /addresses/{id}/reserve`, or `POST /addresses/reserve` for an address IPAM does not hold
-// yet) and the sentences that say what the save will change. No DOM; the sentences are message
+// (`POST /addresses/reserve`) and the sentences that say what the save will change. No DOM; the sentences are message
 // keys with their arguments, so the dialog translates them.
 import type { components } from "../../api/generated/schema";
 import type { AssignmentMode, Status } from "../../api/types";
@@ -55,7 +54,7 @@ export interface ReserveDraft {
 /** What the dialog knows about the address and its place. */
 export interface ReserveContext {
   /** The IPAM address, when IPAM holds it. */
-  address?: { id: string; ip: string; vrf: string; status: Status; interface?: string | null | undefined } | undefined;
+  address?: { ip: string; vrf: string; status: Status; interface?: string | null | undefined } | undefined;
   vrf: string;
   /** The hosts the dialog offers, by id. */
   hosts: readonly HostChoice[];
@@ -186,13 +185,9 @@ export function windowsSame(draft: ReserveDraft, ctx: ReserveContext): boolean {
   return !!key && !!typed && hexDigits(typed) === hexDigits(key);
 }
 
-/** The request of the draft: the path to post to and the body. */
-export function reserveRequest(draft: ReserveDraft, ctx: ReserveContext): { address?: string; body: ReserveInput } {
-  const body: ReserveInput = {};
-  if (!ctx.address) {
-    body.ip = draft.ip.trim();
-    body.vrf = ctx.vrf;
-  }
+/** The request of the draft. It names the address by its value, as the person sees it: the row of an address can get another one. */
+export function reserveRequest(draft: ReserveDraft, ctx: ReserveContext): ReserveInput {
+  const body: ReserveInput = { ip: ctx.address?.ip ?? draft.ip.trim(), vrf: ctx.vrf };
   if (draft.host === "new") body.new_host = draft.newHost.trim();
   else body.host = draft.host;
   if (draft.iface === "new") body.new_interface = draft.newInterface.trim();
@@ -204,7 +199,7 @@ export function reserveRequest(draft: ReserveDraft, ctx: ReserveContext): { addr
   if (clientId) body.client_id = clientId;
   else if (had) body.client_id = null;
   body.status = draft.status;
-  return ctx.address ? { address: ctx.address.id, body } : { body };
+  return body;
 }
 
 /** What the save changes, in sentences, in the order it writes: host, interface, address, then what it gives. */

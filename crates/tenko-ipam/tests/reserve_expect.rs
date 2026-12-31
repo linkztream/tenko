@@ -4,11 +4,7 @@
 
 mod common;
 
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use common::person;
 use serde_json::{Value, json};
@@ -36,36 +32,18 @@ struct Meanwhile {
     change: Mutex<Option<WriteBatch>>,
 }
 
-/// A boxed future, as `async_trait` desugars the async methods of [`Store`].
-type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
+#[async_trait::async_trait]
 impl Store for Meanwhile {
-    fn propose<'life0, 'async_trait>(
-        &'life0 self,
-        batch: WriteBatch,
-    ) -> Boxed<'async_trait, Result<Committed, StoreError>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
+    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
         let change = self.change.lock().expect("the change").take();
-        Box::pin(async move {
-            if let Some(change) = change {
-                self.inner.propose(change).await?;
-            }
-            self.inner.propose(batch).await
-        })
+        if let Some(change) = change {
+            self.inner.propose(change).await?;
+        }
+        self.inner.propose(batch).await
     }
 
-    fn read<'life0, 'async_trait>(
-        &'life0 self,
-        consistency: ReadConsistency,
-    ) -> Boxed<'async_trait, Result<Arc<dyn ReadView>, StoreError>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        self.inner.read(consistency)
+    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        self.inner.read(consistency).await
     }
 
     fn watch(
@@ -204,21 +182,25 @@ impl World {
         plan.expect("a plan").to_batch()
     }
 
-    /// Reserves the address for the new host `dev`, by the value of the address; `change` is committed
-    /// after the request was read, or with `late` between its plan and its commit.
+    /// Reserves the address for the new host `dev`, by its value or by the identifier `id`; `change`
+    /// is committed after the request was read, or with `late` between its plan and its commit.
     async fn reserve(
         &self,
-        last: u8,
+        (last, id): (u8, Option<AddressId>),
         expect: Option<Value>,
         change: WriteBatch,
         late: bool,
     ) -> Result<Applied, IpamError> {
-        let input = json!({
-            "ip": ip(self.six, last), "new_host": "dev", "mac": "00:00:5e:00:53:01", "expect": expect
+        let mut input = json!({
+            "new_host": "dev", "mac": "00:00:5e:00:53:01", "expect": expect
         });
+        if id.is_none() {
+            input["ip"] = json!(ip(self.six, last));
+        }
         let input: ReserveInput = serde_json::from_value(input).expect("a request");
         let view = self.service.view(None).await.expect("view");
-        let made = reserve::commands(view.as_ref(), ReserveTarget::ByValue, &input)?;
+        let target = id.map_or(ReserveTarget::ByValue, ReserveTarget::Address);
+        let made = reserve::commands(view.as_ref(), target, &input)?;
         if late {
             *self.store.change.lock().expect("the change") = Some(change);
         } else {
@@ -247,6 +229,7 @@ impl World {
 enum Meddle {
     Move,
     Unbind,
+    Renumber,
     Create,
     Lease(Option<&'static str>),
     Describe,
@@ -263,6 +246,7 @@ impl Meddle {
                     .await
             }
             Self::Unbind => world.write(patch(json!({ "interface": null }))).await,
+            Self::Renumber => world.write(patch(json!({ "ip": ip(world.six, 50) }))).await,
             Self::Describe => world.write(patch(json!({ "description": "kept" }))).await,
             Self::Create => {
                 let row =
@@ -279,21 +263,30 @@ async fn a_change_before_the_commit_refuses_the_reservation_and_nothing_is_writt
     for (last, meddle) in [
         (20, Meddle::Move),
         (20, Meddle::Unbind),
+        (20, Meddle::Renumber),
         (20, Meddle::Lease(Some("00005e005399"))),
         (20, Meddle::Lease(None)),
         (30, Meddle::Create),
         (30, Meddle::Lease(Some("00005e005399"))),
     ] {
-        for (six, late) in [(false, false), (false, true), (true, false), (true, true)] {
+        for n in 0..8 {
+            let [six, late, by_id] = [1, 2, 4].map(|bit| n & bit != 0);
+            if by_id && last == 30 {
+                continue;
+            }
             let world = World::new(six).await;
             let expect = if last == 30 {
                 json!({ "address": null, "leased_to": null })
             } else {
-                json!({ "interface": world.ports[0], "leased_to": world.client("00005e005398") })
+                json!({
+                    "address": ip(six, last), "interface": world.ports[0],
+                    "leased_to": world.client("00005e005398")
+                })
             };
             let change = meddle.batch(&world, last).await;
-            let case = format!("{} {meddle:?} late {late}", ip(six, last));
-            let refused = world.reserve(last, Some(expect), change, late).await;
+            let case = format!("{} {meddle:?} late {late} by id {by_id}", ip(six, last));
+            let target = (last, by_id.then_some(world.address));
+            let refused = world.reserve(target, Some(expect), change, late).await;
             let refused = refused.expect_err(&case);
             assert_eq!(refused.code_str(), "ipam.plan.stale", "{case}: {refused:?}");
             assert!(
@@ -313,7 +306,7 @@ async fn a_renewal_before_the_commit_only_plans_again() {
         let client = world.client("00005e005398");
         let expect = json!({ "interface": world.ports[0], "leased_to": client });
         let renewed = world.lease(20, Some("00005e005398"));
-        let applied = world.reserve(20, Some(expect), renewed, true).await;
+        let applied = world.reserve((20, None), Some(expect), renewed, true).await;
         assert_eq!(applied.expect("reserved").retries, 1);
         assert!(world.written().await);
     }
@@ -325,7 +318,7 @@ async fn a_renewal_before_the_commit_only_plans_again() {
 async fn a_request_that_expects_nothing_is_written_as_before() {
     let world = World::new(false).await;
     let lease = world.lease(20, Some("00005e005399"));
-    let applied = world.reserve(20, None, lease, true).await;
+    let applied = world.reserve((20, None), None, lease, true).await;
     let applied = applied.expect("reserved");
     assert_eq!(applied.retries, 0);
     let codes: Vec<_> = applied.warnings.iter().map(|w| w.code.as_str()).collect();
@@ -333,7 +326,7 @@ async fn a_request_that_expects_nothing_is_written_as_before() {
 
     let world = World::new(false).await;
     let text = Meddle::Describe.batch(&world, 20).await;
-    let refused = world.reserve(20, None, text, true).await;
+    let refused = world.reserve((20, None), None, text, true).await;
     let refused = refused.expect_err("the revision moved");
     assert_eq!(refused.code_str(), "ipam.revision_mismatch");
     let view = world.service.view(None).await.expect("view");

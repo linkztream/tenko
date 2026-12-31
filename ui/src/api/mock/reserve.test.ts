@@ -83,7 +83,7 @@ describe("reserving an address", () => {
     const id = ADDRESS_IDS["192.0.2.30"] as string;
     grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
     const on = ipamState().data.address.get(id)?.interface ?? null;
-    const now = { address: id, interface: on, leased_to: "0100005e005377" };
+    const now = { address: "192.0.2.30", interface: on, leased_to: "0100005e005377" };
     const body = { new_host: "scanner-1", mac: "02:00:5e:10:00:30" };
     const send = [
       (expect: object, dryRun: boolean) => reserve(id, { ...body, expect }, dryRun),
@@ -91,7 +91,7 @@ describe("reserving an address", () => {
     ];
     for (const post of send) {
       for (const dryRun of [true, false]) {
-        for (const wrong of [{ address: null }, { interface: null }, { leased_to: null }, { leased_to: "0100005e005378" }]) {
+        for (const wrong of [{ address: null }, { address: "192.0.2.50" }, { interface: null }, { leased_to: null }, { leased_to: "" }, { leased_to: "0100005e005378" }]) {
           const err = await refusal(() => post({ ...now, ...wrong }, dryRun));
           expect([err.status, err.code], JSON.stringify(wrong)).toEqual([409, "ipam.plan.stale"]);
         }
@@ -99,7 +99,10 @@ describe("reserving an address", () => {
       expect((await refusal(() => post({ lease: null }, true))).code).toBe("sys.invalid_request");
       for (const right of [now, {}, { interface: on }]) expect((await post(right, true)).dry_run).toBe(true);
     }
-    expect((await reserve(id, { ...body, expect: now })).host?.name).toBe("scanner-1");
+    // A device answered at the address: no client has it.
+    Object.assign(dhcpLeaseState().leases.find((l) => l.addr === "192.0.2.30")!, { state: "abandoned" });
+    expect((await refusal(() => reserve(id, { ...body, expect: now }))).code).toBe("ipam.plan.stale");
+    expect((await reserve(id, { ...body, expect: { ...now, leased_to: "" } })).host?.name).toBe("scanner-1");
   });
 
   it("creates the address of the value route and refuses a viewer", async () => {

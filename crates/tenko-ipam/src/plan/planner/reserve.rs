@@ -86,19 +86,23 @@ impl Reservations {
 impl Planner<'_> {
     /// Refuses with `ipam.plan.stale` when the address or its lease is not as the caller saw it.
     /// Both are tracked: a change before the commit makes the plan stale, and the next one looks
-    /// again. A lease ends with the state of its row, which is what the lease routes show.
+    /// again. A lease ends with the state of its row, which is what the lease routes show. No client
+    /// has an abandoned address, whichever one its row names.
     pub(super) fn check_expected(&mut self, (vrf, ip, seen): &Expected) -> IpamResult<()> {
         let id = self.ws.get_typed(&ADDRESS_IPS, &(*vrf, *ip), true)?;
         let address = id.map(|(id, _)| self.load::<Address>(id)).transpose()?;
         seen.check_address(*ip, address.as_ref().map(|(address, _)| address))?;
-        let client = match ip {
+        let row = match ip {
             IpAddr::V4(ip) => (self.ws.get_typed(&LEASES, &(*vrf, *ip), true)?)
-                .filter(|(row, _)| row.state == BindingState::Active)
-                .map(|(row, _)| row.client.client_id.unwrap_or(row.client.chaddr)),
+                .map(|(row, _)| (row.state, row.client.client_id.unwrap_or(row.client.chaddr))),
             IpAddr::V6(ip) => (self.ws.get_typed(&LEASES6, &(*vrf, *ip), true)?)
-                .filter(|(row, _)| row.state == BindingState::Active)
-                .map(|(row, _)| HexBytes(row.duid.as_bytes().to_vec())),
+                .map(|(row, _)| (row.state, HexBytes(row.duid.as_bytes().to_vec()))),
         };
+        let client = row.and_then(|(state, client)| match state {
+            BindingState::Active => Some(client),
+            BindingState::Abandoned => Some(HexBytes::default()),
+            _ => None,
+        });
         if seen.leased_to.as_ref().is_some_and(|seen| *seen != client) {
             return Err(IpamError::changed(format!("the lease of {ip}")));
         }

@@ -13,7 +13,7 @@
 // reservation and which host has the client's reservation in the scope.
 import type { HttpHandler } from "msw";
 import { checkMac, parseHex } from "../../dhcp/model";
-import type { Lease } from "../../dhcp/leases/model";
+import { holds, type Lease } from "../../dhcp/leases/model";
 import type { Address, Host, Interface, Status } from "../types";
 import { requireSession } from "./auth";
 import { isAdmin } from "./db";
@@ -182,8 +182,9 @@ function commandsOf(addressId: string | null, body: Json): Planned {
 
   // What the caller saw of the address and its lease; a member that is left out is not compared.
   const vrf = address?.vrf ?? text(body, "vrf") ?? defaultVrf();
-  const lease = dhcpLeaseState().leases.find((l) => l.vrf === vrf && l.state === "active" && sameAddr(l.addr, ip));
-  const now: Json = { address: address?.id ?? null, interface: address?.interface ?? null, leased_to: lease?.client?.client_id ?? lease?.client?.chaddr ?? lease?.duid ?? null };
+  const lease = dhcpLeaseState().leases.find((l) => l.vrf === vrf && holds(l) && sameAddr(l.addr, ip));
+  const client = lease?.state === "abandoned" ? "" : (lease?.client?.client_id ?? lease?.client?.chaddr ?? lease?.duid ?? null);
+  const now: Json = { address: address?.ip ?? null, interface: address?.interface ?? null, leased_to: client };
   for (const [name, seen] of Object.entries((body.expect ?? {}) as Json)) {
     if (!(name in now)) throw new Problem("sys.invalid_request", { status: 400, detail: `unknown field \`${name}\``, params: { part: "body" } });
     if (now[name] !== seen) throw new Problem("ipam.plan.stale", { status: 409, detail: `${ip} or its lease changed since the plan was made; preview again` });
