@@ -367,8 +367,8 @@ describe("a scope that is active", () => {
   });
 
   it("says how long ago the last request was, and the time moves on without another answer of the node", async () => {
-    // The clock of the browser is behind the server's: never "in 5 seconds".
-    const clock = vi.spyOn(Date, "now").mockImplementation(() => Date.parse(LAST) - 5000);
+    // The clock of the browser ticks once a second, and may stand just before a request that came now.
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => Date.parse(LAST) - 1000);
     const poll = pollClock();
     const reads = reports([lan({ ...relayed, served: true })]);
     openScope();
@@ -379,6 +379,10 @@ describe("a scope that is active", () => {
       clock.mockImplementation(() => Date.parse(LAST) + minutes * 60_000);
       await waitFor(() => expect(ago()).toBe(`That was ${minutes} minutes ago.`));
     }
+    // A clock that is behind the server's cannot tell: an old request would stand as a new one.
+    clock.mockImplementation(() => Date.parse(LAST) - 60_000);
+    await waitFor(() => expect(ago()).toBeUndefined());
+    expect(screen.getByTestId("heard-last").dataset.value).toBe(LAST);
     expect([reads.node, poll.running()]).toEqual([1, 1]);
   });
 

@@ -75,7 +75,9 @@ export function createNodeWatch(): Watched {
 }
 
 const lastWords = (row: HeardScope, last: string) => t("dhcp.heard.last", { last: formatDateTime(last, TIME), way: row.relay ? "relay" : "direct", relay: row.relay ?? "" });
-/** How long ago that was, which moves on by itself; at least a second, also when the clock of the browser is behind. */
+/** Whether the clock of the browser is behind the server's: a time that has not come yet cannot be told as "ago". Two ticks of it are no fault. */
+const clockBehind = (last: string) => now() < Date.parse(last) - 2000;
+/** How long ago that was, which moves on by itself; at least a second. */
 const agoWords = (last: string) => t("dhcp.heard.ago", { ago: formatRelative(last, Math.max(now(), Date.parse(last) + 1000)) });
 const noneWords = (row: HeardScope) => t("dhcp.heard.none", { since: formatDateTime(row.since, TIME) });
 
@@ -170,7 +172,7 @@ export function ScopeHeard(props: { scope: Scope }) {
                               {lastWords(heard(), last())}
                             </span>{" "}
                             {/* While the node cannot be read a later request may have come: only the time stands. */}
-                            <Show when={!lost()}>
+                            <Show when={!lost() && !clockBehind(last())}>
                               <time datetime={last()}>{agoWords(last())}</time>
                             </Show>
                           </p>
