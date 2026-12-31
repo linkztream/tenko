@@ -5,9 +5,8 @@
 // the writes made with the new session at the end of setup, and the `[dhcp]` section of
 // `tenko.toml` the result step shows. The writes themselves are in `saveDhcpScope`.
 import { api } from "../api/client";
-import { fetchAll } from "../api/paginate";
 import type { NetworkFacts, Profile } from "../api/types";
-import { createScope, getOptionSet, putOptionSet, updateScope, type Scope } from "../dhcp/api";
+import { createScope, getOptionSet, listNetworks, putOptionSet, updateScope, type Scope, type ScopeCreate } from "../dhcp/api";
 import { valueOf, type SentValue } from "../dhcp/model";
 import { MAX_LEASE_SECS, type Prefix } from "../dhcp/types";
 import { compareIp, containsIp, formatCidr, formatIp, lastOf, parseCidr, parseIp, sizeOf, type Cidr, type Ip } from "../ipam/ip";
@@ -241,51 +240,84 @@ function addresses(code: number, values: readonly string[]): SentValue {
   return read.value;
 }
 
+/** A scope as `makeDhcpScope` makes it. */
+export interface ScopeParts {
+  network: string;
+  description?: string;
+  /** Tenko keeps no reverse zone for the network. */
+  reverseOff?: boolean;
+  pool: { first: string; last: string };
+  scope: Omit<ScopeCreate, "prefix" | "enabled">;
+  options: readonly SentValue[];
+}
+
+/** The parts of a scope that Tenko has. */
+export interface MadeParts {
+  prefix?: Prefix | undefined;
+  pool?: boolean;
+  scope?: Scope | undefined;
+  options?: boolean;
+}
+
 /**
- * Writes the scope of the plan with the new session: the IPAM network (found or created), the
- * pool as an IPAM range of role `dhcp_pool`, the scope with the lease time, switched off, the
- * scope's options 3 (router) and 6 (DNS servers), and last the switch: no client gets an address
- * without a gateway. Each step answers where it stopped; nothing is undone, since what was written
- * is what the DHCP pages show and change.
+ * Makes the parts that `has` lacks, one after the other: the IPAM network, the pool as an IPAM
+ * range of role `dhcp_pool`, the scope, switched off, and its options. `made` hears of each part.
+ * It ends at the first refusal and undoes nothing, since what was written is what the DHCP pages
+ * show and change.
+ */
+export async function makeDhcpScope(parts: ScopeParts, has: MadeParts, made?: (now: MadeParts) => void): Promise<Scope> {
+  const prefix = has.prefix ?? (await createNetwork(parts));
+  if (parts.reverseOff && prefix.dns_reverse !== "off") {
+    await api.patch("/api/v1/prefixes/{id}", { path: { id: prefix.id }, body: { dns_reverse: "off" }, ifMatch: prefix.meta.revision });
+  }
+  made?.({ prefix });
+  if (!has.pool) await api.post("/api/v1/prefixes/{id}/ranges", { path: { id: prefix.id }, body: { ...parts.pool, role: "dhcp_pool" } });
+  made?.({ prefix, pool: true });
+  const scope = has.scope ?? (await createScope({ prefix: prefix.id, enabled: false, ...parts.scope }));
+  made?.({ prefix, pool: true, scope });
+  if (!has.options) {
+    const set = await getOptionSet(`scope:${prefix.id}`);
+    // Somebody else wrote them meanwhile.
+    if (set.values.length > 0) throw new Error("the scope has options already");
+    await putOptionSet(set, parts.options);
+  }
+  return scope;
+}
+
+async function createNetwork({ network, description }: ScopeParts): Promise<Prefix> {
+  const created = await api.post("/api/v1/prefixes", { body: { cidr: network, role: "network", ...(description ? { description } : {}) } });
+  if (!created.item) throw new Error("no prefix in the answer");
+  return created.item;
+}
+
+/**
+ * Writes the scope of the plan with the new session: the IPAM network (found or created), its pool,
+ * the scope with the lease time and its options 3 (router) and 6 (DNS servers), and last the
+ * switch: no client gets an address without a gateway. The answer says where it stopped.
  */
 export async function saveDhcpScope(plan: DhcpPlan): Promise<DhcpOutcome> {
-  let prefixId: string;
-  try {
-    const networks = await fetchAll<Prefix>("/api/v1/prefixes", { query: { role: "network" } });
-    const found = networks.items.find((p) => p.cidr === plan.network);
-    if (found) prefixId = found.id;
-    else {
-      const created = await api.post("/api/v1/prefixes", { body: { cidr: plan.network, role: "network" } });
-      if (!created.item) throw new Error("no prefix in the answer");
-      prefixId = created.item.id;
-    }
-  } catch (error) {
-    return { status: "failed", step: "prefix", error };
-  }
-  try {
-    await api.post("/api/v1/prefixes/{id}/ranges", {
-      path: { id: prefixId },
-      body: { first: plan.poolFirst, last: plan.poolLast, role: "dhcp_pool" },
-    });
-  } catch (error) {
-    return { status: "failed", step: "pool", error, prefix: prefixId };
-  }
+  let has: MadeParts = {};
   let scope: Scope;
   try {
-    scope = await createScope({ prefix: prefixId, enabled: false, lease: scopeLease(plan.leaseSecs) });
+    has = { prefix: (await listNetworks()).find((p) => p.cidr === plan.network) };
+    scope = await makeDhcpScope(
+      {
+        network: plan.network,
+        pool: { first: plan.poolFirst, last: plan.poolLast },
+        scope: { lease: scopeLease(plan.leaseSecs) },
+        options: [addresses(3, [plan.router]), addresses(6, plan.dns)],
+      },
+      has,
+      (now) => (has = now),
+    );
   } catch (error) {
-    return { status: "failed", step: "scope", error, prefix: prefixId };
-  }
-  try {
-    const set = await getOptionSet(`scope:${prefixId}`);
-    await putOptionSet(set, [addresses(3, [plan.router]), addresses(6, plan.dns)]);
-  } catch (error) {
-    return { status: "failed", step: "options", error, prefix: prefixId };
+    const step = !has.prefix ? "prefix" : !has.pool ? "pool" : !has.scope ? "scope" : "options";
+    return { status: "failed", step, error, ...(has.prefix ? { prefix: has.prefix.id } : {}) };
   }
   try {
     await updateScope(scope, { enabled: true });
   } catch (error) {
-    return { status: "failed", step: "enable", error, prefix: prefixId };
+    return { status: "failed", step: "enable", error, prefix: scope.prefix };
   }
-  return { status: "saved", prefix: prefixId };
+  return { status: "saved", prefix: scope.prefix };
 }
