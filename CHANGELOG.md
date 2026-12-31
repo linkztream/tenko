@@ -4,20 +4,26 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+## [0.0.19] - 2027-01-01
+
+### Security
+
+- The built-in recursion no longer uses a UDP answer without a DNS cookie from a name server that is known to send one (RFC 7873). It took such an answer before, so a forged one had one guard less to pass. The other guards, among them the random port and query number, stood all the time. No action.
+
+### Changed
+
+- **Reserve in DHCP** asks before it takes an address from another host, and names that host. When the address gets another host or another device while the box is open, Tenko does not save, and the box asks again. `tenko ipam address reserve` prints the warning. A script can say what it saw in the new optional field `expect` of the two reserve requests.
+- The data format is the one of 0.0.17.
+
 ### Fixed
 
-- A policy starts its DNS updates from the server's settings. When you switched them on before Tenko had read those settings, the policy could store other values. **Worth a look:** policies with DNS updates.
-- **Reserve in DHCP** from the lease list reserves the address that you typed last. When you saved before Tenko had looked it up, it could reserve the one that you typed before it.
-- **Reserve in DHCP** shows the error with **Try again** when Tenko could not look the address up, and saves only when it has. Before, it said that the address was new in IPAM, and the save could take it from another host. It said so too when 50 other addresses named this one in their description. **Worth a look:** addresses that you reserved from the lease list.
-- **Reserve in DHCP** no longer fills in the MAC address and the client identifier of another device when you choose **A new interface**, or a host that has no MAC address.
-- **Reserve in DHCP** asks before it takes an address from another host, and names that host. Before, it took the address without a word, although the other device can go on using it. When the address gets another host or another device while the box is open, Tenko does not save, and the box asks again. `tenko ipam address reserve` prints the warning. A script can say what it saw in the new optional field `expect` of the two reserve requests.
-- More pages and dialogs say when Tenko could not read something. Before, they stopped working: the query log, the DNS cache, a mirrored source, the rules for names, a finding opened from a link, and the dialogs that claim or reserve an address, add a DHCP scope, edit a host, release a zone's names or report a bug.
-- The settings of a mirrored source show its partner, and the form of a host shows its site. Before, they said **No partner** and **None**.
-- **Status** no longer says that a DHCP relay agent is not trusted after you have trusted it. The message stayed until Tenko restarted.
-- When DHCPv6 relay agents stand in a chain, the message names the one to trust: the outermost that is not trusted. It could name one you had trusted already.
-- The message about a key file in clear says when the file may go: when the rotation is done and names no controller as unreachable.
-- The message about names without an owner says when to use **Make names static**: now after a flip to primary; after an import or a release, let the computers register first.
-- The built-in recursion follows RFC 7873 more strictly for name servers that use DNS cookies.
+- **Reserve in DHCP** could reserve another address than the one you typed last, and could say that an address was new in IPAM when Tenko had not been able to look it up. The save could then take it from another host. **Worth a look:** addresses that you reserved from the lease list.
+- **Reserve in DHCP** no longer fills in another device's MAC address and client identifier when you choose **A new interface**, or a host without a MAC address.
+- A policy starts its DNS updates from the server's settings. When you switched them on before Tenko had read those, the policy could store other values. **Worth a look:** policies with DNS updates.
+- More pages and dialogs say when Tenko could not read something. Before, they stopped working, for example the query log, the DNS cache and the dialog that adds a DHCP scope.
+- The settings of a mirrored source show its partner, and the form of a host its site. Before, they said **No partner** and **None**.
+- **Status** no longer says that a DHCP relay agent is not trusted after you have trusted it. When DHCPv6 relay agents stand in a chain, the message names the one to trust.
+- The message about a key file in clear says when the file may go, and the message about names without an owner says when to use **Make names static**.
 
 ## [0.0.18] - 2026-12-31
 
