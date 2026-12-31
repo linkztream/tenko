@@ -37,6 +37,7 @@ use tokio::{
 
 use super::message;
 use crate::{
+    authoritative::rcode::{NOERROR, NXDOMAIN},
     infra::ServerTable,
     outbound::{AnswerCheck, Pooled, UdpSockets, check_answer, random_u16},
     recursion::{
@@ -49,9 +50,7 @@ use crate::{
 /// The RCODE BADCOOKIE (RFC 7873 section 8).
 pub const BADCOOKIE: u16 = 23;
 
-const NOERROR: u16 = 0;
 const FORMERR: u16 = 1;
-const NXDOMAIN: u16 = 3;
 const NOTIMP: u16 = 4;
 
 /// The authority on the network; see the module documentation.
