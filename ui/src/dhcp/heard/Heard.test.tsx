@@ -366,6 +366,37 @@ describe("a scope that is active", () => {
     expect(ago()).not.toBeNull();
   });
 
+  it("row 17: reads the report in a browser that cannot join two signals", async () => {
+    // As a browser of before 2024 answers, which has no such function.
+    vi.spyOn(AbortSignal, "any").mockImplementation(() => {
+      throw new TypeError("AbortSignal.any is not a function");
+    });
+    reports([lan({ ...relayed, served: true })]);
+    openScope();
+    expect((await screen.findByTestId("heard-last")).dataset.value).toBe(LAST);
+  });
+
+  it("row 17: a read that ends after the page is left asks for nothing more", async () => {
+    const reads = reports([lan({ ...relayed, served: true })]);
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    const asked = vi.fn();
+    // Falls through to the status of the mock once it is let go.
+    server.use(
+      http.get("/api/v1/system/status", async () => {
+        asked();
+        await held;
+      }),
+    );
+    const view = openScope();
+    await waitFor(() => expect(asked).toHaveBeenCalledOnce());
+    view.unmount();
+    answer();
+    // Asked one after the other: the report of the block would have been counted before the last answer.
+    for (let i = 0; i < 3; i += 1) await api.get("/api/v1/system/status");
+    expect(reads).toEqual({ node: 0, status: 4 });
+  });
+
   it("says how long ago the last request was, and the time moves on without another answer of the node", async () => {
     // The clock of the browser ticks once a second, and may stand just before a request that came now.
     const clock = vi.spyOn(Date, "now").mockImplementation(() => Date.parse(LAST) - 1000);

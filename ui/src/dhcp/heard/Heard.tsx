@@ -35,18 +35,18 @@ interface Watched {
 export function createNodeWatch(): Watched {
   const [node, setNode] = createSignal<NodeStatus | "not_dhcp">();
   const [lost, setLost] = createSignal(false);
-  const abort = new AbortController();
   let id: number | undefined;
   let reading = false;
+  let stopped = false;
   const read = async () => {
     if (reading || document.hidden) return;
     reading = true;
     // A connection that went dead without an error gives no answer: the old one may not stand for it.
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(DEADLINE_MS)]);
+    const signal = AbortSignal.timeout(DEADLINE_MS);
     try {
       // The whole system status, once, for the id alone.
       id ??= await thisNode(signal);
-      if (id !== undefined) setNode(await nodeDhcp(id, signal));
+      if (id !== undefined && !stopped) setNode(await nodeDhcp(id, signal));
       setLost(false);
     } catch (err) {
       if (!(err instanceof ApiError)) return;
@@ -63,13 +63,11 @@ export function createNodeWatch(): Watched {
   const timer = setInterval(again, POLL_MS);
   document.addEventListener("visibilitychange", again);
   const stop = () => {
+    stopped = true;
     clearInterval(timer);
     document.removeEventListener("visibilitychange", again);
   };
-  onCleanup(() => {
-    stop();
-    abort.abort();
-  });
+  onCleanup(stop);
   again();
   return { node, lost };
 }
