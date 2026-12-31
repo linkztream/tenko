@@ -12,6 +12,7 @@ import { ErrorNotice, Notice } from "../components/Notice";
 import { PageHead } from "../components/PageHead";
 import { Tags, TimeAgo } from "../grid/cells";
 import { formatList, t } from "../i18n";
+import { moduleRunning } from "../updates/modules";
 import { getSubject, listProposals, type Proposal, type SubjectView as Picture } from "./api";
 import { KindBadge, StateBadge } from "./columns";
 import { DiscoveryNav } from "./DiscoveryNav";
@@ -60,9 +61,11 @@ export default function SubjectView() {
             {(p) => `${kindLabel()} · ${p().summary.current ? t("discovery.subject.current") : t("discovery.subject.not_current")}`}
           </Show>
         }
-        crumbs={<A href={paths.observations()}>{t("discovery.nav.observations")}</A>}
+        crumbs={moduleRunning("discovery") ? <A href={paths.observations()}>{t("discovery.nav.observations")}</A> : <A href={paths.discovery()}>{t("discovery.nav.findings")}</A>}
       />
-      <DiscoveryNav />
+      <Show when={moduleRunning("discovery")}>
+        <DiscoveryNav />
+      </Show>
       <div class="page-body wide">
         <Switch>
           <Match when={live.value.error}>

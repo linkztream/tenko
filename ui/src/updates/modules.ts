@@ -70,9 +70,9 @@ const SEGMENT_MODULE: Readonly<Record<string, ModuleName>> = {
 
 /** The module an application path belongs to, or null for the paths every installation has. */
 export function pathModule(pathname: string): ModuleName | null {
-  const [first = "", second = ""] = pathname.split("/").filter(Boolean);
-  // The findings are of every module, and the counts of the shell lead to them: Discovery has the other pages of its area.
-  if (first === "discovery" && second !== "proposals" && second !== "observations") return null;
+  const [first = "", second = "", third] = pathname.split("/").filter(Boolean);
+  // The findings are of every module: the counts of the shell lead to them, and they lead to the page of one device. The other pages of the area are Discovery's.
+  if (first === "discovery" && second !== "proposals" && (second !== "observations" || third)) return null;
   return SEGMENT_MODULE[first] ?? null;
 }
 

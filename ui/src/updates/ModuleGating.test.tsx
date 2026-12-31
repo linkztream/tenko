@@ -70,6 +70,9 @@ describe("which modules run", () => {
     expect(pathModule("/search")).toBe("ipam");
     expect(pathModule("/dns/zones/example.test")).toBe("dns");
     expect(pathModule("/topology")).toBe("discovery");
+    // The findings, and the page of one device that they lead to, open without Discovery; the lists of the area do not.
+    for (const path of ["/discovery", "/discovery/0190d1c2-0000-7000-8000-000000000001", "/discovery/observations/192.0.2.10"]) expect(pathModule(path), path).toBeNull();
+    for (const path of ["/discovery/proposals", "/discovery/proposals/0190d1c2-0000-7000-8000-000000000001", "/discovery/observations", "/discovery/observations/", "/scans"]) expect(pathModule(path), path).toBe("discovery");
     expect(pathModule("/jobs")).toBeNull();
     expect(pathModule("/")).toBeNull();
     expect(pathModule("/updates")).toBeNull();

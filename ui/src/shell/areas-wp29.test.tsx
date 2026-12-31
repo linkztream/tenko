@@ -67,6 +67,12 @@ describe("the WP2.9 areas", () => {
     await waitFor(() => expect(within(page).getAllByTestId("row").length).toBeGreaterThan(0));
     // No tab leads to a page that is off.
     expect(screen.queryByTestId("discovery-nav")).toBeNull();
+    // A finding about a device leads to the page of the device, and that one back to the findings.
+    fireEvent.click(page.querySelector('a[href^="/discovery/observations/"]')!);
+    const device = await screen.findByTestId("page-discovery-subject");
+    await within(device).findByTestId("subject-summary");
+    expect(screen.queryByTestId("discovery-nav")).toBeNull();
+    expect(within(device).getByRole("link", { name: "Findings" }).getAttribute("href")).toBe("/discovery");
     const rail = screen.getByRole("navigation", { name: "Main" });
     expect(rail.textContent).not.toContain("Discovery");
     expect(rail.textContent).toContain("Connectors");
