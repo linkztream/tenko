@@ -90,8 +90,7 @@ impl Planner<'_> {
     pub(super) fn check_expected(&mut self, (vrf, ip, seen): &Expected) -> IpamResult<()> {
         let id = self.ws.get_typed(&ADDRESS_IPS, &(*vrf, *ip), true)?;
         let address = id.map(|(id, _)| self.load::<Address>(id)).transpose()?;
-        let address = address.map(|(at, _)| at).filter(|at| !at.meta.is_deleted());
-        seen.check_address(*ip, address.as_ref())?;
+        seen.check_address(*ip, address.as_ref().map(|(address, _)| address))?;
         let client = match ip {
             IpAddr::V4(ip) => (self.ws.get_typed(&LEASES, &(*vrf, *ip), true)?)
                 .filter(|(row, _)| row.state == BindingState::Active)

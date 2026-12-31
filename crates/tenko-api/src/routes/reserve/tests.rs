@@ -900,6 +900,28 @@ async fn a_renewed_lease_is_no_change_and_an_ended_one_is() {
     }
 }
 
+/// The same for DHCPv6: the lease ends with the state of its row, and comes back with it.
+#[tokio::test]
+async fn a_dhcpv6_lease_that_ended_is_a_change_until_the_client_has_it_again() {
+    let api = Api::new();
+    let prefix = api.make_prefix(None, "2001:db8:1::/64").await;
+    add_scope(&api, prefix).await;
+    let ip = "2001:db8:1::20";
+    let body = json!({
+        "ip": ip, "new_host": "dev20", "mac": "02:00:5e:10:00:20",
+        "expect": { "leased_to": "0003000100005e005399" }
+    });
+    for state in ["active", "expired", "released", "abandoned", "active"] {
+        lease_at(&api, prefix, ip, "00005e005399", state).await;
+        let reply = api.post("/addresses/reserve?dry_run=true", &body).await;
+        if state == "active" {
+            reply.assert_json(200);
+        } else {
+            assert_stale(&reply, state);
+        }
+    }
+}
+
 /// An address that IPAM did not hold when the caller looked: the yes is for a new one, so a row
 /// that came since refuses it, on an interface or on none. A row that was there is no surprise.
 #[tokio::test]
