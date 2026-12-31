@@ -17,7 +17,7 @@ import { nodeDhcp, thisNode } from "../leases/api";
 import { familyName, type NodeStatus } from "../leases/model";
 import { isV6 } from "../model";
 import { dhcpPaths } from "../paths";
-import { deafTo, isV6Network, refusedSince, type Deaf, type HeardScope } from "./model";
+import { deafOf, deafTo, isV6Network, refusedSince, type Deaf, type HeardScope } from "./model";
 
 /** How often the report is read again: a device that reconnects shows within five seconds. */
 export const POLL_MS = 4000;
@@ -218,16 +218,10 @@ export function NetworksHeard() {
     return read === "not_dhcp" ? undefined : read;
   };
   const rows = () => report()?.heard ?? [];
-  // Once for the role, or once per family without a listener.
   const deaf = () => {
     const read = report();
     if (!read || lost()) return [];
-    const families = [false, true].filter((v6) => rows().some((row) => isV6Network(row) === v6));
-    const found = families.flatMap((v6) => {
-      const why = deafTo(read, v6);
-      return why ? [{ v6, why }] : [];
-    });
-    return found[0]?.why === "no_listener" ? found : found.slice(0, 1);
+    return deafOf(read, [false, true].filter((v6) => rows().some((row) => isV6Network(row) === v6)));
   };
   const words = (row: HeardScope) => {
     if (row.last) return lastWords(row, row.last);

@@ -317,6 +317,9 @@ describe("the leases", () => {
   });
 
   describe("the status strip", () => {
+    /** The report of the mock has an active DHCPv6 scope and no listener of the family: this is one. */
+    const listeners6 = [{ address: "2001:db8:0:10::10", mode: "relay", port: 547, workers: 1 }] as const;
+
     it("shows what the role does", async () => {
       open();
       const strip = await screen.findByTestId("dhcp-strip");
@@ -342,11 +345,15 @@ describe("the leases", () => {
         [{ serving: false, listeners: [], unready: "dhcp_no_listener" }, "not_serving", "Not serving", "tag conflict"],
         // The page of the scope says that it is active, and that its family has no listener.
         [{ scopes: 0, unready: "dhcp_no_scope" }, "not_serving", "Not serving", "tag conflict"],
-        [{ scopes6: 0, listeners: [], listeners6: [{ address: "2001:db8:0:10::10", mode: "relay", port: 547, workers: 1 }], unready: "dhcp_no_scope" }, "not_serving", "Not serving", "tag conflict"],
+        [{ scopes6: 0, listeners: [], listeners6, unready: "dhcp_no_scope" }, "not_serving", "Not serving", "tag conflict"],
         // Leases are answered for the time that they have left, and a new device gets none: never green.
-        [{ accepting: false, unready: "dhcp_store_refused" }, "limited", "Serving", "tag discrepancy"],
-        [{ unready: "dhcp_scope_unreachable" }, "limited", "Serving", "tag discrepancy"],
-        [{}, "serving", "Serving", "tag ok"],
+        [{ listeners6, accepting: false, unready: "dhcp_store_refused" }, "limited", "Serving", "tag discrepancy"],
+        [{ listeners6, unready: "dhcp_scope_unreachable" }, "limited", "Serving", "tag discrepancy"],
+        // The server gives no reason as soon as one family is served, and the devices of the other get no answer.
+        [{}, "limited", "Serving", "tag discrepancy"],
+        [{ listeners: [], listeners6 }, "limited", "Serving", "tag discrepancy"],
+        [{ scopes6: 0 }, "serving", "Serving", "tag ok"],
+        [{ listeners6 }, "serving", "Serving", "tag ok"],
       ] as const) {
         server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, ...rest })));
         const view = open();
@@ -356,19 +363,26 @@ describe("the leases", () => {
       }
     });
 
-    it("says below why the role answers nobody, and where a listener is made when that is what is missing", async () => {
+    it("says below why the role answers nobody or not a family, and where a listener is made when that is what is missing", async () => {
       const status = nodeStatusOf(dhcpLeaseState(), 1);
       const where = "To add a listener,";
+      const no4 = "This server has no DHCPv4 listener, so it hears no request from the DHCPv4 networks.";
+      const no6 = "This server has no DHCPv6 listener, so it hears no request from the DHCPv6 networks.";
       for (const [rest, words, listener] of [
         [{ unready: "dhcp_worker_ended" }, "A part of the DHCP role on node 1 has stopped. Restart the service.", false],
         [{ serving: false, listeners: [], unready: "dhcp_no_listener" }, "The DHCP role on node 1 has no listener or has stopped, so it answers no DHCP request.", true],
-        [{ scopes: 0, unready: "dhcp_no_scope" }, "This server has no DHCPv6 listener, so it hears no request from the DHCPv6 networks.", true],
-        [{ scopes6: 0, listeners: [], unready: "dhcp_no_scope" }, "This server has no DHCPv4 listener, so it hears no request from the DHCPv4 networks.", true],
+        [{ scopes: 0, unready: "dhcp_no_scope" }, no6, true],
+        [{ scopes6: 0, listeners: [], unready: "dhcp_no_scope" }, no4, true],
+        [{ listeners: [{ address: "192.0.2.10", mode: "proxy", port: 4011, workers: 1 }], unready: "dhcp_no_scope" }, `${no4} ${no6}`, true],
+        [{}, no6, true],
+        [{ listeners: [], listeners6 }, no4, true],
       ] as const) {
         server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, ...rest })));
         const view = open();
-        const deaf = await screen.findByTestId("heard-deaf");
-        expect([deaf.textContent, screen.queryAllByText(where, { exact: false }).length]).toEqual([words, listener ? 1 : 0]);
+        const deaf = await screen.findAllByTestId("heard-deaf");
+        expect([deaf.map((notice) => notice.textContent).join(" "), screen.queryAllByText(where, { exact: false }).length]).toEqual([words, listener ? 1 : 0]);
+        // The page Dashboard says nothing of it.
+        expect(screen.queryByTestId("strip-limited")).toBeNull();
         view.unmount();
       }
       server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, scopes: 0, scopes6: 0, unready: "dhcp_no_scope" })));

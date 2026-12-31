@@ -18,14 +18,18 @@ function down(node: NodeStatus): Deaf | undefined {
 
 /**
  * What this server's role does for the devices: a role that runs answers nobody while every scope it could answer for is
- * inactive, and is "limited" while the server gives another reason why it could not answer a new device.
+ * inactive, and is "limited" while the server gives another reason why it could not answer a new device, or while it
+ * does not hear one of the families: the server gives no reason as soon as one family is served.
  */
 export function roleState(node: NodeStatus): "serving" | "limited" | "inactive" | "not_serving" {
   if (down(node)) return "not_serving";
-  if (node.unready !== "dhcp_no_scope") return node.unready ? "limited" : "serving";
+  if (node.unready !== "dhcp_no_scope") return node.unready || deafOf(node, activeFamilies(node)).length > 0 ? "limited" : "serving";
   // The server says the same of a scope that is active in a family without a listener.
-  return node.scopes + (node.scopes6 ?? 0) > 0 ? "not_serving" : "inactive";
+  return activeFamilies(node).length > 0 ? "not_serving" : "inactive";
 }
+
+/** The families with an active scope, each as whether it is DHCPv6. */
+export const activeFamilies = (node: NodeStatus): boolean[] => [false, true].filter((v6) => ((v6 ? node.scopes6 : node.scopes) ?? 0) > 0);
 
 /** Why this server hears no request of a family now; undefined while it listens. */
 export function deafTo(node: NodeStatus, v6: boolean): Deaf | undefined {
@@ -34,6 +38,13 @@ export function deafTo(node: NodeStatus, v6: boolean): Deaf | undefined {
   // A proxy DHCP listener answers boot clients and counts nothing.
   const listeners = v6 ? (node.listeners6 ?? []) : node.listeners.filter((l) => l.mode !== "proxy");
   return listeners.length > 0 ? undefined : "no_listener";
+}
+
+/** Why this server does not hear these families: once for a role that answers nobody, or once per family without a listener. */
+export function deafOf(node: NodeStatus, families: boolean[]): { v6: boolean; why: Deaf }[] {
+  const why = down(node);
+  if (why) return [{ v6: false, why }];
+  return families.flatMap((v6) => (deafTo(node, v6) ? [{ v6, why: "no_listener" as const }] : []));
 }
 
 export const isV6Network = (row: HeardScope): boolean => row.network.includes(":");

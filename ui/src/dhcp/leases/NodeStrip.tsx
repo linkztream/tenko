@@ -6,12 +6,12 @@
 // ("12 DHCPv4 and 3 DHCPv6 active leases"); a node without it keeps the plain counts. The strip also
 // shows the DHCPv6 server DUID and, below it, the router advertisement panel (WP9.4).
 import { A } from "@solidjs/router";
-import { For, Match, Show, Switch } from "solid-js";
+import { For, Index, Match, Show, Switch } from "solid-js";
 import { paths } from "../../app/paths";
 import { Notice } from "../../components/Notice";
 import { formatNumber, t, tx } from "../../i18n";
 import { DeafNotice, NotDhcp, WhereListener, createNodeWatch, settingsLink } from "../heard/Heard";
-import { deafTo, roleState } from "../heard/model";
+import { activeFamilies, deafOf, roleState } from "../heard/model";
 import { RaPanel } from "../v6/RaPanel";
 import { colons, shortDuid } from "./model";
 import { hasV6, leaseTotals } from "./overview";
@@ -25,6 +25,10 @@ export function NodeStrip() {
   const shown = () => {
     const read = node();
     return read === "not_dhcp" || lost() ? undefined : read;
+  };
+  const deaf = () => {
+    const read = shown();
+    return read ? deafOf(read, activeFamilies(read)) : [];
   };
   return (
     <>
@@ -103,16 +107,14 @@ export function NodeStrip() {
       <Show when={shown()}>
         {(node) => (
           <>
-            {/* Why the role answers nobody, as the page of a scope says it: a family alone when the active scopes are of that one. */}
-            <Show when={roleState(node()) === "not_serving" && deafTo(node(), node().scopes === 0)}>
-              {(why) => (
-                <div class="dhcp-strip-note">
-                  <DeafNotice why={why()} node={node()} v6={node().scopes === 0} all />
-                  <WhereListener why={why()} />
-                </div>
-              )}
+            {/* Why the role answers nobody, or not a family that has active scopes, as the page of a scope says it. */}
+            <Show when={deaf().length > 0}>
+              <div class="dhcp-strip-note">
+                <Index each={deaf()}>{(found) => <DeafNotice why={found().why} node={node()} v6={found().v6} all />}</Index>
+                <WhereListener why={deaf()[0]?.why} />
+              </div>
             </Show>
-            <Show when={roleState(node()) === "limited"}>
+            <Show when={roleState(node()) === "limited" && node().unready}>
               <div class="dhcp-strip-note">
                 <Notice kind="warn" testid="strip-limited">
                   {node().unready === "dhcp_scope_unreachable"
