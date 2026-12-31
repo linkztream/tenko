@@ -31,7 +31,7 @@ export function NodeStrip() {
       <Switch>
         <Match when={node() === "not_dhcp"}>
           <div class="dhcp-strip-note">
-            <NotDhcp testid="dhcp-strip-not-dhcp" />
+            <NotDhcp />
           </div>
         </Match>
         <Match when={shown()}>

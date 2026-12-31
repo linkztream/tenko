@@ -133,9 +133,9 @@ function Fineprint(props: { node: NodeStatus }) {
 }
 
 /** This server's node does not run the role, and where the role is switched on. */
-export function NotDhcp(props: { testid?: string }) {
+export function NotDhcp() {
   return (
-    <Notice kind="info" role="status" title={t("dhcp.strip.not_dhcp_title")} testid={props.testid ?? "heard-not-dhcp"}>
+    <Notice kind="info" role="status" title={t("dhcp.strip.not_dhcp_title")} testid="heard-not-dhcp">
       {tx("dhcp.strip.not_dhcp_body", { nodes: <A href={paths.nodes()}>{t("shell.nav.nodes")}</A> })}
     </Notice>
   );

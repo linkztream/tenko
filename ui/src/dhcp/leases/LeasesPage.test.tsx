@@ -405,7 +405,7 @@ describe("the leases", () => {
     it("says that the node does not run the DHCP role", async () => {
       server.use(http.get("/api/v1/nodes/:id/dhcp", () => problem(409, "dhcp.node.not_dhcp")));
       open();
-      expect(within(await screen.findByTestId("dhcp-strip-not-dhcp")).getByRole("link", { name: "Nodes" }).getAttribute("href")).toBe("/nodes");
+      expect(within(await screen.findByTestId("heard-not-dhcp")).getByRole("link", { name: "Nodes" }).getAttribute("href")).toBe("/nodes");
       expect(screen.queryByTestId("dhcp-strip")).toBeNull();
       await loaded(GRID);
     });
@@ -418,7 +418,7 @@ describe("the leases", () => {
       await waitFor(() => expect(spy.mock.calls.some(([url]) => String(url).includes("/api/v1/nodes/1/dhcp"))).toBe(true));
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(screen.queryByTestId("dhcp-strip")).toBeNull();
-      expect(screen.queryByTestId("dhcp-strip-not-dhcp")).toBeNull();
+      expect(screen.queryByTestId("heard-not-dhcp")).toBeNull();
       expect(rows(GRID).length).toBeGreaterThan(0);
     });
   });
