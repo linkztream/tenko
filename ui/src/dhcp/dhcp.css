@@ -18,7 +18,7 @@
 /* The page Move from Windows: what goes to every device stands out. */
 .dhcp-windows-main { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--sp-5); margin: 0; }
 .dhcp-windows-main > div { padding: var(--sp-5); border: 1px solid var(--line-strong); border-radius: var(--r-3); background: var(--surface); }
-.dhcp-windows-main dd { margin: var(--sp-2) 0 0; font-size: var(--fs-18); font-weight: var(--fw-semibold); }
+.dhcp-windows-main dd { margin: var(--sp-2) 0 0; font-size: var(--fs-18); font-weight: var(--fw-semibold); overflow-wrap: anywhere; }
 .dhcp-windows-main dd.bad { font-size: var(--fs-13); color: var(--danger-ink); }
 
 .dhcp-form { display: grid; gap: var(--sp-5); }

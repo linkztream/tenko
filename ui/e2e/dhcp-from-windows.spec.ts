@@ -189,6 +189,11 @@ test.describe("on a phone, in Swedish", () => {
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
       return (await page.evaluate(measureLayout)).map((f) => `${f.kind}: ${f.what}`);
     };
+    // The longest value there is: routes that are cut stand as their octets, a word without a break.
+    await choose(page, { options: [{ code: 121, data: "21".repeat(255) }] });
+    await expect(page.getByTestId("windows-prepare")).toBeVisible();
+    expect(await faults()).toEqual([]);
+
     await choose(page, { options: FILE.options.slice(1) });
     const root = page.getByTestId("page-dhcp-windows");
     await expect(page.getByTestId("windows-prepare")).toBeVisible();

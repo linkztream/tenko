@@ -116,7 +116,7 @@ describe("before the button", () => {
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
-  it("P2: shows the value of every other option, and that many devices take their routes from option 121", async () => {
+  it("P2: shows the value of every other option, and that many devices take their routes from option 121 or 249", async () => {
     open();
     choose({
       options: [
@@ -126,6 +126,7 @@ describe("before the button", () => {
         { code: 66, data: "3230332e302e3131332e36" },
         { code: 67, data: "61e280ae62" },
         { code: 121, data: "00cb007106" },
+        { code: 249, data: "00cb007107" },
         { code: 252, data: "687474703a2f2f3230332e302e3131332e362f77" },
       ],
     });
@@ -136,11 +137,15 @@ describe("before the button", () => {
       "tftp-server-name (66): 203.0.113.6",
       "boot-file-name (67): 0x61e280ae62",
       "classless-static-route (121): 0.0.0.0/0 via 203.0.113.6",
+      "ms-classless-static-route (249): 0.0.0.0/0 via 203.0.113.7",
       "wpad (252): http://203.0.113.6/w",
     ]);
     const [router, dns] = screen.getAllByTestId("windows-main");
-    expect(router!.textContent).toContain("Many devices use the routes of option 121 instead: 0.0.0.0/0 via 203.0.113.6");
-    expect(dns!.textContent).not.toContain("121");
+    expect([...router!.querySelectorAll(".bad")].map((el) => el.textContent)).toEqual([
+      "Many devices use the routes of option 121 instead: 0.0.0.0/0 via 203.0.113.6",
+      "Many devices use the routes of option 249 instead: 0.0.0.0/0 via 203.0.113.7",
+    ]);
+    expect(dns!.textContent).not.toContain("of option");
   });
 
   it("P2: puts the reader where the file's content begins", async () => {
@@ -221,7 +226,7 @@ describe("before the button", () => {
       "dhcp-renewal-time (58): Tenko sets its own value",
       "240: Tenko does not know this code. Define it before you press Prepare, then choose the file again. Define an option",
       "vendor-encapsulated-options (43): only for devices of a certain class (on the scope)",
-      "249: only for a reserved address (on a reservation)",
+      "ms-classless-static-route (249): only for a reserved address (on a reservation)",
       "77: the script could not read its value (on the server)",
     ]);
     // The one link leads to the definitions: an option that is set there reaches every scope.
@@ -234,19 +239,22 @@ describe("before the button", () => {
     expect(within(await screen.findByTestId("windows-left")).getByRole("link", { name: "Set options by hand" }).getAttribute("href")).toBe(`/dhcp/scopes/${network()!.id}/options`);
   });
 
-  it("P9: no longer lists an option that somebody has set by hand", async () => {
+  it("P9: no longer lists an option that somebody has set by hand on the scope; a value of the server is not the one that Windows gives", async () => {
     const { prefix } = await givenAll();
     await givenOptions(`scope:${prefix.id}`, [...VALUES, { code: 43, data: "0104" }]);
+    await givenOptions("server", [{ code: 66, data: "626f6f74" }]);
     open();
     choose({
       left: [
         { code: 43, level: "scope", reason: "binary" },
         { code: 43, level: "scope", reason: "class" },
+        { code: 66, level: "server", reason: "unreadable" },
         { code: 77, level: "server", reason: "unreadable" },
       ],
     });
     expect([...(await screen.findByTestId("windows-left")).querySelectorAll("li")].map((li) => li.textContent)).toEqual([
       "vendor-encapsulated-options (43): only for devices of a certain class (on the scope)",
+      "tftp-server-name (66): the script could not read its value (on the server)",
       "77: the script could not read its value (on the server)",
     ]);
   });
@@ -418,8 +426,10 @@ describe("Prepare", () => {
     );
     await press();
     expect((await screen.findByTestId("error-notice")).dataset.code).toBe("dhcp.option.invalid");
-    expect(text("windows-refused")).toBe("Tenko refuses the value of domain-search (119). Correct the option in Windows or take it away there, then run the script again.");
+    expect(text("windows-refused")).toBe("Tenko refuses the value of domain-search (119). Correct the option in Windows or take it away there, then run the script again. If you take it away, devices no longer get it from Windows either.");
     await waitFor(() => expect(text("windows-made")).toBe("Tenko has the network, the pool, and the scope. Prepare makes the rest."));
+    await setLocale("sv");
+    expect(text("windows-refused")).toContain("Tar du bort det får enheterna det inte heller från Windows.");
   });
 
   it("P10: takes the error away when somebody else has made the rest", async () => {

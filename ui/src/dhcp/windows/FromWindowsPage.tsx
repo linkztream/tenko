@@ -58,7 +58,7 @@ function Network(props: { file: MoveFile }) {
   };
   /** What hinders nothing waits until nothing is in the way. */
   const differences = () => found()?.differences.filter((d) => d.stops || state() !== "stops") ?? [];
-  const routes = file.options.find((o) => o.code === 121);
+  const routes = file.options.filter((o) => o.code === 121 || o.code === 249);
   const others = () => found()?.carried.filter((o) => o.code !== 3 && o.code !== 6) ?? [];
   const says = () => ({
     network: `${file.network} ${file.name}`,
@@ -95,8 +95,8 @@ function Network(props: { file: MoveFile }) {
                   <For each={addressesOf(file.options.find((o) => o.code === code)?.data ?? "")} fallback={<dd class="bad">{t(`dhcp.windows.main.${code}_none`)}</dd>}>
                     {(address) => <dd class="mono">{address}</dd>}
                   </For>
-                  {/* A device that takes option 121 leaves the router aside (RFC 3442). */}
-                  <Show when={code === 3 && routes}>{(o) => <dd class="bad">{t("dhcp.windows.main.routes", { routes: wordsOf(o().data, "classless_routes") })}</dd>}</Show>
+                  {/* A device that takes option 121, or 249, Microsoft's number for the same, leaves the router aside (RFC 3442). */}
+                  <For each={code === 3 && routes}>{(o) => <dd class="bad">{t("dhcp.windows.main.routes", { option: o.code, routes: wordsOf(o.data, "classless_routes") })}</dd>}</For>
                 </div>
               )}
             </For>

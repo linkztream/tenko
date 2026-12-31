@@ -126,8 +126,8 @@ export async function look(file: MoveFile, signal?: AbortSignal): Promise<Found>
   // The server chooses a scope by the address alone, in every VRF (docs/dhcp.md, section 9.1).
   const serving = scopes.items.find((s) => s.enabled !== false && overlaps(parseCidr(s.cidr)!, parseCidr(file.network)!));
   const state = serving ? "serving" : differences.some((d) => d.stops) ? "stops" : done ? "done" : "open";
-  // What the script could not take along and somebody has set by hand, Tenko gives.
-  const left = file.left.filter((l) => !((l.reason === "binary" || l.reason === "unreadable") && [...set, ...server.values].some((v) => same(v, l))));
+  // What the script could not take along and somebody has set by hand on the scope, Tenko gives.
+  const left = file.left.filter((l) => !((l.reason === "binary" || l.reason === "unreadable") && set.some((v) => same(v, l))));
   return { revision: tree.revision, state, has, serving, differences, carried, notCarried: [...refused, ...left], nameOf };
 }
 

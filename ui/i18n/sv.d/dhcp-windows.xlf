@@ -63,8 +63,8 @@
         <segment><source>The file has none. Without a DNS server the devices find no names.</source><target>Filen har inga. Utan DNS-server hittar enheterna inga namn.</target></segment>
       </unit>
       <unit id="dhcp.windows.main.routes">
-        <notes><note category="description">In red in the box of the router when the file has DHCP option 121 too: {routes} are its routes, such as 0.0.0.0/0 via 192.0.2.1.</note></notes>
-        <segment><source>Many devices use the routes of option 121 instead: {routes}</source><target>Många enheter använder i stället rutterna i alternativ 121: {routes}</target></segment>
+        <notes><note category="description">In red in the box of the router when the file has DHCP option 121 or 249 too: {option} is that number and {routes} are its routes, such as 0.0.0.0/0 via 192.0.2.1.</note></notes>
+        <segment><source>Many devices use the routes of option {option} instead: {routes}</source><target>Många enheter använder i stället rutterna i alternativ {option}: {routes}</target></segment>
       </unit>
       <unit id="dhcp.windows.says.network">
         <notes><note category="description">Label of the network, with the name it has in Windows.</note></notes>
@@ -212,7 +212,7 @@
       </unit>
       <unit id="dhcp.windows.refused">
         <notes><note category="description">Below an error after Prepare: {option} is the name of the DHCP option whose value Tenko did not take.</note></notes>
-        <segment><source>Tenko refuses the value of {option}. Correct the option in Windows or take it away there, then run the script again.</source><target>Tenko godtar inte värdet på {option}. Rätta alternativet i Windows eller ta bort det där, och kör sedan skriptet igen.</target></segment>
+        <segment><source>Tenko refuses the value of {option}. Correct the option in Windows or take it away there, then run the script again. If you take it away, devices no longer get it from Windows either.</source><target>Tenko godtar inte värdet på {option}. Rätta alternativet i Windows eller ta bort det där, och kör sedan skriptet igen. Tar du bort det får enheterna det inte heller från Windows.</target></segment>
       </unit>
       <unit id="dhcp.windows.serving">
         <notes><note category="description">In place of the button: the scope of the network is active.</note></notes>

@@ -815,6 +815,7 @@ export const CATALOG: readonly CatalogEntry[] = [
   entry(209, "pxelinux-configfile", "string", false),
   entry(210, "pxelinux-pathprefix", "string", false),
   entry(211, "pxelinux-reboottime", "u32", false),
+  entry(249, "ms-classless-static-route", "classless_routes", false),
   entry(252, "wpad", "string", false),
 ];
 

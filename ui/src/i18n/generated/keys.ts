@@ -9573,7 +9573,7 @@ export interface MessageArgs {
   "dhcp.windows.diff.server_options": { values: string | number };
   "dhcp.windows.file_made": { time: string | number };
   "dhcp.windows.made": { count: number; parts: string | number };
-  "dhcp.windows.main.routes": { routes: string | number };
+  "dhcp.windows.main.routes": { option: string | number; routes: string | number };
   "dhcp.windows.next_preview": { import: string | number };
   "dhcp.windows.pool_words": { first: string | number; last: string | number; size: string | number };
   "dhcp.windows.refused": { option: string | number };
