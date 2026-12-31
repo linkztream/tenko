@@ -196,30 +196,32 @@ export function PreviewStep(props: {
                   <span class="big" data-testid="import-rows-skipped">{preview().summary.rows.skipped}</span> {t("import.preview.rows_skipped")}
                 </div>
               </div>
-              <table class="plain import-counts" aria-label={t("import.preview.counts")}>
-                <thead>
-                  <tr>
-                    <th scope="col">{t("import.preview.kind")}</th>
-                    <For each={ACTIONS}>{(a) => <th scope="col" class="r">{t(`import.action.${a}`)}</th>}</For>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={[...new Set(preview().summary.counts.map((c) => c.kind))]}>
-                    {(kind) => (
-                      <tr data-testid="import-count" data-key={kind} data-kind={kind}>
-                        <td>{kind === "credential" ? t("import.preview.credentials_kind") : kindWord(kind, 2)}</td>
-                        <For each={ACTIONS}>
-                          {(a) => (
-                            <td class="r num" data-col={a}>
-                              {preview().summary.counts.find((c) => c.kind === kind && c.action === a)?.count ?? 0}
-                            </td>
-                          )}
-                        </For>
-                      </tr>
-                    )}
-                  </For>
-                </tbody>
-              </table>
+              <div class="table-wrap import-counts">
+                <table class="plain" aria-label={t("import.preview.counts")}>
+                  <thead>
+                    <tr>
+                      <th scope="col">{t("import.preview.kind")}</th>
+                      <For each={ACTIONS}>{(a) => <th scope="col" class="r">{t(`import.action.${a}`)}</th>}</For>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={[...new Set(preview().summary.counts.map((c) => c.kind))]}>
+                      {(kind) => (
+                        <tr data-testid="import-count" data-key={kind} data-kind={kind}>
+                          <td>{kind === "credential" ? t("import.preview.credentials_kind") : kindWord(kind, 2)}</td>
+                          <For each={ACTIONS}>
+                            {(a) => (
+                              <td class="r num" data-col={a}>
+                                {preview().summary.counts.find((c) => c.kind === kind && c.action === a)?.count ?? 0}
+                              </td>
+                            )}
+                          </For>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
+              </div>
             </section>
 
             <Show when={preview().plan_error}>

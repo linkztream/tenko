@@ -21,6 +21,7 @@ import { expect, test } from "./support/fixtures";
 import { fixturePath, listAll, loadExpected, parseCsv, raiseSession, type Expected } from "./support/import";
 import { signInCreatedAccount } from "./support/accounts";
 import { prefixByCidr } from "./support/ipam";
+import { measureLayout } from "./support/layout";
 import { cell, withKey } from "./support/ui";
 
 type Preview = Schemas["ImportPreview"];
@@ -695,4 +696,25 @@ test("an import resumes from its URL and can be discarded", async ({ page, api, 
   expect(new URL(page.url()).searchParams.has("id")).toBe(false);
   const gone = await api.request.get(`${api.origin}/api/v1/imports/${id}`);
   expect(gone.status()).toBe(404);
+});
+
+test.describe("on a phone, in Swedish", () => {
+  test.use({ viewport: { width: 360, height: 800 }, locale: "sv-SE" });
+
+  test("every step of an import fits the screen, and its buttons are whole", async ({ page, api, signedIn }) => {
+    expect(signedIn.session.strength).toBe("password");
+    await api.post("/prefixes", { cidr: "2001:db8:0:10::/64" });
+    const fits = async (step: string) => {
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      expect(await page.evaluate(measureLayout), step).toEqual([]);
+    };
+    await upload(page, deviceList(""));
+    await fits("mapping");
+    await openPreview(page);
+    await expect(page.getByTestId("import-apply")).toBeInViewport({ ratio: 1 });
+    await expect(page.getByTestId("import-back")).toBeInViewport({ ratio: 1 });
+    await fits("preview");
+    await applyAndWaitForResult(page);
+    await fits("result");
+  });
 });
