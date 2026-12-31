@@ -6,7 +6,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
-        Mutex, PoisonError,
+        Mutex, OnceLock, PoisonError,
         atomic::{AtomicU16, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -1903,6 +1903,44 @@ async fn a_missing_cookie_that_tcp_does_not_settle_is_a_malformed_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nxdomain_over_tcp_settles_a_missing_cookie() {
+    let nxdomain: Says = |seen| vec![bare(NXDOMAIN).to(&seen.query)];
+    let lab = lab(by_transport(forged, nxdomain)).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let query = AuthorityQuery {
+        sends_cookies: true,
+        ..query_to(lab.addr, &qname)
+    };
+    let mut answer = Vec::new();
+    let exchange = net
+        .exchange(&query, &mut answer)
+        .await
+        .expect("the name does not exist");
+    assert_eq!(exchange.transport, AuthorityTransport::Tcp);
+    assert_eq!(full_rcode(&answer), Some(NXDOMAIN));
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_cookie_is_due_to_a_query_without_edns() {
+    let lab = lab(by_transport(plain, silent)).await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let query = AuthorityQuery {
+        edns: false,
+        sends_cookies: true,
+        ..query_to(lab.addr, &qname)
+    };
+    let mut answer = Vec::new();
+    let result = net.exchange(&query, &mut answer).await;
+    assert_eq!(
+        result.map(|exchange| exchange.transport),
+        Ok(AuthorityTransport::Udp)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_truncated_answer_needs_no_cookie() {
     let truncated: Says = |seen| {
         vec![
@@ -1990,6 +2028,48 @@ async fn two_servers_that_stopped_sending_cookies_cost_one_tcp_step() {
     for last in 1..=2 {
         assert_eq!(failures(&engine, IpAddr::from([127, 0, 0, last])), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_demand_ends_for_one_server_alone() {
+    // The first server says REFUSED without a cookie on both transports.
+    let first = IpAddr::from([127, 0, 0, 1]);
+    let lab = fleet(2, Duration::ZERO, true, move |seen| {
+        if seen.server == first {
+            refusal(seen)
+        } else {
+            by_transport(forged, answer_with_a_cookie)(seen)
+        }
+    })
+    .await;
+    // The clock cannot pay for two attempts, so no choice is random: the first goes first.
+    let (timeout, wall) = (Duration::from_secs(6), Duration::from_millis(5_900));
+    let engine = engine_within(&lab, 2, timeout, wall);
+    know_cookies(&engine, 2);
+    let resolved = ask(&engine, 0).await;
+    assert_eq!(address_in(&resolved.message), Some(RIGHT.to_vec()));
+    assert_eq!(
+        vias(&lab),
+        [Via::Udp, Via::Tcp, Via::Udp, Via::Udp, Via::Tcp]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udp_answer_without_a_cookie_does_not_end_the_demand() {
+    // Another exchange learns that the server sends cookies while this one waits.
+    let asking: Arc<OnceLock<Arc<Engine<NetAuthority>>>> = Arc::default();
+    let learns = Arc::clone(&asking);
+    let lab = lab(move |seen| {
+        know_cookies(learns.get().expect("the engine"), 1);
+        plain(seen)
+    })
+    .await;
+    let engine = engine(&lab, 1, PATIENT);
+    assert!(asking.set(Arc::clone(&engine)).is_ok());
+    assert_eq!(ask(&engine, 0).await.rcode, 0);
+    assert_eq!(vias(&lab), [Via::Udp], "nothing was due when it was asked");
+    let state = engine.infra().server(lab.ip(), Instant::now());
+    assert!(state.sends_cookies);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
