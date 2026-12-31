@@ -65,6 +65,20 @@ describe("the option set editor", () => {
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
+  it("says what parts two values of an option that takes several, and either of them works", async () => {
+    mount();
+    await loaded();
+    const dns = within(rowOf("dhcp4:6")).getByTestId("optset-value");
+    const help = document.getElementById(dns.getAttribute("aria-describedby")!);
+    expect(help?.textContent).toBe("Several values: a space or a comma between them.");
+    expect(within(rowOf("dhcp4:15")).getByTestId("optset-value").getAttribute("aria-describedby")).toBeNull();
+    for (const text of ["192.0.2.53 192.0.2.54", "192.0.2.53,192.0.2.54"]) {
+      type("dhcp4:6", text);
+      fireEvent.click(screen.getByTestId("optset-save"));
+      await waitFor(() => expect(valueOf("dhcp4:6")).toBe("192.0.2.53, 192.0.2.54"));
+    }
+  });
+
   it("offers the codes of the catalog and the definitions that are not in the set and are not the server's own", async () => {
     mount();
     await loaded();

@@ -247,7 +247,7 @@ export function OptionSetEditor(props: {
                       id: `dhcp-f-optset-${row.key}`,
                       "aria-label": t("dhcp.optset.value_of", { name: label(row) }),
                       "aria-invalid": error() ? ("true" as const) : undefined,
-                      "aria-describedby": error() ? `dhcp-f-optset-${row.key}-error` : undefined,
+                      "aria-describedby": error() ? `dhcp-f-optset-${row.key}-error` : shape?.array ? `dhcp-f-optset-${row.key}-help` : undefined,
                     });
                     return (
                       <>
@@ -308,6 +308,11 @@ export function OptionSetEditor(props: {
                             </Switch>
                             <Show when={shape?.kind === "classless_routes"}>
                               <span class="help">{t("dhcp.optset.routes_help")}</span>
+                            </Show>
+                            <Show when={shape?.array}>
+                              <span class="help" id={`dhcp-f-optset-${row.key}-help`}>
+                                {t("dhcp.optset.list_help")}
+                              </span>
                             </Show>
                           </td>
                           <td class="r">

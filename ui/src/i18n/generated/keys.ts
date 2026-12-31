@@ -2364,6 +2364,7 @@ export type MessageKey =
   | "dhcp.optset.kind.u32"
   | "dhcp.optset.kind.u8"
   | "dhcp.optset.kind_list"
+  | "dhcp.optset.list_help"
   | "dhcp.optset.raw"
   | "dhcp.optset.raw_typed"
   | "dhcp.optset.remove"
@@ -13232,6 +13233,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.optset.kind.u32",
   "dhcp.optset.kind.u8",
   "dhcp.optset.kind_list",
+  "dhcp.optset.list_help",
   "dhcp.optset.raw",
   "dhcp.optset.raw_typed",
   "dhcp.optset.remove",

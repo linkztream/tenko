@@ -635,6 +635,10 @@
       <unit id="dhcp.optset.routes_help">
         <segment><source>One route per line: destination via router, for example 203.0.113.0/24 via 192.0.2.1.</source><target>En rutt per rad: mål via router, till exempel 203.0.113.0/24 via 192.0.2.1.</target></segment>
       </unit>
+      <unit id="dhcp.optset.list_help">
+        <notes><note category="description">Under the value of an option that takes several addresses, names or numbers: what parts them.</note></notes>
+        <segment><source>Several values: a space or a comma between them.</source><target>Flera värden: skilj dem åt med mellanslag eller komma.</target></segment>
+      </unit>
       <unit id="dhcp.optset.remove">
         <segment><source>Remove {name}</source><target>Ta bort {name}</target></segment>
       </unit>
