@@ -258,6 +258,21 @@ describe("the settings tab", () => {
     await waitFor(() => expect(lan().classes).toEqual([DHCP_IDS.class]));
   });
 
+  it("says what the server has beside the choice that follows it, once that is read", async () => {
+    for (const [setting, words] of [[true, "Follow the server (now: Yes)"], [false, "Follow the server (now: No)"]] as const) {
+      dhcpState().settings.authoritative = setting;
+      const view = open();
+      await loaded();
+      const follow = (screen.getByTestId("field-authoritative") as HTMLSelectElement).options[0]!;
+      await waitFor(() => expect(follow.textContent).toBe(words));
+      view.unmount();
+    }
+    failing("/api/v1/dhcp/settings");
+    open();
+    await screen.findByTestId("scope-lease-retry");
+    expect((screen.getByTestId("field-authoritative") as HTMLSelectElement).options[0]!.textContent).toBe("Follow the server");
+  });
+
   it("does not offer to take back an authoritative setting", async () => {
     open();
     await loaded();
@@ -266,7 +281,7 @@ describe("the settings tab", () => {
     fireEvent.change(select, { target: { value: "true" } });
     fireEvent.click(screen.getByTestId("scope-save"));
     await waitFor(() => expect(lan().authoritative).toBe(true));
-    await waitFor(() => expect((within(select).getByRole("option", { name: "Follow the server" }) as HTMLOptionElement).disabled).toBe(true));
+    await waitFor(() => expect((within(select).getByRole("option", { name: "Follow the server (now: Yes)" }) as HTMLOptionElement).disabled).toBe(true));
   });
 
   it("refuses to save over a scope that changed meanwhile", async () => {

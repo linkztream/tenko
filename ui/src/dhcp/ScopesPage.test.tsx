@@ -91,6 +91,7 @@ describe("creating a scope", () => {
     expect(writes()).toHaveLength(0);
     fireEvent.input(within(dialog).getByTestId("field-lease-min"), { target: { value: "30" } });
     fireEvent.change(within(dialog).getByTestId("field-lease-min-unit"), { target: { value: "minutes" } });
+    await waitFor(() => expect((within(dialog).getByTestId("field-authoritative") as HTMLSelectElement).options[0]!.textContent).toBe("Follow the server (now: Yes)"));
     fireEvent.change(within(dialog).getByTestId("field-authoritative"), { target: { value: "false" } });
     fireEvent.click(within(dialog).getByTestId("field-restricted"));
     fireEvent.input(within(dialog).getByTestId("field-description"), { target: { value: "Things" } });

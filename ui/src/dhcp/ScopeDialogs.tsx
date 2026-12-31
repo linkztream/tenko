@@ -27,8 +27,8 @@ export function boolOf(value: Tri): boolean | undefined {
   return value === "inherit" ? undefined : value === "true";
 }
 
-/** The choice between the server's setting, yes and no; `lock` keeps the server's setting from being chosen again (a scope cannot go back to it). */
-export function TriSelect(props: { id: string; label: string; value: Tri; onChange: (v: Tri) => void; lockInherit?: boolean | undefined; disabled?: boolean | undefined; help?: string | undefined }) {
+/** The choice between the server's setting (`server`, what it is, once it is read), yes and no; `lock` keeps the server's setting from being chosen again (a scope cannot go back to it). */
+export function TriSelect(props: { id: string; label: string; value: Tri; onChange: (v: Tri) => void; server: boolean | undefined; lockInherit?: boolean | undefined; disabled?: boolean | undefined; help?: string | undefined }) {
   return (
     <Field id={props.id} label={props.label} help={props.help}>
       <select
@@ -41,7 +41,7 @@ export function TriSelect(props: { id: string; label: string; value: Tri; onChan
         onChange={(e) => props.onChange(e.currentTarget.value as Tri)}
       >
         <option value="inherit" disabled={props.lockInherit}>
-          {t("dhcp.tri.inherit")}
+          {props.server === undefined ? t("dhcp.tri.inherit") : t("dhcp.tri.inherit_now", { now: t(props.server ? "common.yes" : "common.no") })}
         </option>
         <option value="true">{t("common.yes")}</option>
         <option value="false">{t("common.no")}</option>
@@ -55,7 +55,7 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
   const [networks, { refetch: readNetworks }] = createResource(() => listNetworks());
   const known = kept(networks);
   const [shared] = createResource(() => listSharedNetworks());
-  const { settings, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(undefined);
+  const { settings, read, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(undefined);
   const [prefix, setPrefix] = createSignal("");
   // Off until the person ticks it: the scope has no options yet, and another server may still serve the network.
   const [enabled, setEnabled] = createSignal(false);
@@ -162,7 +162,7 @@ export function CreateScopeDialog(props: { scopes: readonly Scope[]; onClose: ()
           serverWords={inherit() && serverLease() ? t("dhcp.lease.server_now", { lease: leaseWords(serverLease() as LeaseTimes) }) : undefined}
         />
         <ReadAgain error={settings.error} busy={settings.loading} testid="lease-retry" onRetry={readAgain} />
-        <TriSelect id="authoritative" label={t("dhcp.scope.field.authoritative")} value={authoritative()} onChange={setAuthoritative} />
+        <TriSelect id="authoritative" label={t("dhcp.scope.field.authoritative")} value={authoritative()} onChange={setAuthoritative} server={read()?.authoritative} />
         <Show when={!chosenV6()}>
           <Field id="server_id" label={t("dhcp.scope.field.server_id")} error={errorFor(errors(), "server_id")} help={t("dhcp.scope.field.server_id_help")}>
             <input

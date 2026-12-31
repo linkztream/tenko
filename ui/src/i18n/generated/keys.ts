@@ -2740,6 +2740,7 @@ export type MessageKey =
   | "dhcp.term.row"
   | "dhcp.title"
   | "dhcp.tri.inherit"
+  | "dhcp.tri.inherit_now"
   | "dhcp.unit.days"
   | "dhcp.unit.hours"
   | "dhcp.unit.minutes"
@@ -9556,6 +9557,7 @@ export interface MessageArgs {
   "dhcp.term.not_match": { match: string | number };
   "dhcp.term.remove": { n: string | number };
   "dhcp.term.row": { n: string | number };
+  "dhcp.tri.inherit_now": { now: string | number };
   "dhcp.util.at": { time: string | number };
   "dhcp.util.bits": { bits: string | number };
   "dhcp.util.label": { percent: string | number };
@@ -13606,6 +13608,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.term.row",
   "dhcp.title",
   "dhcp.tri.inherit",
+  "dhcp.tri.inherit_now",
   "dhcp.unit.days",
   "dhcp.unit.hours",
   "dhcp.unit.minutes",

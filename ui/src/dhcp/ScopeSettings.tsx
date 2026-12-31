@@ -80,7 +80,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
   const [classes, { refetch: readClasses }] = createResource(() => listClasses());
   const networks = kept(shared);
   const classList = kept(classes);
-  const { settings, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(initial.lease);
+  const { settings, read: server, readAgain, server: serverLease, lease, setLease } = createLeaseDraft(initial.lease);
 
   const [enabled, setEnabled] = createSignal(initial.enabled ?? true);
   const [inherit, setInherit] = createSignal(!initial.lease);
@@ -194,6 +194,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
             label={t("dhcp.scope.field.authoritative")}
             value={authoritative()}
             onChange={setAuthoritative}
+            server={server()?.authoritative}
             lockInherit={lockedAuth()}
             disabled={!writable()}
             help={t("dhcp.scope.field.authoritative_help")}

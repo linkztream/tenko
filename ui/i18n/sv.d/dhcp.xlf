@@ -254,6 +254,10 @@
       <unit id="dhcp.tri.inherit">
         <segment><source>Follow the server</source><target>Följ servern</target></segment>
       </unit>
+      <unit id="dhcp.tri.inherit_now">
+        <notes><note category="description">The first choice of a setting that a scope can leave to the server (dhcp.tri.inherit), with what the server has now: {now} is Yes or No.</note></notes>
+        <segment><source>Follow the server (now: {now})</source><target>Följ servern (nu: {now})</target></segment>
+      </unit>
       <unit id="dhcp.check.lease_number">
         <segment><source>Enter a positive number.</source><target>Ange ett positivt tal.</target></segment>
       </unit>
