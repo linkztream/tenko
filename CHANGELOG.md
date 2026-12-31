@@ -4,6 +4,20 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Added
+
+- A guide moves a network from two Windows DHCP servers in failover to Tenko, and home again: `Move-Dhcp.ps1`, a file of the release. You paste one line on one of the servers, answer yes or no, and every known device keeps its address. The way home does not need Tenko. Read `deploy/windows/move/README.md` first; the line stands last in the release notes on GitHub.
+- **Move from Windows** on the scopes page prepares a network that a Windows DHCP server serves today. It reads the file `tenko-prepare.json` that the move script writes there and shows what it says, the router and the DNS servers first. One button makes the network, its pool and the scope, with the same lease time and options. The scope is inactive, so Tenko answers nobody yet. The pool, scope and options that Tenko has already are never written over. The network's reverse zones are set to Off, and the page says so when Tenko could be keeping them.
+- **Create prefix** has the setting **Reverse zones** that Edit has, `POST /prefixes` takes `dns_reverse`, and `tenko prefix create` takes `--dns-reverse`. Edit shows the setting also when you make a supernet a network. Choose Off for a network whose reverse zone is on another server: Tenko then never makes an empty one that answers "no such name".
+- A zone's transfer settings, and the dialog that adds an SVCB, HTTPS or CAA record, say that a Windows DNS server cannot fetch a zone that holds such a record: it then has none of the zone. **Worth a look:** zones that a Windows server copies from Tenko.
+
+### Changed
+
+- The lease list says **Serving** only while a DHCP scope is active, and says why when a new device would get no address. The page of a scope keeps **Save** in view until a change is saved, and says how long ago the last request of the network came.
+- The DHCP pages say where to switch on the DHCP role, where to add a listener, what the server has when **Authoritative** follows it, and what to write between two values of an option.
+- The preview of an import that would change nothing says so and offers nothing to apply. It fits a phone, and the lease list has the DHCPv6 columns only where there is DHCPv6.
+- The findings open from the status bar and the start page when the Discovery module is off too. **Updates** points to the box for a file when only the download is blocked.
+
 ## [0.0.19] - 2027-01-01
 
 ### Security

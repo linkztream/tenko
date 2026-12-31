@@ -1,0 +1,78 @@
+﻿{
+    "format":  "tenko-dhcp-move/1",
+    "made":  "2026-12-31T12:00:00Z",
+    "network":  "192.0.2.0/24",
+    "name":  "Office",
+    "pool":  {
+                 "first":  "192.0.2.162",
+                 "last":  "192.0.2.219"
+             },
+    "lease_secs":  1800,
+    "options":  [
+                    {
+                        "code":  3,
+                        "data":  "c0000201"
+                    },
+                    {
+                        "code":  6,
+                        "data":  "c0000205c0000206"
+                    },
+                    {
+                        "code":  15,
+                        "data":  "636f72702e6578616d706c652e74657374"
+                    },
+                    {
+                        "code":  42,
+                        "data":  "c0000205"
+                    },
+                    {
+                        "code":  2,
+                        "data":  "fffff1f0"
+                    },
+                    {
+                        "code":  26,
+                        "data":  "05dc"
+                    },
+                    {
+                        "code":  46,
+                        "data":  "08"
+                    }
+                ],
+    "left":  [
+                 {
+                     "code":  6,
+                     "level":  "server",
+                     "reason":  "class"
+                 },
+                 {
+                     "code":  51,
+                     "level":  "scope",
+                     "reason":  "class"
+                 },
+                 {
+                     "code":  43,
+                     "level":  "scope",
+                     "reason":  "class"
+                 },
+                 {
+                     "code":  43,
+                     "level":  "scope",
+                     "reason":  "binary"
+                 },
+                 {
+                     "code":  119,
+                     "level":  "scope",
+                     "reason":  "unreadable"
+                 },
+                 {
+                     "code":  121,
+                     "level":  "scope",
+                     "reason":  "binary"
+                 },
+                 {
+                     "code":  66,
+                     "level":  "reservation",
+                     "reason":  "reservation"
+                 }
+             ]
+}
