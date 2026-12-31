@@ -483,6 +483,7 @@ describe("when an install is not possible from here", () => {
     ["takeover", () => (mockUpdates.blocked = "takeover"), "A DHCP takeover window has open jobs."],
     ["air_gapped", () => (mockUpdates.airGapped = true), "This installation is air-gapped and does not download releases."],
     ["upload_only", () => (db.settings.updates = { check: true, install: "upload_only" }), "allow installing only from an uploaded file"],
+    ["not_fetched", () => (mockUpdates.blocked = "not_fetched"), "check for updates, or install from a file."],
     [
       "in_progress",
       () => (mockUpdates.attempt = { from: "0.1.0-dev", to: "0.1.1", state: "installing", at: iso(Date.now()) }),
@@ -499,7 +500,7 @@ describe("when an install is not possible from here", () => {
       expect(why.getAttribute("data-key")).toBe(reason);
       expect(why.textContent).toContain(text);
       // The box for a file stands right below: "not possible" is said only where it does not help either.
-      const byFile = ["air_gapped", "upload_only"].includes(reason);
+      const byFile = ["air_gapped", "upload_only", "not_fetched"].includes(reason);
       expect(screen.getByTestId("updates-blocked").querySelector("strong")?.textContent).toBe(byFile ? "Install from a file, below" : "Installing from here is not possible");
       if (byFile) expect(screen.getByTestId("updates-upload-panel")).toBeTruthy();
       expect(screen.queryByTestId("updates-install")).toBeNull();

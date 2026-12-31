@@ -353,7 +353,8 @@ function installing(): boolean {
 function blockOf(forUpload: boolean): InstallBlock | null {
   if (newer().length === 0) return "up_to_date";
   if (installing()) return "in_progress";
-  if (mockUpdates.blocked) return mockUpdates.blocked;
+  // Only the download needs an answer of the release source.
+  if (mockUpdates.blocked && !(forUpload && mockUpdates.blocked === "not_fetched")) return mockUpdates.blocked;
   if (!forUpload) {
     if (mockUpdates.airGapped) return "air_gapped";
     if (updatesPolicy().install === "upload_only") return "upload_only";
