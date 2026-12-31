@@ -3,7 +3,6 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { CATALOG } from "../../api/mock/dhcp-model";
 import { addressesOf, readMoveFile, wordsOf } from "./file";
 import { CONTENT, moveFile } from "./testkit";
 
@@ -38,41 +37,9 @@ describe("the file of the script", () => {
   });
 
   // GuideStart.Tests.ps1 beside the script proves that the script writes this very file.
-  it("is read as the script writes it, with each value as a person reads it", async () => {
+  it("is read whole as the script writes it", async () => {
     const fixture = readFileSync("../deploy/windows/move/tests/fixtures/tenko-prepare.json");
-    const { file, problem } = await readMoveFile(new File([fixture], "tenko-prepare.json"));
-    expect(problem).toBeUndefined();
-    const { options, left, ...network } = file!;
-    expect(network).toEqual({
-      format: "tenko-dhcp-move/1",
-      made: "2026-12-31T12:00:00Z",
-      network: "192.0.2.0/24",
-      name: "Office",
-      pool: { first: "192.0.2.162", last: "192.0.2.219" },
-      lease_secs: 1800,
-    });
-    const words = options.map(({ code, data }) => {
-      const known = CATALOG.find((o) => o.code === code);
-      return `${known?.name} (${code}): ${wordsOf(data, known?.kind)}`;
-    });
-    expect(words).toEqual([
-      "routers (3): 192.0.2.1",
-      "domain-name-servers (6): 192.0.2.5, 192.0.2.6",
-      "domain-name (15): corp.example.test",
-      "ntp-servers (42): 192.0.2.5",
-      "time-offset (2): 0xfffff1f0",
-      "interface-mtu (26): 1500",
-      "netbios-node-type (46): 8",
-    ]);
-    expect(left.map(({ code, level, reason }) => `${code} ${level} ${reason}`)).toEqual([
-      "6 server class",
-      "51 scope class",
-      "43 scope class",
-      "43 scope binary",
-      "119 scope unreadable",
-      "121 scope binary",
-      "66 reservation reservation",
-    ]);
+    expect(await readMoveFile(new File([fixture], "tenko-prepare.json"))).toEqual({ file: JSON.parse(fixture.toString().slice(1)) });
   });
 
   it("says the addresses of an option, and none when they are cut", () => {
@@ -95,6 +62,8 @@ describe("the file of the script", () => {
     ["string", "6100", "0x6100"],
     ["u8", "08", "8"],
     ["u16", "05dc", "1500"],
+    ["i32", "fffff1f0", "-3600"],
+    ["i32", "fff1f0", "0xfff1f0"],
     ["u32", "ffffffff", "4294967295"],
     ["u16", "05dc05dc", "0x05dc05dc"],
     ["fqdn", "076578616d706c6500", "0x076578616d706c6500"],

@@ -98,6 +98,7 @@ export function wordsOf(data: string, kind: OptionKind | undefined): string {
   else if (kind === "classless_routes") words = routesOf(data).join(", ");
   else if (kind === "string") words = new TextDecoder("utf-8", { ignoreBOM: true }).decode(Uint8Array.from(data.match(/../g)!, (octet) => parseInt(octet, 16)));
   else if (data.length === { u8: 2, u16: 4, u32: 8 }[kind as string]) words = String(parseInt(data, 16));
+  else if (kind === "i32" && data.length === 8) words = String(parseInt(data, 16) | 0);
   // U+FFFD stands for octets that are no text.
   return words && visible(words) && !words.includes("\ufffd") ? words : `0x${data}`;
 }

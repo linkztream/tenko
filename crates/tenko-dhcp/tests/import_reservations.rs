@@ -715,7 +715,10 @@ async fn a_list_gives_its_device_the_address_once_the_old_pin_is_deleted() {
     }
 }
 
-/// Under `conflict: fail` the preview names each row that differs from the store, and no other.
+/// Under `conflict: fail` the preview names each row that differs from the store, and no other,
+/// but for a host with both a MAC address and a client identifier, where the list has the MAC
+/// address alone: the preview takes the two for one device, and the server gives that MAC address
+/// nothing.
 /// A row whose device a reserved host already has there is told from one that is another device
 /// by [`NOT_AS_FILE`]. Only a reserved host has that entry: another one gives nobody the address.
 #[tokio::test(flavor = "multi_thread")]
@@ -741,12 +744,22 @@ async fn a_preview_that_refuses_a_difference_names_every_row_that_differs() {
         (",,,", "00005e00530#,", kept),
         // Tenko does not have the address.
         ("", "00005e00530#,", &[][..]),
+        // Both identities: not named as another device.
+        (
+            "reserved,pin,00005e00530#,0011220#",
+            "00005e00530#,",
+            &[][..],
+        ),
+        ("reserved,nas#,00005e00530#,0011220#", "00005e00530#,", kept),
     ];
     let world = World::new(4_000, false).await;
     let (mut stored, mut list, mut expected) = (Vec::new(), Vec::new(), BTreeMap::new());
     for (n, (before, device, codes)) in (1..).zip(cases) {
         let own = |text: String| {
-            (text.replace('#', &format!("{n:x}"))).replace(",pin,", &format!(",pin-192-0-2-{n},"))
+            (text
+                .replace("0#", &format!("{n:02x}"))
+                .replace('#', &format!("{n:x}")))
+            .replace(",pin,", &format!(",pin-192-0-2-{n},"))
         };
         if !before.is_empty() {
             stored.push(own(format!("192.0.2.{n},{before}")));
