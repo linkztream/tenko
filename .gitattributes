@@ -39,6 +39,8 @@
 # HIBP range fixtures reproduce the API response byte for byte, including CRLF line ends.
 crates/tenko-auth/tests/fixtures/hibp/*.txt -text
 crates/tenko-ipam/tests/fixtures/** -text
+# Written by Windows PowerShell: its line ends are CRLF, and that is no stray blank.
+crates/tenko-ipam/tests/fixtures/windows-move-pins.csv whitespace=cr-at-eol
 
 # Data-directory compatibility fixtures: redb files and the format marker, byte for byte.
 *.redb binary

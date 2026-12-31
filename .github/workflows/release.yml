@@ -43,6 +43,7 @@
 #                  against the SHA256SUMS its own release published (its texts are taken from
 #                  the changelog, never from the previous manifest); adds the installers, the
 #                  Windows takeover scripts and their archive (deploy/windows/takeover), the
+#                  script that moves a network from Windows (deploy/windows/move), the
 #                  Proxmox files pinned by tenko-proxmox.sh and the SBOMs to SHA256SUMS, and
 #                  hands the release files on as one artifact, so that the files attested are
 #                  the files published;
@@ -1222,6 +1223,15 @@ jobs:
           test "${#files[@]}" -eq 4
           (cd dist && sha256sum -- "${files[@]}" >> SHA256SUMS)
           sort -k 2 -o dist/SHA256SUMS dist/SHA256SUMS
+      # The move of a network from two Windows DHCP servers: one script, as the repository has
+      # it, listed in SHA256SUMS and so covered by the provenance of `attest`. `publish` puts
+      # the line that checks its digest and starts it in the release notes.
+      - name: The script that moves a network from Windows
+        run: |
+          set -euo pipefail
+          cp deploy/windows/move/Move-Dhcp.ps1 dist/
+          (cd dist && sha256sum -- Move-Dhcp.ps1 >> SHA256SUMS)
+          sort -k 2 -o dist/SHA256SUMS dist/SHA256SUMS
       # L1.9: the SBOMs as release assets, listed in SHA256SUMS like the installers and not in
       # releases.json (release-manifest.mjs ignores them: they are no asset of a platform).
       - name: The SBOMs
@@ -1479,6 +1489,15 @@ jobs:
           pwsh -NoProfile -NonInteractive -File deploy/windows/takeover/build/New-TakeoverRelease.ps1 -Notes -Tag "$TAG" -Script dist/Tenko-Takeover.ps1 >> notes.md
           digest="$(sha256sum dist/Tenko-Takeover.ps1 | cut -d' ' -f1)"
           test "$(grep -c -i -F -e "-eq '${digest}'" notes.md)" -eq 2
+      - name: The first line of the move from Windows
+        # With the digest of the attested Move-Dhcp.ps1 built in; nothing is published without
+        # it and without the script's line in SHA256SUMS (checked above).
+        run: |
+          set -euo pipefail
+          grep -q -E '^[0-9a-f]{64}  Move-Dhcp\.ps1$' dist/SHA256SUMS || { echo "::error::Move-Dhcp.ps1 has no line in SHA256SUMS"; exit 1; }
+          pwsh -NoProfile -NonInteractive -File deploy/windows/move/build/New-MoveNotes.ps1 -Tag "$TAG" -Script dist/Move-Dhcp.ps1 >> notes.md
+          digest="$(sha256sum dist/Move-Dhcp.ps1 | cut -d' ' -f1)"
+          test "$(grep -c -i -F -e "-ne '${digest}'" notes.md)" -eq 1
       # skopeo is on the runner image; installed here only if it is not, in a step without the
       # token, so that no package script runs where the token is.
       - name: skopeo
