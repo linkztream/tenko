@@ -1467,6 +1467,11 @@ fn plant_dead_cookies(engine: &Engine<NetAuthority>, count: u8) {
 /// attempt then has its long time again, whatever the load of the machine.
 async fn ask(engine: &Arc<Engine<NetAuthority>>, n: usize) -> Arc<Resolved> {
     engine.servers().clear();
+    ask_as_measured(engine, n).await
+}
+
+/// As [`ask`], with the figures of the servers as they are.
+async fn ask_as_measured(engine: &Arc<Engine<NetAuthority>>, n: usize) -> Arc<Resolved> {
     let qname = name(&format!("n{n}.example.test")).to_wire();
     engine
         .resolve(Question {
@@ -1711,12 +1716,17 @@ const FORGED: [u8; 4] = [203, 0, 113, 66];
 
 type Says = fn(&Seen) -> Vec<Vec<u8>>;
 
+/// An answer without a cookie, with `address`.
+fn plain_with(seen: &Seen, address: [u8; 4]) -> Vec<Vec<u8>> {
+    let mut answer = Reply::answer().to(&seen.query);
+    let at = answer.len() - address.len();
+    answer[at..].copy_from_slice(&address);
+    vec![answer]
+}
+
 /// An answer without a cookie and with another address than the server gives.
 fn forged(seen: &Seen) -> Vec<Vec<u8>> {
-    let mut answer = Reply::answer().to(&seen.query);
-    let address = answer.len() - FORGED.len();
-    answer[address..].copy_from_slice(&FORGED);
-    vec![answer]
+    plain_with(seen, FORGED)
 }
 
 /// The server's answer without a cookie.
@@ -1893,27 +1903,6 @@ async fn a_missing_cookie_that_tcp_does_not_settle_is_a_malformed_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_tcp_step_after_a_missing_cookie_never_passes_the_resolution_s_clock() {
-    let lab = lab(by_transport(forged, silent)).await;
-    let (net, _) = authority();
-    let qname = wire_name("www.example.test");
-    let query = AuthorityQuery {
-        sends_cookies: true,
-        deadline: in_ms(60_000),
-        clock: in_ms(1_500),
-        ..query_to(lab.addr, &qname)
-    };
-    let started = Instant::now();
-    let mut answer = Vec::new();
-    let error = net
-        .exchange(&query, &mut answer)
-        .await
-        .expect_err("nothing answers over TCP");
-    assert_eq!(error, AuthorityError::Timeout, "the server is not blamed");
-    assert!(started.elapsed() < Duration::from_secs(30));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_truncated_answer_needs_no_cookie() {
     let truncated: Says = |seen| {
         vec![
@@ -2045,21 +2034,57 @@ async fn a_name_is_not_lost_to_a_tcp_answer_that_settles_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_clock_that_ends_the_tcp_step_keeps_the_demand() {
-    let lab = lab(by_transport(forged, silent)).await;
-    // An attempt of ten seconds, a clock of two.
-    // test-lint: allow deadline the clock that ends the wait is what the test checks
-    let engine = engine_within(&lab, 1, Duration::from_secs(20), Duration::from_secs(2));
+async fn a_short_clock_has_room_for_the_query_without_the_demand() {
+    let lab = lab(by_transport(plain, silent)).await;
+    // An attempt of ten seconds and a clock of four: two for TCP, two for the query after it.
+    // test-lint: allow deadline the resolution's clock is what the test checks
+    let engine = engine_within(&lab, 1, Duration::from_secs(20), Duration::from_secs(4));
     know_cookies(&engine, 1);
     let resolved = ask(&engine, 0).await;
-    assert_eq!(resolved.rcode, 2);
-    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp]);
-    // The resolution notes its end a moment after the question got its answer.
-    let state = || engine.infra().server(lab.ip(), Instant::now());
-    let noted = async || state().cookie.is_none();
-    tenko_core::testing::wait_until_async("the kept cookie is dropped", noted).await;
-    assert!(state().sends_cookies);
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    assert_eq!(vias(&lab), [Via::Udp, Via::Tcp, Via::Udp]);
     assert_eq!(failures(&engine, lab.ip()), 0);
+    assert_eq!(ask(&engine, 1).await.rcode, 0);
+    assert_eq!(vias(&lab)[3..], [Via::Udp], "the next question");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lookup_cut_to_one_attempt_has_room_for_the_query_without_the_demand() {
+    // The zone's first server is silent. The address of its second comes from the third, which
+    // stopped sending cookies: asked within the time of one attempt at the first.
+    let [dead, second, third] = [1, 2, 3].map(|last| [127, 0, 0, last]);
+    let lab = fleet(3, Duration::ZERO, true, move |seen| {
+        if seen.server == IpAddr::from(dead) {
+            silent(seen)
+        } else if seen.server == IpAddr::from(second) {
+            plain(seen)
+        } else if seen.via == Via::Udp {
+            plain_with(seen, second)
+        } else {
+            silent(seen)
+        }
+    })
+    .await;
+    let engine = engine(&lab, 1, Duration::from_secs(2));
+    let (now, third) = (Instant::now(), IpAddr::from(third));
+    let infra = engine.infra();
+    let servers = vec![name("ns1.example.test"), name("ns2.other.test")];
+    infra.put_cut(&name("example.test"), servers, 3_600, now);
+    let host = name("ns.other.test");
+    infra.put_addresses(&host, &[(third, 3_600)], AddressOrigin::Glue, now);
+    infra.put_cut(&name("other.test"), vec![host], 3_600, now);
+    infra.update_server(third, now, &mut |state| state.sends_cookies = true);
+    // An attempt at it has the longest time, two seconds: all of the lookup's.
+    let far = Duration::from_millis(500);
+    engine.servers().answered(third, far, now);
+    let resolved = ask_as_measured(&engine, 0).await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    let seen = lab.seen();
+    let asked = seen.iter().filter(|seen| seen.server == third);
+    assert_eq!(
+        asked.map(|seen| seen.via).collect::<Vec<_>>(),
+        [Via::Udp, Via::Tcp, Via::Udp]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

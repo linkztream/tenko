@@ -18,8 +18,8 @@
 //!   once over TCP (RFC 7873 section 5.3); a timeout is never a reason to drop EDNS
 //!   (RFC 8906). At most [`EXCHANGE_QUERIES`] queries, whatever the server mixes.
 //! - **TCP**: a connection per exchange, length-prefixed, within the deadline; after a
-//!   refused or a missing cookie within the time of an attempt of its own, which the
-//!   resolution's clock ends.
+//!   refused or a missing cookie within the time of an attempt of its own: after a refused
+//!   one the resolution's clock ends it, after a missing one half of what that has left.
 //! - **Cookies**: an answer to a query with a client cookie whose cookie option carries
 //!   another client cookie is not ours (RFC 7873 section 5.3): ignored on UDP, malformed on
 //!   TCP. From a server that is known to send cookies, or to a query that carried a server
@@ -339,7 +339,11 @@ impl NetAuthority {
             query.count();
             let started = Instant::now();
             if tcp {
-                let deadline = if refusals > 0 || *missing {
+                let deadline = if *missing {
+                    // The other half is for the engine's query without the demand.
+                    let left = query.clock.saturating_duration_since(started);
+                    started + attempt.min(left / 2)
+                } else if refusals > 0 {
                     (started + attempt).min(query.clock)
                 } else {
                     query.deadline
@@ -424,8 +428,6 @@ impl Authority for NetAuthority {
         tracing::debug!(server = %query.server, "no server cookie over UDP: asked over TCP");
         match result {
             Ok(_) if matches!(full_rcode(answer), Some(NOERROR | NXDOMAIN)) => result,
-            // The resolution's clock ended the wait: that proves nothing about the server.
-            Err(AuthorityError::Timeout) if Instant::now() >= query.clock => result,
             _ => Err(AuthorityError::Malformed("no cookie")),
         }
     }

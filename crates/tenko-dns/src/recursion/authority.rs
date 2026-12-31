@@ -127,7 +127,8 @@ pub struct AuthorityQuery<'a> {
     /// The answer must be in before this.
     pub deadline: Instant,
     /// When the resolution's clock ends: a TCP step after a refused or a missing cookie has
-    /// the time of an attempt of its own, past `deadline` but never past this.
+    /// the time of an attempt of its own, past `deadline` but never past this, after a
+    /// missing one at most half of what is left until this.
     pub clock: Instant,
     /// Counts the queries of the exchange, also of one that fails.
     pub sent: &'a AtomicU16,
