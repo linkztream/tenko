@@ -180,7 +180,7 @@ impl Planner<'_> {
         if let Some(was) = was.filter(|was| was.id != host && !was.meta.is_deleted()) {
             let (ip, name) = (address.ip, was.name);
             let message = format!(
-                "{ip} is taken from host {name}; if the address is set on the device itself, the device goes on using it until somebody changes it there"
+                "{ip} is taken from host {name}; if the address is set on the device itself, change it there too: until then two devices can have the same address"
             );
             let params = [("ip", ip.to_string()), ("host", name.to_string())];
             let code = dhcp_codes::RESERVATION_OTHER_HOST;

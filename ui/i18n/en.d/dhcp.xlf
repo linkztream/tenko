@@ -1617,7 +1617,7 @@
         <segment><source>{host} has both {gets} and {ip} reserved in this network, but DHCP gives a device only one of them. It gets {gets}, never {ip}. Remove the address that you do not want.</source></segment>
       </unit>
       <unit id="errors.dhcp.reservation.other_host">
-        <segment><source>{ip} is taken from {host}. If the address is set on the device itself, {host} goes on using it until somebody changes it there, and two devices can then have the same address.</source></segment>
+        <segment><source>{ip} is taken from {host}. If the address is set on the device itself, change it there too: until then two devices can have the same address.</source></segment>
       </unit>
       <unit id="errors.dhcp.store_refused">
         <segment><source>The store refused the lease write. Try again shortly.</source></segment>

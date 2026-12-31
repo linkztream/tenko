@@ -642,7 +642,7 @@ mod tests {
     /// Every warning of the plan is printed by its message, whatever its code.
     #[test]
     fn the_answer_prints_the_warnings_of_the_plan() {
-        let taken = "192.0.2.20 is taken from host nas01; if the address is set on the device itself, the device goes on using it until somebody changes it there";
+        let taken = "192.0.2.20 is taken from host nas01; if the address is set on the device itself, change it there too: until then two devices can have the same address";
         let answer = json!({ "dry_run": true, "warnings": [
             { "code": "dhcp.reservation.leased", "message": "192.0.2.20 is held" },
             { "code": "dhcp.reservation.other_host", "message": taken }

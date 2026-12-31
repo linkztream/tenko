@@ -748,7 +748,7 @@ describe("from the lease list", () => {
     expect(printerMode()).toBe("reserved");
   });
 
-  const taken = "192.0.2.30 is taken from printer-1. If the address is set on the device itself, printer-1 goes on using it until somebody changes it there, and two devices can then have the same address.";
+  const taken = "192.0.2.30 is taken from printer-1. If the address is set on the device itself, change it there too: until then two devices can have the same address.";
 
   /** The box that asks when the address of printer-1 is reserved for a new host. */
   async function takeFromPrinter(d: HTMLElement): Promise<HTMLElement> {
@@ -778,6 +778,8 @@ describe("from the lease list", () => {
     const done = await within(d).findByTestId("reserve-done");
     expect(within(done).getByTestId("reserve-warning").textContent).toBe(taken);
     expect(applied(writes())).toHaveLength(1);
+    await setLocale("sv");
+    expect(within(done).getByTestId("reserve-warning").textContent).toBe("192.0.2.30 tas från printer-1. Om adressen är inställd i själva enheten måste den ändras där också. Till dess kan två enheter ha samma adress.");
   });
 
   it("says in one box that another host has the address and another device has it on lease", async () => {

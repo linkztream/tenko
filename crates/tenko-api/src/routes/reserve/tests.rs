@@ -649,7 +649,7 @@ async fn a_dynamic_host_with_its_own_lease_is_warned_of_twice_without_a_contradi
     assert_eq!(told.len(), 1, "{}", reply.body);
     assert_eq!(
         told[0]["message"],
-        "192.0.2.80 is taken from host laptop; if the address is set on the device itself, the device goes on using it until somebody changes it there"
+        "192.0.2.80 is taken from host laptop; if the address is set on the device itself, change it there too: until then two devices can have the same address"
     );
     let warnings = reply.body["warnings"].as_array().expect("warnings");
     assert!(
