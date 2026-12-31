@@ -391,7 +391,7 @@ function AllowChips(props: { draft: TransferDraft; disabled: boolean }) {
         <For each={free()}>{(a) => <option value={a.id}>{a.name}</option>}</For>
       </select>
       <span class="help" id="dns-f-allow-help">
-        {t("dns.transfer.allow_help")} {t("dns.transfer.windows_secondary")}
+        {t("dns.transfer.allow_help")}
       </span>
     </div>
   );
@@ -417,6 +417,11 @@ function TransferSection(props: { zone: Zone; draft: TransferDraft; errors: Reco
         </Show>
       </Show>
       <AllowChips draft={props.draft} disabled={props.disabled} />
+      <Show when={props.draft.allow().length > 0}>
+        <p class="muted" data-testid="transfer-windows-secondary">
+          {t("dns.transfer.windows_secondary")}
+        </p>
+      </Show>
       <Show when={props.draft.allow().length >= 2}>
         <p class="muted" data-testid="transfer-deny-wins">
           {t("dns.transfer.deny_wins")}

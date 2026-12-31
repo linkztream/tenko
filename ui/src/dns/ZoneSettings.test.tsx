@@ -71,10 +71,16 @@ describe("the transfer section of a primary zone", () => {
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
-  it("says at the access lists which records keep the zone from a Windows secondary", async () => {
+  it("says which records keep the zone from a Windows secondary while an access list is chosen, on a line of its own", async () => {
     const { form } = await settings(PRIMARY);
+    const words = () => within(form).queryByTestId("transfer-windows-secondary")?.textContent;
+    expect(words()).toContain("A Windows DNS server cannot fetch a zone that holds SVCB, HTTPS or CAA records.");
+    // A screen reader hears at the select what the lists do, and no more.
     const help = document.getElementById(input(form, "field-allow-add").getAttribute("aria-describedby") ?? "");
-    expect(help?.textContent).toContain("A Windows DNS server cannot fetch a zone that holds SVCB, HTTPS or CAA records.");
+    expect(help?.textContent?.trim()).toBe("Hosts and keys that match one of these lists may ask for a transfer of the zone.");
+    fireEvent.click(within(form).getByTestId("transfer-allow-remove"));
+    expect(within(form).getByTestId("transfer-allow-none")).toBeTruthy();
+    expect(words()).toBeUndefined();
   });
 
   it("sends one PATCH with the transfer policy and the catalog flag", async () => {
