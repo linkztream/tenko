@@ -158,6 +158,17 @@ describe("the shell without IPAM", () => {
     expect(await axeViolations(page, { disable: ["region"] })).toEqual([]);
   });
 
+  it("opens the findings that the counts lead to while Discovery is off", async () => {
+    await openShell("/discovery", () => {
+      mockUpdates.modules.running = ["ipam", "dns", "dhcp"];
+      mockUpdates.modules.configured = ["ipam", "dns", "dhcp"];
+    });
+    await waitFor(() => expect(railNames().some((n) => n.startsWith("Topology"))).toBe(false));
+    expect((await screen.findByTestId("status-findings-review")).getAttribute("href")).toBe("/discovery?severity=review");
+    expect(screen.getByTestId("area-child")).toBeTruthy();
+    expect(screen.queryByTestId("page-module-disabled")).toBeNull();
+  });
+
   it("shows the area of a module that runs", async () => {
     await openShell("/dns", withoutIpam);
     await screen.findByTestId("area-child");

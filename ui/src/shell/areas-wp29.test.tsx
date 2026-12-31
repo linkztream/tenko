@@ -1,7 +1,7 @@
 // The areas of discovery, connectors and nodes in the whole application: their routes resolve
 // to the right page (a static path wins over the proposal id of /discovery/:id), the G chords
 // reach them, and the discovery area follows the discovery module.
-import { fireEvent, screen, waitFor } from "@solidjs/testing-library";
+import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it } from "vitest";
 import { RECONCILE_IDS } from "../api/mock/reconcile-store";
 import { renderApp } from "../app/testing/app";
@@ -56,10 +56,17 @@ describe("the WP2.9 areas", () => {
     expect(await screen.findByTestId("page-discovery", {}, { timeout: 5000 })).toBeTruthy();
   });
 
-  it("keep discovery out of reach while its module is off", async () => {
-    await renderApp("/discovery");
-    setModulesForTest(["ipam", "dns", "dhcp"]);
-    await waitFor(() => expect(screen.queryByTestId("page-discovery")).toBeNull());
+  it("keep discovery out of reach while its module is off, but for the findings that the counts lead to", async () => {
+    const app = await renderApp("/discovery/observations", { modules: ["ipam", "dns", "dhcp"] });
+    await screen.findByTestId("page-module-disabled");
+    expect(screen.queryByTestId("page-discovery-observations")).toBeNull();
+    fireEvent.click(await screen.findByTestId("status-findings-review"));
+    await waitFor(() => expect(app.location()).toBe("/discovery?severity=review"));
+    const page = await screen.findByTestId("page-discovery");
+    expect(within(page).getByRole("heading", { level: 1 }).textContent).toBe("Findings");
+    await waitFor(() => expect(within(page).getAllByTestId("row").length).toBeGreaterThan(0));
+    // No tab leads to a page that is off.
+    expect(screen.queryByTestId("discovery-nav")).toBeNull();
     const rail = screen.getByRole("navigation", { name: "Main" });
     expect(rail.textContent).not.toContain("Discovery");
     expect(rail.textContent).toContain("Connectors");

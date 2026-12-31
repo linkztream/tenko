@@ -35,6 +35,7 @@ import { t } from "../i18n";
 import { useWriteToast } from "../ipam/plan/PlanDialog";
 import { useCommands } from "../shell/commands";
 import { useFindings } from "../shell/findings";
+import { moduleRunning } from "../updates/modules";
 import { isDecider } from "./access";
 import { getProposal, reconcileNow, rejectProposal, type Proposal, type ReconcileReport } from "./api";
 import { ReconcileReportDialog, RejectDialog } from "./dialogs";
@@ -209,6 +210,7 @@ export default function FindingsView() {
       group: "goto",
       icon: "proposal",
       label: () => t("discovery.nav.proposals"),
+      when: () => moduleRunning("discovery"),
       run: () => navigate(paths.proposals()),
     },
     {
@@ -216,6 +218,7 @@ export default function FindingsView() {
       group: "goto",
       icon: "search",
       label: () => t("discovery.nav.observations"),
+      when: () => moduleRunning("discovery"),
       run: () => navigate(paths.observations()),
     },
   ]);
@@ -257,7 +260,7 @@ export default function FindingsView() {
   return (
     <div class="page discovery-page findings-page" data-testid="page-discovery">
       <PageHeader
-        title={t("shell.nav.discovery")}
+        title={t(moduleRunning("discovery") ? "shell.nav.discovery" : "discovery.nav.findings")}
         sub={<span data-testid="discovery-facts">{facts()}</span>}
         info={<p>{t("discovery.findings.info")}</p>}
         actions={
@@ -268,7 +271,7 @@ export default function FindingsView() {
             </button>
           </Show>
         }
-        tabs={<DiscoveryNav />}
+        tabs={moduleRunning("discovery") ? <DiscoveryNav /> : undefined}
       />
       <FilterBar label={t("discovery.findings.filter.label")} placeholder={t("discovery.findings.filter.placeholder")} value={text()} onInput={setText} columns={columnState}>
         <span class="divider" />
