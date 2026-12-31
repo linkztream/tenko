@@ -62,14 +62,26 @@ test("a scope that is off says whether its network's requests reach Tenko", asyn
   await page.keyboard.press("Space");
   await expect(save).toBeInViewport({ ratio: 1 });
   await expect(page.getByTestId("scope-unsaved")).toHaveText("Inte sparat än");
-  for (const field of ["lease-inherit", "authoritative", "server_id", "shared_network", "restricted"]) {
-    await page.keyboard.press("Tab");
-    await expect(page.getByTestId(`field-${field}`)).toBeFocused();
-    expect(await page.getByTestId(`field-${field}`).evaluate((el) => {
-      const box = el.getBoundingClientRect();
-      return el.contains(document.elementFromPoint(box.left + box.width / 2, box.bottom - 1));
-    }), field).toBe(true);
-  }
+  const uncovered = async () => {
+    for (const field of ["lease-inherit", "authoritative", "server_id", "shared_network", "restricted"]) {
+      await page.keyboard.press("Tab");
+      await expect(page.getByTestId(`field-${field}`)).toBeFocused();
+      expect(await page.getByTestId(`field-${field}`).evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(box.left + box.width / 2, box.bottom - 1));
+      }), field).toBe(true);
+    }
+  };
+  await uncovered();
+  // Another person changed the scope: the refusal stands beside the Save that was pressed, and covers no field either.
+  await api.patch(`/dhcp/scopes/${prefix.id}`, { description: "Kontoret, plan 2" });
+  await save.click();
+  await expect(page.getByTestId("error-notice")).toHaveAttribute("data-code", "sys.store.precondition_failed");
+  await expect(page.getByTestId("error-notice")).toBeInViewport({ ratio: 1 });
+  await page.getByTestId("field-enabled").focus();
+  await uncovered();
+  await page.reload();
+  await page.getByTestId("field-enabled").check();
   await save.click();
   await expect(page.getByTestId("scope-state")).toHaveAttribute("data-key", "on");
   await expect(block.getByTestId("heard-inactive")).toHaveCount(0);

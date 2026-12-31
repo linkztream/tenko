@@ -13,6 +13,8 @@
 /* A change that is not saved keeps the Save of its form in view, and the page scrolls a field that takes the focus clear of it. */
 .dhcp-actions.unsaved { position: sticky; inset-block-end: 0; z-index: var(--z-sticky); background: var(--bg); border-block-start: 1px solid var(--line); }
 .dhcp-page:has(.dhcp-actions.unsaved) { scroll-padding-block-end: 64px; }
+.dhcp-page:has(.dhcp-actions.unsaved > .note) { scroll-padding-block-end: 160px; }
+.dhcp-actions > .note { flex-basis: 100%; }
 .dhcp-set-body { display: grid; gap: var(--sp-5); max-width: 760px; }
 .dhcp-kv dd { margin: 0; }
 .dhcp-heard { display: grid; gap: var(--sp-2); margin: 0; max-width: 72ch; }

@@ -134,6 +134,10 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
   };
   const unsaved = () => Object.values(drafted()).some((part) => Object.keys(part).length > 0);
 
+  let form!: HTMLFormElement;
+  /** Save is in view when the field it refuses may not be. */
+  const toInvalid = () => form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+
   const save = async (event: Event) => {
     event.preventDefault();
     if (busy() || !writable()) return;
@@ -141,7 +145,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
     setErrors(e);
     setLeaseErrors(le);
     setError(undefined);
-    if (Object.keys(e).length > 0 || Object.keys(le).length > 0) return;
+    if (Object.keys(e).length > 0 || Object.keys(le).length > 0) return toInvalid();
     if (Object.keys(patch).length === 0) {
       toast({ kind: "info", title: t("dhcp.scope.unchanged") });
       return;
@@ -154,8 +158,10 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
       props.onSaved(next);
     } catch (err) {
       const fields = fieldErrors(err);
-      if (hasField(fields, ["server_id", "shared_network", "description", "lease"])) setErrors(fields);
-      else setError(err);
+      if (hasField(fields, ["server_id", "shared_network", "description", "lease"])) {
+        setErrors(fields);
+        toInvalid();
+      } else setError(err);
     } finally {
       setBusy(false);
     }
@@ -164,7 +170,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
   const lockedAuth = () => shown().authoritative !== undefined && shown().authoritative !== null;
   return (
     <>
-      <form class="page-body dhcp-form" data-testid="scope-settings" onSubmit={(ev) => void save(ev)} novalidate>
+      <form ref={form} class="page-body dhcp-form" data-testid="scope-settings" onSubmit={(ev) => void save(ev)} novalidate>
         <section class="page-section" aria-labelledby="dhcp-scope-title">
           <h2 id="dhcp-scope-title">{t("dhcp.scope.settings")}</h2>
           <Check id="enabled" label={t("dhcp.scope.field.enabled")} checked={enabled()} onChange={setEnabled} disabled={!writable()} help={t("dhcp.scope.field.enabled_help")} />
@@ -216,7 +222,15 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
             </Field>
           </Show>
           <Field id="shared_network" label={t("dhcp.scope.field.shared_network")} error={errorFor(errors(), "shared_network")}>
-            <select id="dhcp-f-shared_network" class="select" disabled={!writable()} data-testid="field-shared_network" onChange={(ev) => setNetwork(ev.currentTarget.value)}>
+            <select
+              id="dhcp-f-shared_network"
+              class="select"
+              disabled={!writable()}
+              aria-invalid={errorFor(errors(), "shared_network") ? "true" : undefined}
+              aria-describedby={describedBy("shared_network", errorFor(errors(), "shared_network"))}
+              data-testid="field-shared_network"
+              onChange={(ev) => setNetwork(ev.currentTarget.value)}
+            >
               <option value="" selected={network() === ""}>
                 {t("dhcp.scope.shared_none")}
               </option>
@@ -262,7 +276,16 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
             </fieldset>
           </Show>
           <Field id="description" label={t("dhcp.field.description")} error={errorFor(errors(), "description")}>
-            <input id="dhcp-f-description" class="input" value={description()} disabled={!writable()} data-testid="field-description" onInput={(ev) => setDescription(ev.currentTarget.value)} />
+            <input
+              id="dhcp-f-description"
+              class="input"
+              value={description()}
+              disabled={!writable()}
+              aria-invalid={errorFor(errors(), "description") ? "true" : undefined}
+              aria-describedby={describedBy("description", errorFor(errors(), "description"))}
+              data-testid="field-description"
+              onInput={(ev) => setDescription(ev.currentTarget.value)}
+            />
           </Field>
           {/* WP8.6: the DDNS settings have their own tab. */}
           <p class="muted" data-testid="scope-ddns" data-key={props.scope.ddns?.enabled ? "on" : "off"}>
@@ -271,9 +294,9 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
               {t("dhcp.scope.ddns_link")}
             </A>
           </p>
-          <ErrorNotice error={error()} />
           <Show when={writable()}>
             <div class="dhcp-actions" classList={{ unsaved: unsaved() }}>
+              <ErrorNotice error={error()} />
               <button type="submit" class="btn primary" disabled={busy()} data-testid="scope-save">
                 {t("dhcp.scope.save")}
               </button>

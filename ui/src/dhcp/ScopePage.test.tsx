@@ -293,7 +293,39 @@ describe("the settings tab", () => {
     fireEvent.click(screen.getByTestId("scope-save"));
     const notice = await screen.findByTestId("error-notice");
     expect(notice.dataset.code).toBe("sys.store.precondition_failed");
+    // Beside Save, which stays in view: at the end of the form it would be out of sight.
+    expect(screen.getByTestId("scope-save").parentElement!.contains(notice)).toBe(true);
     expect(lan().description).toBe("House LAN");
+  });
+
+  it("goes to the field that is refused, by the form or by the server", async () => {
+    open();
+    await loaded();
+    const save = screen.getByTestId("scope-save");
+    for (const [field, wrong] of [["lease-default", "3x"], ["server_id", "192.0.2"]] as const) {
+      const input = screen.getByTestId<HTMLInputElement>(`field-${field}`);
+      const right = input.value;
+      change(`field-${field}`, wrong);
+      save.focus();
+      fireEvent.click(save);
+      expect(document.activeElement).toBe(input);
+      change(`field-${field}`, right);
+    }
+    for (const field of ["shared_network", "description"]) {
+      server.use(
+        http.patch("/api/v1/dhcp/scopes/:prefix", () =>
+          HttpResponse.json(
+            { type: "about:blank", title: "No", status: 422, detail: "no", code: "sys.validation", params: {}, errors: [{ field, code: "sys.validation", params: {} }] },
+            { status: 422, headers: { "content-type": "application/problem+json" } },
+          ),
+        ),
+      );
+      change("field-description", `Changed for ${field}`);
+      save.focus();
+      fireEvent.click(save);
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId(`field-${field}`)));
+      expect(screen.queryByTestId("error-notice")).toBeNull();
+    }
   });
 
   it.each([
