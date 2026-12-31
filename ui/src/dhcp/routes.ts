@@ -13,6 +13,7 @@ const placeholder = lazy(withPacks(PACKS, () => import("./DhcpPage")));
 
 export const routes: AppRoute[] = [
   { path: "/dhcp", component: lazy(withPacks(GRID, () => import("./ScopesPage"))), title: "dhcp.scopes.title" },
+  { path: "/dhcp/from-windows", component: lazy(withPacks(PACKS, () => import("./windows/FromWindowsPage"))), title: "dhcp.windows.title" },
   { path: "/dhcp/scopes/:prefix/:tab?", component: lazy(withPacks(GRID, () => import("./ScopePage"))), title: "dhcp.scope.title" },
   { path: "/dhcp/shared-networks", component: lazy(withPacks(GRID, () => import("./SharedNetworksPage"))), title: "dhcp.shared_networks.title" },
   { path: "/dhcp/options", component: lazy(withPacks(GRID, () => import("./options/OptionsPage"))), title: "dhcp.options.title" },

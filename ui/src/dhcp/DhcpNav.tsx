@@ -14,7 +14,7 @@ interface Tab {
 }
 
 const TABS: readonly Tab[] = [
-  { id: "scopes", href: dhcpPaths.scopes(), label: "dhcp.nav.scopes", match: (p) => p === "/dhcp" || p.startsWith("/dhcp/scopes") },
+  { id: "scopes", href: dhcpPaths.scopes(), label: "dhcp.nav.scopes", match: (p) => p === "/dhcp" || p === dhcpPaths.fromWindows() || p.startsWith("/dhcp/scopes") },
   { id: "shared-networks", href: dhcpPaths.sharedNetworks(), label: "dhcp.nav.shared_networks", match: (p) => p.startsWith("/dhcp/shared-networks") },
   { id: "options", href: dhcpPaths.options(), label: "dhcp.nav.options", match: (p) => p.startsWith("/dhcp/options") },
   { id: "classes", href: dhcpPaths.classes(), label: "dhcp.nav.classes", match: (p) => p.startsWith("/dhcp/classes") },

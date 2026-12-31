@@ -308,3 +308,34 @@ describe("language", () => {
     );
   });
 });
+
+describe("the way to Move from Windows", () => {
+  const link = (testid: string) => screen.queryByTestId(testid)?.getAttribute("href");
+
+  it("stands beside New scope", async () => {
+    open();
+    await loaded("dhcp-scopes");
+    expect(link("dhcp-from-windows")).toBe("/dhcp/from-windows");
+    expect(link("dhcp-from-windows-empty")).toBeUndefined();
+  });
+
+  it("stands in the empty list too, for whoever may write DHCP", async () => {
+    dhcpState().scopes = [];
+    open();
+    await screen.findByTestId("dhcp-scopes-empty");
+    expect(link("dhcp-from-windows-empty")).toBe("/dhcp/from-windows");
+  });
+
+  it("is not there for a viewer, nor for an operator whose grants cover some networks", async () => {
+    await signInWithRoles(["viewer"]);
+    dhcpState().scopes = [];
+    const view = open();
+    await screen.findByTestId("dhcp-scopes-empty");
+    expect([link("dhcp-from-windows"), link("dhcp-from-windows-empty")]).toEqual([undefined, undefined]);
+    view.unmount();
+    await signInScopedOperator();
+    open();
+    await screen.findByTestId("page-dhcp-scopes");
+    expect(link("dhcp-from-windows")).toBeUndefined();
+  });
+});

@@ -1,0 +1,125 @@
+// Row P1 of the page Move from Windows: what is not the file, or a part of it, is refused with the
+// name of the field, whoever wrote it; and the bytes that Windows PowerShell 5.1 writes are read.
+import { describe, expect, it } from "vitest";
+import { addressesOf, readMoveFile } from "./file";
+import { CONTENT, moveFile } from "./testkit";
+
+/** What Windows PowerShell 5.1 (5.1.26100) wrote with ConvertTo-Json and Set-Content -Encoding UTF8: a byte order mark, CRLF, escaped markup and a letter outside ASCII. */
+const WINDOWS_POWERSHELL = [
+  "77u/ew0KICAgICJmb3JtYXQiOiAgInRlbmtvLWRoY3AtbW92ZS8xIiwNCiAgICAibWFkZSI6ICAiMjAyNi0xMi0zMVQxODowMDowMFoiLA0KICAgICJuZXR3b3JrIjogICIyMDMuMC4xMTMuMjI0Lz",
+  "I3IiwNCiAgICAibmFtZSI6ICAiS29udG9yZXQgXHUwMDI2IHbDpW5pbmcgXHUwMDNjMlx1MDAzZSIsDQogICAgInBvb2wiOiAgew0KICAgICAgICAgICAgICAgICAiZmlyc3QiOiAgIjIwMy4wLjEx",
+  "My4yNDAiLA0KICAgICAgICAgICAgICAgICAibGFzdCI6ICAiMjAzLjAuMTEzLjI1MCINCiAgICAgICAgICAgICB9LA0KICAgICJsZWFzZV9zZWNzIjogIDI4ODAwLA0KICAgICJvcHRpb25zIjogIF",
+  "sNCiAgICAgICAgICAgICAgICAgICAgew0KICAgICAgICAgICAgICAgICAgICAgICAgImNvZGUiOiAgMywNCiAgICAgICAgICAgICAgICAgICAgICAgICJkYXRhIjogICJDQjAwNzFFMSINCiAgICAg",
+  "ICAgICAgICAgICAgICAgfSwNCiAgICAgICAgICAgICAgICAgICAgew0KICAgICAgICAgICAgICAgICAgICAgICAgImNvZGUiOiAgNiwNCiAgICAgICAgICAgICAgICAgICAgICAgICJkYXRhIjogIC",
+  "JjMDAwMDIzNWM2MzM2NDM1Ig0KICAgICAgICAgICAgICAgICAgICB9LA0KICAgICAgICAgICAgICAgICAgICB7DQogICAgICAgICAgICAgICAgICAgICAgICAiY29kZSI6ICAxNSwNCiAgICAgICAg",
+  "ICAgICAgICAgICAgICAgICJkYXRhIjogICI2NTc4NjE2ZDcwNmM2NTJlNzQ2NTczNzQiDQogICAgICAgICAgICAgICAgICAgIH0sDQogICAgICAgICAgICAgICAgICAgIHsNCiAgICAgICAgICAgIC",
+  "AgICAgICAgICAgICJjb2RlIjogIDQyLA0KICAgICAgICAgICAgICAgICAgICAgICAgImRhdGEiOiAgImMwMDAwMjNjIg0KICAgICAgICAgICAgICAgICAgICB9DQogICAgICAgICAgICAgICAgXSwN",
+  "CiAgICAibGVmdCI6ICBbDQogICAgICAgICAgICAgICAgIHsNCiAgICAgICAgICAgICAgICAgICAgICJjb2RlIjogIDQzLA0KICAgICAgICAgICAgICAgICAgICAgImxldmVsIjogICJzZXJ2ZXIiLA",
+  "0KICAgICAgICAgICAgICAgICAgICAgInJlYXNvbiI6ICAiYmluYXJ5Ig0KICAgICAgICAgICAgICAgICB9DQogICAgICAgICAgICAgXQ0KfQ0K",
+].join("");
+
+const bytes = Uint8Array.from(atob(WINDOWS_POWERSHELL), (c) => c.charCodeAt(0));
+const UNREAD = { problem: { kind: "unread" } };
+const field = (name: string) => ({ problem: { kind: "field", field: name } });
+const without = (name: string) => JSON.stringify(Object.fromEntries(Object.entries(CONTENT).filter(([key]) => key !== name)));
+
+describe("the file of the script", () => {
+  it.each([
+    ["with a byte order mark", bytes],
+    ["without one", bytes.slice(3)],
+  ])("is read as Windows PowerShell 5.1 wrote it, %s", async (_, content) => {
+    expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    expect(await readMoveFile(new File([content], "tenko-prepare.json"))).toEqual({
+      file: { ...CONTENT, name: "Kontoret & våning <2>", left: [{ code: 43, level: "server", reason: "binary" }] },
+    });
+  });
+
+  it("says the addresses of an option, and none when they are cut", () => {
+    expect(addressesOf("c0000235c6336435")).toEqual(["192.0.2.53", "198.51.100.53"]);
+    expect(addressesOf("c0000235c633")).toEqual([]);
+  });
+});
+
+describe("P1: a file that is not read", () => {
+  it.each(["pins.csv", "pins-preview (1).CSV"])("%s is for the import page", async (name) => {
+    expect(await readMoveFile(moveFile({}, name))).toEqual({ problem: { kind: "list" } });
+  });
+
+  it.each([
+    ["empty", ""],
+    ["a text", "IN TENKO, BEFORE THE EVENING"],
+    ["cut in the middle", JSON.stringify(CONTENT).slice(0, 200)],
+    ["no object", "[]"],
+    ["null", "null"],
+    ["a hundred thousand lists deep and cut", "[".repeat(100_000)],
+    ["a hundred thousand lists deep", "[".repeat(100_000) + "]".repeat(100_000)],
+  ])("is refused: %s", async (_, content) => {
+    expect(await readMoveFile(moveFile(content))).toEqual(UNREAD);
+  });
+
+  it("is refused in UTF-16, as Windows PowerShell writes with >", async () => {
+    const text = JSON.stringify(CONTENT);
+    const wide = new Uint8Array([0xff, 0xfe, ...[...text].flatMap((c) => [c.charCodeAt(0), 0])]);
+    expect(await readMoveFile(new File([wide], "tenko-prepare.json"))).toEqual(UNREAD);
+  });
+
+  it("is refused by its size, before its content is read", async () => {
+    const good = JSON.stringify(CONTENT);
+    const full = moveFile(good.padEnd(256 * 1024, " "));
+    expect((await readMoveFile(full)).file).toBeDefined();
+    const large = moveFile(good.padEnd(256 * 1024 + 1, " "));
+    large.arrayBuffer = () => Promise.reject(new Error("it was read"));
+    expect(await readMoveFile(large)).toEqual(UNREAD);
+  });
+
+  it.each(Object.keys(CONTENT))("names the field %s when it is missing", async (name) => {
+    expect(await readMoveFile(moveFile(without(name)))).toEqual(field(name));
+  });
+
+  it.each([
+    ["format", { format: "tenko-dhcp-move/2" }],
+    ["made", { made: "2026-12-31 18:00" }],
+    ["made", { made: "2026-13-31T18:00:00Z" }],
+    ["network", { network: "203.0.113.225/27" }],
+    ["network", { network: "203.0.0.0/7" }],
+    ["network", { network: "203.0.113.224/31" }],
+    ["network", { network: "2001:db8::/64" }],
+    ["network", { network: 5 }],
+    ["name", { name: "Office\u202e" }],
+    ["name", { name: "Office\nSecond line" }],
+    ["name", { name: "x".repeat(65) }],
+    ["pool", { pool: ["203.0.113.240", "203.0.113.250"] }],
+    ["pool.first", { pool: { first: "203.0.113.999", last: "203.0.113.250" } }],
+    ["pool.last", { pool: { first: "203.0.113.240" } }],
+    ["pool.size", { pool: { ...CONTENT.pool, size: 11 } }],
+    ["pool", { pool: { first: "203.0.113.240", last: "192.0.2.1" } }],
+    ["pool", { pool: { first: "203.0.113.200", last: "203.0.113.250" } }],
+    ["pool", { pool: { first: "203.0.113.250", last: "203.0.113.240" } }],
+    ["lease_secs", { lease_secs: 59 }],
+    ["lease_secs", { lease_secs: 31_536_001 }],
+    ["lease_secs", { lease_secs: "28800" }],
+    ["lease_secs", { lease_secs: 3600.5 }],
+    ["options", { options: { code: 3, data: "cb0071e1" } }],
+    ["options", { options: Array.from({ length: 65 }, (_, i) => ({ code: i + 100, data: "00" })) }],
+    ["options", { options: [CONTENT.options[2], CONTENT.options[2]] }],
+    ["options[0].code", { options: [{ code: 0, data: "00" }] }],
+    ["options[0].code", { options: [{ code: 255, data: "00" }] }],
+    ["options[1].data", { options: [CONTENT.options[0], { code: 15, data: "" }] }],
+    ["options[0].data", { options: [{ code: 15, data: "abc" }] }],
+    ["options[0].data", { options: [{ code: 15, data: "00".repeat(256) }] }],
+    ["options[0].data", { options: [{ code: 3, data: "cb0071" }] }],
+    ["options[0].name", { options: [{ code: 3, data: "cb0071e1", name: "Router" }] }],
+    ["options[0]", { options: [null] }],
+    ["left", { left: Array.from({ length: 257 }, () => ({ code: 43, level: "server", reason: "binary" })) }],
+    ["left[0].level", { left: [{ code: 43, level: "toString", reason: "binary" }] }],
+    ["left[0].reason", { left: [{ code: 43, level: "server", reason: "other" }] }],
+    ["servers", { servers: ["one", "two"] }],
+  ])("names the field %s of %j", async (name, change) => {
+    expect(await readMoveFile(moveFile(change as Parameters<typeof moveFile>[0]))).toEqual(field(name));
+  });
+
+  it("names an unknown field that hides behind the prototype, and no more of a long name than a line", async () => {
+    expect(await readMoveFile(moveFile(JSON.stringify(CONTENT).replace("{", '{"__proto__":{},')))).toEqual(field("__proto__"));
+    expect(await readMoveFile(moveFile({ ["y".repeat(5000)]: 1 } as never))).toEqual(field("y".repeat(64)));
+  });
+});

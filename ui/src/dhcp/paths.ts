@@ -10,6 +10,8 @@ export const DHCP_SETTINGS_PATH = "/settings/dhcp";
 
 export const dhcpPaths = {
   scopes: () => "/dhcp",
+  /** A scope from the file of a Windows DHCP server. */
+  fromWindows: () => "/dhcp/from-windows",
   scope: (prefix: string, tab?: ScopeTab) => (tab && tab !== "settings" ? `/dhcp/scopes/${seg(prefix)}/${tab}` : `/dhcp/scopes/${seg(prefix)}`),
   sharedNetworks: () => "/dhcp/shared-networks",
   options: () => "/dhcp/options",

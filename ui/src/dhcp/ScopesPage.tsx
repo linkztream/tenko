@@ -21,6 +21,13 @@ import { CreateScopeDialog, DeleteScopeDialog } from "./ScopeDialogs";
 import { UtilizationBar } from "./UtilizationBar";
 import "./dhcp.css";
 
+/** To the page that makes a scope from the file of a Windows DHCP server. */
+const FromWindows = (props: { testid: string }) => (
+  <A class="btn" href={dhcpPaths.fromWindows()} data-testid={props.testid}>
+    {t("dhcp.windows.title")}
+  </A>
+);
+
 export default function ScopesPage() {
   const navigate = useNavigate();
   const [dialog, setDialog] = createSignal<{ kind: "create" } | { kind: "delete"; scope: Scope } | null>(null);
@@ -98,6 +105,7 @@ export default function ScopesPage() {
         sub={t("dhcp.scopes.sub")}
         actions={
           <Show when={mayWriteDhcp() && !blocked()}>
+            <FromWindows testid="dhcp-from-windows" />
             <button type="button" class="btn primary" data-testid="dhcp-scope-create" onClick={() => setDialog({ kind: "create" })}>
               <Icon name="plus" />
               {t("dhcp.scope.create")}
@@ -133,6 +141,9 @@ export default function ScopesPage() {
               <div class="empty" data-testid="dhcp-scopes-empty">
                 <h3>{t("dhcp.scopes.empty")}</h3>
                 <p>{t("dhcp.scopes.empty_body")}</p>
+                <Show when={mayWriteDhcp()}>
+                  <FromWindows testid="dhcp-from-windows-empty" />
+                </Show>
               </div>
             }
           />

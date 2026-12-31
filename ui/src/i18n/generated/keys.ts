@@ -2775,6 +2775,62 @@ export type MessageKey =
   | "dhcp.v6.saved"
   | "dhcp.v6.title"
   | "dhcp.v6.v4_only"
+  | "dhcp.windows.check.field"
+  | "dhcp.windows.check.list"
+  | "dhcp.windows.check.unread"
+  | "dhcp.windows.diff.options"
+  | "dhcp.windows.diff.ranges"
+  | "dhcp.windows.diff.reverse"
+  | "dhcp.windows.diff.scope"
+  | "dhcp.windows.diff.server_options"
+  | "dhcp.windows.file"
+  | "dhcp.windows.file_help"
+  | "dhcp.windows.file_made"
+  | "dhcp.windows.import"
+  | "dhcp.windows.left"
+  | "dhcp.windows.left_link"
+  | "dhcp.windows.level.reservation"
+  | "dhcp.windows.level.scope"
+  | "dhcp.windows.level.server"
+  | "dhcp.windows.made"
+  | "dhcp.windows.main.3"
+  | "dhcp.windows.main.3_none"
+  | "dhcp.windows.main.6"
+  | "dhcp.windows.main.6_none"
+  | "dhcp.windows.new_devices"
+  | "dhcp.windows.new_devices_help"
+  | "dhcp.windows.new_no"
+  | "dhcp.windows.new_yes"
+  | "dhcp.windows.next"
+  | "dhcp.windows.next_heard"
+  | "dhcp.windows.next_preview"
+  | "dhcp.windows.notes"
+  | "dhcp.windows.options_none"
+  | "dhcp.windows.part.options"
+  | "dhcp.windows.part.pool"
+  | "dhcp.windows.part.prefix"
+  | "dhcp.windows.part.scope"
+  | "dhcp.windows.pool_words"
+  | "dhcp.windows.prepare"
+  | "dhcp.windows.prepared"
+  | "dhcp.windows.reason.binary"
+  | "dhcp.windows.reason.class"
+  | "dhcp.windows.reason.managed"
+  | "dhcp.windows.reason.reservation"
+  | "dhcp.windows.reason.unknown"
+  | "dhcp.windows.reason.unreadable"
+  | "dhcp.windows.rights"
+  | "dhcp.windows.says.lease"
+  | "dhcp.windows.says.network"
+  | "dhcp.windows.says.options"
+  | "dhcp.windows.says.pool"
+  | "dhcp.windows.says.starts"
+  | "dhcp.windows.serving"
+  | "dhcp.windows.starts_words"
+  | "dhcp.windows.stops"
+  | "dhcp.windows.sub"
+  | "dhcp.windows.title"
+  | "dhcp.windows.what"
   | "discovery.action.approve"
   | "discovery.action.dismiss"
   | "discovery.action.open"
@@ -9501,6 +9557,16 @@ export interface MessageArgs {
   "dhcp.v6.preferred_default": { seconds: string | number; valid: string | number };
   "dhcp.v6.saved": { network: string | number };
   "dhcp.v6.title": { network: string | number };
+  "dhcp.windows.check.field": { field: string | number };
+  "dhcp.windows.diff.options": { values: string | number };
+  "dhcp.windows.diff.ranges": { values: string | number };
+  "dhcp.windows.diff.reverse": { values: string | number };
+  "dhcp.windows.diff.scope": { values: string | number };
+  "dhcp.windows.diff.server_options": { values: string | number };
+  "dhcp.windows.file_made": { time: string | number };
+  "dhcp.windows.made": { count: number; parts: string | number };
+  "dhcp.windows.next_preview": { import: string | number };
+  "dhcp.windows.pool_words": { first: string | number; last: string | number; size: string | number };
   "discovery.approve.choice": { name: string | number };
   "discovery.approve.confirm": { count: number };
   "discovery.batch.approve": { count: number };
@@ -13562,6 +13628,62 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.v6.saved",
   "dhcp.v6.title",
   "dhcp.v6.v4_only",
+  "dhcp.windows.check.field",
+  "dhcp.windows.check.list",
+  "dhcp.windows.check.unread",
+  "dhcp.windows.diff.options",
+  "dhcp.windows.diff.ranges",
+  "dhcp.windows.diff.reverse",
+  "dhcp.windows.diff.scope",
+  "dhcp.windows.diff.server_options",
+  "dhcp.windows.file",
+  "dhcp.windows.file_help",
+  "dhcp.windows.file_made",
+  "dhcp.windows.import",
+  "dhcp.windows.left",
+  "dhcp.windows.left_link",
+  "dhcp.windows.level.reservation",
+  "dhcp.windows.level.scope",
+  "dhcp.windows.level.server",
+  "dhcp.windows.made",
+  "dhcp.windows.main.3",
+  "dhcp.windows.main.3_none",
+  "dhcp.windows.main.6",
+  "dhcp.windows.main.6_none",
+  "dhcp.windows.new_devices",
+  "dhcp.windows.new_devices_help",
+  "dhcp.windows.new_no",
+  "dhcp.windows.new_yes",
+  "dhcp.windows.next",
+  "dhcp.windows.next_heard",
+  "dhcp.windows.next_preview",
+  "dhcp.windows.notes",
+  "dhcp.windows.options_none",
+  "dhcp.windows.part.options",
+  "dhcp.windows.part.pool",
+  "dhcp.windows.part.prefix",
+  "dhcp.windows.part.scope",
+  "dhcp.windows.pool_words",
+  "dhcp.windows.prepare",
+  "dhcp.windows.prepared",
+  "dhcp.windows.reason.binary",
+  "dhcp.windows.reason.class",
+  "dhcp.windows.reason.managed",
+  "dhcp.windows.reason.reservation",
+  "dhcp.windows.reason.unknown",
+  "dhcp.windows.reason.unreadable",
+  "dhcp.windows.rights",
+  "dhcp.windows.says.lease",
+  "dhcp.windows.says.network",
+  "dhcp.windows.says.options",
+  "dhcp.windows.says.pool",
+  "dhcp.windows.says.starts",
+  "dhcp.windows.serving",
+  "dhcp.windows.starts_words",
+  "dhcp.windows.stops",
+  "dhcp.windows.sub",
+  "dhcp.windows.title",
+  "dhcp.windows.what",
   "discovery.action.approve",
   "discovery.action.dismiss",
   "discovery.action.open",

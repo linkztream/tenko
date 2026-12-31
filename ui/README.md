@@ -372,6 +372,7 @@ Page roots in this version:
 | `/dns/forwarders`, `/dns/lists` | `page-dns-forwarders`, `page-dns-lists` |
 | `/dns/views` | `page-dns-views` |
 | Every other path under `/dns` | `page-dns-later` with `dns-coming` |
+| `/dhcp/from-windows` | `page-dhcp-windows` |
 | `/dhcp` the scopes, `/dhcp/scopes/{prefix}/{tab}`, `/dhcp/shared-networks`, `/dhcp/options`, `/dhcp/classes`, `/dhcp/policies`, `/dhcp/filters`, `/settings/dhcp` (WP7.4); `/dhcp/leases`, `/dhcp/history` and every other DHCP path still say the part comes with a later package (`dhcp-coming`) | `page-dhcp-scopes`, `page-dhcp-scope`, `page-dhcp-networks`, `page-dhcp-options`, `page-dhcp-classes`, `page-dhcp-policies`, `page-dhcp-filters`, `page-dhcp-settings`; `page-dhcp` |
 | `/discovery`, `/discovery/:id` | `page-discovery` (with `proposal-panel`) |
 | `/discovery/observations`, `/discovery/observations/:subject` | `page-discovery-observations`, `page-discovery-subject` |
