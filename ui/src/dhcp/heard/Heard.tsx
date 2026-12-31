@@ -10,7 +10,8 @@ import { ApiError } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { isAdmin } from "../../auth/session";
 import { Notice } from "../../components/Notice";
-import { formatDateTime, t, tx } from "../../i18n";
+import { formatDateTime, formatRelative, t, tx } from "../../i18n";
+import { now } from "../../shell/known";
 import type { Scope } from "../api";
 import { nodeDhcp, thisNode } from "../leases/api";
 import { familyName, type NodeStatus } from "../leases/model";
@@ -66,6 +67,8 @@ export function createNodeWatch(version?: Accessor<number>): Watched {
 }
 
 const lastWords = (row: HeardScope, last: string) => t("dhcp.heard.last", { last: formatDateTime(last, TIME), way: row.relay ? "relay" : "direct", relay: row.relay ?? "" });
+/** How long ago that was, which moves on by itself; at least a second, also when the clock of the browser is behind. */
+const agoWords = (last: string) => t("dhcp.heard.ago", { ago: formatRelative(last, Math.max(now(), Date.parse(last) + 1000)) });
 const noneWords = (row: HeardScope) => t("dhcp.heard.none", { since: formatDateTime(row.since, TIME) });
 
 /** Where a listener is made, which no page does. */
@@ -151,8 +154,14 @@ export function ScopeHeard(props: { scope: Scope }) {
                     <>
                       <Show when={heard().last}>
                         {(last) => (
-                          <p data-testid="heard-last" data-value={last()} data-relay={heard().relay ?? undefined}>
-                            {lastWords(heard(), last())}
+                          <p>
+                            <span data-testid="heard-last" data-value={last()} data-relay={heard().relay ?? undefined}>
+                              {lastWords(heard(), last())}
+                            </span>{" "}
+                            {/* While the node cannot be read a later request may have come: only the time stands. */}
+                            <Show when={!lost()}>
+                              <time datetime={last()}>{agoWords(last())}</time>
+                            </Show>
                           </p>
                         )}
                       </Show>

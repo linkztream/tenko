@@ -2127,6 +2127,7 @@ export type MessageKey =
   | "dhcp.filters.note"
   | "dhcp.filters.sub"
   | "dhcp.filters.title"
+  | "dhcp.heard.ago"
   | "dhcp.heard.inactive"
   | "dhcp.heard.last"
   | "dhcp.heard.no_listener"
@@ -9408,6 +9409,7 @@ export interface MessageArgs {
   "dhcp.filter.deleted": { mac: string | number };
   "dhcp.filter.edit_title": { mac: string | number };
   "dhcp.filter.saved": { mac: string | number };
+  "dhcp.heard.ago": { ago: string | number };
   "dhcp.heard.last": { last: string | number; relay: string | number; way: string };
   "dhcp.heard.no_listener": { protocol: string | number };
   "dhcp.heard.no_listener_all": { protocol: string | number };
@@ -12997,6 +12999,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.filters.note",
   "dhcp.filters.sub",
   "dhcp.filters.title",
+  "dhcp.heard.ago",
   "dhcp.heard.inactive",
   "dhcp.heard.last",
   "dhcp.heard.no_listener",

@@ -192,6 +192,8 @@ describe("a scope that is inactive", () => {
     refuses(503, "sys.not_ready");
     clock.tick();
     await waitFor(() => expect(lines(screen.getByTestId("scope-heard"))).toEqual(["heard-last"]));
+    // How long ago it was could be wrong: a later request may have come.
+    expect(screen.getByTestId("scope-heard").querySelector("time")).toBeNull();
     reports([lan(relayed)], { relays });
     await waitFor(() => {
       clock.tick();
@@ -333,6 +335,22 @@ describe("a scope that is active", () => {
     });
     view.unmount();
     expect(clock.running()).toBe(0);
+  });
+
+  it("says how long ago the last request was, and the time moves on without another answer of the node", async () => {
+    // The clock of the browser is behind the server's: never "in 5 seconds".
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => Date.parse(LAST) - 5000);
+    const poll = pollClock();
+    const reads = reports([lan({ ...relayed, served: true })]);
+    openScope();
+    await screen.findByTestId("heard-last");
+    const ago = () => screen.getByTestId("heard-last").nextElementSibling?.textContent;
+    await waitFor(() => expect(ago()).toBe("That was 1 second ago."));
+    for (const minutes of [14, 15]) {
+      clock.mockImplementation(() => Date.parse(LAST) + minutes * 60_000);
+      await waitFor(() => expect(ago()).toBe(`That was ${minutes} minutes ago.`));
+    }
+    expect([reads.node, poll.running()]).toEqual([1, 1]);
   });
 
   it("row 18: says that a node does not run the role", async () => {

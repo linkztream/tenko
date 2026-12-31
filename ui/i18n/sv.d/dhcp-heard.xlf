@@ -14,6 +14,10 @@
         <notes><note category="description">The last DHCP request counted for a scope: {last} is a date and time, {relay} the address of the relay agent that sent it; {way} is relay, or direct when no relay agent did.</note></notes>
         <segment><source>The last request counted here reached Tenko at {last}, {way, select, relay {through the relay agent {relay}} other {directly, on this server's own link}}.</source><target>Den senaste räknade förfrågan nådde Tenko {last}, {way, select, relay {via reläagenten {relay}} other {direkt, på serverns egen länk}}.</target></segment>
       </unit>
+      <unit id="dhcp.heard.ago">
+        <notes><note category="description">Right after the line with the time of the last request: how long ago that was, which moves on while the page is open. {ago} is such as "15 minutes ago" or "yesterday".</note></notes>
+        <segment><source>That was {ago}.</source><target>Det var {ago}.</target></segment>
+      </unit>
       <unit id="dhcp.heard.inactive">
         <notes><note category="description">Beside the last request while the scope is inactive: what it means, and how to see that requests still arrive.</note></notes>
         <segment><source>Requests from this network have reached Tenko. It does not answer them while the scope is inactive. To see that they still arrive, turn a device's network off and on.</source><target>Förfrågningar från nätet har nått Tenko. Tenko svarar inte på dem medan omfånget är inaktivt. Slå av och på nätverket på en enhet för att se att de fortfarande når fram.</target></segment>
