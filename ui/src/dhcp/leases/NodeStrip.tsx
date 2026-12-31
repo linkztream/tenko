@@ -7,8 +7,8 @@
 // shows the DHCPv6 server DUID and, below it, the router advertisement panel (WP9.4).
 import { For, Match, Show, Switch } from "solid-js";
 import { formatNumber, t } from "../../i18n";
-import { NotDhcp, createNodeWatch } from "../heard/Heard";
-import { roleState } from "../heard/model";
+import { DeafNotice, NotDhcp, createNodeWatch } from "../heard/Heard";
+import { deafTo, roleState } from "../heard/model";
 import { RaPanel } from "../v6/RaPanel";
 import { colons, shortDuid } from "./model";
 import { hasV6, leaseTotals } from "./overview";
@@ -97,7 +97,21 @@ export function NodeStrip(props: { version: () => number }) {
           )}
         </Match>
       </Switch>
-      <Show when={shown()}>{(node) => <RaPanel node={node()} />}</Show>
+      <Show when={shown()}>
+        {(node) => (
+          <>
+            {/* Why the role answers nobody, as the page of a scope says it. */}
+            <Show when={roleState(node()) === "not_serving" && deafTo(node(), false)}>
+              {(why) => (
+                <div class="dhcp-strip-note">
+                  <DeafNotice why={why()} node={node()} v6={false} />
+                </div>
+              )}
+            </Show>
+            <RaPanel node={node()} />
+          </>
+        )}
+      </Show>
     </>
   );
 }

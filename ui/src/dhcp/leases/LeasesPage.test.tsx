@@ -330,6 +330,8 @@ describe("the leases", () => {
         const view = open();
         const tagged = await screen.findByTestId("strip-serving");
         expect([tagged.dataset.key, tagged.textContent, tagged.className]).toEqual([key, word, tag]);
+        // Why the role answers nobody stands below, in the words of the page of a scope.
+        expect(screen.queryByTestId("heard-deaf")?.dataset.key).toBe(rest.unready === "dhcp_worker_ended" ? "worker_ended" : "serving" in rest ? "not_serving" : undefined);
         view.unmount();
       }
     });

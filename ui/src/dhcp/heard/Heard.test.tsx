@@ -26,6 +26,8 @@ const LATER = "2026-11-02T08:20:00Z";
 const INACTIVE = "Requests from this network have reached Tenko. It does not answer them while the scope is inactive. To see that they still arrive, turn a device's network off and on.";
 const NONE = "Tenko has counted no request from this network since Nov 2, 2026, 6:00:00 AM. That proves nothing on a quiet network: turn a device's network off and on.";
 
+const WHERE = "To add a listener, write an address of this server in listen under [dhcp] in tenko.toml, and restart Tenko.";
+
 beforeEach(async () => {
   await signInAlex();
 });
@@ -278,6 +280,8 @@ describe("a scope that is active", () => {
       expect(lines(await block())).toEqual(["heard-deaf"]);
       expect(screen.getByTestId("heard-deaf").dataset.key).toBe(why);
       expect(screen.getByTestId("heard-deaf").textContent).toBe(words);
+      // Where a listener is made, when that is what is missing.
+      expect(screen.getByTestId("scope-heard").textContent?.includes(WHERE)).toBe(why !== "worker_ended");
       quiet.unmount();
       stored().enabled = false;
       reports([lan(relayed)], status);
@@ -379,6 +383,7 @@ describe("the DHCP settings page", () => {
     let el = await list();
     expect(within(el).getAllByTestId("heard-deaf").map((n) => n.textContent)).toEqual(["This server has no DHCPv6 listener, so it hears no request from the DHCPv6 networks."]);
     expect(told(el)[1]).toEqual(["2001:db8:0:10::/64", "\u2014"]);
+    expect(within(el).getAllByText(WHERE, { exact: false })).toHaveLength(1);
     family.unmount();
     reports([lan(relayed), v6], { unready: "dhcp_worker_ended" });
     openSettings();

@@ -2140,6 +2140,7 @@ export type MessageKey =
   | "dhcp.heard.shared"
   | "dhcp.heard.title"
   | "dhcp.heard.title_all"
+  | "dhcp.heard.where_listener"
   | "dhcp.heard.worker_ended"
   | "dhcp.history.empty"
   | "dhcp.history.empty_body"
@@ -13005,6 +13006,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.heard.shared",
   "dhcp.heard.title",
   "dhcp.heard.title_all",
+  "dhcp.heard.where_listener",
   "dhcp.heard.worker_ended",
   "dhcp.history.empty",
   "dhcp.history.empty_body",

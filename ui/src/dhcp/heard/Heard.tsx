@@ -68,8 +68,17 @@ export function createNodeWatch(version?: Accessor<number>): Watched {
 const lastWords = (row: HeardScope, last: string) => t("dhcp.heard.last", { last: formatDateTime(last, TIME), way: row.relay ? "relay" : "direct", relay: row.relay ?? "" });
 const noneWords = (row: HeardScope) => t("dhcp.heard.none", { since: formatDateTime(row.since, TIME) });
 
+/** Where a listener is made, which no page does. */
+function WhereListener(props: { why: Deaf | undefined }) {
+  return (
+    <Show when={props.why === "not_serving" || props.why === "no_listener"}>
+      <p class="muted">{t("dhcp.heard.where_listener")}</p>
+    </Show>
+  );
+}
+
 /** Why this server hears nothing, for one network or (`all`) for every network of the family. */
-function DeafNotice(props: { why: Deaf; node: NodeStatus; v6: boolean; all?: boolean }) {
+export function DeafNotice(props: { why: Deaf; node: NodeStatus; v6: boolean; all?: boolean }) {
   const words = () => {
     const protocol = familyName(props.v6 ? "v6" : "v4");
     switch (props.why) {
@@ -82,9 +91,14 @@ function DeafNotice(props: { why: Deaf; node: NodeStatus; v6: boolean; all?: boo
     }
   };
   return (
-    <div data-testid="heard-deaf" data-key={props.why}>
-      <Notice kind="warn">{words()}</Notice>
-    </div>
+    <>
+      <div data-testid="heard-deaf" data-key={props.why}>
+        <Notice kind="warn">{words()}</Notice>
+      </div>
+      <Show when={!props.all}>
+        <WhereListener why={props.why} />
+      </Show>
+    </>
   );
 }
 
@@ -209,6 +223,7 @@ export function NetworksHeard() {
           {(read) => (
             <>
               <Index each={deaf()}>{(found) => <DeafNotice why={found().why} node={read()} v6={found().v6} all />}</Index>
+              <WhereListener why={deaf()[0]?.why} />
               {/* By place, not by value: a row keeps its element, and the focus on its link, from one read to the next. */}
               <dl class="dhcp-heard">
                 <Index each={rows()}>
