@@ -19,8 +19,8 @@ use std::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tenko_core::{
-    AddressId, AuthStrength, HostId, InterfaceId, MacAddr, PrefixId, Principal, RequestCtx,
-    SessionId, UserId, VrfId,
+    AddressId, AuthStrength, HostId, ImportId, InterfaceId, MacAddr, ObjectRef, PrefixId,
+    Principal, RequestCtx, SessionId, UserId, VrfId,
     codec::KeyCodec,
     dhcp::{DdnsPolicy, lease::ClientKey, tables::SCOPES},
     ipam::{Address, AssignmentMode, Host, Interface, Stamp},
@@ -51,6 +51,7 @@ use tenko_store::{
 };
 
 const CHANGED: &str = "import.reservation.changed";
+const CONFLICT_KEPT: &str = "import.conflict.kept";
 const NOT_AS_FILE: &str = "import.reservation.not_as_file";
 
 /// A file: its name and its text.
@@ -160,8 +161,8 @@ impl World {
             .expect("the commands");
     }
 
-    /// Previews the files and applies them; the preview.
-    async fn import(&self, files: &[File], conflict: ConflictPolicy) -> ImportPreview {
+    /// Uploads the files and sets the policy; the import and its preview.
+    async fn preview(&self, files: &[File], conflict: ConflictPolicy) -> (ImportId, ImportPreview) {
         let uploads = (files.iter())
             .map(|(name, text)| Upload {
                 name: name.clone(),
@@ -174,9 +175,16 @@ impl World {
         mapping.options.conflict = conflict;
         (self.imports.set_mapping(cx, view.id, mapping).await).expect("mapping");
         let preview = (self.imports.preview(cx, view.id, None, &gate).await).expect("preview");
+        (view.id, preview)
+    }
+
+    /// Previews the files and applies them; the preview.
+    async fn import(&self, files: &[File], conflict: ConflictPolicy) -> ImportPreview {
+        let (id, preview) = self.preview(files, conflict).await;
         assert!(preview.can_apply, "{preview:?}");
+        let (cx, gate) = (&self.person, CredentialGate::Allowed);
         let job = (self.imports)
-            .apply(cx, view.id, &ApplyRequest::default(), &gate)
+            .apply(cx, id, &ApplyRequest::default(), &gate)
             .await
             .expect("apply");
         let job = wait_until_async("the import job to finish", async || {
@@ -643,4 +651,142 @@ async fn a_device_known_by_windows_key_is_the_same_device() {
             .collect();
         assert_eq!(said, entries, "{row}");
     }
+}
+
+/// The list of a move's evening: `address,mode,host,mac,client_id` of each device, on `eth0`.
+fn pins(lines: &[&str]) -> [File; 1] {
+    let rows = lines.iter().map(|line| line.replacen(',', ",eth0,", 1));
+    let header = "pins.csv address,interface,mode,host,mac,client_id".to_owned();
+    let lines: Vec<String> = [header].into_iter().chain(rows).collect();
+    [file(&lines.join(" | "))]
+}
+
+/// The codes of the loss report by the row that they name.
+fn codes_by_row(preview: &ImportPreview) -> BTreeMap<Option<u32>, BTreeSet<&str>> {
+    let mut out = BTreeMap::<_, BTreeSet<_>>::new();
+    for entry in preview.loss.iter().flat_map(|sheet| &sheet.entries) {
+        out.entry(entry.row).or_default().insert(&*entry.code);
+    }
+    out
+}
+
+/// A pin of an earlier evening is in the way of tonight's list: its address has another device
+/// now, or its device another address. With the pin deleted the same list goes in, and the
+/// network has the reservation of the list and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_gives_its_device_the_address_once_the_old_pin_is_deleted() {
+    let both = BTreeSet::from([CONFLICT_KEPT, NOT_AS_FILE]);
+    for (old, new, said) in [
+        ("{A},", "10,{B},", &both),
+        ("{A},", "10,,00112233", &both),
+        (",00112233", "10,{A},", &both),
+        (",00112233", "10,,01bb", &both),
+        ("{A},", "11,{A},", &BTreeSet::from([NOT_AS_FILE])),
+        (",00112233", "11,,00112233", &BTreeSet::from([NOT_AS_FILE])),
+    ] {
+        let world = World::new(4_000, false).await;
+        let old_pin = "pin-192-0-2-10";
+        let old_list = pins(&[&format!("192.0.2.10,reserved,{old_pin},{old}")]);
+        world.import(&old_list, ConflictPolicy::Fail).await;
+        let (octet, device) = new.split_once(',').expect("a device");
+        let list = pins(&[&format!(
+            "192.0.2.{octet},reserved,pin-192-0-2-{octet},{device}"
+        )]);
+        let (_, preview) = world.preview(&list, ConflictPolicy::Fail).await;
+        let named = BTreeMap::from([(Some(2), said.clone())]);
+        assert_eq!(codes_by_row(&preview), named, "{old} {new}");
+
+        let view = (world.store.read(ReadConsistency::Local).await).expect("view");
+        let hosts = view.scan_typed(&HOSTS, KeyRange::all(), usize::MAX, false);
+        let (id, _, revision) = (hosts.expect("hosts").into_iter())
+            .find(|(_, host, _)| host.name.as_str() == old_pin)
+            .expect("the old pin");
+        world
+            .execute(json!([{ "op": "delete", "args": { "object": ObjectRef::from(id), "expected": revision, "cascade": true } }]))
+            .await;
+        let preview = world.import(&list, ConflictPolicy::Fail).await;
+        assert_eq!(codes_by_row(&preview), BTreeMap::new(), "{old} {new}");
+
+        let state = world.state(None, &[]).await;
+        let row = rows(&list).remove(0);
+        let ip = row.addresses[0];
+        assert!(state.gives(ip, &row.device), "{old} {new}");
+        assert_eq!(state.devices, BTreeMap::from([(ip, row.device)]));
+    }
+}
+
+/// Under `conflict: fail` the preview names each row that differs from the store, and no other.
+/// A row whose device a reserved host already has there is told from one that is another device
+/// by [`NOT_AS_FILE`]. Only a reserved host has that entry: another one gives nobody the address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_that_refuses_a_difference_names_every_row_that_differs() {
+    let (kept, both) = (&[CONFLICT_KEPT][..], &[CONFLICT_KEPT, NOT_AS_FILE][..]);
+    // `#` is the number of the case: no two cases have a device in common.
+    let cases = [
+        // The pin of the address: as the list says, and with another device or mode.
+        ("reserved,pin,00005e00530#,", "00005e00530#,", &[][..]),
+        ("reserved,pin,00005e00530#,", "00005e00531#,", both),
+        ("reserved,pin,,01aa0#", ",01bb0#", both),
+        ("reserved,pin,,01aa0#", "00005e00530#,", both),
+        ("dynamic,pin,00005e00530#,", "00005e00530#,", kept),
+        // Another host has the address: a reserved one with the device of the list, and with
+        // another device; one that is not reserved, with either; and none.
+        ("reserved,nas#,00005e00530#,", "00005e00530#,", kept),
+        ("reserved,nas#,,0011220#", ",0011220#", kept),
+        ("reserved,nas#,00005e00530#,", ",0100005e00530#", kept),
+        ("reserved,nas#,00005e00530#,", "00005e00531#,", both),
+        ("reserved,nas#,,01aa0#", ",01bb0#", both),
+        ("static,nas#,00005e00530#,", "00005e00530#,", kept),
+        ("static,nas#,00005e00530#,", "00005e00531#,", kept),
+        (",,,", "00005e00530#,", kept),
+        // Tenko does not have the address.
+        ("", "00005e00530#,", &[][..]),
+    ];
+    let world = World::new(4_000, false).await;
+    let (mut stored, mut list, mut expected) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for (n, (before, device, codes)) in (1..).zip(cases) {
+        let own = |text: String| {
+            (text.replace('#', &format!("{n:x}"))).replace(",pin,", &format!(",pin-192-0-2-{n},"))
+        };
+        if !before.is_empty() {
+            stored.push(own(format!("192.0.2.{n},{before}")));
+        }
+        list.push(own(format!("192.0.2.{n},reserved,pin,{device}")));
+        if !codes.is_empty() {
+            let row = u32::try_from(n + 1).expect("a row");
+            expected.insert(Some(row), codes.iter().copied().collect());
+        }
+    }
+    let lines = |of: &[String]| pins(&of.iter().map(String::as_str).collect::<Vec<_>>());
+    world.import(&lines(&stored), ConflictPolicy::Fail).await;
+    let (_, preview) = world.preview(&lines(&list), ConflictPolicy::Fail).await;
+    assert_eq!(codes_by_row(&preview), expected, "{list:#?}");
+    assert_eq!(preview.blockers, [CONFLICT_KEPT]);
+}
+
+/// One difference refuses the whole list: the row that is new is not written either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_that_refuses_a_difference_writes_nothing() {
+    let world = World::new(4_000, false).await;
+    let old = "192.0.2.10,reserved,pin-192-0-2-10,{A},";
+    world.import(&pins(&[old]), ConflictPolicy::Fail).await;
+    let list = pins(&[
+        "192.0.2.10,reserved,pin-192-0-2-10,{B},",
+        "192.0.2.11,reserved,pin-192-0-2-11,,00112233",
+    ]);
+    let (id, preview) = world.preview(&list, ConflictPolicy::Fail).await;
+    assert!(!preview.can_apply);
+    let revision = async || {
+        let view = (world.store.read(ReadConsistency::Local).await).expect("view");
+        view.revision()
+    };
+    let before = revision().await;
+    let (request, gate) = (ApplyRequest::default(), CredentialGate::Allowed);
+    let applied = world.imports.apply(&world.person, id, &request, &gate);
+    let refused = applied.await.expect_err("a refusal").coded().clone();
+    assert_eq!(
+        (&*refused.code, refused.params["codes"].as_str()),
+        ("import.plan.blocked", CONFLICT_KEPT)
+    );
+    assert_eq!(revision().await, before);
 }
