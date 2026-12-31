@@ -842,6 +842,36 @@ describe("from the lease list", () => {
   /** Holds the next preview, or the next save, of a reservation. */
   const holdReserve = (dryRun: boolean) => hold("post", "/api/v1/addresses/reserve", { once: true, when: (url) => url.searchParams.has("dry_run") === dryRun });
 
+  it("saves without a question when what changed between the preview and the save leaves none", async () => {
+    const d = await printerDialog();
+    const save = holdReserve(false);
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await waitFor(() => expect(save.held()).toBe(1));
+    // The device gets its own address.
+    grantMockLease({ mac: "00:00:5e:00:53:1e", addr: "192.0.2.30" });
+    save.release();
+    await within(d).findByTestId("reserve-done");
+    expect(screen.queryByTestId("dialog-plan")).toBeNull();
+    expect(printerMode()).toBe("reserved");
+  });
+
+  it("previews again by itself when the address changes under a preview", async () => {
+    const d = await printerDialog();
+    const box = await takeFromPrinter(d);
+    await within(box).findByTestId("plan-preview");
+    movePrinterAddress("laptop-ak");
+    // The yes is refused, and a device gets the address while the new preview is on its way.
+    const preview = holdReserve(true);
+    await confirmPlan();
+    await waitFor(() => expect(preview.held()).toBe(1));
+    grantMockLease({ mac: "00:00:5e:00:53:77", hostname: "old-box", addr: "192.0.2.30" });
+    preview.release();
+    await waitFor(() => expect(text(box, "reserve-holder")).toBe("The other device: old-box 00:00:5e:00:53:77."));
+    expect(within(box).queryByTestId("error-notice")).toBeNull();
+    await confirmPlan();
+    await within(d).findByTestId("reserve-done");
+  });
+
   it("does not take a yes for one address for the address that its row has now", async () => {
     const writes = recordWrites();
     const d = await printerDialog();
@@ -874,6 +904,19 @@ describe("from the lease list", () => {
     expect(printerMode()).toBe("static");
     await confirmPlan();
     await within(d).findByTestId("reserve-done");
+  });
+
+  it("does not save when it could not read whether a device has the address", async () => {
+    const writes = recordWrites();
+    const d = await printerDialog();
+    const leases = failing("/api/v1/dhcp/leases/:addr");
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    expect((await within(d).findByTestId("error-notice")).dataset.code).toBe("sys.store.storage");
+    expect(writes()).toEqual([]);
+    leases.over();
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    await within(d).findByTestId("reserve-done");
+    expect(applied(writes())).toHaveLength(1);
   });
 
   it("asks after all when the address gets a device between the preview and the save", async () => {
@@ -912,10 +955,13 @@ describe("from the lease list", () => {
     expect(applied(writes()).map((call) => (call.body?.expect as { address: string | null }).address)).toEqual([null, "192.0.2.88"]);
   });
 
-  it("leaves the lease out for an account that may not read it, and still saves", async () => {
+  it.each([
+    [403, "auth.out_of_scope"],
+    [409, "dhcp.node.not_dhcp"],
+  ])("leaves the lease out where leases cannot be read (%i %s), and still saves", async (status, code) => {
     grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
     const writes = recordWrites();
-    server.use(http.get("/api/v1/dhcp/leases/:addr", () => HttpResponse.json({ type: "about:blank", status: 403, code: "auth.out_of_scope", title: "", detail: "", params: {} }, { status: 403 })));
+    server.use(http.get("/api/v1/dhcp/leases/:addr", () => HttpResponse.json({ type: "about:blank", status, code, title: "", detail: "", params: {} }, { status })));
     const d = await printerDialog();
     fireEvent.click(within(d).getByTestId("form-submit"));
     const box = await confirmPlan();

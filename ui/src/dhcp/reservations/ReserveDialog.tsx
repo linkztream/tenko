@@ -408,16 +408,29 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   const [holder, setHolder] = createSignal<string>();
   /** The address and its lease as the last preview showed them: the server refuses a yes to anything else. */
   let seen: ReserveInput["expect"];
-  const send = async (o: SendOptions): Promise<ReserveResponse> => {
+  const send = async (o: SendOptions, again = o.dryRun): Promise<ReserveResponse> => {
     const [row, lease] = o.dryRun ? await Promise.all([findAddress(ipNow(), data.vrf), leaseAt(ipNow(), data.vrf)]) : [];
     if (o.dryRun) seen = { address: row?.ip ?? null, interface: row?.interface ?? null, leased_to: leasedTo(lease) };
-    const result = await api.post("/api/v1/addresses/reserve", { query: writeQuery(o.dryRun, o.acknowledge), body: { ...reserveRequest(draft(), ctx()!), expect: seen } });
-    if (o.dryRun) setHolder(result.warnings.some((w) => HELD.includes(w.code)) ? deviceOf(lease) : undefined);
-    return result;
+    try {
+      const result = await api.post("/api/v1/addresses/reserve", { query: writeQuery(o.dryRun, o.acknowledge), body: { ...reserveRequest(draft(), ctx()!), expect: seen } });
+      if (o.dryRun) setHolder(result.warnings.some((w) => HELD.includes(w.code)) ? deviceOf(lease) : undefined);
+      return result;
+    } catch (err) {
+      // Something changed between the reads and the preview.
+      if (again && isApiError(err, "ipam.plan.stale")) return send(o, false);
+      throw err;
+    }
   };
   const saved = (result: ReserveResponse) => {
     toast({ kind: "ok", title: t("dhcp.reserve.saved", { ip: result.address?.ip ?? ipNow(), host: result.host?.name ?? "" }) });
     props.onSaved(result);
+  };
+
+  /** Saves, or opens the box when there is something to ask. */
+  const attempt = async () => {
+    const tried = await send({ dryRun: true, acknowledge: [] });
+    if (tried.warnings.some((w) => ASKED.includes(w.code))) setAsking(true);
+    else saved(await send({ dryRun: false, acknowledge: [] }));
   };
 
   const save = async (event: Event) => {
@@ -427,13 +440,10 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     setBusy(true);
     setError(undefined);
     try {
-      const tried = await send({ dryRun: true, acknowledge: [] });
-      if (tried.warnings.some((w) => ASKED.includes(w.code))) setAsking(true);
-      else saved(await send({ dryRun: false, acknowledge: [] }));
+      // The address changed after the preview: there can be something to ask now.
+      await attempt().catch((err: unknown) => (isApiError(err, "ipam.plan.stale") ? attempt() : Promise.reject(err)));
     } catch (err) {
-      // The address changed on the way: the box shows the plan as it is now.
-      if (isApiError(err, "ipam.plan.stale")) setAsking(true);
-      else setError(err);
+      setError(err);
     } finally {
       setBusy(false);
     }

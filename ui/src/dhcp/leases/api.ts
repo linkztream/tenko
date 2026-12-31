@@ -2,7 +2,7 @@
 // through the grid's list source): the release of a lease, this server's node and the state of
 // its `dhcp` role.
 import { api } from "../../api/client";
-import { isApiError } from "../../api/problem";
+import { isApiError, isRefusal } from "../../api/problem";
 import { clientMac, type Lease, type NodeStatus } from "./model";
 import { newQuery } from "./overview";
 
@@ -15,9 +15,13 @@ export function releaseLease(lease: Pick<Lease, "addr" | "vrf">, reason: string)
   });
 }
 
-/** The lease of the address; null when it has none, undefined when it is not known or the person may not read leases. */
+/** The lease of the address; null when it has none, undefined when this person or this server cannot read leases. A read that failed throws. */
 export function leaseAt(addr: string, vrf: string): Promise<Lease | null | undefined> {
-  return api.get("/api/v1/dhcp/leases/{addr}", { path: { addr }, query: { vrf } }).catch((err: unknown) => (isApiError(err, "dhcp.lease.not_found") ? null : undefined));
+  return api.get("/api/v1/dhcp/leases/{addr}", { path: { addr }, query: { vrf } }).catch((err: unknown) => {
+    if (isApiError(err, "dhcp.lease.not_found")) return null;
+    if (isRefusal(err) || isApiError(err, "dhcp.node.not_dhcp")) return undefined;
+    throw err;
+  });
 }
 
 /** The device that has the address on lease, by its name and MAC address; undefined when it is not known. */
@@ -27,8 +31,8 @@ export function deviceOf(lease: Lease | null | undefined): string | undefined {
   return [lease.hostname, clientMac(lease)].filter(Boolean).join(" ") || undefined;
 }
 
-/** The device that has the address on lease now. */
-export const leaseHolder = async (addr: string, vrf: string) => deviceOf(await leaseAt(addr, vrf));
+/** The device that has the address on lease now, for a sentence that can do without it. */
+export const leaseHolder = (addr: string, vrf: string) => leaseAt(addr, vrf).then(deviceOf, () => undefined);
 
 /** The id of this server's node, or undefined when it has none. */
 export async function thisNode(signal?: AbortSignal): Promise<number | undefined> {
