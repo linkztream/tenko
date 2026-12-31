@@ -793,6 +793,11 @@ async fn a_reservation_holds_for_the_interface_and_the_client_that_the_caller_sa
                 assert_eq!(told(&reply), told(&plain), "{ip}");
                 assert_eq!(reply.body["host"]["name"], format!("dev{n}"));
                 assert_eq!(audit_count(&api).await, before + 1, "{ip}");
+                // The record says what the yes was given for.
+                let record = audit(&api).await.pop().expect("a record");
+                let said = record.draft.details.context.get("expect");
+                let said: Value = serde_json::from_str(said.expect("the state")).expect("JSON");
+                assert_eq!(said, body["expect"], "{ip}");
             }
         }
     }

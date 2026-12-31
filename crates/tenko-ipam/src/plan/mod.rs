@@ -52,7 +52,8 @@ pub struct PlanOptions {
     /// the takeover's prepare, [`crate::reserve`]). Not part of the API.
     #[serde(skip)]
     pub reservation: Vec<crate::reserve::ReservationCheck>,
-    /// What the caller of the reserve route saw of the address. Not part of the API.
+    /// What the caller of the reserve route saw of the address; the merged audit record carries it
+    /// (`expect`). Not part of the API.
     #[serde(skip)]
     pub expect: Option<crate::reserve::Expected>,
     /// Records the whole plan as one audit record with this action, naming every changed

@@ -218,6 +218,12 @@ impl<'v> Planner<'v> {
         }
         if let Some(action) = &self.options.audit_as {
             self.audit = merge_audit(action, std::mem::take(&mut self.audit));
+            // What the yes was given for (CONTRIBUTING.md, rule 8).
+            if let (Some(draft), Some((.., seen))) = (self.audit.first_mut(), &self.options.expect)
+            {
+                let seen = serde_json::to_string(seen).unwrap_or_default();
+                draft.details.context.insert("expect".to_owned(), seen);
+            }
         }
         let principal = self.cx.principal.clone();
         let (preconditions, mutations) = self.ws.into_parts();
