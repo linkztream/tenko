@@ -4,7 +4,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
-## [0.0.18] - 2026-12-30
+## [0.0.18] - 2026-12-31
 
 ### Added
 
