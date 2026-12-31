@@ -13,7 +13,7 @@ import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
 import { session, setSessionForTest } from "../../auth/session";
-import { setLocale } from "../../i18n";
+import { setLocale, t } from "../../i18n";
 import type { NodeStatus } from "../leases/model";
 import ScopePage from "../ScopePage";
 import DhcpSettingsPage from "../settings/DhcpSettingsPage";
@@ -334,7 +334,11 @@ describe("a scope that is active", () => {
   it("row 18: says that a node does not run the role", async () => {
     refuses(409, "dhcp.node.not_dhcp");
     openScope();
-    expect(within(await block()).getByTestId("heard-not-dhcp").textContent).toContain("does not run");
+    const notice = within(await block()).getByTestId("heard-not-dhcp");
+    expect(notice.textContent).toContain("does not run");
+    // Where the role is switched on, by the names that the page has there.
+    expect(notice.textContent).toContain(`tick DHCP under ${t("nodes.roles.self_title")} on the page Nodes`);
+    expect(within(notice).getByRole("link", { name: "Nodes" }).getAttribute("href")).toBe("/nodes");
   });
 
   it("row 19: shows a reader without the right to the node no block and no error, and asks once", async () => {

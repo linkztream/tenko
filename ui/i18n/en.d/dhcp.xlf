@@ -1856,7 +1856,8 @@
         <segment><source>This node does not run the DHCP role.</source></segment>
       </unit>
       <unit id="dhcp.strip.not_dhcp_body">
-        <segment><source>Add the role to the configuration of the node to serve clients from it.</source></segment>
+        <notes><note category="description">On the pages of a scope and of the leases when the server that shows the page does not run the DHCP role. {nodes} is a link to the page Nodes; This controller is a heading there (nodes.roles.self_title).</note></notes>
+        <segment><source>To serve clients from it, tick DHCP under This controller on the page {nodes}, and save the roles.</source></segment>
       </unit>
       <unit id="dhcp.history.sub">
         <segment><source>What happened to the leases, newest first.</source></segment>

@@ -7,6 +7,7 @@
 import { A } from "@solidjs/router";
 import { createEffect, createSignal, Index, Match, on, onCleanup, Show, Switch, type Accessor } from "solid-js";
 import { ApiError } from "../../api/problem";
+import { paths } from "../../app/paths";
 import { isAdmin } from "../../auth/session";
 import { Notice } from "../../components/Notice";
 import { formatDateTime, t, tx } from "../../i18n";
@@ -101,10 +102,11 @@ function Fineprint(props: { node: NodeStatus }) {
   );
 }
 
-function NotDhcp() {
+/** This server's node does not run the role, and where the role is switched on. */
+export function NotDhcp(props: { testid?: string }) {
   return (
-    <Notice kind="info" title={t("dhcp.strip.not_dhcp_title")} testid="heard-not-dhcp">
-      {t("dhcp.strip.not_dhcp_body")}
+    <Notice kind="info" role="status" title={t("dhcp.strip.not_dhcp_title")} testid={props.testid ?? "heard-not-dhcp"}>
+      {tx("dhcp.strip.not_dhcp_body", { nodes: <A href={paths.nodes()}>{t("shell.nav.nodes")}</A> })}
     </Notice>
   );
 }

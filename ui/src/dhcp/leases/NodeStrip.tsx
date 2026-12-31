@@ -6,9 +6,8 @@
 // ("12 DHCPv4 and 3 DHCPv6 active leases"); a node without it keeps the plain counts. The strip also
 // shows the DHCPv6 server DUID and, below it, the router advertisement panel (WP9.4).
 import { For, Match, Show, Switch } from "solid-js";
-import { Notice } from "../../components/Notice";
 import { formatNumber, t } from "../../i18n";
-import { createNodeWatch } from "../heard/Heard";
+import { NotDhcp, createNodeWatch } from "../heard/Heard";
 import { roleState } from "../heard/model";
 import { RaPanel } from "../v6/RaPanel";
 import { colons, shortDuid } from "./model";
@@ -29,9 +28,7 @@ export function NodeStrip(props: { version: () => number }) {
       <Switch>
         <Match when={node() === "not_dhcp"}>
           <div class="dhcp-strip-note">
-            <Notice kind="info" role="status" title={t("dhcp.strip.not_dhcp_title")} testid="dhcp-strip-not-dhcp">
-              {t("dhcp.strip.not_dhcp_body")}
-            </Notice>
+            <NotDhcp testid="dhcp-strip-not-dhcp" />
           </div>
         </Match>
         <Match when={shown()}>

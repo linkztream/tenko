@@ -9543,6 +9543,7 @@ export interface MessageArgs {
   "dhcp.settings.relays_unlogged": { count: number };
   "dhcp.strip.commit": { ms: string | number };
   "dhcp.strip.listeners": { count: number };
+  "dhcp.strip.not_dhcp_body": { nodes: string | number };
   "dhcp.strip.revision": { revision: string | number };
   "dhcp.strip.scopes": { count: number };
   "dhcp.strip.server_duid": { duid: string | number };
