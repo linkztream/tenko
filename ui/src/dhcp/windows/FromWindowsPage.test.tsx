@@ -18,7 +18,7 @@ import { signInAlex } from "../../auth/account/testkit";
 import { signInScopedOperator, signInWithRoles } from "../../auth/scope-testkit";
 import { session, setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
-import { createScope, getOptionSet, putOptionSet, updateScope, type OptionValueInput, type ScopeCreate } from "../api";
+import { createExclusion, createPolicy, createScope, getOptionSet, listPools, putOptionSet, setPool, updateScope, type OptionValueInput, type PoolSet, type ScopeCreate } from "../api";
 import { dhcpChanges, givenValues, recordIfMatch } from "../testkit";
 import FromWindowsPage from "./FromWindowsPage";
 import { CONTENT, moveFile } from "./testkit";
@@ -61,17 +61,26 @@ async function givenNetwork(dns_reverse: "off" | "managed" | null = "off"): Prom
   const { item } = await api.post("/api/v1/prefixes", { body: { cidr: CONTENT.network, role: "network", description: "Office" } });
   return dns_reverse === null ? item! : (await api.patch("/api/v1/prefixes/{id}", { path: { id: item!.id }, body: { dns_reverse } })).item!;
 }
-const givenRange = (prefix: Prefix, first = CONTENT.pool.first, last = CONTENT.pool.last, role: Range["role"] = "dhcp_pool") =>
-  api.post("/api/v1/prefixes/{id}/ranges", { path: { id: prefix.id }, body: { first, last, role } });
+const givenRange = (prefix: Prefix, first = CONTENT.pool.first, last = CONTENT.pool.last, role: Range["role"] = "dhcp_pool", lease_secs?: number) =>
+  api.post("/api/v1/prefixes/{id}/ranges", { path: { id: prefix.id }, body: { first, last, role, ...(lease_secs ? { lease_secs } : {}) } });
 const givenScope = (prefix: Prefix, change: Partial<ScopeCreate> = {}) =>
   createScope({ prefix: prefix.id, enabled: false, authoritative: false, ddns: { enabled: false }, lease: LEASE, restricted: false, ...change });
 const givenOptions = async (owner: string, values: OptionValueInput[]) => putOptionSet(await getOptionSet(owner), givenValues(...values));
+/** All that Prepare makes; the network and its pool. */
+async function givenAll(): Promise<{ prefix: Prefix; range: string }> {
+  const prefix = await givenNetwork();
+  await givenRange(prefix);
+  await givenScope(prefix);
+  await givenOptions(`scope:${prefix.id}`, VALUES);
+  return { prefix, range: (await listPools(prefix.id)).items[0]!.range };
+}
 
 describe("before the button", () => {
   it.each([
-    ["pins.csv", {}, "That file is for the evening of the move, on the import page. Choose tenko-prepare.json here."],
+    ["pins.csv", {}, "That file is for the import page. Choose tenko-prepare.json here."],
     ["tenko-prepare.json", "{", "This is not tenko-prepare.json, or a part of it is missing. Copy it from the Windows server again."],
     ["tenko-prepare.json", { pool: { first: "203.0.113.240", last: "192.0.2.1" } }, "Tenko cannot use this file: the field pool is missing, wrong or unknown."],
+    ["tenko-prepare.json", { options: [{ code: 3, data: "cb0071f5" }] }, "Tenko cannot use this file: 203.0.113.245 is the router or a DNS server, and a new device could get the same address. The script must set other addresses aside for new devices."],
   ])("P1: %s with %j is refused in one sentence, and nothing is sent", async (name, content, words) => {
     open();
     choose();
@@ -99,11 +108,55 @@ describe("before the button", () => {
     expect(text("windows-network")).toBe("203.0.113.224/27 <b>Office</b>");
     expect(text("windows-pool")).toBe("203.0.113.240 to 203.0.113.250 (11)");
     expect(text("windows-lease")).toBe("8 hr");
-    expect(text("windows-options")).toBe("domain-name (15) and ntp-servers (42)");
+    expect([...screen.getByTestId("windows-options").children].map((el) => el.textContent)).toEqual(["domain-name (15): example.test", "ntp-servers (42): 192.0.2.60"]);
     expect(text("windows-made")).toBe("Tenko has nothing of this yet.");
+    expect(screen.getByText(/^The scope is inactive to begin with: Tenko answers nobody/)).toBeTruthy();
     expect(writes()).toEqual([]);
     expect(screen.getByTestId("dhcp-nav").querySelector('[data-key="scopes"]')!.getAttribute("aria-current")).toBe("page");
     expect(await axeViolations(view.container)).toEqual([]);
+  });
+
+  it("P2: shows the value of every other option, and that many devices take their routes from option 121", async () => {
+    open();
+    choose({
+      options: [
+        ...CONTENT.options.slice(0, 1),
+        { code: 1, data: "ff000000" },
+        { code: 26, data: "05dc" },
+        { code: 66, data: "3230332e302e3131332e36" },
+        { code: 67, data: "61e280ae62" },
+        { code: 121, data: "00cb007106" },
+        { code: 252, data: "687474703a2f2f3230332e302e3131332e362f77" },
+      ],
+    });
+    await screen.findByTestId("windows-prepare");
+    expect([...screen.getByTestId("windows-options").children].map((el) => el.textContent)).toEqual([
+      "subnet-mask (1): 255.0.0.0",
+      "interface-mtu (26): 1500",
+      "tftp-server-name (66): 203.0.113.6",
+      "boot-file-name (67): 0x61e280ae62",
+      "classless-static-route (121): 0.0.0.0/0 via 203.0.113.6",
+      "wpad (252): http://203.0.113.6/w",
+    ]);
+    const [router, dns] = screen.getAllByTestId("windows-main");
+    expect(router!.textContent).toContain("Many devices use the routes of option 121 instead: 0.0.0.0/0 via 203.0.113.6");
+    expect(dns!.textContent).not.toContain("121");
+  });
+
+  it("P2: puts the reader where the file's content begins", async () => {
+    open();
+    choose();
+    await screen.findByTestId("windows-prepare");
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "This is what the file says. Is it right?" }));
+  });
+
+  it("shows nothing of the old file, and has no button, once the field has let go of it", async () => {
+    open();
+    choose();
+    await screen.findByTestId("windows-prepare");
+    fireEvent.click(screen.getByTestId("field-file"));
+    expect(screen.queryByTestId("windows-main")).toBeNull();
+    expect(screen.queryByTestId("windows-prepare")).toBeNull();
   });
 
   it("P2: says in red that the file has no router", async () => {
@@ -128,6 +181,30 @@ describe("before the button", () => {
     expect(screen.getByTestId("windows-prepare")).toBeTruthy();
   });
 
+  it("P7: does not name an option of the server that the scope has its own of", async () => {
+    const { prefix } = await givenAll();
+    await givenOptions(`scope:${prefix.id}`, [...VALUES, { code: 66, data: "626f6f7432" }]);
+    await givenOptions("server", [{ code: 66, data: "626f6f74" }]);
+    open();
+    choose();
+    expect(Object.keys(await lines("windows-differences"))).toEqual(["options"]);
+  });
+
+  it("P7: names the policies that can give a device something else, the scope's own and those of every scope", async () => {
+    const { prefix } = await givenAll();
+    const condition = { join: "or" as const, terms: [{ class: DHCP_IDS.class }] };
+    await createPolicy({ name: "phones", scope: prefix.id, condition });
+    await createPolicy({ name: "everywhere", condition });
+    await createPolicy({ name: "switched-off", condition, enabled: false });
+    open();
+    choose();
+    const { policies, ...rest } = await lines("windows-differences");
+    expect(policies!.textContent).toContain("Policies can give some devices something else: everywhere and phones.");
+    expect(policies!.querySelector("a")!.getAttribute("href")).toBe("/dhcp/policies");
+    expect(rest).toEqual({});
+    expect(screen.getByTestId("windows-prepared")).toBeTruthy();
+  });
+
   it("P9: lists what Windows gives and Tenko will not, by code and reason, and makes the rest", async () => {
     open();
     choose({
@@ -142,16 +219,36 @@ describe("before the button", () => {
     expect(left.textContent).toContain("Windows gives this, Tenko will not:");
     expect([...left.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
       "dhcp-renewal-time (58): Tenko sets its own value",
-      "240: Tenko does not know this code. Define it, then choose the file again",
+      "240: Tenko does not know this code. Define it before you press Prepare, then choose the file again. Define an option",
       "vendor-encapsulated-options (43): only for devices of a certain class (on the scope)",
       "249: only for a reserved address (on a reservation)",
       "77: the script could not read its value (on the server)",
     ]);
-    expect(within(left).getByRole("link").getAttribute("href")).toBe("/dhcp/options");
+    // The one link leads to the definitions: an option that is set there reaches every scope.
+    expect(within(left).getByRole("link", { name: "Define an option" }).getAttribute("href")).toBe("/dhcp/options");
+    expect(within(left).queryAllByRole("link")).toHaveLength(1);
+    expect(left.textContent).toContain("After Prepare you can set options by hand on the scope.");
     await press();
     await screen.findByTestId("windows-prepared");
     expectPrepared();
-    expect(within(await screen.findByTestId("windows-left")).getByRole("link").getAttribute("href")).toBe(`/dhcp/scopes/${network()!.id}/options`);
+    expect(within(await screen.findByTestId("windows-left")).getByRole("link", { name: "Set options by hand" }).getAttribute("href")).toBe(`/dhcp/scopes/${network()!.id}/options`);
+  });
+
+  it("P9: no longer lists an option that somebody has set by hand", async () => {
+    const { prefix } = await givenAll();
+    await givenOptions(`scope:${prefix.id}`, [...VALUES, { code: 43, data: "0104" }]);
+    open();
+    choose({
+      left: [
+        { code: 43, level: "scope", reason: "binary" },
+        { code: 43, level: "scope", reason: "class" },
+        { code: 77, level: "server", reason: "unreadable" },
+      ],
+    });
+    expect([...(await screen.findByTestId("windows-left")).querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "vendor-encapsulated-options (43): only for devices of a certain class (on the scope)",
+      "77: the script could not read its value (on the server)",
+    ]);
   });
 
   it("P9: carries an option that somebody defined in Tenko", async () => {
@@ -229,7 +326,7 @@ describe("Prepare", () => {
       ["POST", "/api/v1/dhcp/scopes", { prefix: id, enabled: false, lease: LEASE, authoritative: false, ddns: { enabled: false } }],
       ["PUT", `/api/v1/dhcp/option-sets/scope%3A${id}`, { values: CONTENT.options }],
     ]);
-    expect(writes().at(-1)!.ifMatch).toBe('"0"');
+    expect(writes().map((w) => w.ifMatch)).toEqual([null, expect.stringMatching(/^"\d+"$/), null, null, '"0"']);
     expect(screen.queryByTestId("windows-prepare")).toBeNull();
     expect(document.activeElement).toBe(screen.getByTestId("windows-prepared").parentElement);
     expect(await axeViolations(view.container)).toEqual([]);
@@ -262,6 +359,7 @@ describe("Prepare", () => {
     ["the pool", ["network", "pool"], 2, "Tenko has the network and the pool. Prepare makes the rest."],
     ["the scope", ["network", "pool", "scope"], 1, "Tenko has the network, the pool, and the scope. Prepare makes the rest."],
     ["all, and somebody deleted the pool", ["network", "scope", "options"], 1, "Tenko has the network, the scope, and the options. Prepare makes the rest."],
+    ["all but the reverse DNS", ["bare network", "pool", "scope", "options"], 1, "Tenko has the network, the pool, the scope, and the options. Prepare makes the rest."],
   ])("P5: goes on where it stopped after %s", async (_, has, left, words) => {
     const prefix = await givenNetwork(has.includes("network") ? "off" : null);
     if (has.includes("pool")) await givenRange(prefix);
@@ -271,6 +369,13 @@ describe("Prepare", () => {
     open();
     choose();
     await waitFor(() => expect(text("windows-made")).toBe(words));
+    // Without a setting Tenko can keep the reverse zone already, so the page says that Prepare ends that.
+    const reverse = screen.queryByTestId("windows-differences")?.querySelector('[data-key="reverse_off"]');
+    if (has.includes("network")) expect(reverse).toBeUndefined();
+    else {
+      expect(reverse!.textContent).toContain("Prepare sets the reverse zones of 203.0.113.224/27 to Off: Tenko writes no reverse names for it any more. A reverse zone that Tenko has made stays until you delete it.");
+      expect(reverse!.querySelector("a")!.getAttribute("href")).toBe(`/ipam/prefixes/${CONTENT.network}`);
+    }
     await press();
     await screen.findByTestId("windows-prepared");
     expect(writes()).toHaveLength(left);
@@ -279,10 +384,7 @@ describe("Prepare", () => {
   });
 
   it("P5: says that all is prepared when the same file is chosen again, and sends nothing", async () => {
-    const prefix = await givenNetwork();
-    await givenRange(prefix);
-    await givenScope(prefix);
-    await givenOptions(`scope:${prefix.id}`, VALUES);
+    await givenAll();
     const writes = recordIfMatch();
     open();
     choose();
@@ -303,6 +405,36 @@ describe("Prepare", () => {
     await screen.findByTestId("windows-prepared");
     expect(screen.queryByTestId("error-notice")).toBeNull();
     expectPrepared();
+  });
+
+  it("P10: names the option whose value Tenko refuses, and what to do about it", async () => {
+    open();
+    // A name of 101 octets that is cut: the form of option 119 that somebody typed in Windows.
+    choose({ options: [...CONTENT.options, { code: 119, data: "6578616d706c652e74657374" }] });
+    server.use(
+      http.put("/api/v1/dhcp/option-sets/:owner", () =>
+        HttpResponse.json({ type: "about:blank", status: 400, code: "dhcp.option.invalid", title: "", detail: "", params: { space: "dhcp4", code: "119", reason: "a label is longer than 63 octets" } }, { status: 400 }),
+      ),
+    );
+    await press();
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("dhcp.option.invalid");
+    expect(text("windows-refused")).toBe("Tenko refuses the value of domain-search (119). Correct the option in Windows or take it away there, then run the script again.");
+    await waitFor(() => expect(text("windows-made")).toBe("Tenko has the network, the pool, and the scope. Prepare makes the rest."));
+  });
+
+  it("P10: takes the error away when somebody else has made the rest", async () => {
+    failing("/api/v1/dhcp/scopes", "post");
+    const stop = bridgeMockEvents();
+    open();
+    choose();
+    await press();
+    await screen.findByTestId("error-notice");
+    server.resetHandlers();
+    await givenScope(network()!);
+    await givenOptions(`scope:${network()!.id}`, VALUES);
+    await screen.findByTestId("windows-prepared");
+    expect(screen.queryByTestId("error-notice")).toBeNull();
+    stop();
   });
 
   it("P10: says that it could not read what Tenko has, and has no button until it can", async () => {
@@ -329,7 +461,7 @@ describe("Prepare", () => {
     expect(screen.queryByTestId("windows-prepare")).toBeNull();
   });
 
-  it("reads again after a change of the configuration, and not after a lease", async () => {
+  it.each(["dhcp.scopes", "dhcp.option_sets", "dhcp.option_defs", "dhcp.pools", "dhcp.exclusions", "dhcp.policies"])("reads again after a change of %s, and not after a lease", async (table) => {
     const announce = dhcpChanges();
     open();
     choose();
@@ -340,7 +472,7 @@ describe("Prepare", () => {
       announce();
       vi.advanceTimersByTime(60_000);
       expect(asked).not.toHaveBeenCalled();
-      announce("dhcp.scopes");
+      announce(table);
       vi.advanceTimersByTime(60_000);
       expect(asked).toHaveBeenCalled();
     } finally {
@@ -353,7 +485,7 @@ describe("P6: something else in Tenko", () => {
   /** Nothing can be pressed, and the lines name what is there. */
   async function expectStopped(kind: string, words: string, href: string) {
     const list = await lines("windows-differences");
-    expect(screen.getByTestId("windows-differences").textContent).toContain("Tenko has something else for this network and writes nothing over.");
+    expect(screen.getByRole("alert").textContent).toContain("Tenko has something else for this network and writes nothing over. Change it, then choose the file again.");
     expect(list[kind]!.textContent).toContain(words);
     expect(list[kind]!.querySelector("a")!.getAttribute("href")).toBe(href);
     expect(screen.queryByTestId("windows-prepare")).toBeNull();
@@ -364,6 +496,74 @@ describe("P6: something else in Tenko", () => {
     open();
     choose();
     await expectStopped("ranges", "The network has other ranges: 203.0.113.230\u2013203.0.113.250.", `/ipam/prefixes/${CONTENT.network}`);
+  });
+
+  it("names a pool that begins like the file's and ends elsewhere", async () => {
+    await givenRange(await givenNetwork(), CONTENT.pool.first, "203.0.113.252");
+    open();
+    choose();
+    await expectStopped("ranges", "203.0.113.240\u2013203.0.113.252", `/ipam/prefixes/${CONTENT.network}`);
+  });
+
+  it("names a reserved range at the place of the pool, and not what Prepare would do without it", async () => {
+    await givenRange(await givenNetwork(null), CONTENT.pool.first, CONTENT.pool.last, "reserved");
+    open();
+    choose();
+    await expectStopped("ranges", "203.0.113.240\u2013203.0.113.250.", `/ipam/prefixes/${CONTENT.network}`);
+    expect(Object.keys(await lines("windows-differences"))).toEqual(["ranges"]);
+  });
+
+  it("names the pool when it has a lease time of its own, also before there is a scope", async () => {
+    await givenRange(await givenNetwork(), CONTENT.pool.first, CONTENT.pool.last, "dhcp_pool", 604_800);
+    open();
+    choose();
+    await expectStopped("ranges", "The network has other ranges: 203.0.113.240\u2013203.0.113.250 (Lease time: 7 days).", `/ipam/prefixes/${CONTENT.network}`);
+  });
+
+  it("takes a pool whose own lease time is the file's", async () => {
+    await givenRange(await givenNetwork(), CONTENT.pool.first, CONTENT.pool.last, "dhcp_pool", CONTENT.lease_secs);
+    open();
+    choose();
+    await press();
+    await screen.findByTestId("windows-prepared");
+  });
+
+  it.each<[string, PoolSet, OptionValueInput[]]>([
+    ["lease time", { lease: { ...LEASE, max_secs: 604_800 } }, []],
+    ["classes", { classes: [DHCP_IDS.class] }, []],
+    ["router", {}, [{ code: 3, data: "cb0071fe" }]],
+  ])("names the pool that has another %s than the scope", async (_, settings, values) => {
+    const { prefix, range } = await givenAll();
+    await setPool({ range, revision: 0 }, settings);
+    await givenOptions(`pool:${range}`, values);
+    open();
+    choose();
+    await expectStopped("scope", "The scope has other settings than the file: Pools.", `/dhcp/scopes/${prefix.id}`);
+  });
+
+  it("takes a pool that repeats the file, and names an option that only the pool has", async () => {
+    const { range } = await givenAll();
+    await setPool({ range, revision: 0 }, { lease: LEASE });
+    await givenOptions(`pool:${range}`, [CONTENT.options[0]!, { code: 66, data: "626f6f74" }]);
+    open();
+    choose();
+    await screen.findByTestId("windows-prepared");
+    const { options, ...rest } = await lines("windows-differences");
+    expect(options!.textContent).toContain("The scope and the file have different options: tftp-server-name (66).");
+    expect(rest).toEqual({});
+  });
+
+  it("names an exclusion that takes addresses from the pool, and not one beside it", async () => {
+    const { prefix } = await givenAll();
+    await createExclusion(prefix.id, { first: "203.0.113.226", last: "203.0.113.239" });
+    const stop = bridgeMockEvents();
+    open();
+    choose();
+    await screen.findByTestId("windows-prepared");
+    expect(screen.queryByTestId("windows-differences")).toBeNull();
+    await createExclusion(prefix.id, { first: "203.0.113.241", last: "203.0.113.250" });
+    await expectStopped("scope", "The scope has other settings than the file: Exclusions.", `/dhcp/scopes/${prefix.id}`);
+    stop();
   });
 
   it("names a second pool beside the right one", async () => {
@@ -489,6 +689,16 @@ describe("P8: a scope that is on", () => {
     expect(writes()).toEqual([]);
   });
 
+  it("is found in another VRF too: Tenko chooses the scope by the address alone", async () => {
+    const { item } = await api.post("/api/v1/prefixes", { body: { cidr: "203.0.113.0/24", role: "network", vrf: IPAM_IDS.vrf.isolated } });
+    await createScope({ prefix: item!.id, enabled: true });
+    open();
+    choose();
+    expect(within(await screen.findByRole("alert")).getByRole("link").getAttribute("href")).toBe(`/dhcp/scopes/${item!.id}`);
+    expect(text("windows-serving")).toContain("Tenko serves this network already.");
+    expect(screen.queryByTestId("windows-prepare")).toBeNull();
+  });
+
   it("does not say Prepared any longer when somebody switches it on", async () => {
     const stop = bridgeMockEvents();
     open();
@@ -523,7 +733,7 @@ describe("P11: after Prepare", () => {
     reports({ last: "2026-12-31T08:15:30Z" });
     await prepared();
     const next = screen.getByTestId("windows-next");
-    expect(next.textContent).toContain("Choose pins-preview.csv under Import, look at the preview and discard the upload. It must say 0 to update.");
+    expect(next.textContent).toContain("Choose pins-preview.csv under Import, look at the preview and discard the upload. It must say 0 to update. Tenko cannot see here whether you have done this. To see this list again, choose the file again.");
     expect(within(next).getByRole("link").getAttribute("href")).toBe("/ipam/import");
     const heard = await screen.findByTestId("scope-heard");
     expect(within(heard).getByTestId("heard-last").textContent).toContain("through the relay agent 203.0.113.225");

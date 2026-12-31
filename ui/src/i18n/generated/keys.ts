@@ -2777,10 +2777,13 @@ export type MessageKey =
   | "dhcp.v6.v4_only"
   | "dhcp.windows.check.field"
   | "dhcp.windows.check.list"
+  | "dhcp.windows.check.taken"
   | "dhcp.windows.check.unread"
   | "dhcp.windows.diff.options"
+  | "dhcp.windows.diff.policies"
   | "dhcp.windows.diff.ranges"
   | "dhcp.windows.diff.reverse"
+  | "dhcp.windows.diff.reverse_off"
   | "dhcp.windows.diff.scope"
   | "dhcp.windows.diff.server_options"
   | "dhcp.windows.file"
@@ -2788,6 +2791,7 @@ export type MessageKey =
   | "dhcp.windows.file_made"
   | "dhcp.windows.import"
   | "dhcp.windows.left"
+  | "dhcp.windows.left_after"
   | "dhcp.windows.left_link"
   | "dhcp.windows.level.reservation"
   | "dhcp.windows.level.scope"
@@ -2797,6 +2801,7 @@ export type MessageKey =
   | "dhcp.windows.main.3_none"
   | "dhcp.windows.main.6"
   | "dhcp.windows.main.6_none"
+  | "dhcp.windows.main.routes"
   | "dhcp.windows.new_devices"
   | "dhcp.windows.new_devices_help"
   | "dhcp.windows.new_no"
@@ -2819,12 +2824,12 @@ export type MessageKey =
   | "dhcp.windows.reason.reservation"
   | "dhcp.windows.reason.unknown"
   | "dhcp.windows.reason.unreadable"
+  | "dhcp.windows.refused"
   | "dhcp.windows.rights"
   | "dhcp.windows.says.lease"
   | "dhcp.windows.says.network"
   | "dhcp.windows.says.options"
   | "dhcp.windows.says.pool"
-  | "dhcp.windows.says.starts"
   | "dhcp.windows.serving"
   | "dhcp.windows.starts_words"
   | "dhcp.windows.stops"
@@ -9558,15 +9563,20 @@ export interface MessageArgs {
   "dhcp.v6.saved": { network: string | number };
   "dhcp.v6.title": { network: string | number };
   "dhcp.windows.check.field": { field: string | number };
+  "dhcp.windows.check.taken": { field: string | number };
   "dhcp.windows.diff.options": { values: string | number };
+  "dhcp.windows.diff.policies": { values: string | number };
   "dhcp.windows.diff.ranges": { values: string | number };
   "dhcp.windows.diff.reverse": { values: string | number };
+  "dhcp.windows.diff.reverse_off": { values: string | number };
   "dhcp.windows.diff.scope": { values: string | number };
   "dhcp.windows.diff.server_options": { values: string | number };
   "dhcp.windows.file_made": { time: string | number };
   "dhcp.windows.made": { count: number; parts: string | number };
+  "dhcp.windows.main.routes": { routes: string | number };
   "dhcp.windows.next_preview": { import: string | number };
   "dhcp.windows.pool_words": { first: string | number; last: string | number; size: string | number };
+  "dhcp.windows.refused": { option: string | number };
   "discovery.approve.choice": { name: string | number };
   "discovery.approve.confirm": { count: number };
   "discovery.batch.approve": { count: number };
@@ -13630,10 +13640,13 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.v6.v4_only",
   "dhcp.windows.check.field",
   "dhcp.windows.check.list",
+  "dhcp.windows.check.taken",
   "dhcp.windows.check.unread",
   "dhcp.windows.diff.options",
+  "dhcp.windows.diff.policies",
   "dhcp.windows.diff.ranges",
   "dhcp.windows.diff.reverse",
+  "dhcp.windows.diff.reverse_off",
   "dhcp.windows.diff.scope",
   "dhcp.windows.diff.server_options",
   "dhcp.windows.file",
@@ -13641,6 +13654,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.windows.file_made",
   "dhcp.windows.import",
   "dhcp.windows.left",
+  "dhcp.windows.left_after",
   "dhcp.windows.left_link",
   "dhcp.windows.level.reservation",
   "dhcp.windows.level.scope",
@@ -13650,6 +13664,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.windows.main.3_none",
   "dhcp.windows.main.6",
   "dhcp.windows.main.6_none",
+  "dhcp.windows.main.routes",
   "dhcp.windows.new_devices",
   "dhcp.windows.new_devices_help",
   "dhcp.windows.new_no",
@@ -13672,12 +13687,12 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.windows.reason.reservation",
   "dhcp.windows.reason.unknown",
   "dhcp.windows.reason.unreadable",
+  "dhcp.windows.refused",
   "dhcp.windows.rights",
   "dhcp.windows.says.lease",
   "dhcp.windows.says.network",
   "dhcp.windows.says.options",
   "dhcp.windows.says.pool",
-  "dhcp.windows.says.starts",
   "dhcp.windows.serving",
   "dhcp.windows.starts_words",
   "dhcp.windows.stops",

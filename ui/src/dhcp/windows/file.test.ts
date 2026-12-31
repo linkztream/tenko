@@ -1,7 +1,7 @@
 // Row P1 of the page Move from Windows: what is not the file, or a part of it, is refused with the
 // name of the field, whoever wrote it; and the bytes that Windows PowerShell 5.1 writes are read.
 import { describe, expect, it, vi } from "vitest";
-import { addressesOf, readMoveFile } from "./file";
+import { addressesOf, readMoveFile, wordsOf } from "./file";
 import { CONTENT, moveFile } from "./testkit";
 
 /** What Windows PowerShell 5.1 (5.1.26100) wrote with ConvertTo-Json and Set-Content -Encoding UTF8: a byte order mark, CRLF, escaped markup and a letter outside ASCII. */
@@ -37,6 +37,29 @@ describe("the file of the script", () => {
   it("says the addresses of an option, and none when they are cut", () => {
     expect(addressesOf("c0000235c6336435")).toEqual(["192.0.2.53", "198.51.100.53"]);
     expect(addressesOf("c0000235c633")).toEqual([]);
+  });
+
+  it.each([
+    ["ipv4_address", "c0000235c6336435", "192.0.2.53, 198.51.100.53"],
+    ["ipv4_address", "c00002", "0xc00002"],
+    ["classless_routes", "18c0000ac0000201" + "00cb007106" + "20c6336407c0000202", "192.0.10.0/24 via 192.0.2.1, 0.0.0.0/0 via 203.0.113.6, 198.51.100.7/32 via 192.0.2.2"],
+    ["classless_routes", "18c0000ac00002", "0x18c0000ac00002"],
+    ["classless_routes", "21c0000ac000c0000201", "0x21c0000ac000c0000201"],
+    ["string", "76c3a572642e74657374", "v\u00e5rd.test"],
+    // Not UTF-8, a line break, a mark that turns the text around, a byte order mark, an end that is no character.
+    ["string", "e5", "0xe5"],
+    ["string", "610a62", "0x610a62"],
+    ["string", "61e280ae62", "0x61e280ae62"],
+    ["string", "efbbbf61", "0xefbbbf61"],
+    ["string", "6100", "0x6100"],
+    ["u8", "08", "8"],
+    ["u16", "05dc", "1500"],
+    ["u32", "ffffffff", "4294967295"],
+    ["u16", "05dc05dc", "0x05dc05dc"],
+    ["fqdn", "076578616d706c6500", "0x076578616d706c6500"],
+    ["bool", "01", "0x01"],
+  ] as const)("says the value of an option of the kind %s: %s", (kind, data, words) => {
+    expect(wordsOf(data, kind)).toBe(words);
   });
 });
 
@@ -122,6 +145,18 @@ describe("P1: a file that is not read", () => {
     ["servers", { servers: ["one", "two"] }],
   ])("names the field %s of %j", async (name, change) => {
     expect(await readMoveFile(moveFile(change as Parameters<typeof moveFile>[0]))).toEqual(field(name));
+  });
+
+  it.each([
+    ["the first address of the pool is the router", 3, "cb0071f0", "203.0.113.240"],
+    ["the last address of the pool is the router", 3, "cb0071e1cb0071fa", "203.0.113.250"],
+    ["a DNS server lies in the pool", 6, "c0000235cb0071f5", "203.0.113.245"],
+  ])("is refused when a device could get the address of another: %s", async (_, code, data, address) => {
+    expect(await readMoveFile(moveFile({ options: [{ code, data }] }))).toEqual({ problem: { kind: "taken", field: address } });
+  });
+
+  it("is read when the router stands beside the pool, and any other option names an address in it", async () => {
+    expect((await readMoveFile(moveFile({ options: [{ code: 3, data: "cb0071efcb0071fb" }, { code: 42, data: "cb0071f5" }] }))).file).toBeDefined();
   });
 
   it("names an unknown field that hides behind the prototype, and no more of a long name than a line", async () => {

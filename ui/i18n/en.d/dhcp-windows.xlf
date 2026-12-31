@@ -27,8 +27,8 @@
         <segment><source>The file is read. The script wrote it {time}.</source></segment>
       </unit>
       <unit id="dhcp.windows.check.list">
-        <notes><note category="description">The chosen file ends with .csv, as pins.csv does. tenko-prepare.json is a file name.</note></notes>
-        <segment><source>That file is for the evening of the move, on the import page. Choose tenko-prepare.json here.</source></segment>
+        <notes><note category="description">The chosen file ends with .csv, as pins.csv and pins-preview.csv do. tenko-prepare.json is a file name.</note></notes>
+        <segment><source>That file is for the import page. Choose tenko-prepare.json here.</source></segment>
       </unit>
       <unit id="dhcp.windows.check.unread">
         <notes><note category="description">The chosen file is not JSON, is cut, or is too large.</note></notes>
@@ -38,9 +38,13 @@
         <notes><note category="description">A field of the chosen file is missing, has a wrong value or is not known. {field} is its technical name, such as pool.first.</note></notes>
         <segment><source>Tenko cannot use this file: the field {field} is missing, wrong or unknown.</source></segment>
       </unit>
+      <unit id="dhcp.windows.check.taken">
+        <notes><note category="description">The chosen file gives new devices an address that is the router's or a DNS server's. {field} is that address.</note></notes>
+        <segment><source>Tenko cannot use this file: {field} is the router or a DNS server, and a new device could get the same address. The script must set other addresses aside for new devices.</source></segment>
+      </unit>
       <unit id="dhcp.windows.what">
         <notes><note category="description">Heading above what the file says.</note></notes>
-        <segment><source>This is what Tenko makes. Is it right?</source></segment>
+        <segment><source>This is what the file says. Is it right?</source></segment>
       </unit>
       <unit id="dhcp.windows.main.3">
         <notes><note category="description">Name of DHCP option 3 in a box that stands out.</note></notes>
@@ -57,6 +61,10 @@
       <unit id="dhcp.windows.main.6_none">
         <notes><note category="description">In red in the box of the DNS servers when the file has none.</note></notes>
         <segment><source>The file has none. Without a DNS server the devices find no names.</source></segment>
+      </unit>
+      <unit id="dhcp.windows.main.routes">
+        <notes><note category="description">In red in the box of the router when the file has DHCP option 121 too: {routes} are its routes, such as 0.0.0.0/0 via 192.0.2.1.</note></notes>
+        <segment><source>Many devices use the routes of option 121 instead: {routes}</source></segment>
       </unit>
       <unit id="dhcp.windows.says.network">
         <notes><note category="description">Label of the network, with the name it has in Windows.</note></notes>
@@ -82,14 +90,6 @@
         <notes><note category="description">There are no other DHCP options.</note></notes>
         <segment><source>None</source></segment>
       </unit>
-      <unit id="dhcp.windows.says.starts">
-        <notes><note category="description">Label of how the new scope starts.</note></notes>
-        <segment><source>To begin with</source></segment>
-      </unit>
-      <unit id="dhcp.windows.starts_words">
-        <notes><note category="description">How the new scope starts.</note></notes>
-        <segment><source>The scope is inactive: Tenko answers nobody. It is not authoritative, and Tenko writes no names in DNS and keeps no reverse zone for the network.</source></segment>
-      </unit>
       <unit id="dhcp.windows.left">
         <notes><note category="description">Title of the list of DHCP options that are not carried over.</note></notes>
         <segment><source>Windows gives this, Tenko will not:</source></segment>
@@ -97,6 +97,10 @@
       <unit id="dhcp.windows.left_link">
         <notes><note category="description">Link below that list, to where options are set.</note></notes>
         <segment><source>Set options by hand</source></segment>
+      </unit>
+      <unit id="dhcp.windows.left_after">
+        <notes><note category="description">Below that list in place of the link, while there is no scope yet.</note></notes>
+        <segment><source>After Prepare you can set options by hand on the scope.</source></segment>
       </unit>
       <unit id="dhcp.windows.reason.class">
         <notes><note category="description">Why an option is not carried over.</note></notes>
@@ -116,7 +120,7 @@
       </unit>
       <unit id="dhcp.windows.reason.unknown">
         <notes><note category="description">Why an option is not carried over.</note></notes>
-        <segment><source>Tenko does not know this code. Define it, then choose the file again</source></segment>
+        <segment><source>Tenko does not know this code. Define it before you press Prepare, then choose the file again</source></segment>
       </unit>
       <unit id="dhcp.windows.reason.managed">
         <notes><note category="description">Why an option is not carried over.</note></notes>
@@ -136,7 +140,7 @@
       </unit>
       <unit id="dhcp.windows.stops">
         <notes><note category="description">Title of the list of what is in the way.</note></notes>
-        <segment><source>Tenko has something else for this network and writes nothing over. When you have changed it, this page follows.</source></segment>
+        <segment><source>Tenko has something else for this network and writes nothing over. Change it, then choose the file again.</source></segment>
       </unit>
       <unit id="dhcp.windows.notes">
         <notes><note category="description">Title of the list of what differs and is in nobody's way.</note></notes>
@@ -145,6 +149,10 @@
       <unit id="dhcp.windows.diff.reverse">
         <notes><note category="description">One line of that list: {values} is a network.</note></notes>
         <segment><source>Tenko keeps the reverse zone of {values}. Set its reverse zones to Off.</source></segment>
+      </unit>
+      <unit id="dhcp.windows.diff.reverse_off">
+        <notes><note category="description">One line of the list of what is good to know: {values} is a network. Off is the setting of its reverse zones.</note></notes>
+        <segment><source>Prepare sets the reverse zones of {values} to Off: Tenko writes no reverse names for it any more. A reverse zone that Tenko has made stays until you delete it.</source></segment>
       </unit>
       <unit id="dhcp.windows.diff.ranges">
         <notes><note category="description">One line of that list: {values} are ranges of addresses.</note></notes>
@@ -162,6 +170,10 @@
         <notes><note category="description">One line of that list: {values} are names of DHCP options that are set for every network.</note></notes>
         <segment><source>These options of the Tenko server will reach this network too: {values}.</source></segment>
       </unit>
+      <unit id="dhcp.windows.diff.policies">
+        <notes><note category="description">One line of that list: {values} are names of DHCP policies.</note></notes>
+        <segment><source>Policies can give some devices something else: {values}.</source></segment>
+      </unit>
       <unit id="dhcp.windows.new_devices">
         <notes><note category="description">A check box: whether devices without a reserved address are served.</note></notes>
         <segment><source>Devices that are new get an address too</source></segment>
@@ -169,6 +181,10 @@
       <unit id="dhcp.windows.new_devices_help">
         <notes><note category="description">Help below that check box.</note></notes>
         <segment><source>Without the tick only devices with a reserved address, or that a MAC filter allows, get one.</source></segment>
+      </unit>
+      <unit id="dhcp.windows.starts_words">
+        <notes><note category="description">Beside the button Prepare: how the new scope starts.</note></notes>
+        <segment><source>The scope is inactive to begin with: Tenko answers nobody. It is not authoritative, and Tenko writes no names in DNS and keeps no reverse zone for the network.</source></segment>
       </unit>
       <unit id="dhcp.windows.made">
         <notes><note category="description">What exists already, above the button Prepare: {parts} is a list of the parts (dhcp.windows.part) and {count} how many.</note></notes>
@@ -194,6 +210,10 @@
         <notes><note category="description">The button that makes it all.</note></notes>
         <segment><source>Prepare</source></segment>
       </unit>
+      <unit id="dhcp.windows.refused">
+        <notes><note category="description">Below an error after Prepare: {option} is the name of the DHCP option whose value Tenko did not take.</note></notes>
+        <segment><source>Tenko refuses the value of {option}. Correct the option in Windows or take it away there, then run the script again.</source></segment>
+      </unit>
       <unit id="dhcp.windows.serving">
         <notes><note category="description">In place of the button: the scope of the network is active.</note></notes>
         <segment><source>Tenko serves this network already. Nothing is changed.</source></segment>
@@ -216,7 +236,7 @@
       </unit>
       <unit id="dhcp.windows.next_preview">
         <notes><note category="description">What is left to do: {import} is a link to the import page. pins-preview.csv is a file name.</note></notes>
-        <segment><source>Choose pins-preview.csv under {import}, look at the preview and discard the upload. It must say 0 to update. Tenko cannot see here whether you have done this.</source></segment>
+        <segment><source>Choose pins-preview.csv under {import}, look at the preview and discard the upload. It must say 0 to update. Tenko cannot see here whether you have done this. To see this list again, choose the file again.</source></segment>
       </unit>
       <unit id="dhcp.windows.import">
         <notes><note category="description">The link to the import page.</note></notes>

@@ -3,13 +3,14 @@
 // network, its pool and its scope, which answers nobody. The page reads what Tenko has again when it
 // changes, so what it calls done is so. The file itself never leaves the browser.
 import { A } from "@solidjs/router";
-import { createSignal, For, Show, untrack } from "solid-js";
+import { createSignal, For, onMount, Show, untrack } from "solid-js";
 import { createLiveQuery, kept } from "../../api/live";
+import { ApiError } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { session } from "../../auth/session";
 import { ErrorNotice, Notice, ReadAgain } from "../../components/Notice";
 import { PageHead } from "../../components/PageHead";
-import { formatDateTime, formatDuration, formatList, formatNumber, t, tDynamic, tx } from "../../i18n";
+import { formatDateTime, formatDuration, formatList, formatNumber, t, tx } from "../../i18n";
 import { parseIp, rangeSize } from "../../ipam/ip";
 import { restrictedByDefault } from "../../setup/dhcp";
 import { createOldQuery } from "../../shell/known";
@@ -18,7 +19,7 @@ import { DhcpNav } from "../DhcpNav";
 import { ScopeHeard } from "../heard/Heard";
 import { Check, describedBy, Field } from "../Parts";
 import { dhcpPaths } from "../paths";
-import { addressesOf, readMoveFile, type Chosen, type MoveFile } from "./file";
+import { addressesOf, readMoveFile, wordsOf, type Chosen, type MoveFile } from "./file";
 import { look, prepare } from "./prepare";
 import "../dhcp.css";
 
@@ -38,20 +39,31 @@ function Network(props: { file: MoveFile }) {
   const [chosen, setChosen] = createSignal<boolean>();
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<unknown>();
+  let what!: HTMLHeadingElement;
   let result!: HTMLElement;
+  // The person is to read this before anything else, also who hears the page.
+  onMount(() => what.focus());
 
   const scope = () => found()?.has.scope;
   // Unknown while the answer may be old.
   const state = () => (query.value.error || old() ? undefined : found()?.state);
   const newDevices = () => (scope() ? !scope()!.restricted : (chosen() ?? !restrictedByDefault(session()?.profile ?? "hardened")));
   const made = () => (["prefix", "pool", "scope", "options"] as const).filter((part) => found()?.has[part]).map((part) => t(`dhcp.windows.part.${part}`));
+  /** An error of a write says nothing of what Tenko has once somebody else has made or changed it. */
+  const failed = () => (state() === undefined || state() === "open" ? error() : undefined);
+  /** The option whose value the server refused. */
+  const refused = () => {
+    const err = failed();
+    return err instanceof ApiError && err.params.code ? found()?.nameOf({ code: Number(err.params.code) }) : undefined;
+  };
+  /** What hinders nothing waits until nothing is in the way. */
+  const differences = () => found()?.differences.filter((d) => d.stops || state() !== "stops") ?? [];
+  const routes = file.options.find((o) => o.code === 121);
   const others = () => found()?.carried.filter((o) => o.code !== 3 && o.code !== 6) ?? [];
   const says = () => ({
     network: `${file.network} ${file.name}`,
     pool: t("dhcp.windows.pool_words", { first: file.pool.first, last: file.pool.last, size: formatNumber(Number(rangeSize(parseIp(file.pool.first)!, parseIp(file.pool.last)!))) }),
     lease: formatDuration(file.lease_secs),
-    options: found() ? formatList(others().map(found()!.nameOf)) || t("dhcp.windows.options_none") : t("common.loading"),
-    starts: t("dhcp.windows.starts_words"),
   });
 
   const run = async () => {
@@ -74,7 +86,7 @@ function Network(props: { file: MoveFile }) {
     <>
       <div class="page-body">
         <section class="page-section" aria-labelledby="windows-what">
-          <h2 id="windows-what">{t("dhcp.windows.what")}</h2>
+          <h2 id="windows-what" tabIndex={-1} ref={what}>{t("dhcp.windows.what")}</h2>
           <dl class="dhcp-windows-main">
             <For each={[3, 6] as const}>
               {(code) => (
@@ -83,12 +95,14 @@ function Network(props: { file: MoveFile }) {
                   <For each={addressesOf(file.options.find((o) => o.code === code)?.data ?? "")} fallback={<dd class="bad">{t(`dhcp.windows.main.${code}_none`)}</dd>}>
                     {(address) => <dd class="mono">{address}</dd>}
                   </For>
+                  {/* A device that takes option 121 leaves the router aside (RFC 3442). */}
+                  <Show when={code === 3 && routes}>{(o) => <dd class="bad">{t("dhcp.windows.main.routes", { routes: wordsOf(o().data, "classless_routes") })}</dd>}</Show>
                 </div>
               )}
             </For>
           </dl>
           <dl class="kv">
-            <For each={["network", "pool", "lease", "options", "starts"] as const}>
+            <For each={["network", "pool", "lease"] as const}>
               {(name) => (
                 <>
                   <dt>{t(`dhcp.windows.says.${name}`)}</dt>
@@ -96,6 +110,16 @@ function Network(props: { file: MoveFile }) {
                 </>
               )}
             </For>
+            <dt>{t("dhcp.windows.says.options")}</dt>
+            <dd data-testid="windows-options">
+              <For each={others()} fallback={found() ? t("dhcp.windows.options_none") : t("common.loading")}>
+                {(o) => (
+                  <div>
+                    {found()!.nameOf(o)}: <span class="mono">{o.words}</span>
+                  </div>
+                )}
+              </For>
+            </dd>
           </dl>
         </section>
         <ReadAgain error={query.value.error} old={old()} busy={query.value.loading} onRetry={query.refetch} />
@@ -107,20 +131,26 @@ function Network(props: { file: MoveFile }) {
                   <li data-key={o.code}>
                     {found()!.nameOf(o)}: {t(`dhcp.windows.reason.${o.reason}`)}
                     {o.level && ` (${t(`dhcp.windows.level.${o.level}`)})`}
+                    <Show when={o.reason === "unknown"}>
+                      . <A href={dhcpPaths.options()}>{t("dhcp.def.create")}</A>
+                    </Show>
                   </li>
                 )}
               </For>
             </ul>
-            <A href={scope() ? dhcpPaths.scope(scope()!.prefix, "options") : dhcpPaths.options()}>{t("dhcp.windows.left_link")}</A>
+            {/* No link to the server's options before there is a scope: they reach every other scope too. */}
+            <Show when={scope()} fallback={t("dhcp.windows.left_after")}>
+              {(made) => <A href={dhcpPaths.scope(made().prefix, "options")}>{t("dhcp.windows.left_link")}</A>}
+            </Show>
           </Notice>
         </Show>
-        <Show when={state() && state() !== "serving" && found()!.differences.length > 0}>
-          <Notice kind={state() === "stops" ? "bad" : "info"} title={state() === "stops" ? t("dhcp.windows.stops") : t("dhcp.windows.notes")} testid="windows-differences">
+        <Show when={state() && state() !== "serving" && differences().length > 0}>
+          <Notice kind={state() === "stops" ? "bad" : "info"} role={state() === "stops" ? "alert" : "status"} title={state() === "stops" ? t("dhcp.windows.stops") : t("dhcp.windows.notes")} testid="windows-differences">
             <ul>
-              <For each={found()!.differences}>
+              <For each={differences()}>
                 {(d) => (
                   <li data-key={d.kind}>
-                    {t(`dhcp.windows.diff.${d.kind}`, { values: formatList(d.values.map((value) => tDynamic(value) ?? value)) })} <A href={d.href}>{t("common.action.show")}</A>
+                    {t(`dhcp.windows.diff.${d.kind}`, { values: formatList(d.values()) })} <A href={d.href}>{t("common.action.show")}</A>
                   </li>
                 )}
               </For>
@@ -128,14 +158,16 @@ function Network(props: { file: MoveFile }) {
           </Notice>
         </Show>
         <section class="page-section" tabIndex={-1} ref={result} aria-label={t("dhcp.windows.prepare")}>
-          <ErrorNotice error={error()} />
+          <ErrorNotice error={failed()} />
+          <Show when={refused()}>{(option) => <p data-testid="windows-refused">{t("dhcp.windows.refused", { option: option() })}</p>}</Show>
           <Show when={state() === "serving"}>
-            <Notice kind="bad" testid="windows-serving">
-              {t("dhcp.windows.serving")} <A href={dhcpPaths.scope(scope()!.prefix)}>{t("common.action.show")}</A>
+            <Notice kind="bad" role="alert" testid="windows-serving">
+              {t("dhcp.windows.serving")} <A href={dhcpPaths.scope(found()!.serving!.prefix)}>{t("common.action.show")}</A>
             </Notice>
           </Show>
           <Show when={state() === "open"}>
             <Check id="new_devices" label={t("dhcp.windows.new_devices")} checked={newDevices()} onChange={setChosen} disabled={busy() || !!scope()} help={t("dhcp.windows.new_devices_help")} />
+            <p>{t("dhcp.windows.starts_words")}</p>
             <p data-testid="windows-made">{t("dhcp.windows.made", { count: made().length, parts: formatList(made()) })}</p>
             <div>
               <button type="button" class="btn primary" disabled={busy()} data-testid="windows-prepare" onClick={() => void run()}>
@@ -184,7 +216,11 @@ export default function FromWindowsPage() {
               aria-describedby={describedBy("file", error(), "help")}
               data-testid="field-file"
               // A file of the same name can be chosen again: it is another one when the script has run again.
-              onClick={(e) => (e.currentTarget.value = "")}
+              // The page lets go of the old one with the field, so that it never offers a file that the field does not name.
+              onClick={(e) => {
+                e.currentTarget.value = "";
+                setRead(undefined);
+              }}
               onChange={(e) => void choose(e.currentTarget)}
             />
           </Field>
