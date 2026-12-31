@@ -9,7 +9,7 @@ import type { NetworkFacts, Profile } from "../api/types";
 import { createScope, getOptionSet, listNetworks, putOptionSet, updateScope, type Scope, type ScopeCreate } from "../dhcp/api";
 import { valueOf, type SentValue } from "../dhcp/model";
 import { MAX_LEASE_SECS, type Prefix } from "../dhcp/types";
-import { compareIp, containsIp, formatCidr, formatIp, lastOf, parseCidr, parseIp, sizeOf, type Cidr, type Ip } from "../ipam/ip";
+import { compareIp, containsIp, formatCidr, formatIp, inRange, lastOf, parseCidr, parseIp, sizeOf, type Cidr, type Ip } from "../ipam/ip";
 
 export type DhcpListen = "relay" | "direct";
 export type DhcpLeaseUnit = "hours" | "days";
@@ -145,7 +145,7 @@ export function dhcpStepProblem(state: DhcpStepState, wanted: boolean): DhcpStep
   if (compareIp(first, last) > 0) return "pool_order";
   const router = hostOf(network, state.router);
   if (!router) return "router";
-  if (compareIp(router, first) >= 0 && compareIp(router, last) <= 0) return "router_in_pool";
+  if (inRange(first, last, router)) return "router_in_pool";
   const servers = dnsServers(state);
   if (servers.length === 0 || servers.length > 8 || servers.some((s) => v4(s) === null)) return "dns";
   if (leaseSecs(state) === null) return "lease";

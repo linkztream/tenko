@@ -10,6 +10,7 @@ import {
   firstOf,
   formatCidr,
   formatIp,
+  inRange,
   freeSubnets,
   hostPart,
   ipSortKey,
@@ -304,6 +305,11 @@ describe("containment and overlap", () => {
     expect(containsIp(net, ip("192.0.2.255"))).toBe(true);
     expect(containsIp(net, ip("192.0.3.0"))).toBe(false);
     expect(containsIp(net, ip("192.0.1.255"))).toBe(false);
+  });
+
+  it("tests whether an address lies in a range, its ends included", () => {
+    const [first, last] = [ip("192.0.2.10"), ip("192.0.2.20")];
+    expect(["192.0.2.9", "192.0.2.10", "192.0.2.20", "192.0.2.21", "::c000:20f"].map((a) => inRange(first, last, ip(a)))).toEqual([false, true, true, false, false]);
   });
 
   it("is false across versions", () => {

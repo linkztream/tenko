@@ -238,6 +238,11 @@ export function compareIp(a: Ip, b: Ip): -1 | 0 | 1 {
   return a.value < b.value ? -1 : 1;
 }
 
+/** Whether the address lies in the range from `first` to `last`, its ends included. */
+export function inRange(first: Ip, last: Ip, ip: Ip): boolean {
+  return compareIp(first, ip) <= 0 && compareIp(ip, last) <= 0;
+}
+
 /** Orders by version, then network, then shorter length first. */
 export function compareCidr(a: Cidr, b: Cidr): -1 | 0 | 1 {
   if (a.version !== b.version) return a.version < b.version ? -1 : 1;
