@@ -2175,7 +2175,7 @@ async fn a_lookup_cut_to_one_attempt_has_room_for_the_query_without_the_demand()
         }
     })
     .await;
-    let engine = engine(&lab, 1, Duration::from_secs(2));
+    let engine = engine(&lab, 1, Duration::from_secs(4));
     let (now, infra) = (Instant::now(), engine.infra());
     let servers = vec![name("ns1.example.test"), name("ns2.other.test")];
     infra.put_cut(&name("example.test"), servers, 3_600, now);
@@ -2183,8 +2183,8 @@ async fn a_lookup_cut_to_one_attempt_has_room_for_the_query_without_the_demand()
     infra.put_addresses(&host, &[(third, 3_600)], AddressOrigin::Glue, now);
     infra.put_cut(&name("other.test"), vec![host], 3_600, now);
     infra.update_server(third, now, &mut |state| state.sends_cookies = Some(true));
-    // An attempt at it has the longest time, two seconds: all of the lookup's.
-    let far = Duration::from_millis(500);
+    // An attempt at it has the longest time, four seconds: all of the lookup's.
+    let far = Duration::from_secs(1);
     engine.servers().answered(third, far, now);
     let resolved = ask_as_measured(&engine, 0).await;
     assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
