@@ -127,7 +127,6 @@ describe("import wizard", () => {
     // Now it is done.
     const counts = within(result).getByTestId("import-result-counts");
     expect(within(counts).getByText("hosts: 3 created")).toBeTruthy();
-    expect(within(result).queryByTestId("import-result-nothing")).toBeNull();
     // What was created is linked, and the job that did it.
     const created = await screen.findByTestId("import-created");
     const links = within(created).getAllByRole("link");
@@ -140,28 +139,28 @@ describe("import wizard", () => {
     expect([...ipamState().data.host.values()].some((h) => h.name === "app01")).toBe(true);
   });
 
-  it("says that nothing changed when the file matches what is stored", async () => {
+  it("offers nothing to apply when the file matches what is stored", async () => {
     const first = await stage("ip-plan.csv", PLAN_CSV);
     await api.post("/api/v1/imports/{id}/apply", { path: { id: first.id }, body: { acknowledge: [] }, idempotencyKey: "apply-1" });
     open();
     await upload("ip-plan.csv", PLAN_CSV);
     await preview();
-    fireEvent.click(screen.getByTestId("import-apply"));
-    expect((await screen.findByTestId("import-result-nothing")).textContent).toBe("The preview found nothing to change (3 rows read).");
-    expect(screen.queryByTestId("import-created")).toBeNull();
+    expect(screen.getByTestId("import-nothing").textContent).toBe("Nothing to import: nothing in Tenko would change.");
+    expect(screen.queryByTestId("import-apply")).toBeNull();
+    expect(screen.getByTestId("import-rows-imported").parentElement?.textContent).toBe("3 that change nothing");
   });
 
   // The counts by kind leave a new site, VRF or tenant out; the plan has them.
-  it("does not say that nothing changed when a file with kept objects alone brings a new site", async () => {
+  it("offers to apply a file with kept objects alone that brings a new site", async () => {
     open();
     await upload("networks.csv", "network,site\n192.0.2.0/24,branch-9\n");
     fireEvent.change(screen.getByTestId("import-option-conflict"), { target: { value: "skip" } });
     const summary = await preview();
     expect(within(summary).getAllByRole("row").map((row) => row.getAttribute("data-kind"))).toEqual([null, "prefix"]);
+    expect(screen.queryByTestId("import-nothing")).toBeNull();
     fireEvent.click(screen.getByTestId("import-apply"));
     await screen.findByText("The import is applied");
     expect([...ipamState().data.site.values()].some((s) => s.name === "branch-9")).toBe(true);
-    expect(screen.queryByTestId("import-result-nothing")).toBeNull();
   });
 
   it("names the MAC address that another interface has", async () => {
@@ -290,8 +289,6 @@ describe("import wizard", () => {
     const first = open(`/ipam/import?id=${view.id}`);
     const result = await screen.findByTestId("import-result");
     expect(within(result).getByTestId("import-open-job").getAttribute("href")).toContain(accepted.job_id);
-    // The counts came with the preview, which is gone: the page does not say that nothing changed.
-    expect(within(result).queryByTestId("import-result-nothing")).toBeNull();
     first.unmount();
 
     open("/ipam/import?id=0190d1c2-0000-7000-8000-00000000ffff");

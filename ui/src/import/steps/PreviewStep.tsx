@@ -18,7 +18,7 @@ import { warningText } from "../../ipam/plan/describe";
 import { kindWord } from "../../ipam/words";
 import { saveTextFile } from "../../hosts/handoff";
 import type { ItemAction, ItemKey, LossItem, Mapping, PreviewRow, Severity } from "../api";
-import { allRowsListed, blockersOf, canApply, decideProposal, nextRows, readsOn, UNACKNOWLEDGED_BLOCKER, unacknowledged, type WizardState } from "../model";
+import { allRowsListed, blockersOf, canApply, decideProposal, nextRows, nothingToImport, readsOn, UNACKNOWLEDGED_BLOCKER, unacknowledged, type WizardState } from "../model";
 
 const ACTIONS: readonly ItemAction[] = ["create", "update", "unchanged", "kept"];
 
@@ -119,6 +119,7 @@ export function PreviewStep(props: {
 }) {
   const p = () => props.state.preview;
   const blocking = () => new Set(unacknowledged(props.state));
+  const nothing = () => nothingToImport(props.state);
   const listed = createMemo<ListedRow[]>(() => (p()?.rows ?? []).map((row, index) => ({ index, row })));
   /** How many rows the next page adds. */
   const more = () => Math.max(0, nextRows(props.state) - (p()?.rows.length ?? 0));
@@ -186,7 +187,7 @@ export function PreviewStep(props: {
                   <span class="big" data-testid="import-rows-total">{preview().summary.rows.total}</span> {t("import.preview.rows_total")}
                 </div>
                 <div>
-                  <span class="big" data-testid="import-rows-imported">{preview().summary.rows.imported}</span> {t("import.preview.rows_imported")}
+                  <span class="big" data-testid="import-rows-imported">{preview().summary.rows.imported}</span> {t(nothing() ? "import.preview.rows_unchanged" : "import.preview.rows_imported")}
                 </div>
                 <div>
                   <span class="big" data-testid="import-rows-free">{preview().summary.rows.free}</span> {t("import.preview.rows_free")}
@@ -534,15 +535,17 @@ export function PreviewStep(props: {
         <Show when={p() && blocking().size > 0}>
           <span class="muted">{t("ipam.plan.ack_needed")}</span>
         </Show>
-        <button
-          type="button"
-          class="btn primary"
-          disabled={props.busy || !canApply(props.state)}
-          data-testid="import-apply"
-          onClick={() => props.onApply()}
-        >
-          {t("import.preview.apply", { count: p()?.summary.rows.imported ?? 0 })}
-        </button>
+        <Show when={!nothing()} fallback={<span data-testid="import-nothing">{t("import.preview.nothing")}</span>}>
+          <button
+            type="button"
+            class="btn primary"
+            disabled={props.busy || !canApply(props.state)}
+            data-testid="import-apply"
+            onClick={() => props.onApply()}
+          >
+            {t("import.preview.apply", { count: p()?.summary.rows.imported ?? 0 })}
+          </button>
+        </Show>
       </div>
     </div>
   );

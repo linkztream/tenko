@@ -671,11 +671,11 @@ test("a long list says what it changes, past the first page of rows, and that ev
   await page.getByTestId("import-apply").click();
   await expect(page.getByTestId("import-result-counts")).toHaveText("interface: 1 updated");
 
-  // Once more: nothing is left to change, and the page says so.
+  // Once more: nothing is left to change, and the page says so in place of the button.
   await upload(page, deviceList("00-00-5E-00-53-01"));
   await openPreview(page);
-  await page.getByTestId("import-apply").click();
-  await expect(page.getByTestId("import-result-nothing")).toHaveText("The preview found nothing to change (1,050 rows read).");
+  await expect(page.getByTestId("import-nothing")).toHaveText("Nothing to import: nothing in Tenko would change.");
+  await expect(page.getByTestId("import-apply")).toHaveCount(0);
 });
 
 test("an import resumes from its URL and can be discarded", async ({ page, api, signedIn }) => {

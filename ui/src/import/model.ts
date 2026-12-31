@@ -230,6 +230,12 @@ export function blockersOf(state: WizardState): string[] {
   return unacknowledged(state).length === 0 ? all.filter((b) => b !== UNACKNOWLEDGED_BLOCKER) : all;
 }
 
+/** Whether apply would write nothing. The counts by kind leave a new site, VRF or tenant out; the plan has them. */
+export function nothingToImport(state: WizardState): boolean {
+  const summary = state.preview?.summary;
+  return summary?.plan?.counts.length === 0 && blockersOf(state).length === 0 && !summary.counts.some((c) => c.action === "create" || c.action === "update");
+}
+
 export function canApply(state: WizardState): boolean {
   return state.step === "preview" && !state.dirty && !!state.preview && blockersOf(state).length === 0 && unacknowledged(state).length === 0;
 }

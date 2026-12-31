@@ -6474,6 +6474,10 @@
       <unit id="import.preview.rows_imported">
         <segment><source>to import</source><target>att importera</target></segment>
       </unit>
+      <unit id="import.preview.rows_unchanged">
+        <notes><note category="description">After a number, in place of "to import", when the import would change nothing: how many rows were read and compared with what Tenko has.</note></notes>
+        <segment><source>that change nothing</source><target>som inte ändrar något</target></segment>
+      </unit>
       <unit id="import.preview.rows_free">
         <segment><source>free addresses (address only)</source><target>lediga adresser (bara adress)</target></segment>
       </unit>
@@ -6505,6 +6509,10 @@
       </unit>
       <unit id="import.preview.back">
         <segment><source>Back to the mapping</source><target>Tillbaka till mappningen</target></segment>
+      </unit>
+      <unit id="import.preview.nothing">
+        <notes><note category="description">In place of the button that applies the import, when the preview has nothing to create or update.</note></notes>
+        <segment><source>Nothing to import: nothing in Tenko would change.</source><target>Inget att importera: inget i Tenko skulle ändras.</target></segment>
       </unit>
       <unit id="import.preview.apply">
         <segment><source>{count, plural, one {Apply the import (# row)} other {Apply the import (# rows)}}</source><target>{count, plural, one {Tillämpa importen (# rad)} other {Tillämpa importen (# rader)}}</target></segment>
@@ -6690,10 +6698,6 @@
       </unit>
       <unit id="import.result.done">
         <segment><source>The import is applied</source><target>Importen är tillämpad</target></segment>
-      </unit>
-      <unit id="import.result.nothing">
-        <notes><note category="description">Result of an import whose preview had nothing to create or update. It speaks of the preview, not of what was written. The argument count is how many rows the files have.</note></notes>
-        <segment><source>The preview found nothing to change ({count, plural, one {# row read} other {# rows read}}).</source><target>Förhandsgranskningen hittade inget att ändra ({count, plural, one {# rad läst} other {# rader lästa}}).</target></segment>
       </unit>
       <unit id="import.result.created">
         <segment><source>Created</source><target>Skapat</target></segment>

@@ -71,10 +71,6 @@ export function ResultStep(props: { state: WizardState; job: JobDetail | null; o
         <h2>
           <Icon name="check" /> {t("import.result.done")}
         </h2>
-        {/* An import resumed from its address has no preview to speak of. The plan counts what `counts` leaves out: a new site, VRF or tenant. */}
-        <Show when={changed().length === 0 && props.state.preview?.summary.plan?.counts.length === 0 && props.state.preview}>
-          {(preview) => <p data-testid="import-result-nothing">{t("import.result.nothing", { count: preview().summary.rows.total })}</p>}
-        </Show>
         <ul class="plain-list" data-testid="import-result-counts">
           <For each={changed()}>
             {(c) => <li>{t("ipam.plan.summary_line", { kind: kindWord(c.kind, c.count), action: actionWord(c.action as "create" | "update", c.count) })}</li>}
