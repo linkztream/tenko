@@ -685,6 +685,14 @@ A reservation is not a row of its own. The configuration image (section 3, `tenk
 
 **An address that another host has.** Reserving an address that stands on an interface of another live host, of any mode but `reserved`, takes it from that host. The plan is saved with the warning `dhcp.reservation.other_host`, with `ip` and the name of that `host`. If the address is set on the device itself, change it there too: until then two devices can have the same address. If the device has it on a lease, and the reservation is for another device, the plan has the warning `dhcp.reservation.leased` too, and the next paragraph says what happens. The warning needs no acknowledgment, and the reserve dialog asks before it writes. The request needs the right to change that host too, so an account without it gets 403 `auth.out_of_scope`, which does not name the host. No other write gives the warning, neither a change of the address itself nor an import.
 
+**A yes holds for what was seen.** Who looks at a dry run first and writes afterwards says in `expect` what was there. The write is then refused when it is there no longer.
+
+- `address`: the address in IPAM, by its identifier; `null`: IPAM did not hold it.
+- `interface`: the interface that the address was on, by its identifier; `null`: none.
+- `leased_to`: the client that had the address on lease, by `GET /dhcp/leases/{addr}`: the `client_id` of its `client`, else the `chaddr`; for DHCPv6 its `duid`. `null`: no lease of state `active`.
+
+A member that is left out is not compared, and without `expect` nothing is. An account that may not read leases leaves out `leased_to`. The dry run compares too. The answer to a difference is 409 `ipam.plan.stale`. It says whether the address or its lease changed and names no host and no client, and nothing is written. A renewal by the same client is no change. The address and its lease are preconditions of the write, so a change right before the commit makes Tenko plan, and compare, again. The reserve dialog sends what its box showed; on the 409 the box shows the plan as it is now, and what was typed stays.
+
 A reservation waits while the other device has the address. That device cannot renew it (a NAK in an authoritative scope, no answer otherwise; for DHCPv6 another address, and lifetime 0 on this one), and the reserved device keeps or gets another address meanwhile. It moves at its next renewal after the other lease has ended: for DHCPv4 when the other device gets another address in the same scope with the same client identity, else at the lease's own end. In a scope that is not authoritative it moves when its own lease ends.
 
 A release (`tenko dhcp lease release`) ends the lease in Tenko, not in the device, which can go on using the address until the end it was promised. Tenko does not see a device whose address was typed by hand and that nobody registered, nor a lease of a Windows server that Tenko has not adopted.

@@ -117,7 +117,47 @@ pub struct ReserveInput {
     /// or planned address as it is and makes any other one active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// What the caller saw of the address before it decided. The request, dry run or not, is
+    /// refused with 409 `ipam.plan.stale` when that is no longer so. Absent: nothing is compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<ReserveExpect>,
 }
+
+/// What the caller of a reservation saw of the address; a member left out is not compared.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReserveExpect {
+    /// The address in IPAM; `null`: IPAM did not hold it.
+    #[serde(default, deserialize_with = "nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, nullable)]
+    pub address: Option<Option<AddressId>>,
+    /// The interface that the address was on; `null`: none.
+    #[serde(default, deserialize_with = "nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, nullable)]
+    pub interface: Option<Option<InterfaceId>>,
+    /// The client that had the address on lease, by `GET /dhcp/leases/{addr}`: the `client_id`
+    /// of its `client`, else the `chaddr`; for DHCPv6 its `duid`. `null`: no `active` lease.
+    #[serde(default, deserialize_with = "nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, nullable, example = "00005e005301")]
+    pub leased_to: Option<Option<HexBytes>>,
+}
+
+impl ReserveExpect {
+    /// Refuses with `ipam.plan.stale` when `address`, the live row at `ip`, is not the one seen.
+    pub(crate) fn check_address(&self, ip: IpAddr, address: Option<&Address>) -> IpamResult<()> {
+        let (id, on) = (address.map(|at| at.id), address.and_then(|at| at.interface));
+        let same = self.address.is_none_or(|seen| seen == id)
+            && self.interface.is_none_or(|seen| seen == on);
+        same.then_some(())
+            .ok_or_else(|| IpamError::changed(format!("the address {ip}")))
+    }
+}
+
+/// What the caller of a reservation saw of the address at a place. Not part of the API.
+pub type Expected = (VrfId, IpAddr, ReserveExpect);
 
 /// Which address a request reserves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +183,8 @@ pub struct Reservation {
     pub commands: Vec<IpamCommand>,
     /// The check the plan makes afterwards.
     pub check: ReservationCheck,
+    /// What the plan compares with the store first ([`PlanOptions::expect`](crate::PlanOptions)).
+    pub expect: Option<Expected>,
     /// The address.
     pub address: AddressId,
     /// The host.
@@ -250,7 +292,7 @@ fn find_address(
     view: &dyn ReadView,
     target: ReserveTarget,
     input: &ReserveInput,
-) -> IpamResult<(Option<Address>, IpAddr)> {
+) -> IpamResult<(Option<Address>, Option<VrfId>, IpAddr)> {
     match target {
         ReserveTarget::Address(id) => {
             if input.ip.is_some() || input.vrf.is_some() {
@@ -263,8 +305,8 @@ fn find_address(
             if address.meta.is_deleted() {
                 return Err(IpamError::deleted(id.into()));
             }
-            let ip = address.ip;
-            Ok((Some(address), ip))
+            let (vrf, ip) = (address.vrf, address.ip);
+            Ok((Some(address), Some(vrf), ip))
         }
         ReserveTarget::ByValue => {
             let Some(ip) = input.ip else {
@@ -281,7 +323,7 @@ fn find_address(
                 },
                 None => None,
             };
-            Ok((found, ip))
+            Ok((found, vrf, ip))
         }
     }
 }
@@ -399,15 +441,20 @@ fn choose_interface(
 /// status other than `active` or `planned`, an `ip` on the identifier route or none on the
 /// value route, or an unbound address without a host; `ipam.not_found` for an unknown
 /// address; `ipam.object_deleted` for a deleted one; `ipam.reference_missing` for an unknown
-/// host or interface; `dhcp.reservation.conflict` (409) when another `reserved` host holds
-/// the address; store errors.
+/// host or interface; `ipam.plan.stale` when the address is not as the caller saw it;
+/// `dhcp.reservation.conflict` (409) when another `reserved` host holds the address; store
+/// errors.
 pub fn commands(
     view: &dyn ReadView,
     target: ReserveTarget,
     input: &ReserveInput,
 ) -> IpamResult<Reservation> {
-    let (address, ip) = find_address(view, target, input)?;
+    let (address, vrf, ip) = find_address(view, target, input)?;
     validate(input, Family::of(ip))?;
+    // First: an address that moved can be another host's reservation, or have no host.
+    if let Some(seen) = &input.expect {
+        seen.check_address(ip, address.as_ref())?;
+    }
     let bound: Option<Interface> = match address.as_ref().and_then(|a| a.interface) {
         Some(id) => read_live::<Interface>(view, id)?,
         None => None,
@@ -464,6 +511,9 @@ pub fn commands(
         check: ReservationCheck {
             address: address_id,
         },
+        expect: vrf
+            .zip(input.expect.clone())
+            .map(|(vrf, seen)| (vrf, ip, seen)),
         address: address_id,
         host: host_id,
         interface: interface_id,

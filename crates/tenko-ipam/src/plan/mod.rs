@@ -52,6 +52,9 @@ pub struct PlanOptions {
     /// the takeover's prepare, [`crate::reserve`]). Not part of the API.
     #[serde(skip)]
     pub reservation: Vec<crate::reserve::ReservationCheck>,
+    /// What the caller of the reserve route saw of the address. Not part of the API.
+    #[serde(skip)]
+    pub expect: Option<crate::reserve::Expected>,
     /// Records the whole plan as one audit record with this action, naming every changed
     /// object and carrying every changed field with its object, instead of one record per
     /// change (the reserve route's `ipam.address.reserve`). The history keeps one entry per

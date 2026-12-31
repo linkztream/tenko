@@ -15,13 +15,13 @@ use std::{
 use tenko_core::{
     HostId, MacAddr, PrefixId, RequestCtx, VrfId,
     dhcp::{
-        codes as dhcp_codes,
+        BindingState, codes as dhcp_codes,
         lease::{WINDOWS_KEY_TAG, reserved_key},
-        tables::SCOPES,
+        tables::{LEASES, LEASES6, SCOPES},
     },
     ipam::{Address, AssignmentMode, Host, Interface, Prefix, Status, Vrf},
     ir::{LossEntry, SourceLocation},
-    serde_util::to_hex,
+    serde_util::{HexBytes, to_hex},
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
@@ -30,7 +30,7 @@ use crate::{
     error::{IpamError, IpamResult},
     import::codes::{NOT_AS_FILE, RESERVATION_CHANGED},
     net::{Family, bounds, u128_to_ip},
-    reserve::{Client, ReservationCheck, client, identity, mac_in},
+    reserve::{Client, Expected, ReservationCheck, client, identity, mac_in},
     tables::{ADDRESS_IPS, INTERFACES, alloc_counter},
 };
 
@@ -84,6 +84,28 @@ impl Reservations {
 }
 
 impl Planner<'_> {
+    /// Refuses with `ipam.plan.stale` when the address or its lease is not as the caller saw it.
+    /// Both are tracked: a change before the commit makes the plan stale, and the next one looks
+    /// again. A lease ends with the state of its row, which is what the lease routes show.
+    pub(super) fn check_expected(&mut self, (vrf, ip, seen): &Expected) -> IpamResult<()> {
+        let id = self.ws.get_typed(&ADDRESS_IPS, &(*vrf, *ip), true)?;
+        let address = id.map(|(id, _)| self.load::<Address>(id)).transpose()?;
+        let address = address.map(|(at, _)| at).filter(|at| !at.meta.is_deleted());
+        seen.check_address(*ip, address.as_ref())?;
+        let client = match ip {
+            IpAddr::V4(ip) => (self.ws.get_typed(&LEASES, &(*vrf, *ip), true)?)
+                .filter(|(row, _)| row.state == BindingState::Active)
+                .map(|(row, _)| row.client.client_id.unwrap_or(row.client.chaddr)),
+            IpAddr::V6(ip) => (self.ws.get_typed(&LEASES6, &(*vrf, *ip), true)?)
+                .filter(|(row, _)| row.state == BindingState::Active)
+                .map(|(row, _)| HexBytes(row.duid.as_bytes().to_vec())),
+        };
+        if seen.leased_to.as_ref().is_some_and(|seen| *seen != client) {
+            return Err(IpamError::changed(format!("the lease of {ip}")));
+        }
+        Ok(())
+    }
+
     /// Fails unless the address is a reservation the `dhcp` role derives on its own: a live
     /// address of status `active` or `planned` on a live interface with a client identity of
     /// a live `reserved` host, in a prefix with a scope, and no other `reserved` host

@@ -2475,7 +2475,7 @@
             }
           },
           "409": {
-            "description": "Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`)",
+            "description": "Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), the address or its lease is no longer as `expect` says (`ipam.plan.stale`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -82472,6 +82472,35 @@
         ],
         "description": "What the reservation check finds (IPAM-18, IPAM-23). A reservation inside a pool is\nallowed: it wins over the pool."
       },
+      "ReserveExpect": {
+        "type": "object",
+        "description": "What the caller of a reservation saw of the address; a member left out is not compared.",
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address in IPAM; `null`: IPAM did not hold it."
+          },
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The interface that the address was on; `null`: none."
+          },
+          "leased_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The client that had the address on lease, by `GET /dhcp/leases/{addr}`: the `client_id`\nof its `client`, else the `chaddr`; for DHCPv6 its `duid`. `null`: no `active` lease.",
+            "example": "00005e005301"
+          }
+        },
+        "additionalProperties": false
+      },
       "ReserveInput": {
         "type": "object",
         "description": "What a reservation request asks for.",
@@ -82482,6 +82511,17 @@
               "null"
             ],
             "description": "The DHCPv4 client identifier (option 61) in hexadecimal; absent keeps the\ninterface's, `null` clears it. When set, the reservation is keyed by it instead of\nthe MAC address."
+          },
+          "expect": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReserveExpect",
+                "description": "What the caller saw of the address before it decided. The request, dry run or not, is\nrefused with 409 `ipam.plan.stale` when that is no longer so. Absent: nothing is compared."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "host": {
             "type": [

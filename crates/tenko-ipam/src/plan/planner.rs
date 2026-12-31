@@ -170,6 +170,9 @@ impl<'v> Planner<'v> {
                 self.held_scope(*prefix, cidr, *reverted)?;
             }
         }
+        if let Some(expected) = &options.expect {
+            self.check_expected(expected)?;
+        }
         let mut results = Vec::with_capacity(commands.len());
         for command in commands {
             let result = self.command(command)?;

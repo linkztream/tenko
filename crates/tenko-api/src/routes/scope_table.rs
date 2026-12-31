@@ -31,8 +31,11 @@ use axum::Extension;
 use serde_json::{Value, json};
 use tenko_auth::{settings::Profile, testing::TestEnv};
 use tenko_core::{
-    ConnectorId, NodeId, ObservationId, Principal, SystemComponent, Timestamp,
-    dhcp::{Scope, tables::SCOPES},
+    ConnectorId, NodeId, ObservationId, PrefixId, Principal, SystemComponent, Timestamp,
+    dhcp::{
+        Lease, Scope,
+        tables::{LEASES, SCOPES},
+    },
     ipam::Stamp,
     observe::{Observation, ObservationSource, Observed, ObservedHost},
     testing::TempDir,
@@ -2003,11 +2006,9 @@ async fn a_supernet_read_without_its_subtree_shows_nothing_of_its_children() {
 
 // ----- a reservation of an address that a host outside the scope has ---------------------------
 
-/// Issue 266: a reservation that takes an address from another host changes that host too, so an
-/// account that may not change it, or not even read it, is refused, and the answer does not name
-/// the host. Who gets the warning with the name may read the host.
-#[tokio::test]
-async fn a_reservation_takes_no_address_from_a_host_outside_the_scope_and_does_not_name_it() {
+/// `192.0.2.40` lies in the network of site A, which has a DHCP scope, and its host stands at site
+/// B. With them the two requests that reserve the address for a new host.
+async fn guest_host() -> (Lab, PrefixId, [(String, Value); 2]) {
     let mut lab = Lab::new().await;
     let prefix = lab.id("prefix_in").parse().expect("an id");
     let now = Timestamp::now();
@@ -2021,27 +2022,33 @@ async fn a_reservation_takes_no_address_from_a_host_outside_the_scope_and_does_n
     batch.put_typed(&SCOPES, &prefix, &scope).expect("a scope");
     let store = &lab.harness.env.store;
     store.propose(batch).await.expect("commit");
-    // The address lies in the network of site A, its host stands at site B.
     let names = ["host_guest", "interface_guest", "address_guest"];
     let mac = "00:00:5e:00:53:40";
     lab.host(names, "guest-host", "site_b", mac, "192.0.2.40")
         .await;
-    let (host, id) = (lab.id("host_guest"), lab.id("address_guest"));
     // With this one the host stays in the network when it loses the other.
     let kept = json!({ "ip": "192.0.2.41", "interface": lab.id("interface_guest") });
     lab.create("address_kept", "/addresses", kept).await;
+    let by_id = json!({ "new_host": "taker", "mac": "00:00:5e:00:53:41" });
+    let mut by_value = by_id.clone();
+    by_value["ip"] = json!("192.0.2.40");
+    let path = format!("/addresses/{}/reserve", lab.id("address_guest"));
+    let cases = [(path, by_id), ("/addresses/reserve".to_owned(), by_value)];
+    (lab, prefix, cases)
+}
+
+/// Issue 266: a reservation that takes an address from another host changes that host too, so an
+/// account that may not change it, or not even read it, is refused, and the answer does not name
+/// the host. Who gets the warning with the name may read the host.
+#[tokio::test]
+async fn a_reservation_takes_no_address_from_a_host_outside_the_scope_and_does_not_name_it() {
+    let (lab, _, cases) = guest_host().await;
+    let host = lab.id("host_guest");
     let read = format!("/hosts/{host}");
     lab.call("GET", &read, Cookie(&lab.site_op), None)
         .await
         .assert_problem(403, "auth.out_of_scope");
 
-    let by_id = json!({ "new_host": "taker", "mac": "00:00:5e:00:53:41" });
-    let mut by_value = by_id.clone();
-    by_value["ip"] = json!("192.0.2.40");
-    let cases = [
-        (format!("/addresses/{id}/reserve"), by_id),
-        ("/addresses/reserve".to_owned(), by_value),
-    ];
     for (path, body) in &cases {
         for query in ["?dry_run=true", ""] {
             let path = format!("{path}{query}");
@@ -2071,6 +2078,59 @@ async fn a_reservation_takes_no_address_from_a_host_outside_the_scope_and_does_n
     lab.call("GET", &read, Cookie(&lab.prefix_op), None)
         .await
         .assert_status(200);
+}
+
+/// A reservation that expects the address otherwise than it is. The answer names neither the host
+/// nor the client of the lease: it says that the address changed, and of its lease only to who may
+/// make the reservation.
+#[tokio::test]
+async fn a_reservation_that_expects_another_state_is_told_no_name_of_it() {
+    let (lab, prefix, cases) = guest_host().await;
+    let (host, now) = (lab.id("host_guest"), Timestamp::now());
+    let row = format!("/addresses/{}", lab.id("address_guest"));
+    let row = lab.call("GET", &row, Cookie(&lab.admin), None).await;
+    let vrf = &row.body["vrf"];
+    let lease: Lease = serde_json::from_value(json!({
+        "addr": "192.0.2.40", "vrf": vrf, "scope": prefix, "state": "active", "node": 1,
+        "client": { "htype": 1, "chaddr": "00005e005340" }, "cltt": now,
+        "ends": now.checked_add(std::time::Duration::from_secs(3_600))
+    }))
+    .expect("a lease");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+    batch
+        .put_typed(&LEASES, &(lease.vrf, lease.addr), &lease)
+        .expect("a lease");
+    let store = &lab.harness.env.store;
+    store.propose(batch).await.expect("commit");
+    let (out, stale) = ((403, "auth.out_of_scope"), (409, "ipam.plan.stale"));
+    let site = (&lab.site_op, "denied: OutOfScope");
+    for (path, body) in &cases {
+        for (expect, (who, told), (status, code)) in [
+            (
+                json!({ "interface": null }),
+                (site.0, "the address 192.0.2.40"),
+                stale,
+            ),
+            (json!({ "leased_to": null }), site, out),
+            (
+                json!({ "leased_to": null }),
+                (&lab.prefix_op, "the lease of 192.0.2.40"),
+                stale,
+            ),
+        ] {
+            let mut body = body.clone();
+            body["expect"] = expect;
+            for query in ["?dry_run=true", ""] {
+                let path = format!("{path}{query}");
+                let reply = lab.call("POST", &path, Cookie(who), Some(&body)).await;
+                reply.assert_problem(status, code);
+                for mark in ["guest-host", &host, "5e0053", "00:5e"] {
+                    assert!(!reply.text.contains(mark), "{path}: {}", reply.text);
+                }
+                assert!(reply.text.contains(told), "{path}: {}", reply.text);
+            }
+        }
+    }
 }
 
 // ----- the size limit of a move comes first ---------------------------------------------------

@@ -301,12 +301,13 @@ impl IpamError {
 
     /// `ipam.plan.stale`.
     pub fn stale() -> Self {
-        Self::new(
-            codes::PLAN_STALE,
-            409,
-            "the data changed since the plan was made; preview again",
-        )
-        .titled("The plan is out of date")
+        Self::changed("the data")
+    }
+
+    /// `ipam.plan.stale`, with what changed.
+    pub fn changed(what: impl std::fmt::Display) -> Self {
+        let detail = format!("{what} changed since the plan was made; preview again");
+        Self::new(codes::PLAN_STALE, 409, detail).titled("The plan is out of date")
     }
 }
 

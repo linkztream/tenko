@@ -22030,6 +22030,19 @@ export interface components {
                 scope: components["schemas"]["PrefixId"];
             };
         };
+        /** @description What the caller of a reservation saw of the address; a member left out is not compared. */
+        ReserveExpect: {
+            /** @description The address in IPAM; `null`: IPAM did not hold it. */
+            address?: string | null;
+            /** @description The interface that the address was on; `null`: none. */
+            interface?: string | null;
+            /**
+             * @description The client that had the address on lease, by `GET /dhcp/leases/{addr}`: the `client_id`
+             *     of its `client`, else the `chaddr`; for DHCPv6 its `duid`. `null`: no `active` lease.
+             * @example 00005e005301
+             */
+            leased_to?: string | null;
+        };
         /** @description What a reservation request asks for. */
         ReserveInput: {
             /**
@@ -22038,6 +22051,7 @@ export interface components {
              *     the MAC address.
              */
             client_id?: string | null;
+            expect?: components["schemas"]["ReserveExpect"] | null;
             /**
              * @description An existing host. When neither `host` nor `new_host` is given, the host of the
              *     address's interface.
@@ -29431,7 +29445,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`) */
+            /** @description Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), the address or its lease is no longer as `expect` says (`ipam.plan.stale`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`) */
             409: {
                 headers: {
                     [name: string]: unknown;
