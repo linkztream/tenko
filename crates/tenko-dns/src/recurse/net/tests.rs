@@ -70,8 +70,7 @@ fn query_to(server: SocketAddr, qname: &[u8]) -> AuthorityQuery<'_> {
         mix_case: false,
         client_cookie: Some(CLIENT),
         server_cookie: None,
-        sends_cookies: false,
-        cookie_optional: false,
+        sends_cookies: None,
         fresh_port: true,
         deadline: in_ms(3_000),
         clock: in_ms(30_000),
@@ -1312,7 +1311,7 @@ async fn only_the_cookie_retry_keeps_its_port() {
     let qname = wire_name("www.example.test");
     // The new cookie is due in the second answer; TCP does not settle it here.
     let query = AuthorityQuery {
-        cookie_optional: true,
+        sends_cookies: Some(false),
         ..query_to(lab.addr, &qname)
     };
     let mut answer = Vec::new();
@@ -1814,8 +1813,9 @@ async fn a_udp_answer_without_the_cookie_that_is_due_is_not_used() {
         let (net, _) = authority();
         let qname = wire_name("www.example.test");
         let kept = Some(server_cookie(&OLD_COOKIE));
-        for (sends_cookies, server_cookie) in [(true, None), (false, kept), (true, kept)] {
-            let what = format!("{what}, known {sends_cookies}, kept {server_cookie:?}");
+        for (sends_cookies, server_cookie) in [(Some(true), None), (None, kept), (Some(true), kept)]
+        {
+            let what = format!("{what}, known {sends_cookies:?}, kept {server_cookie:?}");
             let query = AuthorityQuery {
                 server_cookie,
                 sends_cookies,
@@ -1857,7 +1857,7 @@ async fn every_tcp_step_after_a_missing_cookie_has_an_attempt_of_its_own() {
     let (net, _) = authority();
     let qname = wire_name("www.example.test");
     let query = AuthorityQuery {
-        sends_cookies: true,
+        sends_cookies: Some(true),
         ..query_to(lab.addr, &qname)
     };
     let mut answer = Vec::new();
@@ -1889,7 +1889,7 @@ async fn a_missing_cookie_that_tcp_does_not_settle_is_a_malformed_answer() {
         let (net, _) = authority();
         let qname = wire_name("www.example.test");
         let query = AuthorityQuery {
-            sends_cookies: true,
+            sends_cookies: Some(true),
             ..query_to(lab.addr, &qname)
         };
         let started = Instant::now();
@@ -1913,7 +1913,7 @@ async fn nxdomain_over_tcp_settles_a_missing_cookie() {
     let (net, _) = authority();
     let qname = wire_name("www.example.test");
     let query = AuthorityQuery {
-        sends_cookies: true,
+        sends_cookies: Some(true),
         ..query_to(lab.addr, &qname)
     };
     let mut answer = Vec::new();
@@ -1933,7 +1933,7 @@ async fn no_cookie_is_due_to_a_query_without_edns() {
     let qname = wire_name("www.example.test");
     let query = AuthorityQuery {
         edns: false,
-        sends_cookies: true,
+        sends_cookies: Some(true),
         ..query_to(lab.addr, &qname)
     };
     let mut answer = Vec::new();
@@ -1959,7 +1959,7 @@ async fn a_truncated_answer_needs_no_cookie() {
     let (net, _) = authority();
     let qname = wire_name("www.example.test");
     let query = AuthorityQuery {
-        sends_cookies: true,
+        sends_cookies: Some(true),
         ..query_to(lab.addr, &qname)
     };
     let mut answer = Vec::new();
@@ -2371,7 +2371,7 @@ async fn what_resolves_without_the_demand_resolves_with_it() {
         let mut resolves = [false; 2];
         for (resolves, server_cookie) in resolves.iter_mut().zip([None, kept]) {
             let query = AuthorityQuery {
-                cookie_optional: true,
+                sends_cookies: Some(false),
                 server_cookie,
                 ..query_to(lab.addr, &qname)
             };

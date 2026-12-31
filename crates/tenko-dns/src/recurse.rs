@@ -949,8 +949,7 @@ impl<A: Authority> Engine<A> {
                 mix_case: false,
                 client_cookie: Some(self.client_cookie(address)),
                 server_cookie: state.cookie,
-                sends_cookies: state.sends_cookies == Some(true),
-                cookie_optional: state.sends_cookies == Some(false),
+                sends_cookies: state.sends_cookies,
                 fresh_port: self.settings.fresh_port,
                 deadline: now + timeout,
                 clock: now + 2 * timeout,
@@ -2019,9 +2018,11 @@ impl<A: Authority> Engine<A> {
             mix_case: mix,
             client_cookie: Some(self.client_cookie(address)),
             server_cookie: state.cookie,
-            sends_cookies: state.sends_cookies == Some(true),
-            cookie_optional: state.sends_cookies == Some(false)
-                || work.cookie_optional.contains(&address),
+            sends_cookies: if work.cookie_optional.contains(&address) {
+                Some(false)
+            } else {
+                state.sends_cookies
+            },
             fresh_port: self.settings.fresh_port,
             deadline,
             clock: work.deadline,

@@ -26,7 +26,7 @@
 //!   cookie, a UDP answer without one is not used (the same section): the question goes
 //!   over TCP, whose NOERROR or NXDOMAIN is the answer. Any other end is
 //!   [`AuthorityError::Malformed`] `"no cookie"`, and the engine asks once more with
-//!   [`AuthorityQuery::cookie_optional`].
+//!   [`AuthorityQuery::sends_cookies`] `Some(false)`.
 
 use std::{sync::Arc, time::Instant};
 
@@ -363,8 +363,7 @@ impl NetAuthority {
                 truncated = matches!(got, Got::Truncated);
                 *missing = !truncated
                     && edns
-                    && !query.cookie_optional
-                    && (query.sends_cookies || server_cookie.is_some())
+                    && query.sends_cookies.unwrap_or(server_cookie.is_some())
                     && answer_cookie(answer, query.client_cookie) == Ok(None);
                 if truncated || *missing {
                     if last {
