@@ -68,7 +68,7 @@ export function PrefixForm(props: {
   const kind = () => kindWord("prefix");
 
   // Only networks have reverse zones; a new prefix without a role is one unless it contains others.
-  const showReverse = () => original?.role !== "supernet" && role() !== "supernet";
+  const showReverse = () => role() !== "supernet";
 
   const network = createMemo(() => checkNetwork(cidr()));
   const alarm = createMemo(() => checkAlarm(warn(), crit()));

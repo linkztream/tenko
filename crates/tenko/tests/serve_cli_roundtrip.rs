@@ -12,6 +12,8 @@ use std::{fmt::Write as _, fs, path::Path};
 use serve_support::{ADMIN, Node, PASSWORD, Transport, run_tenko, wait_for_setup_token};
 
 const CIDR: &str = "192.0.2.0/24";
+/// The network that is created with its reverse zones off.
+const REVERSE_OFF: &str = "198.51.100.0/24";
 
 /// The credentials file as JSON. Its `token` member is a secret: tests may compare against
 /// it but must never print it.
@@ -135,10 +137,18 @@ fn work_with_prefixes(node: &Node) {
         .assert_code(2)
         .assert_stderr_contains("nothing to change");
 
-    node.client(&["prefix", "create", "198.51.100.0/24", "--dry-run"])
+    node.client(&["prefix", "create", REVERSE_OFF, "--dry-run"])
         .assert_code(0)
-        .assert_stdout_contains("would create prefix 198.51.100.0/24");
+        .assert_stdout_contains(&format!("would create prefix {REVERSE_OFF}"));
     assert_prefixes(node, &[CIDR]);
+
+    // The setting goes with the create, so no run between two commands makes the zone.
+    node.client(&["prefix", "create", REVERSE_OFF, "--dns-reverse", "off"])
+        .assert_code(0)
+        .assert_stdout_contains(&format!("created prefix {REVERSE_OFF} ("));
+    node.client(&["prefix", "get", REVERSE_OFF])
+        .assert_code(0)
+        .assert_stdout_contains("dns_reverse  off");
 }
 
 /// Answers with problem details exit with status 5 and print one line with the code, or the
@@ -212,7 +222,7 @@ fn headless_workflow(mut node: Node) {
 
     // A new login works and sees the data again.
     node.login().assert_code(0);
-    assert_prefixes(&node, &[CIDR]);
+    assert_prefixes(&node, &[CIDR, REVERSE_OFF]);
 
     let outcome = server.stop();
     outcome.assert_graceful_shutdown();

@@ -370,4 +370,23 @@ describe("prefix form: edit", () => {
     await screen.findByTestId("dialog-prefix-form");
     expect(screen.queryByTestId("prefix-dns-reverse")).toBeNull();
   });
+
+  it("shows the stored setting when a supernet becomes a network, and sends both changes in one request", async () => {
+    const writes = recordWrites();
+    const cameras = () => ipamState().data.prefix.get(IPAM_IDS.prefix.cameras) as Prefix;
+    cameras().role = "supernet";
+    cameras().dns_reverse = "managed";
+    const done = vi.fn();
+    renderRoute(() => <PrefixForm vrf={vrf()} prefix={cameras()} onDone={done} onClose={() => {}} />);
+    await screen.findByTestId("dialog-prefix-form");
+    expect(screen.queryByTestId("prefix-dns-reverse")).toBeNull();
+    choose("field-role", "network");
+    expect((screen.getByTestId("prefix-dns-reverse") as HTMLSelectElement).value).toBe("managed");
+    choose("prefix-dns-reverse", "off");
+    submitForm();
+    await confirmPlan();
+    await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+    expect(applied(writes()).map((w) => w.body)).toEqual([{ role: "network", dns_reverse: "off" }]);
+    expect(cameras().dns_reverse).toBe("off");
+  });
 });

@@ -110,6 +110,10 @@ pub struct CreateArgs {
     /// Free text.
     #[arg(long, value_name = "TEXT")]
     pub description: Option<String>,
+    /// The reverse zones of the prefix: `managed`, `off`, or `default` (managed once the
+    /// tenant has a forward zone in Tenko); `default` when absent.
+    #[arg(long, value_name = "SETTING")]
+    pub dns_reverse: Option<DnsReverseArg>,
     /// A tag; repeat for more.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
@@ -339,6 +343,9 @@ async fn create(target: &Target, args: &CreateArgs) -> Result<Output, Failure> {
         if let Some(value) = value {
             body.insert(key.to_owned(), json!(value));
         }
+    }
+    if let Some(dns_reverse) = args.dns_reverse {
+        body.insert("dns_reverse".to_owned(), dns_reverse.api());
     }
     if !args.tags.is_empty() {
         body.insert("tags".to_owned(), json!(args.tags));

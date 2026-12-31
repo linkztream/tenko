@@ -56,7 +56,7 @@ The largest second implementations, with the Rust code they copy:
 | `access-store.ts` | 667 | 55 % | 8 | grants, delegation, sign-in policy per role, service accounts |
 | `routes-auth.ts` | 659 | 60 % | 16 | sign-in, sessions, factors |
 
-The names were mostly copied faithfully: of the 692 code-like names in the mock's sources (error codes, audit actions, job kinds, event topics), 45 do not occur as a literal in the server's sources; most of those the server builds at run time, but three are error codes the server never sends (section 4). So drift is mostly in when a code is sent, not in its spelling.
+The names were mostly copied faithfully: of the 692 code-like names in the mock's sources (error codes, audit actions, job kinds, event topics), 45 do not occur as a literal in the server's sources; most of those the server builds at run time, but three were error codes the server never sends (section 4 names the two that are left). So drift is mostly in when a code is sent, not in its spelling.
 
 ### 2.2 How it is wired
 
@@ -173,7 +173,7 @@ The mock's own 26 test files (17,310 lines) prove the mock. They are not counted
 | I6 | list paging (the prefix and address lists) | differs | default 100 and maximum 1,000 agree, but a `limit` over 1,000 is 400 `sys.invalid_query` on the server and silently clamped by the mock; the server's cursor is bound to its endpoint and filters, so a foreign cursor is 400 `sys.invalid_cursor`, where the mock's offset cursor is accepted anywhere |
 | I7 | job states, cancel, import steps | differs | the states and the transition table agree, but canceling a running job answers 202 on the server with the job still running and `cancel_requested` set (the runner rolls it back later, and a second cancel is 202 again); the mock rolls back inside the call, answers with the job `canceled`, and a second cancel is 409. An import job's steps are `import.chunk` repeated and `import.finish` on the server, a fixed `import.parse`, `import.plan`, `import.apply_chunk` in the mock |
 
-Beyond the 19, three error codes the mock sends do not exist on the server: a move into a supernet is 422 `ipam.move.target_not_network` on the server and 422 `ipam.move.target_supernet` in the mock (both appeared on 2026-10-09 and never matched); `ipam.prefix.dns_reverse_role` (`ui/src/api/mock/ipam/plan-space.ts:349`) and `cluster.member.not_learner` (`ui/src/api/mock/routes-cluster.ts:57`) occur nowhere in the server's sources. And the stale DNS fakes of the end-to-end suite (section 2.2).
+Beyond the 19, two error codes the mock sends do not exist on the server: a move into a supernet is 422 `ipam.move.target_not_network` on the server and 422 `ipam.move.target_supernet` in the mock (both appeared on 2026-10-09 and never matched), and `cluster.member.not_learner` (`ui/src/api/mock/routes-cluster.ts:57`) occurs nowhere in the server's sources. And the stale DNS fakes of the end-to-end suite (section 2.2).
 
 In sum: 4 the same, 10 different, 5 rules the mock lacks. Three of the five missing rules guard access (scope, fresh sign-in, token strength), so in the unit tests the UI's handling of those refusals is proved only where a test sets the refusal by hand; the end-to-end suite has one spec for a scoped operator (`scoped-operator.spec.ts`, 6 tests, against the real server) and none for the fresh sign-in or token strength. Two differences change what a page shows in normal use: the cancel of a running job (the UI tests a sequence the server never produces) and the settings `PUT` of DHCP.
 
@@ -242,7 +242,7 @@ vitest starts a `tenko serve` per worker, resets it between files (a fresh data 
 
 ### D4. Fix the known differences in place
 
-Write the five missing rules and the ten differences of section 4 into the mock, correct the three codes the server never sends, and drop the stale DNS fakes of the end-to-end suite.
+Write the five missing rules and the ten differences of section 4 into the mock, correct the two codes the server never sends, and drop the stale DNS fakes of the end-to-end suite.
 
 - Removes: nothing; adds about 1,500 lines (the scope rules are the largest part).
 - Cost: about 6 builder-days.

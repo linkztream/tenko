@@ -464,6 +464,17 @@ are deleted in Tenko and the run is closed. The fields that came with the state 
 defaults and need no format. The fixture tests in `crates/tenko-core/src/migrate.rs` check both
 halves.
 
+**Without a new format: `dns_reverse` in a queued create of a prefix.** Release 0.0.18 and older
+refuse this field in the input of a new prefix. A cut-off controller keeps that input in its
+queue, and after the heal it stands in the record of the settled change (table
+`ipam.queued_changes`, [partitions.md](partitions.md) section 5). On such a record,
+`GET /queue/conflicts` of an older release fails for every user, and an older release moves a
+file that still waits in the queue aside to `<id>.json.bad` and does not apply it. The prefix
+itself is read as before, and so is a queued create without the setting. The rule is: **before a
+downgrade of a cluster to 0.0.18 or older, let every controller settle its queue, and let the
+authors re-apply or discard their settled changes.** After a downgrade without this, the way out
+is to upgrade again.
+
 ### 4.2 What a format change consists of
 
 Every change to stored data that needs a new format raises `CURRENT` by one and adds exactly
@@ -1392,6 +1403,8 @@ the same on every platform:
   wait end first too, because they can keep another client's address for a shorter time. On a
   node without the controller role, root ends the hold first on Linux; on Windows, set the
   host's time right before you go back.
+- Before you take a controller cluster back to version 0.0.18 or older, settle the changes that
+  were queued on a cut-off controller, as section 4.1 says.
 - Versions before 0.0.12 have no clock guard and leave `clock.json` in the data directory
   untouched. After a time on such a version, the next start of a newer one counts that time
   as time stopped, although the node ran. The node waits as long before it expires leases
