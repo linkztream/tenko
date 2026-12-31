@@ -17,6 +17,16 @@ import { addPlatformAuthenticator } from "./support/webauthn";
 
 test.use({ viewport: { width: 390, height: 844 }, locale: "sv-SE" });
 
+// The face of the text is the system's own. Every system measures with a wide one here, so what does
+// not fit where the system's face is wide (DejaVu Sans on Linux) is found on each of them.
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    document.addEventListener("DOMContentLoaded", () => {
+      document.documentElement.style.setProperty("--font-ui", 'Verdana, "DejaVu Sans", sans-serif');
+    });
+  });
+});
+
 test("the main pages fit a phone", async ({ page, api, signedIn }) => {
   void signedIn;
   const { prefix } = await arrangeScope(api, { cidr: "192.0.2.0/24", description: "Office on the second floor", pool: { first: "192.0.2.100", last: "192.0.2.199" } });
@@ -29,6 +39,8 @@ test("the main pages fit a phone", async ({ page, api, signedIn }) => {
     soa: { mname: "ns1.example.test", rname: "hostmaster.example.test" },
     name_servers: ["ns1.example.test"],
   });
+  // The newest change, so the start page shows it: its code is longer than the row is wide at 360 px.
+  await api.post("/dhcp/shared-networks", { name: "floor-2" });
   const routes = [
     "/",
     "/ipam",
