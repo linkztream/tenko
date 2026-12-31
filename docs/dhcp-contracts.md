@@ -180,7 +180,7 @@ Scopes (ADR 0015, ADR 0019 point 10): `dhcp.read` reads the configuration and th
 | `dhcp.reservation.conflict` | 409 | An address or a client reserved twice (IPAM-23) |
 | `dhcp.reservation.leased` | warning | Another device has the address of a new reservation on lease, DHCPv4 or DHCPv6, until `until` at the latest (IPAM-23); over an `abandoned` row IPAM warns with `ipam.address.abandoned` |
 | `dhcp.reservation.duplicate` | warning | The device `host` has another address reserved in the same network: DHCP gives it `gets`, and never `ip` |
-| `dhcp.reservation.other_host` | warning | The reservation takes the address `ip` from the live host `host`, which goes on using it until somebody changes it on the device |
+| `dhcp.reservation.other_host` | warning | The reservation takes the address `ip` from the live host `host`. If the address is set on the device itself, the device goes on using it until somebody changes it there |
 | `dhcp.store_refused` | 503 | The store refused the lease write (P3-Q14) |
 | `dhcp.node.not_dhcp` | 409 | The node does not run the `dhcp` role |
 | `dhcp.module.disabled` | 409 | The DHCP module is off (OPS-25) |

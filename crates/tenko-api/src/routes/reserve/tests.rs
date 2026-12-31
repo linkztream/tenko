@@ -634,6 +634,30 @@ async fn an_address_of_another_host_is_taken_from_it_with_a_warning_that_names_t
     }
 }
 
+/// Issue 266: a `dynamic` host has its address on a lease, so nobody changes it on the device. The
+/// plan warns of the host and of the lease, and the first says only what holds beside the second.
+#[tokio::test]
+async fn a_dynamic_host_with_its_own_lease_is_warned_of_twice_without_a_contradiction() {
+    let (api, prefix) = network(true).await;
+    let port = json!({ "name": "lan", "mac": "00:00:5e:00:53:99" });
+    let (_, interface) = host(&api, "laptop", "dynamic", &port).await;
+    let id = address(&api, &json!({ "ip": "192.0.2.80", "interface": interface })).await;
+    lease_at(&api, prefix, "192.0.2.80", "00005e005399", "active").await;
+    let new = json!({ "new_host": "dev80", "mac": "02:00:5e:10:00:80" });
+    let reply = reserve(&api, &id, &new).await;
+    let told = other_host(&reply);
+    assert_eq!(told.len(), 1, "{}", reply.body);
+    assert_eq!(
+        told[0]["message"],
+        "192.0.2.80 is taken from host laptop; if the address is set on the device itself, the device goes on using it until somebody changes it there"
+    );
+    let warnings = reply.body["warnings"].as_array().expect("warnings");
+    assert!(
+        (warnings.iter()).any(|w| w["code"] == "dhcp.reservation.leased"),
+        "{warnings:?}"
+    );
+}
+
 /// Issue 266: the address of the chosen host itself, of no host and of a deleted one is taken from
 /// nobody.
 #[tokio::test]

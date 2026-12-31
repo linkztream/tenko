@@ -748,7 +748,7 @@ describe("from the lease list", () => {
     expect(printerMode()).toBe("reserved");
   });
 
-  const taken = "192.0.2.30 is taken from printer-1. printer-1 goes on using it until somebody changes the address on the device, so two devices can have the same address.";
+  const taken = "192.0.2.30 is taken from printer-1. If the address is set on the device itself, printer-1 goes on using it until somebody changes it there, and two devices can then have the same address.";
 
   /** The box that asks when the address of printer-1 is reserved for a new host. */
   async function takeFromPrinter(d: HTMLElement): Promise<HTMLElement> {

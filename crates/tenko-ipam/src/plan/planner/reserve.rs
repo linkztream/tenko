@@ -169,8 +169,8 @@ impl Planner<'_> {
         self.check_other_host(&address, host.id)
     }
 
-    /// Warns when the address was on another live host before the plan: the reservation tells that
-    /// device nothing, so it goes on using the address.
+    /// Warns when the address was on another live host before the plan: a device that has the address
+    /// typed in, and not from DHCP, is told nothing and goes on using it.
     fn check_other_host(&mut self, address: &Address, host: HostId) -> IpamResult<()> {
         let mut old = Planner::new(self.ws.view(), self.cx, self.options);
         let was = match old.try_load::<Address>(address.id)? {
@@ -180,7 +180,7 @@ impl Planner<'_> {
         if let Some(was) = was.filter(|was| was.id != host && !was.meta.is_deleted()) {
             let (ip, name) = (address.ip, was.name);
             let message = format!(
-                "{ip} is taken from host {name}, which goes on using it until somebody changes it on the device"
+                "{ip} is taken from host {name}; if the address is set on the device itself, the device goes on using it until somebody changes it there"
             );
             let params = [("ip", ip.to_string()), ("host", name.to_string())];
             let code = dhcp_codes::RESERVATION_OTHER_HOST;
