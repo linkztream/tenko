@@ -2054,22 +2054,53 @@ async fn the_demand_ends_for_one_server_alone() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_udp_answer_without_a_cookie_does_not_end_the_demand() {
-    // Another exchange learns that the server sends cookies while this one waits.
+/// A server that `says` and its engine, which learns from another exchange, while each query
+/// waits, that the server sends cookies.
+async fn learning_elsewhere(
+    says: impl Fn(&Seen) -> Vec<Vec<u8>> + Send + Sync + 'static,
+) -> (Lab, Arc<Engine<NetAuthority>>) {
     let asking: Arc<OnceLock<Arc<Engine<NetAuthority>>>> = Arc::default();
     let learns = Arc::clone(&asking);
     let lab = lab(move |seen| {
         know_cookies(learns.get().expect("the engine"), 1);
-        plain(seen)
+        says(seen)
     })
     .await;
     let engine = engine(&lab, 1, PATIENT);
     assert!(asking.set(Arc::clone(&engine)).is_ok());
+    (lab, engine)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udp_answer_without_a_cookie_does_not_end_the_demand() {
+    // Another exchange learns that the server sends cookies while this one waits.
+    let (lab, engine) = learning_elsewhere(plain).await;
     assert_eq!(ask(&engine, 0).await.rcode, 0);
     assert_eq!(vias(&lab), [Via::Udp], "nothing was due when it was asked");
     let state = engine.infra().server(lab.ip(), Instant::now());
     assert_eq!(state.sends_cookies, Some(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_demand_does_not_come_back_within_a_resolution() {
+    // The second UDP answer has another case than asked: the server is asked a third time.
+    let count = AtomicUsize::new(0);
+    let (lab, engine) = learning_elsewhere(move |seen| match seen.via {
+        Via::Tcp => not_ours(seen),
+        Via::Udp => vec![
+            Reply {
+                lower_case: count.fetch_add(1, Ordering::SeqCst) == 1,
+                ..Reply::answer()
+            }
+            .to(&seen.query),
+        ],
+    })
+    .await;
+    know_cookies(&engine, 1);
+    let resolved = ask(&engine, 0).await;
+    assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
+    let over_tcp = vias(&lab).iter().filter(|via| **via == Via::Tcp).count();
+    assert_eq!(over_tcp, 1, "{:?}", vias(&lab));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2133,22 +2164,19 @@ async fn a_short_clock_has_room_for_the_query_without_the_demand() {
 async fn a_lookup_cut_to_one_attempt_has_room_for_the_query_without_the_demand() {
     // The zone's first server is silent. The address of its second comes from the third, which
     // stopped sending cookies: asked within the time of one attempt at the first.
-    let [dead, second, third] = [1, 2, 3].map(|last| [127, 0, 0, last]);
+    let [dead, second, third] = [1, 2, 3].map(|last| IpAddr::from([127, 0, 0, last]));
     let lab = fleet(3, Duration::ZERO, true, move |seen| {
-        if seen.server == IpAddr::from(dead) {
-            silent(seen)
-        } else if seen.server == IpAddr::from(second) {
+        if seen.server == second {
             plain(seen)
-        } else if seen.via == Via::Udp {
-            plain_with(seen, second)
+        } else if seen.server == third && seen.via == Via::Udp {
+            plain_with(seen, [127, 0, 0, 2])
         } else {
             silent(seen)
         }
     })
     .await;
     let engine = engine(&lab, 1, Duration::from_secs(2));
-    let (now, third) = (Instant::now(), IpAddr::from(third));
-    let infra = engine.infra();
+    let (now, infra) = (Instant::now(), engine.infra());
     let servers = vec![name("ns1.example.test"), name("ns2.other.test")];
     infra.put_cut(&name("example.test"), servers, 3_600, now);
     let host = name("ns.other.test");
@@ -2160,12 +2188,8 @@ async fn a_lookup_cut_to_one_attempt_has_room_for_the_query_without_the_demand()
     engine.servers().answered(third, far, now);
     let resolved = ask_as_measured(&engine, 0).await;
     assert_eq!(resolved.rcode, 0, "{:?}", resolved.outcome);
-    let seen = lab.seen();
-    let asked = seen.iter().filter(|seen| seen.server == third);
-    assert_eq!(
-        asked.map(|seen| seen.via).collect::<Vec<_>>(),
-        [Via::Udp, Via::Tcp, Via::Udp]
-    );
+    let asked: Vec<IpAddr> = lab.seen().iter().map(|seen| seen.server).collect();
+    assert_eq!(asked, [dead, third, third, third, second]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
