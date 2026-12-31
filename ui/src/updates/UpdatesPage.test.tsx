@@ -498,6 +498,10 @@ describe("when an install is not possible from here", () => {
       const why = await screen.findByTestId("updates-blocked-reason");
       expect(why.getAttribute("data-key")).toBe(reason);
       expect(why.textContent).toContain(text);
+      // The box for a file stands right below: "not possible" is said only where it does not help either.
+      const byFile = ["air_gapped", "upload_only"].includes(reason);
+      expect(screen.getByTestId("updates-blocked").querySelector("strong")?.textContent).toBe(byFile ? "Install from a file, below" : "Installing from here is not possible");
+      if (byFile) expect(screen.getByTestId("updates-upload-panel")).toBeTruthy();
       expect(screen.queryByTestId("updates-install")).toBeNull();
     });
   }

@@ -20,6 +20,9 @@ import { StepUpNotice } from "./StepUpNotice";
 import { UploadPanel } from "./UploadPanel";
 import { blockedText } from "./words";
 
+/** Only the download is blocked: the upload below works. */
+const FROM_FILE: ReadonlySet<string> = new Set(["upload_only", "air_gapped", "not_fetched"]);
+
 export function InstallPanel(props: {
   status: UpdateStatus;
   onStatus: (status: UpdateStatus) => void;
@@ -129,7 +132,7 @@ export function InstallPanel(props: {
             </Show>
             <Show when={!install().from_source && blocked()}>
               {(reason) => (
-                <Notice kind="info" title={t("updates.install.blocked_title")} testid="updates-blocked">
+                <Notice kind="info" title={t(install().upload && FROM_FILE.has(reason()) ? "updates.install.from_file_title" : "updates.install.blocked_title")} testid="updates-blocked">
                   <span data-testid="updates-blocked-reason" data-key={reason()}>
                     {blockedText(reason(), props.status.platform)}
                   </span>

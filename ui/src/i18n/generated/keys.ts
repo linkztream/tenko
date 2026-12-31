@@ -8906,6 +8906,7 @@ export type MessageKey =
   | "updates.install.confirm_title"
   | "updates.install.confirm_upload"
   | "updates.install.copy_failed"
+  | "updates.install.from_file_title"
   | "updates.install.heading"
   | "updates.install.lead"
   | "updates.install.pull_lead"
@@ -19775,6 +19776,7 @@ export const messageKeys: readonly MessageKey[] = [
   "updates.install.confirm_title",
   "updates.install.confirm_upload",
   "updates.install.copy_failed",
+  "updates.install.from_file_title",
   "updates.install.heading",
   "updates.install.lead",
   "updates.install.pull_lead",

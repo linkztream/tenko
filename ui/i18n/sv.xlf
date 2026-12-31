@@ -7335,6 +7335,10 @@
       <unit id="updates.install.blocked_title">
         <segment><source>Installing from here is not possible</source><target>Det går inte att installera härifrån</target></segment>
       </unit>
+      <unit id="updates.install.from_file_title">
+        <notes><note category="description">Title of the note that Tenko does not download a release itself, when a file can be installed: the box for the file stands right below (updates.upload.heading).</note></notes>
+        <segment><source>Install from a file, below</source><target>Installera från en fil, här nedanför</target></segment>
+      </unit>
       <unit id="updates.install.pull_lead">
         <segment><source>Pull the new image on the host that runs the container, then recreate the container:</source><target>Hämta den nya avbilden på värden som kör containern och skapa sedan containern på nytt:</target></segment>
       </unit>
