@@ -71,6 +71,12 @@ describe("the transfer section of a primary zone", () => {
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
+  it("says at the access lists which records keep the zone from a Windows secondary", async () => {
+    const { form } = await settings(PRIMARY);
+    const help = document.getElementById(input(form, "field-allow-add").getAttribute("aria-describedby") ?? "");
+    expect(help?.textContent).toContain("A Windows DNS server cannot fetch a zone that holds SVCB, HTTPS or CAA records.");
+  });
+
   it("sends one PATCH with the transfer policy and the catalog flag", async () => {
     const writes = recordWrites();
     const { form } = await settings(PRIMARY);

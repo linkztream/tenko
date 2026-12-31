@@ -290,6 +290,34 @@ describe("the record grid", () => {
     await waitFor(() => expect(rows("dns-records").map((r) => r.dataset.key)).toContain("lab/DS/0"));
   });
 
+  it("says at SVCB, HTTPS and CAA what a Windows secondary does with the zone, while somebody may transfer it", async () => {
+    const view = open();
+    await loaded();
+    const dialog = await fillRecord("www", "A", {});
+    const hint = () => within(dialog).queryByTestId("rrset-windows-secondary");
+    const choose = (type: string) => fireEvent.change(within(dialog).getByTestId("field-type"), { target: { value: type } });
+    expect(hint()).toBeNull();
+    for (const type of ["SVCB", "HTTPS", "CAA"]) {
+      choose("A");
+      expect(hint()).toBeNull();
+      choose(type);
+      expect(hint()?.textContent, type).toContain("A Windows DNS server cannot fetch a zone that holds SVCB, HTTPS or CAA records.");
+    }
+    expect(await axeViolations(view.container)).toEqual([]);
+    choose("TLSA");
+    expect(hint()).toBeNull();
+  });
+
+  it("says nothing of a Windows secondary while nobody may transfer the zone", async () => {
+    const zone = dnsState().zones.find((z) => z.id === ZONE);
+    if (zone?.transfer) zone.transfer.allow = [];
+    open();
+    await loaded();
+    const dialog = await fillRecord("www", "HTTPS", {});
+    expect(within(dialog).getByTestId("field-priority")).toBeTruthy();
+    expect(within(dialog).queryByTestId("rrset-windows-secondary")).toBeNull();
+  });
+
   it("fills the fields from a pasted line, also from the one that the DNSSEC tab copies", async () => {
     open();
     await loaded();

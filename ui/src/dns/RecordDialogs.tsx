@@ -46,6 +46,9 @@ const EXAMPLE: Record<Exclude<EditableType, FieldType>, string> = {
 /** The help of the name for the types that stand at a name of a special kind. */
 const NAME_HELP: Partial<Record<string, MessageKey>> = { DS: "dns.rrset.field.ds_help", TLSA: "dns.rrset.field.tlsa_help" };
 
+/** The types for which a Windows DNS server that copies a zone refuses the whole zone (docs/dns.md, section 10.3). */
+const WINDOWS_REFUSES = ["SVCB", "HTTPS", "CAA"];
+
 /** The idempotency key of a request, for one dialog: only the request before, sent again from the same dialog, is a retry. */
 export type KeyOf = (request: string) => string;
 
@@ -58,7 +61,7 @@ export function requestKeys(): KeyOf {
 }
 
 export function RrsetDialog(props: {
-  zone: Pick<Zone, "name" | "soa">;
+  zone: Pick<Zone, "name" | "soa" | "transfer">;
   /** An existing RRset to add records to (name and type fixed). */
   rrset?: RrSet | undefined;
   /** Whether that RRset is deleted by the time the records come: they make a new one. */
@@ -218,6 +221,11 @@ export function RrsetDialog(props: {
             />
           </Field>
         </div>
+        <Show when={WINDOWS_REFUSES.includes(type()) && props.zone.transfer?.allow?.length}>
+          <Notice kind="info" role="status" testid="rrset-windows-secondary">
+            {t("dns.transfer.windows_secondary")}
+          </Notice>
+        </Show>
         <Show
           when={fieldType()}
           keyed

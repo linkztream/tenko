@@ -4414,6 +4414,7 @@ export type MessageKey =
   | "dns.transfer.title"
   | "dns.transfer.tls_name"
   | "dns.transfer.unavailable"
+  | "dns.transfer.windows_secondary"
   | "dns.transfer.xot"
   | "dns.transfer.xot_help"
   | "dns.transfer.xot_short"
@@ -15290,6 +15291,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.transfer.title",
   "dns.transfer.tls_name",
   "dns.transfer.unavailable",
+  "dns.transfer.windows_secondary",
   "dns.transfer.xot",
   "dns.transfer.xot_help",
   "dns.transfer.xot_short",

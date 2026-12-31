@@ -625,6 +625,8 @@ The transfer path takes the messages AXFR, IXFR, NOTIFY and a signed SOA query b
 - A secondary zone that Tenko holds transfers on to its own secondaries from its own journal (section 10.6), so a chain of Tenko nodes, or of other servers, carries IXFR.
 - Every transfer is audited and counted (section 10.10).
 
+**A Windows DNS server as the secondary** refuses the whole zone when it holds one SVCB, HTTPS or CAA record, or a record of a type that Windows does not know (TYPE65280 in the test). This was measured on Windows Server build 26100, and it is the same with Tenko, another Windows server or a small test server as the primary. A, DS and TLSA records are taken. Windows logs the events 7500 and 6524, and the zone is empty there, or expired when the server had a copy from before. Other secondaries can take these records, so the web UI warns and Tenko refuses nothing. Keep such records out of a zone that a Windows server copies, or let that server forward its queries for the zone to Tenko (a conditional forwarder) instead of copying the zone.
+
 ### 10.4 XoT
 
 Zone transfers over TLS (RFC 9103) use the DoT listener of [dns-resolver.md](dns-resolver.md) section 7: `[dns.tls] dot = true`, by default port 853 on each `[dns] listen` address or the addresses of `dot_listen`, ALPN `dot`, and the certificate of the node (the internal CA's, an imported one, or the DNS-only certificate). XoT is served only where the node ends TLS itself. A node with `behind_proxy = true` receives plain DNS from the proxy and refuses a zone that has `xot`. The access rules and TSIG are the same as over TCP, and a zone with `xot` refuses TCP on port 53 (REFUSED), so a `dig AXFR` without `+tls` fails.

@@ -2238,6 +2238,10 @@
       <unit id="dns.transfer.allow_help">
         <segment><source>Hosts and keys that match one of these lists may ask for a transfer of the zone.</source><target>Värdar och nycklar som matchar någon av listorna får begära en överföring av zonen.</target></segment>
       </unit>
+      <unit id="dns.transfer.windows_secondary">
+        <notes><note category="description">In the transfer settings of a zone, and in the dialog of a new SVCB, HTTPS or CAA record when the zone may be transferred.</note></notes>
+        <segment><source>A Windows DNS server cannot fetch a zone that holds SVCB, HTTPS or CAA records. It then has none of the zone, not even its other records. Measured on Windows Server build 26100.</source><target>En DNS-server i Windows kan inte hämta en zon som har SVCB-, HTTPS- eller CAA-poster. Den har då ingenting av zonen, inte ens de andra posterna. Mätt på Windows Server build 26100.</target></segment>
+      </unit>
       <unit id="dns.transfer.deny_wins">
         <segment><source>A deny in any of these lists refuses a secondary that another list allows.</source><target>Ett nekande i någon av listorna stoppar en sekundär server som en annan lista tillåter.</target></segment>
       </unit>
