@@ -195,7 +195,8 @@ impl Planner<'_> {
     }
 
     /// Warns when the address was on another live host before the plan: a device that has the address
-    /// typed in, and not from DHCP, is told nothing and goes on using it.
+    /// typed in, and not from DHCP, is told nothing and goes on using it. An address that became that
+    /// host's reservation after [`commands`](crate::reserve::commands) looked stays one (IPAM-23).
     fn check_other_host(&mut self, address: &Address, host: HostId) -> IpamResult<()> {
         let mut old = Planner::new(self.ws.view(), self.cx, self.options);
         let was = match old.try_load::<Address>(address.id)? {
@@ -203,6 +204,9 @@ impl Planner<'_> {
             None => None,
         };
         if let Some(was) = was.filter(|was| was.id != host && !was.meta.is_deleted()) {
+            if was.mode == AssignmentMode::Reserved {
+                return Err(IpamError::changed(format!("the address {}", address.ip)));
+            }
             let (ip, name) = (address.ip, was.name);
             let message = format!(
                 "{ip} is taken from host {name}; if the address is set on the device itself, change it there too: until then two devices can have the same address"

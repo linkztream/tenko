@@ -14,7 +14,7 @@ use tenko_core::{
         DdnsPolicy, Lease, Lease6,
         tables::{LEASES, LEASES6, SCOPES},
     },
-    ipam::{Prefix, Stamp},
+    ipam::{Interface, Prefix, Stamp},
 };
 use tenko_ipam::{
     Applied, IpamCommand, IpamError, IpamService, PlanOptions, query,
@@ -295,6 +295,32 @@ async fn a_change_before_the_commit_refuses_the_reservation_and_nothing_is_writt
             );
             assert!(!world.written().await, "{case}");
         }
+    }
+}
+
+/// Another writer makes the address the reservation of the host that it is on: the address and its
+/// lease are as they were seen, and the reservation stays all the same (IPAM-23).
+#[tokio::test]
+async fn an_address_that_became_a_reservation_before_the_commit_stays_one() {
+    for (expects, late) in [(true, false), (true, true), (false, false), (false, true)] {
+        let world = World::new(false).await;
+        let port = world.ports[0];
+        let view = world.service.view(None).await.expect("view");
+        let on = query::get::<Interface>(view.as_ref(), port).expect("the interface");
+        let mac = json!({ "mac": "00:00:5e:00:53:98" });
+        let theirs = json!([
+            { "op": "update_interface", "args": { "id": port, "patch": mac } },
+            { "op": "set_mode", "args": { "host": on.host, "mode": "reserved" } }
+        ]);
+        let theirs = world.write(theirs).await;
+        let expect = json!({
+            "address": ip(false, 20), "interface": port, "leased_to": "00005e005398"
+        });
+        let expect = expects.then_some(expect);
+        let refused = world.reserve((20, None), expect, theirs, late).await;
+        let refused = refused.expect_err("another host's reservation");
+        assert_eq!(refused.code_str(), "ipam.plan.stale", "{late}: {refused:?}");
+        assert!(!world.written().await);
     }
 }
 
