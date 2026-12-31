@@ -10,6 +10,9 @@
 .dhcp-chips { display: inline-flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
 .dhcp-actions { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; padding-block: var(--sp-3); }
 .dhcp-list-body + .dhcp-actions, .dhcp-tab > .dhcp-actions { padding-inline: var(--sp-6); }
+/* A change that is not saved keeps the Save of its form in view, and the page scrolls a field that takes the focus clear of it. */
+.dhcp-actions.unsaved { position: sticky; inset-block-end: 0; z-index: var(--z-sticky); background: var(--bg); border-block-start: 1px solid var(--line); }
+.dhcp-page:has(.dhcp-actions.unsaved) { scroll-padding-block-end: 64px; }
 .dhcp-set-body { display: grid; gap: var(--sp-5); max-width: 760px; }
 .dhcp-kv dd { margin: 0; }
 .dhcp-heard { display: grid; gap: var(--sp-2); margin: 0; max-width: 72ch; }

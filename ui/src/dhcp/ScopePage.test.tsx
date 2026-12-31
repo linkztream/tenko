@@ -76,6 +76,24 @@ describe("the settings tab", () => {
     expect(await screen.findByText("Scope for 192.0.2.0/24 saved")).toBeTruthy();
   });
 
+  it("keeps Save in view and says so while a change is not saved, and only then", async () => {
+    open();
+    await loaded();
+    const unsaved = () => [screen.getByTestId("scope-save").parentElement!.classList.contains("unsaved"), screen.getByTestId("scope-unsaved").textContent];
+    expect(unsaved()).toEqual([false, ""]);
+    fireEvent.click(screen.getByTestId("field-enabled"));
+    expect(unsaved()).toEqual([true, "Not saved yet"]);
+    fireEvent.click(screen.getByTestId("field-enabled"));
+    expect(unsaved()).toEqual([false, ""]);
+    // What Save would refuse is not saved either.
+    change("field-server_id", "192.0.2");
+    expect(unsaved()).toEqual([true, "Not saved yet"]);
+    change("field-server_id", "192.0.2.254");
+    fireEvent.click(screen.getByTestId("scope-save"));
+    await waitFor(() => expect(unsaved()).toEqual([false, ""]));
+    expect(lan().server_id).toBe("192.0.2.254");
+  });
+
   it("takes back the own lease times with the server's, and says when nothing changed", async () => {
     const writes = recordIfMatch();
     open();

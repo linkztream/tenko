@@ -365,6 +365,10 @@
       <unit id="dhcp.scope.saved">
         <segment><source>Scope for {network} saved</source><target>Omfång för {network} sparat</target></segment>
       </unit>
+      <unit id="dhcp.scope.unsaved">
+        <notes><note category="description">Beside the button Save of a scope's settings while the form holds a change that is not saved.</note></notes>
+        <segment><source>Not saved yet</source><target>Inte sparat än</target></segment>
+      </unit>
       <unit id="dhcp.scope.unchanged">
         <segment><source>Nothing was changed.</source><target>Inget ändrades.</target></segment>
       </unit>

@@ -2622,6 +2622,7 @@ export type MessageKey =
   | "dhcp.scope.tabs"
   | "dhcp.scope.title"
   | "dhcp.scope.unchanged"
+  | "dhcp.scope.unsaved"
   | "dhcp.scopes.empty"
   | "dhcp.scopes.empty_body"
   | "dhcp.scopes.sub"
@@ -13486,6 +13487,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.scope.tabs",
   "dhcp.scope.title",
   "dhcp.scope.unchanged",
+  "dhcp.scope.unsaved",
   "dhcp.scopes.empty",
   "dhcp.scopes.empty_body",
   "dhcp.scopes.sub",

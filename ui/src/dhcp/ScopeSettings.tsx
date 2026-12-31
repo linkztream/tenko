@@ -102,9 +102,8 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
   };
   const toggleClass = (id: string, on: boolean) => setAdmitted((list) => (on ? [...list, id] : list.filter((x) => x !== id)));
 
-  const save = async (event: Event) => {
-    event.preventDefault();
-    if (busy() || !writable()) return;
+  /** What the form would send, and what is wrong with it. */
+  const drafted = () => {
     const scope = shown();
     const e: Record<string, string> = {};
     const le: Partial<Record<LeaseField, string>> = {};
@@ -131,6 +130,14 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
     const was = [...(scope.classes ?? [])].sort().join(",");
     if ([...admitted()].sort().join(",") !== was) patch.classes = admitted();
     if (description().trim() !== (scope.description ?? "")) patch.description = description().trim();
+    return { patch, e, le };
+  };
+  const unsaved = () => Object.values(drafted()).some((part) => Object.keys(part).length > 0);
+
+  const save = async (event: Event) => {
+    event.preventDefault();
+    if (busy() || !writable()) return;
+    const { patch, e, le } = drafted();
     setErrors(e);
     setLeaseErrors(le);
     setError(undefined);
@@ -141,7 +148,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
     }
     setBusy(true);
     try {
-      const next = await updateScope(scope, patch);
+      const next = await updateScope(shown(), patch);
       setShown(next);
       toast({ kind: "ok", title: t("dhcp.scope.saved", { network: next.cidr }) });
       props.onSaved(next);
@@ -265,10 +272,13 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
           </p>
           <ErrorNotice error={error()} />
           <Show when={writable()}>
-            <div class="dhcp-actions">
+            <div class="dhcp-actions" classList={{ unsaved: unsaved() }}>
               <button type="submit" class="btn primary" disabled={busy()} data-testid="scope-save">
                 {t("dhcp.scope.save")}
               </button>
+              <span role="status" data-testid="scope-unsaved">
+                {unsaved() ? t("dhcp.scope.unsaved") : ""}
+              </span>
             </div>
           </Show>
         </section>

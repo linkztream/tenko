@@ -53,9 +53,24 @@ test("a scope that is off says whether its network's requests reach Tenko", asyn
   await expectRendered(page, page.getByTestId("page-dhcp-scope"), "sv", testInfo, "dhcp-heard");
   const time = (await last.getAttribute("data-value"))!;
 
-  // Switched on: the words about the inactive scope go, and the time stays.
-  await page.getByTestId("field-enabled").check();
-  await page.getByTestId("scope-save").click();
+  // Switched on: the words about the inactive scope go, and the time stays. On a phone Save stands far below
+  // the switch: it comes into view with the change, and covers no field that the keyboard is on.
+  const save = page.getByTestId("scope-save");
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expect(save).not.toBeInViewport();
+  await page.getByTestId("field-enabled").focus();
+  await page.keyboard.press("Space");
+  await expect(save).toBeInViewport({ ratio: 1 });
+  await expect(page.getByTestId("scope-unsaved")).toHaveText("Inte sparat än");
+  for (const field of ["lease-inherit", "authoritative", "server_id", "shared_network", "restricted"]) {
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId(`field-${field}`)).toBeFocused();
+    expect(await page.getByTestId(`field-${field}`).evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(box.left + box.width / 2, box.bottom - 1));
+    }), field).toBe(true);
+  }
+  await save.click();
   await expect(page.getByTestId("scope-state")).toHaveAttribute("data-key", "on");
   await expect(block.getByTestId("heard-inactive")).toHaveCount(0);
   await expect(last).toHaveAttribute("data-value", time);
