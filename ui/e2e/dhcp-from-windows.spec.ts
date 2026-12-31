@@ -81,21 +81,34 @@ test("a network is prepared from the file, and a device gets its lease time and 
   await choose(page);
   await expect(withKey(page, "windows-main", "3")).toContainText("192.0.2.1");
   await expect(withKey(page, "windows-main", "6")).toContainText("198.51.100.53");
+  await expect(page.getByTestId("windows-options")).toContainText("(15): example.test");
+  await expect(page.getByTestId("windows-options")).toContainText("(42): 192.0.2.60");
   await expect(page.getByTestId("windows-left")).toContainText("(43)");
   await expect(page.getByTestId("windows-made")).toBeVisible();
   expect((await api.get<Schemas["Page_Prefix"]>("/prefixes")).items).toEqual([]);
 
-  // The field shows its file, and lets go of it on the way to another: one of the same name, too.
+  // The field shows its file, and the page lets go of both on the way to another: one of the same name, too.
   const field = page.getByTestId("field-file");
   await expect(field).toHaveValue(/tenko-prepare\.json$/);
   const chooser = page.waitForEvent("filechooser");
   await field.click();
   await chooser;
   await expect(field).toHaveValue("");
+  await expect(page.getByTestId("windows-prepare")).toHaveCount(0);
 
+  await choose(page);
   await page.getByTestId("windows-prepare").click();
   await expect(page.getByTestId("windows-prepared")).toBeVisible();
   const prefix = await expectPrepared(api, FILE.network, FILE.pool);
+
+  // A lease time of the pool wins over the scope's, so the open page takes its word back while there is one.
+  const { items } = await api.get<Schemas["Page_DhcpPoolItem"]>(`/dhcp/pools?scope=${prefix.id}`);
+  const week = { default_secs: 604_800, min_secs: 604_800, max_secs: 604_800 };
+  await api.put(`/dhcp/pools/${items[0]!.range}`, { lease: week });
+  await expect(page.getByTestId("windows-differences").locator('[data-key="scope"]')).toBeVisible();
+  await expect(page.getByTestId("windows-prepared")).toHaveCount(0);
+  await api.delete(`/dhcp/pools/${items[0]!.range}`);
+  await expect(page.getByTestId("windows-prepared")).toBeVisible();
 
   // Tenko hears the network and answers nobody, and the open page says so.
   await relay.discover({ mac: "00:00:5e:00:53:01", hostname: "client-a", network: "192.0.2.0" });
@@ -113,10 +126,13 @@ test("a network is prepared from the file, and a device gets its lease time and 
 
 test("the browser closed after any request, and the same file again, end at the same place", async ({ context, api, signedIn }) => {
   void signedIn;
+  // With a forward zone Tenko makes the reverse zone of a new network by itself, unless its setting is off.
+  await api.post("/dns/zones", { name: "example.test", kind: "primary", serial: "counter", soa: { mname: "ns1.example.test", rname: "hostmaster.example.test" }, name_servers: ["ns1.example.test"] });
+  const zones = async () => (await api.get<{ items: { name: string }[] }>("/dns/zones")).items.map((zone) => zone.name).sort();
   const networks = ["192.0.2.0/26", "192.0.2.64/26", "192.0.2.128/26", "192.0.2.192/26"];
   for (const [done, network] of networks.entries()) {
     const host = done * 64;
-    const change = { network, pool: { first: `192.0.2.${host + 40}`, last: `192.0.2.${host + 60}` } };
+    const change = { network, pool: { first: `192.0.2.${host + 20}`, last: `192.0.2.${host + 40}` } };
     const tab = await context.newPage();
     await choose(tab, change);
     await expect(tab.getByTestId("windows-made")).toBeVisible();
@@ -134,21 +150,28 @@ test("the browser closed after any request, and the same file again, end at the 
     expect(writes).toBe(done + 1);
 
     const again = await context.newPage();
+    if (done === 0) await expect.poll(zones).toHaveLength(2);
     await choose(again, change);
+    await expect(again.getByTestId("windows-prepare")).toBeVisible();
+    await expect(again.getByTestId("windows-differences").locator('[data-key="reverse_off"]')).toHaveCount(done === 0 ? 1 : 0);
     await again.getByTestId("windows-prepare").click();
     await expect(again.getByTestId("windows-prepared")).toBeVisible();
     await expectPrepared(api, network, change.pool);
     await again.close();
   }
+  // The zone that Tenko had made before the setting was off stays, as the page said; no other network got one.
+  expect(await zones()).toEqual(["0/26.2.0.192.in-addr.arpa", "example.test"]);
 });
 
 test("another pool and other options are named, and stay as they are", async ({ page, api, signedIn }) => {
   void signedIn;
   const { prefix, pool } = await arrangeScope(api, { cidr: FILE.network, description: "By hand", pool: { first: "192.0.2.100", last: "192.0.2.199" }, scope: { enabled: false } });
+  await api.post(`/dhcp/scopes/${prefix.id}/exclusions`, { first: "192.0.2.245", last: "192.0.2.252" });
   const set = await api.put<Schemas["OptionSetItem"]>(`/dhcp/option-sets/scope:${prefix.id}`, { values: [{ code: 3, data: "c00002fe" }] });
   await choose(page);
   const list = page.getByTestId("windows-differences");
   for (const kind of ["ranges", "scope", "options"]) await expect(list.locator(`[data-key="${kind}"]`)).toBeVisible();
+  await expect(list.locator('[data-key="scope"]')).toContainText("Exclusions");
   await expect(page.getByTestId("windows-prepare")).toHaveCount(0);
   await list.locator('[data-key="ranges"] a').click();
   await expect(page.getByTestId("page-ipam")).toBeVisible();
