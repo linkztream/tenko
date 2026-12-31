@@ -26,7 +26,9 @@ const LATER = "2026-11-02T08:20:00Z";
 const INACTIVE = "Requests from this network have reached Tenko. It does not answer them while the scope is inactive. To see that they still arrive, turn a device's network off and on.";
 const NONE = "Tenko has counted no request from this network since Nov 2, 2026, 6:00:00 AM. That proves nothing on a quiet network: turn a device's network off and on.";
 
-const WHERE = "To add a listener, write an address of this server in listen under [dhcp] in tenko.toml, and restart Tenko.";
+// An address alone is a listener for relay agents, which hears no device on the server's own link.
+const WHERE =
+  "To add a listener, write an address of this server in listen under [dhcp] in tenko.toml, and restart Tenko. An address alone hears only what a relay agent sends on: for the network that the server itself is on, add mode = \"direct\" and the interface.";
 
 beforeEach(async () => {
   await signInAlex();

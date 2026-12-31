@@ -59,8 +59,8 @@
         <segment><source>The DHCP role on node {node} has no listener or has stopped, so it answers no DHCP request.</source><target>DHCP-rollen på nod {node} har ingen lyssnare eller har stannat, så den svarar inte på några DHCP-förfrågningar.</target></segment>
       </unit>
       <unit id="dhcp.heard.where_listener">
-        <notes><note category="description">After the line that this server has no DHCP listener: where one is made. listen, [dhcp] and tenko.toml are names in the configuration file; docs/dhcp.md is a file of the documentation.</note></notes>
-        <segment><source>To add a listener, write an address of this server in listen under [dhcp] in tenko.toml, and restart Tenko. Section 10.2 of docs/dhcp.md shows how.</source><target>Lägg till en lyssnare så här: skriv en adress som servern har i listen under [dhcp] i tenko.toml och starta om Tenko. Avsnitt 10.2 i docs/dhcp.md visar hur.</target></segment>
+        <notes><note category="description">After the line that this server has no DHCP listener: where one is made. listen, [dhcp], tenko.toml and mode = "direct" are names in the configuration file; docs/dhcp.md is a file of the documentation.</note></notes>
+        <segment><source>To add a listener, write an address of this server in listen under [dhcp] in tenko.toml, and restart Tenko. An address alone hears only what a relay agent sends on: for the network that the server itself is on, add mode = "direct" and the interface. Sections 10.2 to 10.4 of docs/dhcp.md show how.</source><target>Lägg till en lyssnare så här: skriv en adress som servern har i listen under [dhcp] i tenko.toml och starta om Tenko. Med bara en adress hör Tenko endast det som en reläagent skickar vidare: för nätet som servern själv sitter på, lägg till mode = "direct" och gränssnittet. Avsnitt 10.2 till 10.4 i docs/dhcp.md visar hur.</target></segment>
       </unit>
       <unit id="dhcp.heard.worker_ended">
         <notes><note category="description">In place of the line that no request was counted, when a part of the DHCP role has ended by a fault. {node} is the number of the node.</note></notes>
