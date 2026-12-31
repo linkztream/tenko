@@ -12,6 +12,7 @@ import { dhcpState } from "../api/mock/routes-dhcp";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
 import { setSessionForTest } from "../auth/session";
+import { recordWrites } from "../dhcp/testkit";
 import { setLocale } from "../i18n";
 import { defaultPool, dhcpPlan, dhcpStepProblem, generateDhcpConfig, initialDhcp, leaseSecs, scopeLease, type DhcpStepState } from "./dhcp";
 import Wizard from "./Wizard";
@@ -241,6 +242,25 @@ describe("the DHCP step of the wizard", () => {
     expect((await screen.findByTestId("setup-result-dhcp")).dataset.state).toBe("none");
     expect(screen.getByTestId("setup-dhcp-config").textContent).toContain("listen = []");
     expect(dhcpState().scopes).toHaveLength(before);
+  });
+
+  it("sends the parts of the scope one after the other, and the switch last", async () => {
+    await toDhcp();
+    const writes = recordWrites();
+    completeScope();
+    next();
+    await heading("Review and finish");
+    next();
+    await heading("Setup complete");
+    await waitFor(() => expect(screen.getByTestId("setup-result-dhcp").dataset.state).toBe("saved"));
+    const { prefix } = dhcpState().scopes.at(-1)!;
+    expect(writes().filter((w) => /\/(dhcp|prefixes)/.test(w.url)).map((w) => [w.method, w.url, w.body])).toEqual([
+      ["POST", "/api/v1/prefixes", { cidr: "192.0.2.0/24", role: "network" }],
+      ["POST", `/api/v1/prefixes/${prefix}/ranges`, { first: "192.0.2.128", last: "192.0.2.254", role: "dhcp_pool" }],
+      ["POST", "/api/v1/dhcp/scopes", { prefix, enabled: false, lease: { default_secs: 86_400, min_secs: 3600, max_secs: 604_800 } }],
+      ["PUT", `/api/v1/dhcp/option-sets/scope%3A${prefix}`, { values: [{ code: 3, typed: { ipv4: { values: ["192.0.2.1"] } } }, { code: 6, typed: { ipv4: { values: ["192.0.2.13"] } } }] }],
+      ["PATCH", `/api/v1/dhcp/scopes/${prefix}`, { enabled: true }],
+    ]);
   });
 
   it("says where it stopped when the scope is refused", async () => {
