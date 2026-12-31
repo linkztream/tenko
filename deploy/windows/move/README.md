@@ -69,10 +69,14 @@ for weeks. More about the points:
   *Prepare*: that makes the network, the range and the scope. The page lists what it did not take
   along: an option of a class or of one reservation, a value that is only octets (option 43,
   121), and one that the script cannot read for certain. Type those that you need by hand.
+- **Point 1 by hand, the network.** Make it with *Reverse zones* Off, or with
+  `tenko prefix create <network> --dns-reverse off` (from Tenko 0.0.20). Otherwise a Tenko that
+  holds DNS zones can make an empty reverse zone, and answer "no such name" for the reverse names
+  of the network. Tenko has the network already: run
+  `tenko prefix update <network> --dns-reverse off`, and then delete the empty reverse zone if
+  Tenko has made one. The setting alone does not take it away.
 - **Point 2 by hand, the options.** Type them at the level where the list has them: the server,
-  the scope or a reservation. If Tenko holds DNS zones already, run
-  `tenko prefix update <network> --dns-reverse off`, or it can answer "no such name" for the
-  reverse names of the network.
+  the scope or a reservation.
 - **Point 3, Tenko must hear the devices.** Tenko's machine has an address in the network:
   mode `direct` in `[dhcp] listen` ([dhcp.md](../../../docs/dhcp.md), sections 10.2 and
   10.4). It has none: let the router relay to Tenko *beside* the relay that Windows may use
