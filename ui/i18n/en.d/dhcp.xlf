@@ -1840,6 +1840,14 @@
       <unit id="dhcp.strip.not_serving">
         <segment><source>Not serving</source></segment>
       </unit>
+      <unit id="dhcp.strip.unreachable">
+        <notes><note category="description">On the page of the leases while the DHCP role runs, but no request of a new device reaches an active scope. {settings} is a link to the page with the list of relay agents (dhcp.heard.refused_link).</note></notes>
+        <segment><source>A new device gets no address: no listed relay agent and no direct listener reaches an active scope. List the relay agent under {settings}, or add a direct listener.</source></segment>
+      </unit>
+      <unit id="dhcp.strip.limited">
+        <notes><note category="description">On the page of the leases while the DHCP role runs, but could not answer a new device now, for example because the disk is full. {start} is a link to the start page (shell.nav.dashboard), which names the fault.</note></notes>
+        <segment><source>A new device may get no address now. The page {start} says why.</source></segment>
+      </unit>
       <unit id="dhcp.strip.accepting">
         <segment><source>Accepting lease writes</source></segment>
       </unit>

@@ -343,8 +343,10 @@ describe("the leases", () => {
         // The page of the scope says that it is active, and that its family has no listener.
         [{ scopes: 0, unready: "dhcp_no_scope" }, "not_serving", "Not serving", "tag conflict"],
         [{ scopes6: 0, listeners: [], listeners6: [{ address: "2001:db8:0:10::10", mode: "relay", port: 547, workers: 1 }], unready: "dhcp_no_scope" }, "not_serving", "Not serving", "tag conflict"],
-        // Leases are answered for the time that they have left; the next tag says what is refused.
-        [{ accepting: false, unready: "dhcp_store_refused" }, "serving", "Serving", "tag ok"],
+        // Leases are answered for the time that they have left, and a new device gets none: never green.
+        [{ accepting: false, unready: "dhcp_store_refused" }, "limited", "Serving", "tag discrepancy"],
+        [{ unready: "dhcp_scope_unreachable" }, "limited", "Serving", "tag discrepancy"],
+        [{}, "serving", "Serving", "tag ok"],
       ] as const) {
         server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, ...rest })));
         const view = open();
@@ -373,6 +375,24 @@ describe("the leases", () => {
       open();
       await screen.findByTestId("dhcp-strip");
       expect(screen.queryByTestId("heard-deaf")).toBeNull();
+    });
+
+    it("says why a role that runs gives a new device no address, with the way to the page that helps", async () => {
+      const status = nodeStatusOf(dhcpLeaseState(), 1);
+      const unreachable = "A new device gets no address: no listed relay agent and no direct listener reaches an active scope. List the relay agent under DHCP settings, or add a direct listener.";
+      for (const [unready, words, href] of [
+        ["dhcp_scope_unreachable", unreachable, "/settings/dhcp"],
+        ["store_disk_reserve", "A new device may get no address now. The page Dashboard says why.", "/"],
+        // A reason of a newer server is no green mark either.
+        ["dhcp_other", "A new device may get no address now. The page Dashboard says why.", "/"],
+      ] as const) {
+        server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, unready })));
+        const view = open();
+        const notice = await screen.findByTestId("strip-limited");
+        expect([notice.textContent, within(notice).getByRole("link").getAttribute("href")]).toEqual([words, href]);
+        expect(await axeViolations(view.container)).toEqual([]);
+        view.unmount();
+      }
     });
 
     it("says that the node does not run the DHCP role", async () => {

@@ -2715,6 +2715,7 @@ export type MessageKey =
   | "dhcp.strip.accepting"
   | "dhcp.strip.commit"
   | "dhcp.strip.label"
+  | "dhcp.strip.limited"
   | "dhcp.strip.listeners"
   | "dhcp.strip.not_dhcp_body"
   | "dhcp.strip.not_dhcp_title"
@@ -2727,6 +2728,7 @@ export type MessageKey =
   | "dhcp.strip.server_duid"
   | "dhcp.strip.server_duid_title"
   | "dhcp.strip.serving"
+  | "dhcp.strip.unreachable"
   | "dhcp.term.add"
   | "dhcp.term.class"
   | "dhcp.term.class_label"
@@ -9550,12 +9552,14 @@ export interface MessageArgs {
   "dhcp.settings.relays_trust_label": { source: string | number };
   "dhcp.settings.relays_unlogged": { count: number };
   "dhcp.strip.commit": { ms: string | number };
+  "dhcp.strip.limited": { start: string | number };
   "dhcp.strip.listeners": { count: number };
   "dhcp.strip.not_dhcp_body": { nodes: string | number };
   "dhcp.strip.revision": { revision: string | number };
   "dhcp.strip.scopes": { count: number };
   "dhcp.strip.server_duid": { duid: string | number };
   "dhcp.strip.server_duid_title": { duid: string | number };
+  "dhcp.strip.unreachable": { settings: string | number };
   "dhcp.term.class": { name: string | number };
   "dhcp.term.not_class": { name: string | number };
   "dhcp.term.not_match": { match: string | number };
@@ -13587,6 +13591,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.strip.accepting",
   "dhcp.strip.commit",
   "dhcp.strip.label",
+  "dhcp.strip.limited",
   "dhcp.strip.listeners",
   "dhcp.strip.not_dhcp_body",
   "dhcp.strip.not_dhcp_title",
@@ -13599,6 +13604,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.strip.server_duid",
   "dhcp.strip.server_duid_title",
   "dhcp.strip.serving",
+  "dhcp.strip.unreachable",
   "dhcp.term.add",
   "dhcp.term.class",
   "dhcp.term.class_label",

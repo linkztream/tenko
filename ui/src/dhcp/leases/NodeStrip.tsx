@@ -5,16 +5,20 @@
 // A node that serves DHCPv6 (WP9.4) counts both families: the listeners, the scopes and the leases
 // ("12 DHCPv4 and 3 DHCPv6 active leases"); a node without it keeps the plain counts. The strip also
 // shows the DHCPv6 server DUID and, below it, the router advertisement panel (WP9.4).
+import { A } from "@solidjs/router";
 import { For, Match, Show, Switch } from "solid-js";
-import { formatNumber, t } from "../../i18n";
-import { DeafNotice, NotDhcp, WhereListener, createNodeWatch } from "../heard/Heard";
+import { paths } from "../../app/paths";
+import { Notice } from "../../components/Notice";
+import { formatNumber, t, tx } from "../../i18n";
+import { DeafNotice, NotDhcp, WhereListener, createNodeWatch, settingsLink } from "../heard/Heard";
 import { deafTo, roleState } from "../heard/model";
 import { RaPanel } from "../v6/RaPanel";
 import { colons, shortDuid } from "./model";
 import { hasV6, leaseTotals } from "./overview";
 
-const STATE_WORD = { serving: "dhcp.strip.serving", inactive: "dhcp.scope.disabled", not_serving: "dhcp.strip.not_serving" } as const;
-const STATE_TAG = { serving: "tag ok", inactive: "tag", not_serving: "tag conflict" } as const;
+// A limited role still renews: the word stays, without the green, and why stands below.
+const STATE_WORD = { serving: "dhcp.strip.serving", limited: "dhcp.strip.serving", inactive: "dhcp.scope.disabled", not_serving: "dhcp.strip.not_serving" } as const;
+const STATE_TAG = { serving: "tag ok", limited: "tag discrepancy", inactive: "tag", not_serving: "tag conflict" } as const;
 
 /** `version` changes when the strip is to be read again at once (the page's live refresh); a scope switched off is no change of a lease, and shows with the next read. */
 export function NodeStrip(props: { version: () => number }) {
@@ -108,6 +112,15 @@ export function NodeStrip(props: { version: () => number }) {
                   <WhereListener why={why()} />
                 </div>
               )}
+            </Show>
+            <Show when={roleState(node()) === "limited"}>
+              <div class="dhcp-strip-note">
+                <Notice kind="warn" testid="strip-limited">
+                  {node().unready === "dhcp_scope_unreachable"
+                    ? tx("dhcp.strip.unreachable", { settings: settingsLink() })
+                    : tx("dhcp.strip.limited", { start: <A href={paths.dashboard()}>{t("shell.nav.dashboard")}</A> })}
+                </Notice>
+              </div>
             </Show>
             <RaPanel node={node()} />
           </>

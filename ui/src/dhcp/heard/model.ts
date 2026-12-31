@@ -16,10 +16,13 @@ function down(node: NodeStatus): Deaf | undefined {
   return node.unready === "dhcp_worker_ended" ? "worker_ended" : undefined;
 }
 
-/** What this server's role does for the devices: a role that runs answers nobody while every scope it could answer for is inactive. */
-export function roleState(node: NodeStatus): "serving" | "inactive" | "not_serving" {
+/**
+ * What this server's role does for the devices: a role that runs answers nobody while every scope it could answer for is
+ * inactive, and is "limited" while the server gives another reason why it could not answer a new device.
+ */
+export function roleState(node: NodeStatus): "serving" | "limited" | "inactive" | "not_serving" {
   if (down(node)) return "not_serving";
-  if (node.unready !== "dhcp_no_scope") return "serving";
+  if (node.unready !== "dhcp_no_scope") return node.unready ? "limited" : "serving";
   // The server says the same of a scope that is active in a family without a listener.
   return node.scopes + (node.scopes6 ?? 0) > 0 ? "not_serving" : "inactive";
 }

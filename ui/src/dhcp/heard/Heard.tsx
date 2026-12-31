@@ -71,6 +71,9 @@ const lastWords = (row: HeardScope, last: string) => t("dhcp.heard.last", { last
 const agoWords = (last: string) => t("dhcp.heard.ago", { ago: formatRelative(last, Math.max(now(), Date.parse(last) + 1000)) });
 const noneWords = (row: HeardScope) => t("dhcp.heard.none", { since: formatDateTime(row.since, TIME) });
 
+/** The page with the list of relay agents, which is for administrators alone. */
+export const settingsLink = () => (isAdmin() ? <A href={dhcpPaths.settings()}>{t("dhcp.heard.refused_link")}</A> : t("dhcp.heard.refused_link"));
+
 /** Where a listener is made, which no page does. */
 export function WhereListener(props: { why: Deaf | undefined }) {
   return (
@@ -180,10 +183,7 @@ export function ScopeHeard(props: { scope: Scope }) {
                       </Switch>
                       <Show when={!lost() && refusedSince(read(), heard())}>
                         <Notice kind="warn" testid="heard-refused">
-                          {/* The page is for administrators alone. */}
-                          {tx("dhcp.heard.refused", {
-                            settings: isAdmin() ? <A href={dhcpPaths.settings()}>{t("dhcp.heard.refused_link")}</A> : t("dhcp.heard.refused_link"),
-                          })}
+                          {tx("dhcp.heard.refused", { settings: settingsLink() })}
                         </Notice>
                       </Show>
                     </>
