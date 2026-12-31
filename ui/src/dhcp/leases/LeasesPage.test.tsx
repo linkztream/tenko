@@ -11,6 +11,7 @@ import { events, type ApiEvent } from "../../api/events";
 import { db } from "../../api/mock/db";
 import { DHCP_IDS } from "../../api/mock/dhcp-model";
 import { server } from "../../api/mock/node";
+import { nodeStatusOf } from "../../api/mock/dhcp-leases-model";
 import { dhcpLeaseState, docMac, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
@@ -307,12 +308,30 @@ describe("the leases", () => {
       expect(within(strip).getByTestId("strip-probe").textContent).toBe("Conflict detection on");
       // The node serves both families (WP9.4): 1 DHCPv4 listener, none for DHCPv6; one scope of each.
       expect(within(strip).getByTestId("strip-listeners").textContent).toBe("1 DHCPv4 and 0 DHCPv6 listeners");
-      expect(within(strip).getByTestId("strip-scopes").textContent).toBe("1 DHCPv4 and 1 DHCPv6 scopes");
+      expect(within(strip).getByTestId("strip-scopes").textContent).toBe("Active scopes: 1 DHCPv4 and 1 DHCPv6");
       const counts = Object.fromEntries(within(strip).getAllByTestId("strip-leases").map((el) => [el.dataset.key, el.textContent]));
       expect(counts.active).toBe("9 DHCPv4 and 4 DHCPv6 active leases");
       expect(counts.expired).toContain("2");
       expect(within(strip).getByTestId("strip-commit").textContent).toBe("Last commit 1.4 ms");
       expect(within(strip).getByTestId("strip-revision").textContent).toContain("Revision");
+    });
+
+    it("calls the role inactive while no scope is active, as the page of the scope does, and never serving", async () => {
+      const status = nodeStatusOf(dhcpLeaseState(), 1);
+      for (const [rest, key, word, tag] of [
+        [{ scopes: 0, scopes6: 0, unready: "dhcp_no_scope" }, "inactive", "Inactive", "tag"],
+        // The page of the scope says that a part of the role has stopped.
+        [{ unready: "dhcp_worker_ended" }, "not_serving", "Not serving", "tag conflict"],
+        [{ serving: false, listeners: [], unready: "dhcp_no_listener" }, "not_serving", "Not serving", "tag conflict"],
+        // Leases are answered for the time that they have left; the next tag says what is refused.
+        [{ accepting: false, unready: "dhcp_store_refused" }, "serving", "Serving", "tag ok"],
+      ] as const) {
+        server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, ...rest })));
+        const view = open();
+        const tagged = await screen.findByTestId("strip-serving");
+        expect([tagged.dataset.key, tagged.textContent, tagged.className]).toEqual([key, word, tag]);
+        view.unmount();
+      }
     });
 
     it("says that the node does not run the DHCP role", async () => {

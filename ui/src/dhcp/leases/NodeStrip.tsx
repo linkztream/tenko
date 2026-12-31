@@ -5,28 +5,29 @@
 // A node that serves DHCPv6 (WP9.4) counts both families: the listeners, the scopes and the leases
 // ("12 DHCPv4 and 3 DHCPv6 active leases"); a node without it keeps the plain counts. The strip also
 // shows the DHCPv6 server DUID and, below it, the router advertisement panel (WP9.4).
-import { createResource, For, Match, Show, Switch } from "solid-js";
-import { ApiError } from "../../api/problem";
+import { For, Match, Show, Switch } from "solid-js";
 import { Notice } from "../../components/Notice";
 import { formatNumber, t } from "../../i18n";
+import { createNodeWatch } from "../heard/Heard";
+import { roleState } from "../heard/model";
 import { RaPanel } from "../v6/RaPanel";
-import { thisNodeDhcp } from "./api";
 import { colons, shortDuid } from "./model";
 import { hasV6, leaseTotals } from "./overview";
 
-function notDhcp(err: unknown): boolean {
-  return err instanceof ApiError && err.code === "dhcp.node.not_dhcp";
-}
+const STATE_WORD = { serving: "dhcp.strip.serving", inactive: "dhcp.scope.disabled", not_serving: "dhcp.strip.not_serving" } as const;
+const STATE_TAG = { serving: "tag ok", inactive: "tag", not_serving: "tag conflict" } as const;
 
-/** `version` changes when the strip is to be read again (the page's live refresh). */
+/** `version` changes when the strip is to be read again at once (the page's live refresh); a scope switched off is no change of a lease, and shows with the next read. */
 export function NodeStrip(props: { version: () => number }) {
-  // The source is an array, which is never falsy: a version of 0 would stop the first read.
-  const [status] = createResource(() => [props.version()] as const, () => thisNodeDhcp());
-  const shown = () => (status.error ? undefined : status.latest);
+  const { node, lost } = createNodeWatch(() => props.version());
+  const shown = () => {
+    const read = node();
+    return read === "not_dhcp" || lost() ? undefined : read;
+  };
   return (
     <>
       <Switch>
-        <Match when={status.error && notDhcp(status.error)}>
+        <Match when={node() === "not_dhcp"}>
           <div class="dhcp-strip-note">
             <Notice kind="info" role="status" title={t("dhcp.strip.not_dhcp_title")} testid="dhcp-strip-not-dhcp">
               {t("dhcp.strip.not_dhcp_body")}
@@ -35,9 +36,9 @@ export function NodeStrip(props: { version: () => number }) {
         </Match>
         <Match when={shown()}>
           {(node) => (
-            <div class="dhcp-strip" role="group" aria-label={t("dhcp.strip.label")} data-testid="dhcp-strip" data-serving={String(node().serving)} data-accepting={String(node().accepting)}>
-              <span class={node().serving ? "tag ok" : "tag conflict"} data-testid="strip-serving">
-                {node().serving ? t("dhcp.strip.serving") : t("dhcp.strip.not_serving")}
+            <div class="dhcp-strip" role="group" aria-label={t("dhcp.strip.label")} data-testid="dhcp-strip" data-accepting={String(node().accepting)}>
+              <span class={STATE_TAG[roleState(node())]} data-testid="strip-serving" data-key={roleState(node())}>
+                {t(STATE_WORD[roleState(node())])}
               </span>
               <span class={node().accepting ? "tag" : "tag conflict"} data-testid="strip-accepting">
                 {node().accepting ? t("dhcp.strip.accepting") : t("dhcp.strip.refusing")}

@@ -50,7 +50,7 @@ function inPool(address: string): void {
 
 test("shows the leases of relayed clients live, releases one and keeps the history", async ({ page, api, signedIn, relay }) => {
   void signedIn;
-  await arrangeScope(api, SETUP);
+  const { prefix } = await arrangeScope(api, SETUP);
 
   const first = await relay.dora({ mac: FIRST_MAC, hostname: "client-a", network: NETWORK });
   inPool(first);
@@ -70,6 +70,11 @@ test("shows the leases of relayed clients live, releases one and keeps the histo
   await expect(strip).toBeVisible();
   await expect(strip.getByTestId("strip-serving")).toHaveAttribute("class", /ok/);
   await expect(strip.getByTestId("strip-listeners")).toContainText("1");
+  // The open page follows the scope: switched off, the role answers nobody, and the strip says what the scope's page says.
+  await api.patch(`/dhcp/scopes/${prefix.id}`, { enabled: false });
+  await expect(strip.getByTestId("strip-serving")).toHaveText("Inactive");
+  await api.patch(`/dhcp/scopes/${prefix.id}`, { enabled: true });
+  await expect(strip.getByTestId("strip-serving")).toHaveText("Serving");
 
   // A second client takes a lease while the page is open: its row appears without a reload.
   await expect(page.getByTestId("leases-live")).toBeChecked();

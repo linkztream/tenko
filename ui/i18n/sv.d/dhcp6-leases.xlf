@@ -67,8 +67,8 @@
         <segment><source>{v4} DHCPv4 and {v6} DHCPv6 listeners</source><target>{v4} DHCPv4- och {v6} DHCPv6-lyssnare</target></segment>
       </unit>
       <unit id="dhcp.leases6.strip_scopes">
-        <notes><note category="description">Fact in the status strip of the DHCP role: the scopes of both families; {v4} and {v6} are the numbers.</note></notes>
-        <segment><source>{v4} DHCPv4 and {v6} DHCPv6 scopes</source><target>{v4} DHCPv4- och {v6} DHCPv6-omfång</target></segment>
+        <notes><note category="description">Fact in the status strip of the DHCP role: the scopes of both families that are active; {v4} and {v6} are the numbers.</note></notes>
+        <segment><source>Active scopes: {v4} DHCPv4 and {v6} DHCPv6</source><target>Aktiva omfång: {v4} DHCPv4 och {v6} DHCPv6</target></segment>
       </unit>
       <unit id="dhcp.leases6.strip_active">
         <notes><note category="description">Fact in the status strip of the DHCP role: the active leases of both families; {v4} and {v6} are the formatted numbers.</note></notes>

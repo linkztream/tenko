@@ -1844,7 +1844,7 @@
         <segment><source>{count, plural, one {# listener} other {# listeners}}</source></segment>
       </unit>
       <unit id="dhcp.strip.scopes">
-        <segment><source>{count, plural, one {# scope} other {# scopes}}</source></segment>
+        <segment><source>{count, plural, one {# active scope} other {# active scopes}}</source></segment>
       </unit>
       <unit id="dhcp.strip.commit">
         <segment><source>Last commit {ms} ms</source></segment>

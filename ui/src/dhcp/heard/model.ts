@@ -10,10 +10,22 @@ export type HeardScope = components["schemas"]["DhcpHeardScope"];
 /** Why the silence is this server's own: then "no request" says nothing about the network. */
 export type Deaf = "not_serving" | "worker_ended" | "no_listener";
 
+/** Why this server's role answers nobody at all; undefined while it runs. */
+function down(node: NodeStatus): Deaf | undefined {
+  if (!node.serving) return "not_serving";
+  return node.unready === "dhcp_worker_ended" ? "worker_ended" : undefined;
+}
+
+/** What this server's role does for the devices: a role that runs answers nobody while every scope it could answer for is inactive. */
+export function roleState(node: NodeStatus): "serving" | "inactive" | "not_serving" {
+  if (down(node)) return "not_serving";
+  return node.unready === "dhcp_no_scope" ? "inactive" : "serving";
+}
+
 /** Why this server hears no request of a family now; undefined while it listens. */
 export function deafTo(node: NodeStatus, v6: boolean): Deaf | undefined {
-  if (!node.serving) return "not_serving";
-  if (node.unready === "dhcp_worker_ended") return "worker_ended";
+  const why = down(node);
+  if (why) return why;
   // A proxy DHCP listener answers boot clients and counts nothing.
   const listeners = v6 ? (node.listeners6 ?? []) : node.listeners.filter((l) => l.mode !== "proxy");
   return listeners.length > 0 ? undefined : "no_listener";

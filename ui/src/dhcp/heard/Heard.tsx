@@ -5,7 +5,7 @@
 // node, since each controller answers for itself. Without the right to read the node there is no
 // block and no error.
 import { A } from "@solidjs/router";
-import { createSignal, Index, Match, onCleanup, Show, Switch, type Accessor } from "solid-js";
+import { createEffect, createSignal, Index, Match, on, onCleanup, Show, Switch, type Accessor } from "solid-js";
 import { ApiError } from "../../api/problem";
 import { isAdmin } from "../../auth/session";
 import { Notice } from "../../components/Notice";
@@ -29,8 +29,8 @@ interface Watched {
   lost: Accessor<boolean>;
 }
 
-/** The report of this server's node, read again while the page is visible. */
-function watchNode(): Watched {
+/** The report of this server's node, read again while the page is visible, and at once when `version` changes. */
+export function createNodeWatch(version?: Accessor<number>): Watched {
   const [node, setNode] = createSignal<NodeStatus | "not_dhcp">();
   const [lost, setLost] = createSignal(false);
   const abort = new AbortController();
@@ -60,7 +60,7 @@ function watchNode(): Watched {
     clearInterval(timer);
     abort.abort();
   });
-  void read();
+  createEffect(on(() => version?.(), () => void read()));
   return { node, lost };
 }
 
@@ -111,7 +111,7 @@ function NotDhcp() {
 
 /** What this server heard from the network of one scope. */
 export function ScopeHeard(props: { scope: Scope }) {
-  const { node, lost } = watchNode();
+  const { node, lost } = createNodeWatch();
   const report = () => {
     const read = node();
     return read === "not_dhcp" ? undefined : read;
@@ -177,7 +177,7 @@ export function ScopeHeard(props: { scope: Scope }) {
 
 /** What this server heard from the network of every scope the reader may see. */
 export function NetworksHeard() {
-  const { node, lost } = watchNode();
+  const { node, lost } = createNodeWatch();
   const report = () => {
     const read = node();
     return read === "not_dhcp" ? undefined : read;

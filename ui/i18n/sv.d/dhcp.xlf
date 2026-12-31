@@ -1844,7 +1844,7 @@
         <segment><source>{count, plural, one {# listener} other {# listeners}}</source><target>{count, plural, one {# lyssnare} other {# lyssnare}}</target></segment>
       </unit>
       <unit id="dhcp.strip.scopes">
-        <segment><source>{count, plural, one {# scope} other {# scopes}}</source><target>{count, plural, one {# omfång} other {# omfång}}</target></segment>
+        <segment><source>{count, plural, one {# active scope} other {# active scopes}}</source><target>{count, plural, one {# aktivt omfång} other {# aktiva omfång}}</target></segment>
       </unit>
       <unit id="dhcp.strip.commit">
         <segment><source>Last commit {ms} ms</source><target>Senaste skrivning {ms} ms</target></segment>

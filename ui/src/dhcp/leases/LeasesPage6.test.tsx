@@ -479,7 +479,7 @@ describe("the status strip with both families", () => {
   it("counts the listeners, the scopes and the active leases of each family", async () => {
     open();
     const strip = await screen.findByTestId("dhcp-strip");
-    await waitFor(() => expect(within(strip).getByTestId("strip-scopes").textContent).toBe("1 DHCPv4 and 1 DHCPv6 scopes"));
+    await waitFor(() => expect(within(strip).getByTestId("strip-scopes").textContent).toBe("Active scopes: 1 DHCPv4 and 1 DHCPv6"));
     expect(within(strip).getByTestId("strip-listeners").textContent).toBe("1 DHCPv4 and 0 DHCPv6 listeners");
     const active = within(strip)
       .getAllByTestId("strip-leases")
@@ -533,6 +533,6 @@ describe("the words", () => {
     expect(within(r).getByTestId("lease-peer").textContent).toBe("Även DHCPv4: 192.0.2.100");
     expect(within(r).getByTestId("lease-family").textContent).toBe("DHCPv6");
     const strip = await screen.findByTestId("dhcp-strip");
-    await waitFor(() => expect(within(strip).getByTestId("strip-scopes").textContent).toBe("1 DHCPv4- och 1 DHCPv6-omfång"));
+    await waitFor(() => expect(within(strip).getByTestId("strip-scopes").textContent).toBe("Aktiva omfång: 1 DHCPv4 och 1 DHCPv6"));
   });
 });
