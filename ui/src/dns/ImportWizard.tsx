@@ -17,6 +17,7 @@ import { JobStateChip } from "../jobs/StateChip";
 import { applyImport, getZone, importReportOf, previewImport, type ClaimableInput, type ClaimableName, type ImportReport, type ZoneFileDialect } from "./api";
 import { DnsNav } from "./DnsNav";
 import { ClaimableSection, entriesOf, HeldBack, type RuleText, type Stale } from "./ImportClaimable";
+import { WINDOWS_REFUSES } from "./model";
 import { DnsProblem, unavailable } from "./Parts";
 import { dnsPaths } from "./paths";
 import "../import/import.css";
@@ -345,6 +346,11 @@ export default function ImportWizard() {
                   <h2 id="dns-import-preview">{t("dns.import.preview.title")}</h2>
                   <ReportFacts report={report()} />
                   <TypeCounts report={report()} />
+                  <Show when={report().types.some((row) => WINDOWS_REFUSES.includes(row.rtype)) && zone()?.transfer?.allow?.length}>
+                    <Notice kind="info" role="status" testid="import-windows-secondary">
+                      {t("dns.transfer.windows_secondary")}
+                    </Notice>
+                  </Show>
                   <Show when={dialect() === "windows"}>
                     <ClaimableSection
                       report={report()}

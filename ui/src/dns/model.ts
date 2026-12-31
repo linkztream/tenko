@@ -13,6 +13,9 @@ export const MAX_TTL = 2_147_483_647;
 export const EDITABLE_TYPES = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT", "CAA", "DNAME", "DS", "TLSA", "SVCB", "HTTPS"] as const;
 export type EditableType = (typeof EDITABLE_TYPES)[number];
 
+/** The types for which a Windows DNS server that copies a zone refuses the whole zone (docs/dns.md, section 10.3). */
+export const WINDOWS_REFUSES: readonly string[] = ["SVCB", "HTTPS", "CAA"];
+
 /** The types that a form takes field by field, in the order of their zone file form. The last field takes what is left of a line. */
 export const DATA_FIELDS = {
   DS: ["key_tag", "algorithm", "digest_type", "digest"],

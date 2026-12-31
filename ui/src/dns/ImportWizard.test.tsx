@@ -86,6 +86,40 @@ describe("the zone file import", () => {
     expect(sent[1]?.body).toEqual({ zone_file: FILE, replace: false });
   });
 
+  it("says at SVCB, HTTPS and CAA records what a Windows secondary does with the zone, while somebody may transfer it", async () => {
+    const view = open();
+    await screen.findByText("example.test", { selector: ".sub" });
+    const hint = () => screen.queryByTestId("import-windows-secondary");
+    const preview = async (line: string) => {
+      await paste(`$ORIGIN example.test.\n${line}\n`);
+      fireEvent.click(screen.getByTestId("import-preview"));
+      await screen.findByTestId("import-preview-report");
+    };
+    for (const line of ["new IN SVCB 1 www", "new IN HTTPS 1 www", 'new IN CAA 0 issue "ca.example.test"']) {
+      await preview(line);
+      expect(hint()?.textContent, line).toContain("A Windows DNS server cannot fetch a zone that holds SVCB, HTTPS or CAA records.");
+      fireEvent.click(screen.getByTestId("import-back"));
+    }
+    await preview("new IN A 192.0.2.90");
+    expect(hint()).toBeNull();
+    fireEvent.click(screen.getByTestId("import-back"));
+    await preview("new IN HTTPS 1 www");
+    expect(hint()).toBeTruthy();
+    expect(await axeViolations(view.container)).toEqual([]);
+  });
+
+  it("says nothing of a Windows secondary while nobody may transfer the zone", async () => {
+    const zone = dnsState().zones.find((z) => z.id === ZONE);
+    if (zone?.transfer) zone.transfer.allow = [];
+    open();
+    await screen.findByText("example.test", { selector: ".sub" });
+    await paste('$ORIGIN example.test.\nnew IN CAA 0 issue "ca.example.test"\n');
+    fireEvent.click(screen.getByTestId("import-preview"));
+    const report = await screen.findByTestId("import-preview-report");
+    expect(within(report).getAllByTestId("import-type").map((r) => r.dataset.key)).toEqual(["CAA"]);
+    expect(within(report).queryByTestId("import-windows-secondary")).toBeNull();
+  });
+
   it("says on which line a file does not parse", async () => {
     open();
     await paste("$INCLUDE other.zone\n");
