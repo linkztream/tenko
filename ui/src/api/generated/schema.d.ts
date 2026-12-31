@@ -29450,7 +29450,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), the address or its lease is no longer as `expect` says (`ipam.plan.stale`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`) */
+            /** @description Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), the address or its lease is no longer as `expect` says, or its host became `reserved` meanwhile (`ipam.plan.stale`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`) */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -20,9 +20,9 @@
 //! client identity (`dhcp.reservation.no_identity`, IPAM-18) and no other `reserved` host
 //! presents the same identity in the scope (`dhcp.reservation.conflict`, IPAM-23). It warns when
 //! the address was on another live host (`dhcp.reservation.other_host`), and refuses when that
-//! host became `reserved` in between (`ipam.plan.stale`). Every reservation
-//! request of one scope expects and bumps the counter [`reserve_counter`], so two of them never
-//! commit from the same view.
+//! host became `reserved` in between (`ipam.plan.stale`). What the check reads is a
+//! precondition of the write, so two requests that concern each other never commit from the
+//! same view.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,7 +31,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tenko_core::{
-    AddressId, CounterKey, HostId, InterfaceId, MacAddr, PrefixId, VrfId,
+    AddressId, HostId, InterfaceId, MacAddr, VrfId,
     codec::encode_key,
     dhcp::{
         codes as dhcp_codes,
@@ -194,11 +194,6 @@ pub struct Reservation {
     pub host: HostId,
     /// The interface.
     pub interface: InterfaceId,
-}
-
-/// The counter every reservation request of a scope expects and bumps.
-pub fn reserve_counter(prefix: PrefixId) -> CounterKey {
-    CounterKey::with("ipam.reserve", &prefix)
 }
 
 /// The client identity a reservation of an address of `family` is keyed by: for IPv4 the
