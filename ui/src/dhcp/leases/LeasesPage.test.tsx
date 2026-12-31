@@ -389,7 +389,14 @@ describe("the leases", () => {
         server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, unready })));
         const view = open();
         const notice = await screen.findByTestId("strip-limited");
-        expect([notice.textContent, within(notice).getByRole("link").getAttribute("href")]).toEqual([words, href]);
+        const link = within(notice).getByRole("link");
+        expect([notice.textContent, link.getAttribute("href")]).toEqual([words, href]);
+        // The strip is read again and again: the link keeps the focus.
+        link.focus();
+        server.use(http.get("/api/v1/nodes/:id/dhcp", () => HttpResponse.json({ ...status, unready, revision: 4242 })));
+        document.dispatchEvent(new Event("visibilitychange"));
+        await waitFor(() => expect(screen.getByTestId("strip-revision").textContent).toContain("4,242"));
+        expect(document.activeElement).toBe(link);
         expect(await axeViolations(view.container)).toEqual([]);
         view.unmount();
       }

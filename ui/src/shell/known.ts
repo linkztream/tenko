@@ -29,7 +29,7 @@ import { pageActions } from "../updates/restart";
 /** How long after it was asked an answer may be known. */
 const AGE_MS = 60_000;
 /** The time a read has; it has failed then, whether or not the request hears its abort. */
-const DEADLINE_MS = 15_000;
+export const DEADLINE_MS = 15_000;
 /** The shortest time from one sweep to the next, and the part of it that is drawn. */
 const SWEEP_MS = 25_000;
 const SWEEP_DRAWN_MS = 5_000;

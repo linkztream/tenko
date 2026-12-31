@@ -349,7 +349,7 @@ describe("in the status strip", () => {
         ra: { check: "watching", links: [ETH1], findings: [FLAGS_OFF] },
       }),
     );
-    render(() => <NodeStrip version={() => 0} />);
+    render(() => <NodeStrip />);
     expect(await screen.findByTestId("dhcp-strip")).toBeTruthy();
     expect(await screen.findByTestId("ra-panel")).toBeTruthy();
     expect(screen.getByTestId("ra-link").dataset.key).toBe("eth1");
@@ -358,7 +358,7 @@ describe("in the status strip", () => {
 
   it("shows the server DUID in pairs with colons, the whole value in the title", async () => {
     serve(status({ server_duid: DUID }));
-    render(() => <NodeStrip version={() => 0} />);
+    render(() => <NodeStrip />);
     const fact = await screen.findByTestId("strip-server-duid");
     expect(fact.textContent).toBe("Server DUID 00:04:00:00:00:00…00:00:00:01");
     expect(fact.title).toBe("The DUID this DHCPv6 server names itself with: 00:04:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:01");
@@ -366,11 +366,11 @@ describe("in the status strip", () => {
 
   it("shows a short DUID in full and none when the server has none", async () => {
     serve(status({ server_duid: "00030001000000000001" }));
-    const view = render(() => <NodeStrip version={() => 0} />);
+    const view = render(() => <NodeStrip />);
     expect((await screen.findByTestId("strip-server-duid")).textContent).toBe("Server DUID 00:03:00:01:00:00:00:00:00:01");
     view.unmount();
     serve(status());
-    render(() => <NodeStrip version={() => 0} />);
+    render(() => <NodeStrip />);
     await screen.findByTestId("dhcp-strip");
     await waitFor(() => expect(screen.queryByTestId("strip-server-duid")).toBeNull());
   });

@@ -20,9 +20,8 @@ import { hasV6, leaseTotals } from "./overview";
 const STATE_WORD = { serving: "dhcp.strip.serving", limited: "dhcp.strip.serving", inactive: "dhcp.scope.disabled", not_serving: "dhcp.strip.not_serving" } as const;
 const STATE_TAG = { serving: "tag ok", limited: "tag discrepancy", inactive: "tag", not_serving: "tag conflict" } as const;
 
-/** `version` changes when the strip is to be read again at once (the page's live refresh); a scope switched off is no change of a lease, and shows with the next read. */
-export function NodeStrip(props: { version: () => number }) {
-  const { node, lost } = createNodeWatch(() => props.version());
+export function NodeStrip() {
+  const { node, lost } = createNodeWatch();
   const shown = () => {
     const read = node();
     return read === "not_dhcp" || lost() ? undefined : read;

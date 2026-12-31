@@ -330,13 +330,40 @@ describe("a scope that is active", () => {
     // A request sent after the tick has its answer: one of the block would have been counted before it.
     await api.get("/api/v1/system/status");
     expect(unseen).toEqual({ node: 0, status: 1 });
+    // Shown again it asks at once, without waiting for the clock.
     hidden.mockReturnValue(false);
-    await waitFor(() => {
-      clock.tick();
-      expect(screen.getByTestId("heard-last").dataset.value).toBe(LATER);
-    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(screen.getByTestId("heard-last").dataset.value).toBe(LATER));
+    expect(unseen).toEqual({ node: 1, status: 1 });
     view.unmount();
-    expect(clock.running()).toBe(0);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await api.get("/api/v1/system/status");
+    expect([unseen, clock.running()]).toEqual([{ node: 1, status: 2 }, 0]);
+  });
+
+  it("row 17: a read that gets no answer is a failed one, and the next goes out", async () => {
+    const clock = pollClock();
+    const late: AbortController[] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      expect(ms).toBe(15_000);
+      late.push(new AbortController());
+      return late.at(-1)!.signal;
+    });
+    reports([lan({ ...relayed, served: true })]);
+    openScope();
+    await screen.findByTestId("heard-last");
+    const ago = () => screen.getByTestId("scope-heard").querySelector("time");
+    expect(ago()).not.toBeNull();
+    server.use(http.get("/api/v1/nodes/:id/dhcp", () => new Promise<never>(() => undefined)));
+    clock.tick();
+    await waitFor(() => expect(late).toHaveLength(2));
+    late.at(-1)!.abort(new DOMException("The time is up.", "TimeoutError"));
+    await waitFor(() => expect(ago()).toBeNull());
+    expect(screen.getByTestId("heard-last").dataset.value).toBe(LAST);
+    reports([lan({ ...relayed, last: LATER, served: true })]);
+    clock.tick();
+    await waitFor(() => expect(screen.getByTestId("heard-last").dataset.value).toBe(LATER));
+    expect(ago()).not.toBeNull();
   });
 
   it("says how long ago the last request was, and the time moves on without another answer of the node", async () => {
@@ -371,6 +398,9 @@ describe("a scope that is active", () => {
     openScope();
     await screen.findByTestId("util-pool_size");
     await waitFor(() => expect([asked.node, clock.running()]).toEqual([1, 0]));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await api.get("/api/v1/system/status");
+    expect(asked.node).toBe(1);
     expect(screen.queryByTestId("scope-heard")).toBeNull();
     expect(screen.queryByTestId("error-notice")).toBeNull();
   });

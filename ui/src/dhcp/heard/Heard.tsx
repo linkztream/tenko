@@ -5,13 +5,13 @@
 // node, since each controller answers for itself. Without the right to read the node there is no
 // block and no error.
 import { A } from "@solidjs/router";
-import { createEffect, createSignal, Index, Match, on, onCleanup, Show, Switch, type Accessor } from "solid-js";
+import { createSignal, Index, Match, onCleanup, Show, Switch, type Accessor } from "solid-js";
 import { ApiError } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { isAdmin } from "../../auth/session";
 import { Notice } from "../../components/Notice";
 import { formatDateTime, formatRelative, t, tx } from "../../i18n";
-import { now } from "../../shell/known";
+import { DEADLINE_MS, now } from "../../shell/known";
 import type { Scope } from "../api";
 import { nodeDhcp, thisNode } from "../leases/api";
 import { familyName, type NodeStatus } from "../leases/model";
@@ -31,8 +31,8 @@ interface Watched {
   lost: Accessor<boolean>;
 }
 
-/** The report of this server's node, read again while the page is visible, and at once when `version` changes. */
-export function createNodeWatch(version?: Accessor<number>): Watched {
+/** The report of this server's node, read again while the page is visible, and at once when it is shown again. */
+export function createNodeWatch(): Watched {
   const [node, setNode] = createSignal<NodeStatus | "not_dhcp">();
   const [lost, setLost] = createSignal(false);
   const abort = new AbortController();
@@ -41,28 +41,36 @@ export function createNodeWatch(version?: Accessor<number>): Watched {
   const read = async () => {
     if (reading || document.hidden) return;
     reading = true;
+    // A connection that went dead without an error gives no answer: the old one may not stand for it.
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(DEADLINE_MS)]);
     try {
       // The whole system status, once, for the id alone.
-      id ??= await thisNode(abort.signal);
-      if (id !== undefined) setNode(await nodeDhcp(id, abort.signal));
+      id ??= await thisNode(signal);
+      if (id !== undefined) setNode(await nodeDhcp(id, signal));
       setLost(false);
     } catch (err) {
       if (!(err instanceof ApiError)) return;
       if (err.code === "dhcp.node.not_dhcp") setNode("not_dhcp");
       else if (err.status === 403) {
-        clearInterval(timer);
+        stop();
         setNode(undefined);
       } else setLost(true);
     } finally {
       reading = false;
     }
   };
-  const timer = setInterval(() => void read(), POLL_MS);
-  onCleanup(() => {
+  const again = () => void read();
+  const timer = setInterval(again, POLL_MS);
+  document.addEventListener("visibilitychange", again);
+  const stop = () => {
     clearInterval(timer);
+    document.removeEventListener("visibilitychange", again);
+  };
+  onCleanup(() => {
+    stop();
     abort.abort();
   });
-  createEffect(on(() => version?.(), () => void read()));
+  again();
   return { node, lost };
 }
 

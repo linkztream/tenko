@@ -409,7 +409,7 @@ export default function LeasesPage() {
           </div>
         }
       >
-        <NodeStrip version={stripVersion} />
+        <NodeStrip />
         <LiveStrip
           scope={filters().scope}
           scopes={scopeList()}
