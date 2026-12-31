@@ -120,9 +120,9 @@
 /* Recent changes: the label with its code below in the data font, when, who. */
 .dash-change { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--sp-5); padding-block: var(--sp-3); border-block-end: 1px solid var(--line); color: var(--ink); text-decoration: none; }
 .dash-change:hover { background: var(--surface-2); text-decoration: none; }
-.dash-change-what { grid-row: 1 / span 2; display: flex; align-items: baseline; gap: var(--sp-3); min-inline-size: 0; }
+.dash-change-what { grid-row: 1 / span 2; display: flex; align-items: baseline; gap: var(--sp-3); min-inline-size: 0; overflow-wrap: anywhere; }
 .dash-change-what .audit-action { min-inline-size: 0; }
-.dash-change .audit-action-code { display: block; font-size: var(--fs-11); overflow-wrap: anywhere; }
+.dash-change .audit-action-code { display: block; font-size: var(--fs-11); }
 .dash-change-count { color: var(--ink-3); font-size: var(--fs-12); white-space: nowrap; }
 .dash-change-when, .dash-change-who { color: var(--ink-3); font-size: var(--fs-12); text-align: end; white-space: nowrap; }
 .dash-change-who { grid-column: 2; }

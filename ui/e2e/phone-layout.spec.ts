@@ -74,6 +74,7 @@ test("the main pages fit a phone", async ({ page, api, signedIn }) => {
       await expectRendered(page, page.locator("#main .page, #main [data-testid^='page-']").first(), "sv");
       await expect(page.locator("#main h1").first()).toBeVisible();
       await expect(page.locator("#main .loading-row")).toHaveCount(0);
+      if (route === "/") await expect(page.getByTestId("dashboard-audit").getByText("dhcp.shared_network.create", { exact: true })).toBeVisible();
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
       const faults = await page.evaluate(measureLayout);
       if (faults.length > 0) found[`${width} ${route}`] = faults.map((f) => `${f.kind}: ${f.what}`);
