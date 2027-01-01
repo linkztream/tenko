@@ -1845,8 +1845,8 @@ else now='dhcp dns'; printf '%s\n' "tenko: $f cannot be trusted, so the service 
 case " $(echo $now) " in *" $role "*) stopped=already ;; *) stopped=not ;; esac
 scopes='' && [ "$role" = dns ] || scopes="if the node has the DHCP role, every active scope then serves clients again: before that, untick Serve clients in the web UI, on the Settings tab of each scope that must not"
 case $verb/$stopped in
-start/not) echo "$role: not stopped on this machine; nothing changed."; exit 0 ;;
-shutdown/already) echo "$role: already stopped on this machine; nothing changed.${scopes:+ \"/usr/local/sbin/tenko $role start\" lifts the stop; $scopes.}"; exit 0 ;;
+start/not) echo "$role: not stopped on this machine; nothing changed (a service that started before a stop was lifted still keeps the role off: systemctl restart tenko applies it)."; exit 0 ;;
+shutdown/already) echo "$role: already stopped on this machine; nothing changed (a service that started before the stop still runs the role: systemctl restart tenko applies it).${scopes:+ \"/usr/local/sbin/tenko $role start\" lifts the stop; $scopes.}"; exit 0 ;;
 restart/already) fail 2 "[node.local_stop.stopped] the $role role is stopped on this machine; \"/usr/local/sbin/tenko $role start\" lifts the stop and starts it" ;;
 shutdown/not) new="$now $role" && said="stopped on this machine; nothing the controllers store or send starts it again, and \"/usr/local/sbin/tenko $role start\" lifts the stop; ${scopes:+$scopes; }" ;;
 start/already) new=$(printf '%s\n' $now | grep -vx "$role") ; said="the local stop is lifted (still stopped: $(echo ${new:-none})); the role runs if the node's role set has it (the Nodes page); " ;;

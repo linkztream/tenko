@@ -1877,7 +1877,7 @@
       </unit>
       <unit id="dhcp.strip.not_dhcp_body">
         <notes><note category="description">On the pages of a scope and of the leases when the server that shows the page does not run the DHCP role. {nodes} is a link to the page Nodes; This controller is a heading there (nodes.roles.self_title).</note></notes>
-        <segment><source>To serve clients from it, tick DHCP under This controller on the page {nodes}, and save the roles.</source><target>Kryssa i DHCP under Den här controllern på sidan {nodes} och spara rollerna, så kan noden betjäna klienter.</target></segment>
+        <segment><source>The page {nodes} shows the roles of this server, under This controller, and where they are changed.</source><target>Sidan {nodes} visar serverns roller, under Den här controllern, och var de ändras.</target></segment>
       </unit>
       <unit id="dhcp.history.sub">
         <segment><source>What happened to the leases, newest first.</source><target>Vad som hänt med lånen, nyast först.</target></segment>

@@ -1007,11 +1007,13 @@ macvlan children, which is why every check runs in a container.
 
 ## DNS: the dns role and port 53
 
-A controller node answers DNS when `roles` lists `dns` and the DNS module is on: `roles =
-"controller,dns"` in tenko.toml (or `--roles controller,dns`, `TENKO_ROLES`). The `[dns]`
-section says where it answers (`listen`, default `0.0.0.0:53` and `[::]:53`), how many
-workers it runs, the default forwarder, and the query log; see the section in
-`tenko.example.toml` and [../docs/dns.md](../docs/dns.md) sections 8 and 9. Names outside
+A controller node answers DNS when its roles list `dns` and the DNS module is on. For the
+node's first start, `roles = "controller,dns"` in tenko.toml (or `TENKO_ROLES`) gives it the
+role; from then on the Nodes page or `tenko node roles set` does, and the file does not.
+`--roles controller,dns` on the command line wins over both
+([../docs/cluster.md](../docs/cluster.md), section 13.1). The `[dns]` section says where it
+answers (`listen`, default `0.0.0.0:53` and `[::]:53`), how many workers it runs, the default
+forwarder, and the query log; see the section in `tenko.example.toml` and [../docs/dns.md](../docs/dns.md) sections 8 and 9. Names outside
 the zones are resolved by the node's own recursion; `[dns] forwarders` gets them only with
 `[dns.recursion] enabled = false` (or in a view whose resolution is `forward`,
 [../docs/dns-resolver.md](../docs/dns-resolver.md) section 10.1). `tenko config check`

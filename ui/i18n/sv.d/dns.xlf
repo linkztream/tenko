@@ -1768,7 +1768,8 @@
         <segment><source>This node does not run the dns role.</source><target>Noden kör inte dns-rollen.</target></segment>
       </unit>
       <unit id="dns.node.no_role_body">
-        <segment><source>Add dns to the roles in tenko.toml ({roles}) and restart the node; deploy/README.md says what port 53 needs.</source><target>Lägg till dns bland rollerna i tenko.toml ({roles}) och starta om noden; deploy/README.md beskriver vad port 53 kräver.</target></segment>
+        <notes><note category="description">On the DNS settings when the server that shows the page does not run the DNS role. {nodes} is a link to the page Nodes; This controller is a heading there (nodes.roles.self_title).</note></notes>
+        <segment><source>The page {nodes} shows the roles of this server, under This controller, and where they are changed. deploy/README.md says what port 53 needs.</source><target>Sidan {nodes} visar serverns roller, under Den här controllern, och var de ändras. deploy/README.md beskriver vad port 53 kräver.</target></segment>
       </unit>
       <unit id="dns.node.problems">
         <segment><source>The node reports problems:</source><target>Noden rapporterar problem:</target></segment>

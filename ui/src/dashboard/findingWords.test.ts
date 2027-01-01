@@ -190,7 +190,7 @@ describe("findingEvidence", () => {
   it("says who can start a role that is stopped on its machine, and what the DHCP role then serves", async () => {
     const words = (...roles: string[]) => findingEvidence(finding({ kind: "health", source: "health", ...stopFinding(roles) })).text;
     const who = (roles: string, command: string) =>
-      `The administrator of this machine stopped the role(s) ${roles} at ${formatDateTime(STOPPED_AT)}. Nothing the controllers store or send lifts the stop; only the administrator of the machine can, there, with ${command} (on Windows in an elevated PowerShell).`;
+      `The administrator of this machine stopped the role(s) ${roles} (last changed ${formatDateTime(STOPPED_AT)}). Nothing the controllers store or send lifts the stop; only the administrator of the machine can, there, with ${command} (on Windows in an elevated PowerShell).`;
     const scopes = "If the node has the DHCP role, every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.";
     // The command is the server's: it alone knows the machine's own form.
     const [dns, dhcp] = ["sudo /usr/local/sbin/tenko dns start", "sudo /usr/local/sbin/tenko dhcp start"];

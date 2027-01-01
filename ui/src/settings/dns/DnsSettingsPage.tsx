@@ -15,7 +15,7 @@ import { ApiError } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { ErrorNotice, Notice } from "../../components/Notice";
 import { PageHead } from "../../components/PageHead";
-import { formatDateTime, formatNumber, t } from "../../i18n";
+import { formatDateTime, formatNumber, t, tx } from "../../i18n";
 import { formatBytes } from "../../nodes/format";
 import { localStop } from "../../nodes/roles";
 import { nodeDns } from "../../dns/log/api";
@@ -214,7 +214,7 @@ export default function DnsSettingsPage() {
                 when={localStop("dns", read())}
                 fallback={
                   <Notice kind="info" role="status" title={t("dns.node.no_role_title")} testid="dns-settings-no-role">
-                    {t("dns.node.no_role_body", { roles: "roles = \"controller,dns\"" })}
+                    {tx("dns.node.no_role_body", { nodes: <A href={paths.nodes()}>{t("shell.nav.nodes")}</A> })}
                   </Notice>
                 }
               >

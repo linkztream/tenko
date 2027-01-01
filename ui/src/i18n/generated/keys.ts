@@ -9778,7 +9778,7 @@ export interface MessageArgs {
   "dns.log.latency": { ms: string | number };
   "dns.log.node": { id: string | number };
   "dns.log.page": { page: string | number };
-  "dns.node.no_role_body": { roles: string | number };
+  "dns.node.no_role_body": { nodes: string | number };
   "dns.node.tls": { doh: string | number; dot: string | number };
   "dns.nta.check.reason_long": { max: string | number };
   "dns.nta.created": { zone: string | number };
@@ -10495,7 +10495,6 @@ export interface MessageArgs {
   "nodes.roles.finding.privileges": { capability: string | number; command: string | number; dropins: string | number; roles: string | number };
   "nodes.roles.finding.stopped_locally": { command: string | number; roles: string; since: string | number };
   "nodes.roles.finding.unprepared": { command: string | number; missing: string | number; roles: string | number };
-  "nodes.roles.pinned": { roles: string | number };
   "nodes.roles.restart.back": { roles: string | number };
   "nodes.roles.running": { roles: string | number };
   "nodes.roles.self_hint": { id: string | number };

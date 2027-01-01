@@ -115,7 +115,8 @@ unit_checks() {
     has "$out" "dns: stopped on this machine;" "root command: dns shutdown"
     lacks "$out" "scope" "root command: a stop of dns says nothing of scopes"
     expect "root command: the stop file, mode 0644" "644 dns" "$(stop_file)"
-    has "$(as_root dns shutdown)" "dns: already stopped on this machine; nothing changed." "root command: shutdown twice"
+    has "$(as_root dns shutdown)" "dns: already stopped on this machine; nothing changed (a service that started before the stop still runs the role: systemctl restart tenko applies it)." \
+      "root command: shutdown twice says what a first call that was broken off leaves"
     expect "root command: shutdown twice restarts once" "show active try-restart tenko.service" "$(paste -sd' ' "${rc}/restarts")"
     for out in first second; do
       has "$(as_root dhcp shutdown)" "lifts the stop; if the node has the DHCP role, every active scope then serves clients again: before that, untick Serve clients" \
@@ -128,6 +129,8 @@ unit_checks() {
     has "$(as_root dns start)" "still stopped: dhcp" "root command: start lifts its role alone"
     as_root dhcp start >/dev/null
     expect "root command: the last start removes the file" "none" "$(stop_file)"
+    has "$(as_root dhcp start)" "dhcp: not stopped on this machine; nothing changed (a service that started before a stop was lifted still keeps the role off: systemctl restart tenko applies it)." \
+      "root command: start twice says what a first call that was broken off leaves"
     printf 'dns \n' >"${rc}/etc/local-stop"
     out="$(as_root dns start)"
     has "$out" "still stopped: dhcp" "root command: an unreadable stop reads as both stopped"

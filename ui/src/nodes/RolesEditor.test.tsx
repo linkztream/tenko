@@ -99,7 +99,9 @@ describe("RolesEditor", () => {
         HttpResponse.json({
           node: OWN,
           configured: ["controller", "dns", "probe"],
-          running: ["controller", "dns", "probe"],
+          // The machine keeps dns off: this list is not the one of --roles.
+          running: ["controller", "probe"],
+          stopped: ["dns"],
           stored: true,
           revision: 4,
           pinned: true,
@@ -117,7 +119,7 @@ describe("RolesEditor", () => {
     );
     open(OWN);
     const pinned = await screen.findByTestId("node-roles-pinned");
-    expect(pinned.textContent).toContain("--roles controller,dns,probe");
+    expect(pinned.textContent).toBe("--roles on the command line of the node decides its roles. Change them there.");
     expect(box("dns").disabled || box("dns").closest("fieldset")?.disabled).toBe(true);
     expect(screen.queryByTestId("node-roles-save")).toBeNull();
     const finding = screen.getByTestId("node-roles-finding");

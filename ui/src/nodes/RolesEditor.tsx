@@ -179,9 +179,7 @@ export function RolesEditor(props: {
               <div class="nodes-form">
                 <Show when={c().pinned}>
                   <Notice kind="info" testid="node-roles-pinned">
-                    {t("nodes.roles.pinned", {
-                      roles: (c().running ?? c().configured).join(","),
-                    })}
+                    {t("nodes.roles.pinned")}
                   </Notice>
                 </Show>
                 <fieldset class="nodes-fieldset" disabled={!editable() || busy() || phase() === "waiting" || phase() === "down"}>

@@ -791,8 +791,8 @@
         <segment><source>Runs in a controller's process; a node of its own comes later.</source></segment>
       </unit>
       <unit id="nodes.roles.pinned">
-        <notes><note category="description">Note when the roles of the node are pinned by its command line; the argument is the role list as typed.</note></notes>
-        <segment><source>--roles {roles} on the command line of the node decides its roles. Change them there.</source></segment>
+        <notes><note category="description">Note when the roles of the node are pinned by its command line.</note></notes>
+        <segment><source>--roles on the command line of the node decides its roles. Change them there.</source></segment>
       </unit>
       <unit id="nodes.roles.running">
         <notes><note category="description">The roles the node runs now; the argument is a list of role names.</note></notes>
@@ -887,12 +887,12 @@
         <segment><source>The installer pointed this host's resolver at the node (recorded in {file}). Without the dns role the host resolves no names: run the installer with --reconfigure and without --use-self first, or keep the dns role.</source></segment>
       </unit>
       <unit id="nodes.roles.finding.stopped_locally">
-        <notes><note category="description">Warning: root on the node's machine stopped roles there, also shown on the DNS settings and the DHCP pages of a node whose role is stopped; the arguments are role names (dns, dhcp, or dns,dhcp), the time of the stop and the command that lifts it. Serve clients is the checkbox dhcp.scope.field.enabled, and Settings the tab dhcp.scope.tab.settings, of a scope's page.</note></notes>
-        <segment><source>The administrator of this machine stopped the role(s) {roles} at {since}. Nothing the controllers store or send lifts the stop; only the administrator of the machine can, there, with {command} (on Windows in an elevated PowerShell).{roles, select, dns {} other { If the node has the DHCP role, every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.}}</source></segment>
+        <notes><note category="description">Warning: root on the node's machine stopped roles there, also shown on the DNS settings and the DHCP pages of a node whose role is stopped; the arguments are role names (dns, dhcp, or dns,dhcp), when the stop last changed and the command that lifts it. Serve clients is the checkbox dhcp.scope.field.enabled, and Settings the tab dhcp.scope.tab.settings, of a scope's page.</note></notes>
+        <segment><source>The administrator of this machine stopped the role(s) {roles} (last changed {since}). Nothing the controllers store or send lifts the stop; only the administrator of the machine can, there, with {command} (on Windows in an elevated PowerShell).{roles, select, dns {} other { If the node has the DHCP role, every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.}}</source></segment>
       </unit>
       <unit id="nodes.roles.finding.local_stop_unreadable">
         <notes><note category="description">Error: the file of the local stop cannot be trusted, so the dns and dhcp roles do not run; the arguments are the file and why it cannot be read.</note></notes>
-        <segment><source>The local stop {file} cannot be read ({problem}), so the dns and dhcp roles do not run on this machine. Fix or remove the file as root. If the node has the DHCP role, every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.</source></segment>
+        <segment><source>The local stop {file} cannot be read ({problem}), so the dns and dhcp roles do not run on this machine. Fix or remove the file as the administrator of the machine, and restart the service. If the node has the DHCP role, every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.</source></segment>
       </unit>
       <unit id="nodes.roles.self_title">
         <notes><note category="description">Heading of the section with the roles of the controller that serves the page.</note></notes>

@@ -11,7 +11,7 @@ import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
 import { setSessionForTest } from "../../auth/session";
 import { dnsNotBuilt } from "../../dns/testkit";
-import { setLocale } from "../../i18n";
+import { setLocale, t } from "../../i18n";
 import { rolesAre } from "../../nodes/testkit";
 import DnsSettingsPage from "./DnsSettingsPage";
 
@@ -185,7 +185,10 @@ describe("the DNS settings page", () => {
     open();
     const notice = await screen.findByTestId("dns-settings-no-role");
     expect(notice.textContent).toContain("This node does not run the dns role.");
-    expect(notice.textContent).toContain('roles = "controller,dns"');
+    // After the first start the stored roles decide, not tenko.toml; --roles can pin them. The page Nodes says which.
+    expect(notice.textContent).toContain(`The page Nodes shows the roles of this server, under ${t("nodes.roles.self_title")}, and where they are changed.`);
+    expect(notice.textContent).not.toContain("tenko.toml");
+    expect(within(notice).getByRole("link", { name: "Nodes" }).getAttribute("href")).toBe("/nodes");
     expect(screen.queryByTestId("dns-settings-listeners")).toBeNull();
   });
 

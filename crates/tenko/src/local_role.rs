@@ -245,7 +245,10 @@ pub fn apply(role: Role, verb: Verb, stop: Option<&LocalStop>) -> Result<Change,
              stop still runs the role: Restart-Service tenko applies it).{}",
             scopes(&format!(" {start} lifts the stop; "), ".")
         ),
-        (Verb::Start, false) => "not stopped on this machine; nothing changed.".to_owned(),
+        (Verb::Start, false) => "not stopped on this machine; nothing changed (a service that \
+             started before a stop was lifted still keeps the role off: Restart-Service tenko \
+             applies it)."
+            .to_owned(),
     };
     Ok((text.clone(), verb == Verb::Restart || text.is_some(), said))
 }
@@ -533,7 +536,8 @@ pub(crate) mod tests {
                 start,
                 None,
                 false,
-                "not stopped on this machine; nothing changed.",
+                "not stopped on this machine; nothing changed (a service that started before a \
+                 stop was lifted still keeps the role off: Restart-Service tenko applies it).",
             ),
             (Some("dhcp\n"), dns, restart, None, true, ""),
             (None, dhcp, restart, None, true, ""),
