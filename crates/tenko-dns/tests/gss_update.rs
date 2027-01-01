@@ -4056,7 +4056,7 @@ async fn copied(ownership: Ownership) -> Open {
 }
 
 /// Nobody but a privileged principal adds a record of another type: the answer and the audit
-/// name the type, and no row and no serial moves.
+/// name the type, the audit says what to do, and no row and no serial moves.
 #[tokio::test]
 async fn in_a_zone_copied_without_a_key_an_ordinary_signer_adds_no_other_type() {
     for ownership in [Ownership::Windows, Ownership::None] {
@@ -4079,6 +4079,7 @@ async fn in_a_zone_copied_without_a_key_an_ordinary_signer_adds_no_other_type() 
                 // The answer holds the first 64 octets of the audited reason, the type in them.
                 let audited = audited_reason(&drafts, &by, TYPE_REFUSED, &at)
                     .filter(|audited| audited.starts_with(&reason))
+                    .filter(|audited| audited.contains("require a TSIG key for its transfers"))
                     .filter(|audited| audited.starts_with(&got.text));
                 if !got.refused() || !got.text.contains(&rtype.to_string()) || audited.is_none() {
                     wrong.push(format!("{rtype} by {}: {got:?}, {drafts:?}", by.what));

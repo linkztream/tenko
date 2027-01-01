@@ -1087,7 +1087,7 @@ impl Planner<'_> {
             return Ok(Outcome::Refused(
                 codes::UPDATE_RECORD_TYPE,
                 format!(
-                    "needs a privileged principal: {rtype} at {name}; the zone may be transferred without a TSIG key, and a Windows DNS server that copies it can lose the whole zone over a record of this type"
+                    "needs a privileged principal: {rtype} at {name}; a client may copy the zone without a TSIG key, and a Windows DNS server drops the whole zone over a record of a type that it does not know; if none copies the zone, require a TSIG key for its transfers"
                 ),
             ));
         }
