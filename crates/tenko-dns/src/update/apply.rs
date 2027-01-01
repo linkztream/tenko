@@ -54,6 +54,13 @@
 //! use, or a prerequisite or an operation of the type DHCID. A DHCP server sends that for a
 //! client's name (RFC 4703 section 5), and a client can call itself `*`.
 //!
+//! **A zone copied without a key.** In a zone with Kerberos settings that some client may
+//! transfer without a TSIG key ([`access::copied_without_a_key`]), an update from anybody but a
+//! privileged principal that adds a record of another type than [`COPIED_TYPES`] is REFUSED as a
+//! whole with `dns.update.record_type`, after the prerequisites and before the first operation:
+//! a Windows DNS server, which copies without a key, drops the whole zone over one record of a
+//! type that it does not know. Deletions pass.
+//!
 //! **Ownership** (identity plan section 3.6, DNS-28). In a zone whose ownership rules are on
 //! ([`super::policy::ownership_on`]) the planner decides, before the first operation of an
 //! update on a name, whether the update's signer may change that name, from the name's
@@ -95,7 +102,7 @@ use tenko_core::{
     dns::{
         DnsName, NameOwner, NameOwnerKey, Origin, OwnerSource, Rdata, RecordData, RrSet, RrSetKey,
         Rtype, ScopeName, Zone, ZoneId, audit, check_apex, check_node, codes,
-        tables::{NAME_OWNERS, RRSETS, ZONES},
+        tables::{ACLS, NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::Stamp,
     timestamp::Timestamp,
@@ -108,6 +115,7 @@ use super::{
     policy::{self, Refusal, UpdateProfile},
     prereq::{self, Records, Unmet},
 };
+use crate::xfr::access;
 use crate::zone::{
     JournalLimits, Planned, ZoneError, ZoneResult, ZoneService,
     import::claim::is_address_tree,
@@ -115,6 +123,20 @@ use crate::zone::{
     records::{self, DHCID, Diff, origin_name},
     stage_change,
 };
+
+/// The types that computers, domain controllers and DHCP servers register: what an ordinary
+/// signer adds in a zone with Kerberos settings that is copied without a key. A type joins them
+/// once a Windows DNS server was seen to take a zone that holds it.
+pub const COPIED_TYPES: [Rtype; 8] = [
+    Rtype::A,
+    Rtype::AAAA,
+    Rtype::CNAME,
+    DHCID,
+    Rtype::MX,
+    Rtype::PTR,
+    Rtype::SRV,
+    Rtype::TXT,
+];
 
 /// One update of a group.
 #[derive(Debug, Clone)]
@@ -291,6 +313,7 @@ struct NodeState {
 struct Planner<'v> {
     view: &'v dyn ReadView,
     zone: Zone,
+    profile: UpdateProfile,
     stamp: Stamp,
     /// The time the holds of the owners are judged by ([`holds_at`]).
     holds_at: Timestamp,
@@ -620,6 +643,28 @@ impl Planner<'_> {
         } else {
             "a TSIG key or a privileged principal"
         }
+    }
+
+    /// The first record that `item` adds of a type that a copy of the zone may not take, where
+    /// that refuses the update. Only such a record costs a read of the access lists.
+    fn unfit_for_a_copy<'m>(&self, item: &Item<'m>) -> ZoneResult<Option<(&'m DnsName, Rtype)>> {
+        if self.zone.update.kerberos.is_none() || self.is_privileged(&item.signer) {
+            return Ok(None);
+        }
+        let Some(found) = item.message.updates.iter().find_map(|op| match op {
+            Update::Add { name, rtype, .. } if !COPIED_TYPES.contains(rtype) => {
+                Some((name, *rtype))
+            }
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let mut lists = Vec::new();
+        for id in &self.zone.transfer.allow {
+            lists.extend(self.view.get_typed(&ACLS, id)?.map(|(list, _)| list));
+        }
+        let lists: Vec<_> = lists.iter().collect();
+        Ok(access::copied_without_a_key(&self.zone, &lists, self.profile).then_some(found))
     }
 
     /// Whether `signer` may change `name` at all, by the name alone and in every zone. `owned`:
@@ -1038,6 +1083,14 @@ impl Planner<'_> {
                 ),
             ));
         }
+        if let Some((name, rtype)) = self.unfit_for_a_copy(item)? {
+            return Ok(Outcome::Refused(
+                codes::UPDATE_RECORD_TYPE,
+                format!(
+                    "needs a privileged principal: {rtype} at {name}; the zone may be transferred without a TSIG key, and a Windows DNS server that copies it can lose the whole zone over a record of this type"
+                ),
+            ));
+        }
         let mut undo = BTreeMap::new();
         // WP13.2: the ownership decision of each name, before its first operation.
         let mut decided: BTreeMap<NodeKey, Decision> = BTreeMap::new();
@@ -1286,6 +1339,7 @@ pub(crate) fn plan(
     let mut planner = Planner {
         view,
         zone: row.zone,
+        profile,
         stamp: Stamp::new(cx.now, cx.principal.clone()),
         holds_at: holds_at(cx.now),
         nodes: BTreeMap::new(),

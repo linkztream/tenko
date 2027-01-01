@@ -180,6 +180,10 @@ pub mod codes {
     /// service name, or one the zone lists: `UpdatePolicy::protects`) that has no owner, and its signer is not privileged (403). The
     /// code of the audit record `dns.update.refuse`. Params: `zone`, `reason`.
     pub const UPDATE_SERVICE_NAME: &str = "dns.update.service_name";
+    /// A dynamic update was refused because it would add a record of a type that a server
+    /// copying the zone without a TSIG key may not take, and its signer is not privileged
+    /// (403). The code of the audit record `dns.update.refuse`. Params: `zone`, `reason`.
+    pub const UPDATE_RECORD_TYPE: &str = "dns.update.record_type";
     /// A zone transfer was refused (403): outside the transfer ACL or without the required
     /// TSIG key. Params: `zone`, `reason`.
     pub const TRANSFER_REFUSED: &str = "dns.transfer.refused";
@@ -305,7 +309,7 @@ pub mod codes {
     pub const ACL_RUN_LIST: &str = "dns.acl.run_list";
 
     /// Every code of the namespace, for the contracts document and its test.
-    pub const ALL: [&str; 56] = [
+    pub const ALL: [&str; 57] = [
         ZONE_NOT_FOUND,
         ZONE_EXISTS,
         ZONE_INVALID,
@@ -326,6 +330,7 @@ pub mod codes {
         LIST_INVALID,
         UPDATE_REFUSED,
         UPDATE_SERVICE_NAME,
+        UPDATE_RECORD_TYPE,
         TRANSFER_REFUSED,
         NODE_NOT_DNS,
         MODULE_DISABLED,

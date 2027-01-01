@@ -504,3 +504,78 @@ fn under_standard_the_run_zone_is_decided_as_today() {
         }
     }
 }
+
+/// Whether anybody may copy a zone without a key: what the lists say of every address, with
+/// the profile's floor and the exception of a takeover run.
+#[test]
+fn a_zone_is_copied_without_a_key_where_an_unsigned_client_may_transfer_it() {
+    use UpdateProfile::{Hardened, Lab, Standard};
+    let prefix = |text: &str, deny: bool| AclEntry::Prefix {
+        prefix: text.parse().expect("prefix"),
+        deny,
+    };
+    let named = AclEntry::Key {
+        name: key(),
+        deny: false,
+    };
+    let any = |deny: bool| AclEntry::Any { deny };
+    let halves = || vec![prefix("0.0.0.0/1", true), prefix("128.0.0.0/1", true)];
+    let but = |entries: Vec<AclEntry>, last: AclEntry| [entries, vec![last]].concat();
+    for (entries, open) in [
+        (vec![], false),
+        (vec![named.clone()], false),
+        (vec![any(false)], true),
+        (vec![prefix("192.0.2.9/32", false)], true),
+        (vec![prefix("2001:db8::/64", false)], true),
+        (vec![named.clone(), prefix("192.0.2.9/32", false)], true),
+        // A deny before the entry that allows: everybody, all of its addresses, or some.
+        (vec![any(true), any(false)], false),
+        (
+            vec![prefix("192.0.2.0/24", true), prefix("192.0.2.9/32", false)],
+            false,
+        ),
+        (
+            vec![prefix("192.0.2.0/25", true), prefix("192.0.2.0/24", false)],
+            true,
+        ),
+        (
+            vec![
+                prefix("192.0.2.128/25", true),
+                prefix("192.0.2.0/24", false),
+            ],
+            true,
+        ),
+        // Every IPv4 address is denied: `any` lets IPv6 in, and with it denied nobody.
+        (but(halves(), any(false)), true),
+        (but(but(halves(), prefix("::/0", true)), any(false)), false),
+    ] {
+        let acl = list(entries.clone());
+        let mut zone = zone("example.test");
+        zone.transfer.allow = vec![acl.id];
+        let copied = |zone: &Zone, profile| copied_without_a_key(zone, &[&acl], profile);
+        assert!(!copied(&zone, Standard), "a key is required: {entries:?}");
+        zone.transfer.require_tsig = false;
+        assert_eq!(copied(&zone, Standard), open, "{entries:?}");
+        assert_eq!(copied(&zone, Lab), open, "{entries:?}");
+        assert!(!copied(&zone, Hardened), "{entries:?}");
+        zone.transfer.xot = true;
+        assert_eq!(copied(&zone, Standard), open, "over TLS: {entries:?}");
+    }
+    // Deny wins over another list, and a zone without a list, or with one that is gone.
+    let (lan, blocked) = (
+        list(vec![prefix("192.0.2.9/32", false)]),
+        list(vec![prefix("192.0.2.0/24", true)]),
+    );
+    let mut zone = zone("example.test");
+    zone.transfer.require_tsig = false;
+    assert!(!copied_without_a_key(&zone, &[], Standard));
+    zone.transfer.allow = vec![lan.id, blocked.id];
+    assert!(!copied_without_a_key(&zone, &[&lan, &blocked], Standard));
+    assert!(copied_without_a_key(&zone, &[&lan], Standard));
+    assert!(!copied_without_a_key(&zone, &[], Standard));
+    // Under Hardened the controllers of a takeover run copy its zones without a key.
+    let run = tenko_core::DelegationId::generate();
+    let controllers = run_list(run, &[v4(192, 0, 2, 5)]);
+    let zone = run_zone("corp.example.test", run, &[&controllers]);
+    assert!(copied_without_a_key(&zone, &[&controllers], Hardened));
+}

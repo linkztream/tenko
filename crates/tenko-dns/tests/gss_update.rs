@@ -3914,6 +3914,391 @@ async fn without_owners_a_refused_account_reads_that_a_key_would_do() {
     }
 }
 
+// A zone with Kerberos settings that a client may copy without a key: a Windows DNS server that
+// copies it drops the whole zone over one record of a type that it does not know.
+
+/// The code of a refusal of the record's type.
+const TYPE_REFUSED: &str = "dns.update.record_type";
+
+/// A record of every kind of type that an ordinary signer does not add to such a zone.
+fn unfit() -> Vec<RecordData> {
+    let unknown = |rtype: u16, data: &[u8]| RecordData::Unknown {
+        rtype: Rtype(rtype),
+        data: tenko_core::serde_util::HexBytes(data.to_vec()),
+    };
+    let target = name("www.corp.example.test");
+    vec![
+        an_https(1),
+        RecordData::Svcb {
+            priority: 1,
+            target: target.clone(),
+            params: Vec::new(),
+        },
+        RecordData::Caa {
+            flags: 0,
+            tag: "issue".to_owned(),
+            value: tenko_core::dns::TextBytes(b"ca.example.test".to_vec()),
+        },
+        RecordData::Tlsa {
+            usage: 3,
+            selector: 1,
+            matching_type: 1,
+            data: tenko_core::serde_util::HexBytes(vec![7; 32]),
+        },
+        unknown(44, &[4, 2, 7, 7]),
+        unknown(65280, &[192, 0, 2, 1]),
+        ns("ns.other.test"),
+        dname("other.test"),
+        support::guarded::ds(7),
+        support::soa(ZONE, 300),
+    ]
+}
+
+/// A record of every type that computers, controllers and DHCP servers register.
+fn fit() -> Vec<RecordData> {
+    let target = name("pc01.corp.example.test");
+    vec![
+        a(21),
+        aaaa(21),
+        support::cname("pc01.corp.example.test"),
+        dhcid(),
+        support::mx(10, "pc01.corp.example.test"),
+        RecordData::Ptr {
+            target: target.clone(),
+        },
+        RecordData::Srv {
+            priority: 0,
+            weight: 100,
+            port: 443,
+            target,
+        },
+        txt("x"),
+    ]
+}
+
+fn an_https(priority: u16) -> RecordData {
+    RecordData::Https {
+        priority,
+        target: name("www.corp.example.test"),
+        params: Vec::new(),
+    }
+}
+
+fn prefix(text: &str, deny: bool) -> AclEntry {
+    AclEntry::Prefix {
+        prefix: text.parse().expect("prefix"),
+        deny,
+    }
+}
+
+impl Open {
+    /// Makes the zone's transfer access list one of `entries`, with `require_tsig` as given.
+    async fn let_copy(&self, entries: Vec<AclEntry>, require_tsig: bool) -> tenko_core::dns::AclId {
+        let list = NewAcl {
+            name: "copies".to_owned(),
+            entries,
+            description: None,
+        };
+        let (list, _) = self.lab.zones.create_acl(&cx(), list).await.expect("acl");
+        let transfer = tenko_core::dns::TransferPolicy {
+            allow: vec![list.id],
+            require_tsig,
+            ..tenko_core::dns::TransferPolicy::default()
+        };
+        let change = ZoneChange {
+            transfer: Some(transfer),
+            ..ZoneChange::default()
+        };
+        self.change(change).await;
+        list.id
+    }
+
+    async fn change(&self, change: ZoneChange) {
+        let zones = &self.lab.zones;
+        zones
+            .update(&cx(), self.lab.zone.id, change, None)
+            .await
+            .expect("the zone's settings");
+        self.directory
+            .load(zones, &mut HashMap::new())
+            .await
+            .expect("directory");
+    }
+
+    /// The zone's serials, in every scope.
+    async fn serials(&self) -> Vec<(ScopeName, u32)> {
+        let rows = self.lab.zones.view(None).await.expect("view");
+        rows.scan_typed(
+            &tenko_core::dns::tables::RRSETS,
+            tenko_store::KeyRange::all(),
+            usize::MAX,
+            false,
+        )
+        .expect("RRsets")
+        .into_iter()
+        .filter_map(|(key, set, _)| match set.records().ok()?.pop()? {
+            RecordData::Soa { serial, .. } => Some((key.scope, serial)),
+            _ => None,
+        })
+        .collect()
+    }
+}
+
+/// A zone whose list lets the address of one Windows DNS server copy it without a key, and
+/// whose update lists let an unsigned client in beside the accounts and the key.
+async fn copied(ownership: Ownership) -> Open {
+    let open = open(ownership, UpdateProfile::Standard).await;
+    open.let_addresses_in().await;
+    open.let_copy(vec![prefix("192.0.2.9/32", false)], false)
+        .await;
+    open.lab.indexed().await;
+    open
+}
+
+/// Nobody but a privileged principal adds a record of another type: the answer and the audit
+/// name the type, and no row and no serial moves.
+#[tokio::test]
+async fn in_a_zone_copied_without_a_key_an_ordinary_signer_adds_no_other_type() {
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let open = copied(ownership).await;
+        let bench = open.bench();
+        let mut wrong = Vec::new();
+        for by in [
+            open.account(),
+            open.proxy(),
+            open.keyed(),
+            Sender::unsigned("192.0.2.10"),
+        ] {
+            for record in unfit() {
+                let (at, rtype) = (format!("new.{ZONE}"), record.rtype());
+                let before = (bench.rows().await, open.serials().await);
+                open.refusals();
+                let got = bench.send(&by, &Ops::default().add(&at, &record)).await;
+                let reason = format!("needs a privileged principal: {rtype} at {at}");
+                let drafts = open.refusals();
+                // The answer holds the first 64 octets of the audited reason, the type in them.
+                let audited = audited_reason(&drafts, &by, TYPE_REFUSED, &at)
+                    .filter(|audited| audited.starts_with(&reason))
+                    .filter(|audited| audited.starts_with(&got.text));
+                if !got.refused() || !got.text.contains(&rtype.to_string()) || audited.is_none() {
+                    wrong.push(format!("{rtype} by {}: {got:?}, {drafts:?}", by.what));
+                }
+                if (bench.rows().await, open.serials().await) != before {
+                    wrong.push(format!("{rtype} by {}: a row moved", by.what));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{ownership:?}: {wrong:#?}");
+    }
+}
+
+/// What computers, controllers and DHCP servers register is taken as in every other zone, and a
+/// privileged principal adds every type.
+#[tokio::test]
+async fn in_a_zone_copied_without_a_key_the_ordinary_types_and_a_controller_pass() {
+    let open = copied(Ownership::Windows).await;
+    let bench = open.bench();
+    let (account, controller) = (open.account(), open.controller());
+    let others: Vec<_> = unfit()
+        .into_iter()
+        .filter(|record| record.rtype() != Rtype::SOA)
+        .collect();
+    for (by, records) in [(&account, fit()), (&controller, others)] {
+        for record in records {
+            let rtype = record.rtype();
+            let at = format!("of-{}.{ZONE}", rtype.to_string().to_ascii_lowercase());
+            let got = bench.send(by, &Ops::default().add(&at, &record)).await;
+            assert_eq!(got.rcode, 0, "{rtype} by {}: {got:?}", by.what);
+            assert!(bench.set(&at, rtype).await.is_some(), "{rtype}");
+        }
+    }
+}
+
+/// One record of another type refuses the whole update, in any place of it and with a TTL of
+/// zero; deletions and prerequisites that name such a type pass.
+#[tokio::test]
+async fn in_a_zone_copied_without_a_key_only_an_addition_is_refused() {
+    let open = copied(Ownership::None).await;
+    let bench = open.bench();
+    let (pc, at) = (open.account(), format!("pc01.{ZONE}"));
+    let https = Rtype::HTTPS;
+    for ops in [
+        Ops::default().add(&at, &a(21)).add(&at, &an_https(1)),
+        Ops::default().add(&at, &an_https(1)).add(&at, &a(21)),
+        Ops::default()
+            .delete_rrset(&at, https)
+            .add(&at, &an_https(1)),
+        // An addition that changes nothing, at a name that holds a CNAME.
+        Ops::default()
+            .add(&at, &support::cname("www.corp.example.test"))
+            .add(&at, &an_https(1)),
+    ] {
+        let before = bench.rows().await;
+        let got = bench.send(&pc, &ops).await;
+        assert!(got.refused() && got.text.contains("HTTPS"), "{got:?}");
+        assert_eq!(bench.rows().await, before);
+    }
+    let data = tenko_core::dns::Rdata::from_data(&an_https(1));
+    let who = open
+        .lab
+        .who("pc01$@CORP.EXAMPLE.TEST", None, vec![], "192.0.2.21");
+    let without_ttl = Msg::default().rr(&at, 65, CLASS_IN, 0, data.as_bytes());
+    assert_eq!(open.lab.gss(&who, &without_ttl).await, REFUSED);
+
+    // What a person wrote there; the three forms of a deletion.
+    for ops in [
+        Ops::default().delete_record(&at, &an_https(1)),
+        Ops::default().delete_rrset(&at, https),
+        Ops::default().delete_name(&at),
+        Ops::default().delete_rrset(&at, https).add(&at, &a(21)),
+    ] {
+        bench
+            .write(&at, https, &[an_https(1)], Origin::Dynamic)
+            .await;
+        open.lab.indexed().await;
+        // Prerequisites alone: one that holds and one that does not.
+        let held = Ops::default().needs(&at, https, CLASS_ANY);
+        assert_eq!(bench.send(&pc, &held).await.rcode, 0);
+        let free = Ops::default().needs(&at, https, CLASS_NONE);
+        assert_eq!(bench.send(&pc, &free).await.rcode, 7, "YXRRSET");
+        // The prerequisites are judged first, as everywhere.
+        let both = free.add(&at, &an_https(2));
+        assert_eq!(bench.send(&pc, &both).await.rcode, 7, "YXRRSET");
+        let got = bench.send(&pc, &ops).await;
+        assert_eq!(got.rcode, 0, "{got:?}");
+        assert_eq!(bench.set(&at, https).await, None);
+    }
+    assert!(bench.set(&at, Rtype::A).await.is_some(), "the last one");
+}
+
+/// Every other zone takes the type as before: nobody may copy it without a key, or it has no
+/// Kerberos settings.
+#[tokio::test]
+async fn a_zone_that_nobody_copies_without_a_key_takes_every_type_as_before() {
+    let lan = || vec![prefix("192.0.2.0/24", false)];
+    let key = AclEntry::Key {
+        name: name(KEY),
+        deny: false,
+    };
+    let shut = vec![AclEntry::Any { deny: true }, prefix("192.0.2.0/24", false)];
+    for (what, profile, entries, require_tsig) in [
+        ("no list", UpdateProfile::Standard, None, false),
+        ("a key", UpdateProfile::Standard, Some(lan()), true),
+        ("a key's", UpdateProfile::Standard, Some(vec![key]), false),
+        ("denied", UpdateProfile::Standard, Some(shut), false),
+        ("Hardened", UpdateProfile::Hardened, Some(lan()), false),
+    ] {
+        let open = open(Ownership::Windows, profile).await;
+        if let Some(entries) = entries {
+            open.let_copy(entries, require_tsig).await;
+        }
+        let ops = Ops::default().add(&format!("pc01.{ZONE}"), &an_https(1));
+        let got = open.bench().send(&open.account(), &ops).await;
+        assert_eq!(got.rcode, 0, "{what}: {got:?}");
+    }
+    let open = copied(Ownership::None).await;
+    open.set_kerberos(None).await;
+    for by in [open.keyed(), Sender::unsigned("192.0.2.10")] {
+        let ops = Ops::default().add(&format!("pc01.{ZONE}"), &an_https(1));
+        let got = open.bench().send(&by, &ops).await;
+        assert_eq!(got.rcode, 0, "no Kerberos settings, {}: {got:?}", by.what);
+    }
+}
+
+/// The list as it stands now decides: a record from before it opened stays, its owner no more
+/// refreshes or adds to it, and may delete it.
+#[tokio::test]
+async fn a_zone_that_opens_its_list_later_takes_the_type_no_more() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let key = AclEntry::Key {
+        name: name(KEY),
+        deny: false,
+    };
+    let list = open.let_copy(vec![key.clone()], false).await;
+    let (bench, pc, at) = (open.bench(), open.account(), format!("pc01.{ZONE}"));
+    let add = Ops::default().add(&at, &an_https(1));
+    assert_eq!(bench.send(&pc, &add).await.rcode, 0);
+
+    let change = tenko_dns::zone::acl::AclChange {
+        entries: Some(vec![key, prefix("2001:db8::9/128", false)]),
+        ..Default::default()
+    };
+    let zones = &open.lab.zones;
+    zones
+        .update_acl(&cx(), list, change, None)
+        .await
+        .expect("the list");
+    for again in [&add, &Ops::default().add(&at, &an_https(2))] {
+        let got = bench.send(&pc, again).await;
+        assert!(got.refused() && got.text.contains("HTTPS"), "{got:?}");
+    }
+    assert!(bench.set(&at, Rtype::HTTPS).await.is_some());
+    let gone = Ops::default().delete_rrset(&at, Rtype::HTTPS);
+    assert_eq!(bench.send(&pc, &gone).await.rcode, 0);
+    assert_eq!(bench.set(&at, Rtype::HTTPS).await, None);
+}
+
+/// The rule is the zone's, whatever scope of it the client's view shows.
+#[tokio::test]
+async fn in_a_zone_copied_without_a_key_every_scope_refuses_the_type() {
+    let open = copied(Ownership::Windows).await;
+    let inside = support::internal();
+    let scopes = [ScopeName::DEFAULT, inside.clone()].map(|name| tenko_core::dns::ZoneScope {
+        name,
+        description: None,
+        publish: None,
+    });
+    open.change(ZoneChange {
+        scopes: Some(scopes.to_vec()),
+        ..ZoneChange::default()
+    })
+    .await;
+    let account = open.account();
+    let view = tenko_dns::zone::views::NewView {
+        name: "inside".to_owned(),
+        rules: vec![tenko_core::dns::MatchRule::ClientSubnet {
+            prefixes: vec!["192.0.2.21/32".parse().expect("prefix")],
+        }],
+        scope_map: vec![tenko_core::dns::ScopeWeight {
+            zone: open.lab.zone.id,
+            scope: inside.clone(),
+            weight: 1,
+        }],
+        order: 1,
+        recursion: None,
+        resolution: None,
+        description: None,
+    };
+    let zones = &open.lab.zones;
+    zones.create_view(&cx(), view).await.expect("the view");
+    open.lab.indexed().await;
+    let (bench, at) = (open.bench(), format!("pc01.{ZONE}"));
+    assert_eq!(
+        bench
+            .send(&account, &Ops::default().add(&at, &a(21)))
+            .await
+            .rcode,
+        0
+    );
+    let sets = bench.sets(&at).await;
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].scope, inside, "the view's scope takes the address");
+    let before = open.serials().await;
+    assert_eq!(before.len(), 2, "one serial per scope");
+    for by in [account, Sender::unsigned("192.0.2.10")] {
+        let other = format!("new.{ZONE}");
+        let got = bench
+            .send(&by, &Ops::default().add(&other, &an_https(1)))
+            .await;
+        assert!(
+            got.refused() && got.text.contains("HTTPS"),
+            "{}: {got:?}",
+            by.what
+        );
+    }
+    assert_eq!(open.serials().await, before);
+}
+
 // The answer to an update signed on a context that the node does not hold.
 
 /// The context that the node has lost, one that it holds, and [`KEY`], in wire form.
