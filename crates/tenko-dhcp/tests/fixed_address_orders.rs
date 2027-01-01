@@ -254,6 +254,15 @@ impl Lab {
                 reserve(Key::Mac, 2),
                 json!([bind(address, other), bind(second, own)]),
             ),
+            Case::GiveOver => {
+                let mut interface = Key::Mac.of(NEW);
+                interface["id"] = json!(other);
+                interface["name"] = json!("eth0");
+                let heir = json!({ "op": "create_host", "args": { "name": "printer20", "mode": "reserved", "interfaces": [interface] } });
+                // All but the end of the pool: the address stays in it.
+                let setup = reserve(Key::Mac, 1).split_off(1);
+                (setup, json!([heir, bind(address, other)]))
+            }
         };
         if !setup.is_empty() {
             let (setup, options) = (commands(json!(setup)), PlanOptions::default());
@@ -307,6 +316,9 @@ enum Case {
     /// [`TAKEN`] and [`SECOND`] are reserved for the first two clients, which never had them; the
     /// plan lets them change places.
     Swap,
+    /// The address lies in the pool and is reserved for the first client; the plan moves it to a
+    /// new reserved host, whose client is [`NEW`]. The old host stays reserved, without an address.
+    GiveOver,
 }
 
 impl Case {
@@ -314,7 +326,7 @@ impl Case {
     fn heirs(self) -> &'static [(u8, Ipv4Addr)] {
         match self {
             Self::Pool | Self::Shrink | Self::Reservation(_) => &[],
-            Self::NewClient(_) => &[(NEW, TAKEN)],
+            Self::NewClient(_) | Self::GiveOver => &[(NEW, TAKEN)],
             Self::Swap => &[(0x10, SECOND), (0x11, TAKEN)],
         }
     }
@@ -488,7 +500,8 @@ async fn no_order_gives_an_address_reserved_by_windows_key_to_two_devices() {
 
 /// Plays the six orders of `case`, whose plan gives a reservation another client and so leaves the
 /// scope's row alone. It is saved in each, one client at a time has an address, and every client
-/// comes to its own. `has` names the client that has [`TAKEN`] after each order.
+/// comes to its own, or to one of the pool when it has none. `has` names the client that has
+/// [`TAKEN`] after each order.
 async fn no_order_shares_a_reservation(case: Case, has: [u8; 6]) {
     let orders = ["DDII", "DIDI", "IDDI", "DIID", "IDID", "IIDD"];
     let (mut double, mut ends) = (Vec::new(), Vec::new());
@@ -502,6 +515,11 @@ async fn no_order_shares_a_reservation(case: Case, has: [u8; 6]) {
         ends.push((order, end.refused, holders));
         for (heir, own) in case.heirs() {
             assert_eq!(end.settled[heir], *own, "{order}: {:?}", end.settled);
+        }
+        let heirs: Vec<u8> = case.heirs().iter().map(|heir| heir.0).collect();
+        for (client, addr) in end.settled.iter().filter(|(it, _)| !heirs.contains(it)) {
+            let pooled = (100..=199).contains(&addr.octets()[3]) && *addr != TAKEN;
+            assert!(pooled, "{order}: {client:#x} in {:?}", end.settled);
         }
     }
     assert_eq!(double, Vec::<&str>::new(), "two devices; all: {ends:?}");
@@ -535,6 +553,13 @@ async fn no_order_shares_a_reservation_that_gets_another_windows_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_order_shares_the_addresses_of_two_reservations_that_change_places() {
     no_order_shares_a_reservation(Case::Swap, [0x11, 0x11, 0x11, 0x10, 0x10, 0x11]).await;
+}
+
+/// A reserved address of the pool is given to another host while its old client is granted it. The
+/// old client keeps its lease until it asks again, and then gets another address of the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_order_shares_a_reserved_address_that_is_given_to_another_host() {
+    no_order_shares_a_reservation(Case::GiveOver, OLD_FIRST).await;
 }
 
 /// T15. After the plan the address lies outside every pool and has no lease row: the shrunk
