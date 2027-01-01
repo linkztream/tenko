@@ -911,7 +911,7 @@
         <segment><source>Your account is not allowed to do this.</source></segment>
       </unit>
       <unit id="errors.auth.out_of_scope">
-        <segment><source>This is outside what your account has rights to.</source></segment>
+        <segment><source>This is outside what the account has rights to.</source></segment>
       </unit>
       <unit id="errors.auth.invalid_credentials">
         <segment><source>The user name or password is wrong.</source></segment>

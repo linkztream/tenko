@@ -25,6 +25,6 @@ describe("the arguments of a server message", () => {
 
   it("says that the limit is the account's own rights, not the word of the HTTP status", () => {
     const outside = { status: 403, code: "auth.out_of_scope", title: "Forbidden", detail: "", params: {} };
-    expect(errorMessage(new ApiError(outside))).toBe("This is outside what your account has rights to.");
+    expect(errorMessage(new ApiError(outside))).toBe("This is outside what the account has rights to.");
   });
 });
