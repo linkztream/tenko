@@ -55,11 +55,12 @@ describe("the DNS records of a host", () => {
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
-  it("finds the zone by the longest suffix and says when it has no records yet", async () => {
+  it("finds the zone by the longest suffix, and promises no record in a zone that another server keeps", async () => {
     show([{ ip: "203.0.113.200", dns_name: "cam-1.lab.example.test" }]);
     await screen.findByTestId("host-dns");
     const r = screen.getByTestId("host-dns-row");
-    expect(within(r).getByTestId("host-dns-empty").textContent).toBe("Not in lab.example.test yet");
+    // lab.example.test is a secondary zone; example.test above it is a primary one.
+    expect(within(r).getByTestId("host-dns-empty").textContent).toBe("–");
     expect(within(r).getByTestId("host-dns-none").dataset.kind).toBe("reverse");
   });
 
@@ -70,6 +71,16 @@ describe("the DNS records of a host", () => {
       ["forward", "No zone in Tenko"],
       ["reverse", "No zone in Tenko"],
     ]);
+  });
+
+  it("goes away with the last address of the host", async () => {
+    const [addresses, setAddresses] = createSignal<DnsAddress[]>([{ ip: "192.0.2.1", dns_name: "gw.example.test" }]);
+    const history = createMemoryHistory();
+    history.set({ value: "/ipam/hosts/nas.example.test" });
+    render(() => <MemoryRouter history={history}>{[{ path: "*rest", component: () => <DnsRecords addresses={addresses()} /> }]}</MemoryRouter>);
+    await screen.findByTestId("host-dns");
+    setAddresses([]);
+    await waitFor(() => expect(screen.queryByTestId("host-dns")).toBeNull());
   });
 
   it("shows nothing while the DNS module is off", async () => {
@@ -92,15 +103,24 @@ describe("the DNS records of a host", () => {
     afterEach(() => void vi.useRealTimers());
 
     const NAME = "printer.example.test";
-    /** What the reconciler writes for the address 192.0.2.77 some seconds after it got the name. */
-    const written = (zone: string, type: "A" | "PTR") => {
-      const like = dnsState().rrsets.get(zone)!.find((s) => s.type === type)!;
-      dnsState().rrsets.get(zone)!.push(
-        type === "A"
-          ? { ...like, name: NAME, origin: "ipam", records: [{ type, address: "192.0.2.77" }] }
-          : { ...like, name: "77.2.0.192.in-addr.arpa", origin: "ipam", records: [{ type, target: NAME }] },
-      );
+    /** What the reconciler makes of the records of the address 192.0.2.77 and its name, some seconds after a change; no data removes them. */
+    const written = (zone: string, type: "A" | "PTR", ...data: string[]) => {
+      const sets = dnsState().rrsets.get(zone)!;
+      const like = sets.find((s) => s.type === type)!;
+      const name = type === "A" ? NAME : "77.2.0.192.in-addr.arpa";
+      const rest = sets.filter((s) => s.name !== name);
+      const records = data.map((d) => (type === "A" ? { type, address: d } : { type, target: d }));
+      dnsState().rrsets.set(zone, records.length ? [...rest, { ...like, name, origin: "ipam", records }] : rest);
     };
+    /** Shows one address that changes while the page is open. */
+    const showChanging = (first: DnsAddress) => {
+      const [address, setAddress] = createSignal(first);
+      const history = createMemoryHistory();
+      history.set({ value: "/ipam/hosts/nas.example.test" });
+      render(() => <MemoryRouter history={history}>{[{ path: "*rest", component: () => <DnsRecords addresses={[address()]} /> }]}</MemoryRouter>);
+      return setAddress;
+    };
+    const cells = () => [...screen.getByTestId("host-dns-row").querySelectorAll("td")].map((td) => td.textContent);
     /** Counts the reads of the block: each asks for the zones once. */
     const reads = () => {
       const asked = vi.spyOn(globalThis, "fetch");
@@ -113,11 +133,11 @@ describe("the DNS records of a host", () => {
       show([{ ip: "192.0.2.77", dns_name: NAME }]);
       await screen.findByTestId("host-dns");
       expect(empties()).toEqual(["forward: Not in example.test yet", "reverse: Not in 2.0.192.in-addr.arpa yet"]);
-      written(DNS_IDS.zone.example, "A");
+      written(DNS_IDS.zone.example, "A", "192.0.2.77");
       await vi.advanceTimersByTimeAsync(5_000);
       await waitFor(() => expect(records("192.0.2.77", "forward")).toEqual(["A 192.0.2.77"]));
       expect(empties()).toEqual(["reverse: Not in 2.0.192.in-addr.arpa yet"]);
-      written(DNS_IDS.zone.reverse, "PTR");
+      written(DNS_IDS.zone.reverse, "PTR", NAME);
       await vi.advanceTimersByTimeAsync(5_000);
       await waitFor(() => expect(records("192.0.2.77", "reverse")).toEqual([`PTR ${NAME}`]));
       const until = count();
@@ -127,15 +147,7 @@ describe("the DNS records of a host", () => {
 
     it("gives up after a while, and begins anew with another name", async () => {
       const count = reads();
-      const [name, setName] = createSignal(NAME);
-      show([
-        {
-          ip: "192.0.2.77",
-          get dns_name() {
-            return name();
-          },
-        },
-      ]);
+      const change = showChanging({ ip: "192.0.2.77", dns_name: NAME });
       const row = await screen.findByTestId("host-dns-row");
       await vi.advanceTimersByTimeAsync(600_000);
       const end = count();
@@ -145,9 +157,80 @@ describe("the DNS records of a host", () => {
       expect(count()).toBe(end);
       // An answer that says the same draws nothing anew: a link in the row keeps its focus.
       expect(screen.getByTestId("host-dns-row")).toBe(row);
-      setName("scanner.example.test");
+      // Something keeps IPAM from writing them: the page promises them no longer.
+      expect(cells()).toEqual(["192.0.2.77", "–", "–"]);
+      change({ ip: "192.0.2.77", dns_name: "scanner.example.test" });
+      await waitFor(() => expect(empties()).toEqual(["forward: Not in example.test yet", "reverse: Not in 2.0.192.in-addr.arpa yet"]));
       await vi.advanceTimersByTimeAsync(600_000);
       expect(count()).toBe(2 * end);
+    });
+
+    it("does not take the records of another address or of an old name for the new ones", async () => {
+      written(DNS_IDS.zone.example, "A", "192.0.2.10");
+      written(DNS_IDS.zone.reverse, "PTR", "old.example.test");
+      show([{ ip: "192.0.2.77", dns_name: NAME }]);
+      await screen.findByTestId("host-dns");
+      expect(records("192.0.2.77", "forward")).toEqual(["A 192.0.2.10"]);
+      expect(records("192.0.2.77", "reverse")).toEqual(["PTR old.example.test"]);
+      written(DNS_IDS.zone.example, "A", "192.0.2.10", "192.0.2.77");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await waitFor(() => expect(records("192.0.2.77", "forward")).toEqual(["A 192.0.2.10", "A 192.0.2.77"]));
+      written(DNS_IDS.zone.reverse, "PTR", NAME);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await waitFor(() => expect(records("192.0.2.77", "reverse")).toEqual([`PTR ${NAME}`]));
+    });
+
+    it.each([
+      ["the name is removed", { ip: "192.0.2.77" }],
+      ["the address is deleted", { ip: "192.0.2.77", dns_name: NAME, meta: { deleted: { at: "2026-10-17T12:00:00Z", by: { kind: "system", component: "api" } } } }],
+    ] satisfies [string, DnsAddress][])("shows that the records are gone after %s, and reads no more then", async (_, after) => {
+      const count = reads();
+      written(DNS_IDS.zone.example, "A", "192.0.2.77");
+      written(DNS_IDS.zone.reverse, "PTR", NAME);
+      const change = showChanging({ ip: "192.0.2.77", dns_name: NAME });
+      await screen.findByTestId("host-dns");
+      expect(records("192.0.2.77", "reverse")).toEqual([`PTR ${NAME}`]);
+      change(after);
+      await vi.advanceTimersByTimeAsync(1_000);
+      written(DNS_IDS.zone.example, "A");
+      written(DNS_IDS.zone.reverse, "PTR");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await waitFor(() => expect(cells()).toEqual(["192.0.2.77", "–", "–"]));
+      const until = count();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(count()).toBe(until);
+    });
+
+    it("waits for a planned address from when it is active", async () => {
+      const count = reads();
+      const change = showChanging({ ip: "192.0.2.77", dns_name: NAME, status: "planned" });
+      await screen.findByTestId("host-dns");
+      expect(cells()).toEqual(["192.0.2.77", "–", "–"]);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(count()).toBe(1);
+      change({ ip: "192.0.2.77", dns_name: NAME, status: "active" });
+      await waitFor(() => expect(empties()).toEqual(["forward: Not in example.test yet", "reverse: Not in 2.0.192.in-addr.arpa yet"]));
+    });
+
+    it("waits for nothing in a zone that another server keeps", async () => {
+      const count = reads();
+      show([{ ip: "203.0.113.200", dns_name: "cam-1.lab.example.test" }]);
+      await screen.findByTestId("host-dns");
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(count()).toBe(1);
+    });
+
+    it("does not read in a hidden browser tab, and goes on when it shows again", async () => {
+      const count = reads();
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      show([{ ip: "192.0.2.77", dns_name: NAME }]);
+      await screen.findByTestId("host-dns");
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(count()).toBe(1);
+      written(DNS_IDS.zone.example, "A", "192.0.2.77");
+      hidden.mockRestore();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await waitFor(() => expect(records("192.0.2.77", "forward")).toEqual(["A 192.0.2.77"]));
     });
 
     it("keeps what it shows when one of these reads fails, and goes on", async () => {
@@ -161,7 +244,7 @@ describe("the DNS records of a host", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(screen.getByTestId("host-dns")).toBeTruthy();
       zones.over();
-      written(DNS_IDS.zone.example, "A");
+      written(DNS_IDS.zone.example, "A", "192.0.2.77");
       await vi.advanceTimersByTimeAsync(5_000);
       await waitFor(() => expect(records("192.0.2.77", "forward")).toEqual(["A 192.0.2.77"]));
     });

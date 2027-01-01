@@ -1010,7 +1010,7 @@
         <segment><source>No zone in Tenko</source></segment>
       </unit>
       <unit id="hosts.dns.no_records">
-        <notes><note category="description">In the place of a DNS record that IPAM writes some seconds after an address gets its DNS name.</note></notes>
+        <notes><note category="description">In the place of a DNS record that IPAM writes some seconds after an address gets its DNS name; only while the page still looks for it.</note></notes>
         <segment><source>Not in {zone} yet</source></segment>
       </unit>
       <unit id="hosts.dns.origin.manual">
