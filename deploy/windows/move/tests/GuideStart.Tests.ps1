@@ -20,7 +20,7 @@ Describe 'The frame: with parameters it is the steps, without any it is the guid
   It 'a parameter and no <no>: one sentence, exit code 1, nothing asked' -ForEach @{ no = 'Scope'; with = @{ Prefix = 24 } }, @{ no = 'Prefix'; with = @{ Scope = '192.0.2.0' } }, @{ no = 'Scope or Prefix'; with = @{ Step = 'Fence'; Go = $true } } {
     $r = Guide -With $with; $r.Code | Should -Be 1; @($r.Lines | Where-Object { $_.Trim() }).Count | Should -Be 1 -Because $r.Text; $r.Text | Should -MatchExactly '-Scope|-Prefix' -Because 'it says what is missing'; $r.Asked | Should -BeNullOrEmpty; $r.Steps | Should -BeNullOrEmpty }
   It 'the guide starts each step with the seams of the contract, and with the same file' {
-    $r = Prepare; @($r.Steps.Step | Select-Object -Unique) | Should -Be 'Look', 'Fence'
+    $r = Prepare; @($r.Steps.Step | Select-Object -Unique) | Should -Be 'Look', 'Fence'; $env:TENKO_MOVE_WORDS | Should -BeNullOrEmpty -Because 'a step typed by hand in the same window is no step of the guide'
     foreach ($s in $r.Steps) {
       $s.Exe | Should -Be "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $s.Window | Should -Be 'Hidden'; $s.Line | Should -Match '-NoProfile'; $s.Line | Should -Match '-ExecutionPolicy Bypass'; $s.Line | Should -Match ([regex]::Escape("$(Folder W1)\Move-Dhcp.ps1")) } }
   It 'the guide ends with the short line, whatever ends it: <what>' -ForEach @(
@@ -359,6 +359,36 @@ Describe 'B11: tenko-prepare.json, for the page in Tenko' {
     $null = Prepare; Set-Options @(Opt 3 '192.0.2.200'); $before = Get-Windows; $r = Guide @{ Clean = ''; Ready = '' }; Assert-Stopped $r $before; $r.Text -replace '\n {4}(?=\S)', ' ' | Should -Match 'Taking the preparations back'; [IO.File]::Exists("$(Folder W1)\tenko-prepare.json") | Should -BeFalse }
   It 'B11 and B9 the text begins with the role, then the file and the version that reads it' { (Prepare).Text -replace '\n {4}(?=\S)', ' ' | Should -Match 'tenko-side\.txt\)\nNodes, This controller: the role DHCP must be ticked\.[^\n]*\nTenko 0\.0\.20 or later: DHCP, Scopes, Move from Windows, choose tenko-prepare\.json\. It does points 1 and 2\.\n 1\. IPAM' }
   It 'B11 while a move is open the file is left as it was' { $null = Prepare; $null = Move-Now; $f = "$(Folder W1)\tenko-prepare.json"; [IO.File]::WriteAllText($f, 'x'); $null = Guide @{ Home = 'Q' }; [IO.File]::ReadAllText($f) | Should -Be 'x' }
+}
+
+Describe 'L and P1: a step in a real process, hidden, with a console of its own' {
+  # The guide runs here and starts Windows PowerShell as on a server. The step there is this file with one line more: it loads the stand-ins, and $do gives that console a code page and that world its policies
+  BeforeAll {
+    $script:name = "$([char]0x6F22)" * 40 + 'a' * 14 + 'STOP, x. This line mends it, in the Command Prompt: y'      # Windows' words before it, and it: the last S stands where a row of 119 cells ends
+    function Look-Apart($do, [switch]$ByHand) {
+      New-Office; $f = "$(Folder W1)\Move-Dhcp.ps1"; $t = [IO.File]::ReadAllText($f); $at = '$env:PSModulePath = "$PSHOME\Modules"'; $i = $t.IndexOf($at); [IO.File]::WriteAllText($f, $t.Insert($i, "if (`$PSBoundParameters.Count) { . '$Root\first.ps1' }`r`n")); [IO.File]::Copy($f, "$(Folder W2)\Move-Dhcp.ps1", $true)
+      [IO.File]::WriteAllText("$Root\first.ps1", ". '$PSScriptRoot\World.ps1'; Reset-World; Clear-Folder `$Root; `$global:Root = '$Root'; Use-Server W1; `$name = '$name'`n$do", [Text.Encoding]::UTF8)
+      $save = ${function:global:Start-Process}; function global:Start-Process { Microsoft.PowerShell.Management\Start-Process @args }; $global:spy = { [Threading.Thread]::Sleep(50) }
+      try {
+        if ($ByHand) { $null = Start-Process "$PSHOME\powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$f`" -Scope 192.0.2.0 -Prefix 24 -W1 W1 -W2 W2" -WindowStyle Hidden -Wait -RedirectStandardOutput "$Root\words.txt"; return [IO.File]::ReadAllBytes("$Root\words.txt") }
+        $r = Guide @{ Net = 'y'; T = '' }
+      } finally { Set-Item function:global:Start-Process $save; $global:spy = $null }
+      $words = @([IO.Directory]::GetFiles("$(Folder W1)\words", '*-Look.txt')); $words.Count | Should -Be 1 -Because $r.Text
+      @{ r = $r; words = [IO.File]::ReadAllBytes($words[0]); log = [IO.File]::ReadAllLines("$(Folder W1)\log.txt") } }
+    $script:page = { param($n) "[Console]::OutputEncoding = [Text.Encoding]::GetEncoding($n)`n" }
+    $script:gives = '$name = "x$([char]0x25D9)$name"; foreach ($s in "W1", "W2") { $w[$s].policy = Pol $name "scope" @(Opt 66 "boot") }'
+  }
+  It 'a name of Windows with a shape and wide signs stands whole, on one line, in the words, on the screen and in log.txt, in code page <_>' -ForEach 932, 850 {
+    $x = Look-Apart ((& $page $_) + $gives); $line = "W1: the policy `"x$([char]0x25D9)$name`" on the scope. Windows gives its devices other options (66), and Tenko will not"
+    @($x.log -ceq $line).Count | Should -Be 1 -Because $x.r.Text; @([Text.Encoding]::UTF8.GetString($x.words) -split "`r`n" -ceq $line).Count | Should -Be 1 -Because 'the words are UTF-8'
+    ($x.r.Text -replace '\n {4}(?=\S)', ' ').Contains("  $line") | Should -BeTrue -Because $x.r.Text; $x.r.Asked | Should -Contain 'T'; @($x.log) + $x.r.Lines | Should -Not -MatchExactly '^ *STOP, x' }
+  It 'the reason of a step that failed, with such a name, is one line on the screen and in log.txt, in code page <_>' -ForEach 932, 850 {
+    $x = Look-Apart ((& $page $_) + '$p = Pol $name; $p.PSObject.Properties.Remove("Enabled"); $w.W1.policy = $p | Add-Member ScriptProperty Enabled { $w.W1.policy = $null; $true } -PassThru')
+    @($x.log -ceq "Failed to get the policy $name").Count | Should -Be 1 -Because $x.r.Text; ($x.r.Text -replace '\n {4}(?=\S)', ' ').Contains("`nFailed to get the policy $name") | Should -BeTrue -Because $x.r.Text; @($x.log) + $x.r.Lines | Should -Not -MatchExactly '^ *STOP, x' }
+  It 'a step without any console ends as every other' {
+    $x = Look-Apart 'Add-Type -Namespace T -Name Console -MemberDefinition "[System.Runtime.InteropServices.DllImport(""kernel32.dll"")] public static extern bool FreeConsole();"; if (-not [T.Console]::FreeConsole()) { throw "it has a console" }'
+    $x.r.Asked | Should -Contain 'T' -Because $x.r.Text }
+  It 'a step typed by hand writes in the code page of its console' { [Text.Encoding]::GetEncoding(850).GetString((Look-Apart ((& $page 850) + '$name = "N$([char]0xE4)t"; ' + $gives.Substring($gives.IndexOf('foreach'))) -ByHand)) | Should -Match "W1: the policy `"N$([char]0xE4)t`" on the scope" }
 }
 
 Describe 'L: the log' {

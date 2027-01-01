@@ -26,6 +26,7 @@ $env:PSModulePath = "$PSHOME\Modules"        # first of all: no module from the 
 $global:ErrorActionPreference = 'Stop'       # global, or it does not reach the DHCP commands
 $dir = Join-Path $env:ProgramFiles 'TenkoMove'
 $dry = 'Nothing is changed. The same line with -Go does it'
+if ($env:TENKO_MOVE_WORDS) { try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { $null = $_ } }      # the guide reads these words: each sign is written as it is, and an error is folded by signs, not by cells (measured). A step typed by hand writes as its console does
 
 function ToInt($ip) { $b = ([ipaddress]"$ip").GetAddressBytes(); [array]::Reverse($b); [long][BitConverter]::ToUInt32($b, 0) }
 function ToIp([long]$n) { $b = [BitConverter]::GetBytes([uint32]$n); [array]::Reverse($b); ([ipaddress]::new([byte[]]$b)).ToString() }
@@ -35,7 +36,7 @@ function Now { Get-Date -Format HH:mm:ss }
 function Group-On($rows, $key) { $h = [ordered]@{}; foreach ($r in $rows) { $k = "$($r.$key)"; if (-not $h.Contains($k)) { $h[$k] = [Collections.ArrayList]@() }; $null = $h[$k].Add($r) }; $h }      # Group-Object is slow at 2,000
 
 # ---- what a server says
-function Get-Clear($text) { "$text" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD\u2190-\u21FF\u2500-\u26FF]', ' ' }      # a text of Windows as it is shown: on one line. Without arrows and shapes: a code page writes some as control characters, U+25D9 as a line break (measured)
+function Get-Clear($text) { "$text" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' ' }      # a text of Windows as it is shown: on one line
 function Get-CardLine($s, $names, $line) {      # $line for each card, its name at <card>. Somebody pastes it, so only a usual name stands there. Letters with a capital and a small form alone: a code page can write another one as a sign (measured)
   $names | ForEach-Object { if ($_ -cmatch '^[\p{Lu}\p{Ll}0-9 _.()#-]+\z') { $line.Replace('<card>', $_) } else { "Turn on each card with an unusual name in the DHCP console: $s, Add/Remove Bindings." } } | Select-Object -Unique
 }
@@ -461,7 +462,7 @@ function Protect-Folder($s) {      # SYSTEM and Administrators alone write here,
 function Show-Words($file, $ended, $id) {      # shows the words of a step as they come, until it has ended, and gives them back
   $n = 0; $heard = Get-Date
   do {
-    $end = & $ended; $raw = "$(Get-Content -LiteralPath $file -Raw -Encoding Oem -ErrorAction SilentlyContinue)"
+    $end = & $ended; $raw = "$(Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)"
     if (-not $end) { $raw = $raw.Substring(0, $raw.LastIndexOf("`n") + 1) }      # half a line waits
     $lines = @($raw -split '\r?\n' | Where-Object { $_ })
     if ($lines.Count -gt $n) { $lines | Select-Object -Skip $n | ForEach-Object { Write-Host "  $_" }; $n = $lines.Count; $heard = Get-Date }
@@ -480,11 +481,11 @@ function Show-Running {      # a step runs on one of the two: its words to its e
 }
 function Show-Cut {      # the newest step that changes something, on either server, was cut off, by a sign-out or a power cut: no last line of a step, and no reason beside it. Its words are kept
   $f = @($here, $partner | Where-Object { $_ } | ForEach-Object { Get-ChildItem -Path "$(At $_)\words\*.txt" -ErrorAction SilentlyContinue } | Where-Object { $_.Name -match '-(Fence|Silence|Start|Reserve|Cards)\.txt$' } | Sort-Object LastWriteTime -Descending)[0]
-  if (-not $f) { return }; $step = $f.BaseName -replace '^.*-'; $lines = @(Get-Content -LiteralPath $f.FullName -Encoding Oem); $last = $(if ($lines) { $lines[-1].Trim() } else { 'none' })
+  if (-not $f) { return }; $step = $f.BaseName -replace '^.*-'; $lines = @(Get-Content -LiteralPath $f.FullName -Encoding UTF8); $last = $(if ($lines) { $lines[-1].Trim() } else { 'none' })
   if (-not (Test-Done $step $lines) -and -not (Get-Stop ($f.FullName -replace '\.txt$', '-stop.txt'))) { Say "The step $step was cut off at $($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm')). Its last line: $last" }
 }
 function Get-Stop($file) {      # an error: Windows folds it at the window's width, in the middle of a word, and adds the place in this file
-  $all = @(Get-Content -LiteralPath $file -Encoding Oem -ErrorAction SilentlyContinue); $wide = ($all | Measure-Object Length -Maximum).Maximum; $text = ''
+  $all = @(Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction SilentlyContinue); $wide = ($all | Measure-Object Length -Maximum).Maximum; $text = ''
   foreach ($l in $all) { if ($l -match '^\s*\+ |\.ps1:\d+ ') { break }; $text += $l; if ($l.Length -lt $wide) { $text += "`n" } }
   $text.Trim() -replace '(?<=Nothing is changed)(?=\w)', "`n"      # that line about also.csv is as long as the window is wide, by chance
 }
@@ -503,7 +504,7 @@ function Invoke-Step($step, $alone) {
   if ($alone) { $a += '-Without', $partner }
   Say "`n$step, $(Now):"
   $p = Start-Process "$PSHOME\powershell.exe" -ArgumentList $a -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir\words\$name.txt" -RedirectStandardError "$dir\words\$name-stop.txt"
-  $null = $p.Handle      # or its exit code is lost
+  $null = $p.Handle; $env:TENKO_MOVE_WORDS = ''      # without the first its exit code is lost. The name was for that process alone
   $lines = @(Show-Words "$dir\words\$name.txt" { $p.HasExited } $p.Id); $stop = Get-Stop "$dir\words\$name-stop.txt"
   if ($stop) { Write-Host "  $stop" }; if (@($lines) + $stop -match ' -(Go|Step|W1|W2|First|Last|TenkoIsSilent|Without)\b') { $script:warn = 'Never type the switches named above. ' }
   $r = [pscustomobject]@{ Step = $step; Done = $p.ExitCode -eq 0 -and (Test-Done $step $lines); Lines = $lines; Stop = $stop }
@@ -850,7 +851,7 @@ function Show-Evening($failed) {      # an evening is open on one of the two. $f
   $open = @($both | Where-Object { $_.Open }); $on = @($open | ForEach-Object { $_.Name }) -join ' and '      # one that is starting answers in two minutes: Tenko is not to be left beside it
   if ($whole -and $a.Is -eq 'silent' -and $b.Is -eq 'silent') {      # the words of the step that made this evening, by whichever server ran it
     $f = @($here, $partner | ForEach-Object { Get-ChildItem -Path "$(At $_)\words\*-Silence.txt" -ErrorAction SilentlyContinue } | Where-Object { $_.LastWriteTime -ge $since -and (Select-String -LiteralPath $_.FullName -Pattern '^silent since ' -Quiet) } | Sort-Object LastWriteTime -Descending)[0]      # a Silence that was refused has words, too
-    $said = $(if ($f) { Get-Content -LiteralPath $f.FullName -Encoding Oem } elseif (Get-ChildItem -Path "$(At $here)\evening-home-*", "$(At $partner)\evening-home-*" -ErrorAction SilentlyContinue) { "Note: the words of the silence are gone, so no OLD PIN is named. Compare Tenko's hosts pin-... with pins.csv" })
+    $said = $(if ($f) { Get-Content -LiteralPath $f.FullName -Encoding UTF8 } elseif (Get-ChildItem -Path "$(At $here)\evening-home-*", "$(At $partner)\evening-home-*" -ErrorAction SilentlyContinue) { "Note: the words of the silence are gone, so no OLD PIN is named. Compare Tenko's hosts pin-... with pins.csv" })
     $null = "$($look.Lines)" -match ', (\d+) devices, the whole way back'; return Show-Silent $since $Matches[1] $said
   }
   $now = "$($a.Text) $($b.Text)"; $dim = @($both | Where-Object { $_.Is -eq 'not known' }).Count

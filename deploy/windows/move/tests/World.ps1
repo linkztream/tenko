@@ -214,7 +214,7 @@ function global:Start-Process { param([Parameter(Position = 0)]$FilePath, [Param
   $o
 }
 function global:Step-On($p) {
-  if ($p.ended) { return }; $enc = [Text.Encoding]::Default; $p.polls++
+  if ($p.ended) { return }; $enc = New-Object Text.UTF8Encoding $false; $p.polls++
   if ($p.queue.Count) { $b = $enc.GetBytes("$($p.queue.Dequeue())`r`n"); $p.out.Write($b, 0, $b.Length); $p.out.Flush(); return }
   if ($p.hang -and $p.polls -lt 5000) { return }
   # measured: an error is wrapped at 119 characters, in the middle of a word, and followed by where it was thrown
