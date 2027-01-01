@@ -254,11 +254,11 @@ async fn a_served_run_zone_is_not_deleted_by_its_session() {
         .assert_status(204);
 }
 
-/// The zone service's store: once armed, it lets `skip` reads pass and commits the change
+/// The store of a service: once armed, it lets `skip` reads pass and commits the change
 /// before the next one, as a person's write landing between two reads of one request.
-struct Between {
-    inner: Arc<dyn Store>,
-    change: std::sync::Mutex<Option<(usize, WriteBatch)>>,
+pub(in crate::routes) struct Between {
+    pub(in crate::routes) inner: Arc<dyn Store>,
+    pub(in crate::routes) change: std::sync::Mutex<Option<(usize, WriteBatch)>>,
 }
 
 /// A boxed future, as `async_trait` desugars the async methods of [`Store`].

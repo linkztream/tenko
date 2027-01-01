@@ -1502,4 +1502,4 @@ mod prepare;
 mod signing;
 mod takeover;
 mod window;
-mod zones;
+pub(super) mod zones;

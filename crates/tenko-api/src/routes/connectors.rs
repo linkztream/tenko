@@ -54,7 +54,7 @@ use tenko_connect::{
 };
 use tenko_core::{
     Action, CodedError, ConnectorId, JobId, ObjectKind, ObjectRef, Principal, RequestCtx, Revision,
-    ScopeFilter, error::codes, secret::SecretRef,
+    ScopeFilter, error::codes,
 };
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -171,20 +171,6 @@ fn authorize(
     object: &ObjectRef,
 ) -> Result<(), ApiError> {
     app.authorize(principal, action, object)
-}
-
-/// Checks that `principal` may hand the referenced `secrets` to the plugin
-/// ([`AppState::authorize_secrets`]), which can use them against the target that the
-/// settings name.
-fn authorize_secrets<'a>(
-    app: &AppState,
-    principal: &Principal,
-    secrets: impl IntoIterator<Item = &'a SecretRef>,
-) -> Result<(), ApiError> {
-    app.authorize_secrets(
-        principal,
-        secrets.into_iter().map(|reference| reference.secret),
-    )
 }
 
 fn may_read_any(app: &AppState, principal: &Principal) -> bool {
@@ -308,7 +294,7 @@ async fn create_connector(
         &ObjectRef::singleton(ObjectKind::Connector),
     )?;
     let new: NewConnector = parse_body(body)?;
-    authorize_secrets(&app, &cx.principal, new.secrets.values())?;
+    app.authorize_secrets(&cx.principal, new.secrets.values().map(|held| held.secret))?;
     let view = host.create(&cx, new).await.map_err(failed)?;
     let mut response = with_etag(StatusCode::CREATED, view.clone());
     if let Ok(location) = HeaderValue::from_str(&format!(
@@ -397,7 +383,7 @@ async fn update_connector(
     authorize(&app, &cx.principal, Action::Update, &ObjectRef::from(id))?;
     let patch: ConnectorPatch = parse_body(body)?;
     if let Some(secrets) = &patch.secrets {
-        authorize_secrets(&app, &cx.principal, secrets.values())?;
+        app.authorize_secrets(&cx.principal, secrets.values().map(|held| held.secret))?;
     }
     let redirects = patch.settings.is_some() || patch.secrets.is_some();
     if redirects || patch.writes_enabled == Some(true) {
@@ -405,7 +391,8 @@ async fn update_connector(
         // New settings redirect the secrets the instance already holds, and with its writes
         // switched on the plugin changes the remote system with them.
         if redirects || !current.instance.writes_enabled {
-            authorize_secrets(&app, &cx.principal, current.instance.secrets.values())?;
+            let held = current.instance.secrets.values().map(|held| held.secret);
+            app.authorize_secrets(&cx.principal, held)?;
         }
         // The change rests on the instance that was checked.
         expect = expect.or(Some(current.revision));

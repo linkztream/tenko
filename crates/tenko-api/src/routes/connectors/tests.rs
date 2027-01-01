@@ -16,16 +16,17 @@ use tenko_connect::{
         launch::LaunchSpec,
         normalize::{DiscardSink, ObservationSink},
         registry::{Bundled, PluginRegistry},
+        service::model::tables::INSTANCES,
         supervisor::SupervisorConfig,
     },
     sample,
 };
 use tenko_core::{
     Action, Authenticator, Authorizer, Denied, DenyReason, ObjectKind, ObjectRef, Principal,
-    ScopeFilter, SecretId,
+    ScopeFilter, SecretId, SystemComponent, Timestamp,
 };
 use tenko_jobs::{EngineConfig, JobEngine};
-use tenko_store::{MemStore, Store};
+use tenko_store::{MemStore, ReadConsistency, ReadViewExt as _, Store, WriteBatch};
 use tenko_vault::Vault;
 use tower::ServiceExt;
 use utoipa_axum::router::OpenApiRouter;
@@ -37,6 +38,7 @@ use crate::{
     routes::{
         auth::testkit::{self, Credential},
         secrets::tests::{Harness, USER_PIN},
+        tests::zones::Between,
     },
     state::AppState,
 };
@@ -559,5 +561,57 @@ async fn writes_are_switched_on_by_who_may_manage_the_secrets_of_the_instance() 
     let changed = call(operator, "PATCH", &path, on()).await;
     changed.assert_status(200);
     assert_eq!(changed.body["writes_enabled"], true);
+    fx.host.shutdown().await;
+}
+
+/// The change rests on the instance that was checked: a secret that an administrator gives it
+/// meanwhile does not come under the writes that an operator switches on.
+#[tokio::test]
+async fn writes_are_not_switched_on_for_an_instance_that_changed_after_the_check() {
+    let h = Harness::new(Profile::Home).await;
+    let store = Arc::new(Between {
+        inner: h.env.store.clone(),
+        change: std::sync::Mutex::new(None),
+    });
+    let mut state = AppState::new(store.clone());
+    state.auth = Some(h.env.service.clone() as Arc<dyn Authenticator>);
+    state.authorizer = Some(h.env.service.authorizer());
+    let fx = fixture(state, Some(h.env.vault.clone() as Arc<dyn Vault>));
+    h.create_user("olga", &["operator"]).await;
+    let olga = h
+        .passkey_session(&h.login("olga", USER_PIN).await, "olga")
+        .await;
+    let key = h
+        .create_secret("controller", "tenko", "example-value")
+        .await;
+    let call = async |method: &str, path: &str, body: Value| {
+        let request = testkit::request(method, path, Credential::Cookie(&olga), Some(&body), &[]);
+        testkit::send_to(fx.router.clone(), request).await
+    };
+    let mut plain = new_sample("Core");
+    plain["enabled"] = json!(false);
+    let created = call("POST", "/connectors", plain).await;
+    created.assert_status(201);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let stored = async || {
+        let view = h.env.store.read(ReadConsistency::Local).await;
+        let id = id.parse().expect("id");
+        let row = view.expect("a view").get_typed(&INSTANCES, &id);
+        row.expect("the row").expect("an instance").0
+    };
+    let mut bound = stored().await;
+    let secret = serde_json::from_value(json!({ "secret": key })).expect("a reference");
+    bound.secrets.insert("api_key".to_owned(), secret);
+
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch
+        .put_typed(&INSTANCES, &bound.id, &bound)
+        .expect("encode");
+    *store.change.lock().expect("the change") = Some((1, batch));
+    let path = format!("/connectors/{id}");
+    call("PATCH", &path, json!({ "writes_enabled": true }))
+        .await
+        .assert_problem(409, "connect.instance.conflict");
+    assert_eq!(stored().await, bound);
     fx.host.shutdown().await;
 }
