@@ -37,6 +37,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 ### Fixed
 
 - The address list of a network called the addresses of its DHCP pool free, also those on lease. It now says which range holds them, and offers **Claim** outside the DHCP pools only. When Tenko could not read the ranges, and in the list of a supernet, it says that a pool can hold the addresses. **Worth a look:** fixed addresses that you took from this list and typed into a device.
+- **DNS records** on the page of a host or an address show the records some seconds after you give it a name. Before, the page said that there were none until you opened it again.
 
 ## [0.0.19] - 2027-01-01
 

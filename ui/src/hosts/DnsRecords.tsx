@@ -2,10 +2,12 @@
 // A (IPv4) or AAAA (IPv6) records of its DNS name in the zone with the longest matching suffix,
 // and the PTR of its reverse name in the reverse zone that holds it; "no zone in Tenko" where
 // none matches.
-// The records appear once IPAM writes them (WP4.4). Nothing shows while the DNS module is off,
+// IPAM writes the records some seconds after an address gets its name (WP4.4): while one is
+// missing, the block reads again for a minute. It does not follow the `dns` events, which name
+// no zone and come with every dynamic update. Nothing shows while the DNS module is off,
 // or when the server does not answer the DNS routes (501 until WP4.2, 403 without `dns.read`).
 import { A } from "@solidjs/router";
-import { createResource, For, Show } from "solid-js";
+import { createEffect, createMemo, createResource, For, on, onCleanup, Show } from "solid-js";
 import { listRecords, listZones, type RrSet, type Zone } from "../dns/api";
 import { recordText, relativeName, reverseName, zoneFor } from "../dns/model";
 import { dnsPaths } from "../dns/paths";
@@ -30,6 +32,13 @@ interface Row {
   reverse: Lookup;
 }
 
+const AGAIN_MS = 3_000;
+const AGAIN_MAX = 20;
+
+const missing = (l: Lookup) => l.zone !== undefined && l.sets.length === 0;
+/** IPAM writes no record for an address without a DNS name. */
+const named = (row: Row) => row.forward.owner !== undefined;
+
 async function lookup(owner: string | undefined, zones: readonly Zone[], types: readonly string[]): Promise<Lookup> {
   const zone = owner ? zoneFor(owner, zones) : undefined;
   if (!zone || !owner) return { zone, owner, sets: [] };
@@ -48,7 +57,7 @@ async function load(addresses: readonly DnsAddress[]): Promise<Row[]> {
   );
 }
 
-function Records(props: { lookup: Lookup; kind: "forward" | "reverse" }) {
+function Records(props: { lookup: Lookup; named: boolean; kind: "forward" | "reverse" }) {
   return (
     <Show when={props.lookup.owner} fallback={<span class="muted">–</span>}>
     <Show
@@ -64,7 +73,7 @@ function Records(props: { lookup: Lookup; kind: "forward" | "reverse" }) {
           when={props.lookup.sets.length > 0}
           fallback={
             <span class="muted" data-testid="host-dns-empty" data-kind={props.kind}>
-              {t("hosts.dns.no_records", { zone: zone().name })}
+              {props.named ? t("hosts.dns.no_records", { zone: zone().name }) : "–"}
             </span>
           }
         >
@@ -94,10 +103,22 @@ function Records(props: { lookup: Lookup; kind: "forward" | "reverse" }) {
 
 /** The block: shown only when the zones could be read. */
 export function DnsRecords(props: { addresses: readonly DnsAddress[] }) {
-  const [rows] = createResource(
-    () => (moduleRunning("dns") && props.addresses.length > 0 ? props.addresses.map((a) => `${a.ip} ${a.dns_name ?? ""}`).join(",") : false),
-    () => load(props.addresses),
-  );
+  const source = createMemo(() => moduleRunning("dns") && props.addresses.length > 0 && props.addresses.map((a) => `${a.ip} ${a.dns_name ?? ""}`).join(","));
+  const [rows, { refetch }] = createResource<Row[], string>(source, async (_, { value, refetching }) => {
+    if (!refetching || !value) return load(props.addresses);
+    // A read again that fails or says the same leaves the block as it is: a row drawn anew loses its focus.
+    const again = await load(props.addresses).catch(() => value);
+    return JSON.stringify(again) === JSON.stringify(value) ? value : again;
+  });
+  let left = 0;
+  createEffect(on(source, () => (left = AGAIN_MAX)));
+  const timer = setInterval(() => {
+    if (left === 0 || document.hidden || rows.loading || rows.error) return;
+    if (!rows.latest?.some((row) => named(row) && (missing(row.forward) || missing(row.reverse)))) return;
+    left -= 1;
+    void refetch();
+  }, AGAIN_MS);
+  onCleanup(() => clearInterval(timer));
   return (
     <Show when={!rows.error && rows.latest}>
       {(list) => (
@@ -118,10 +139,10 @@ export function DnsRecords(props: { addresses: readonly DnsAddress[] }) {
                     <tr data-testid="host-dns-row" data-key={row.ip}>
                       <td class="mono">{row.ip}</td>
                       <td>
-                        <Records lookup={row.forward} kind="forward" />
+                        <Records lookup={row.forward} named={named(row)} kind="forward" />
                       </td>
                       <td>
-                        <Records lookup={row.reverse} kind="reverse" />
+                        <Records lookup={row.reverse} named={named(row)} kind="reverse" />
                       </td>
                     </tr>
                   )}
