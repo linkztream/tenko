@@ -9349,7 +9349,7 @@
           {
             "name": "addr",
             "in": "query",
-            "description": "Addresses starting with this text (`192.0.2.`). An IPv6 address or prefix\n(`2001:db8:180::/48`) also matches the DHCPv6 leases whose address or delegated\nprefix it holds and the delegated prefixes that hold it.",
+            "description": "Addresses starting with this text (`192.0.2.`). An IPv6 address or prefix\n(`2001:db8:180::/48`) also matches the DHCPv6 leases whose address or delegated\nprefix it holds and the delegated prefixes that hold it. At most 552 octets.",
             "required": false,
             "schema": {
               "type": "string"
@@ -9367,7 +9367,7 @@
           {
             "name": "name",
             "in": "query",
-            "description": "Host names or FQDNs containing this text.",
+            "description": "Host names or FQDNs containing this text, at most 552 octets.",
             "required": false,
             "schema": {
               "type": "string"
@@ -28299,7 +28299,7 @@
           {
             "name": "addr",
             "in": "query",
-            "description": "Addresses starting with this text (`192.0.2.`). An IPv6 address or prefix\n(`2001:db8:180::/48`) also matches the DHCPv6 leases whose address or delegated\nprefix it holds and the delegated prefixes that hold it.",
+            "description": "Addresses starting with this text (`192.0.2.`). An IPv6 address or prefix\n(`2001:db8:180::/48`) also matches the DHCPv6 leases whose address or delegated\nprefix it holds and the delegated prefixes that hold it. At most 552 octets.",
             "required": false,
             "schema": {
               "type": "string"
@@ -28317,7 +28317,7 @@
           {
             "name": "name",
             "in": "query",
-            "description": "Host names or FQDNs containing this text.",
+            "description": "Host names or FQDNs containing this text, at most 552 octets.",
             "required": false,
             "schema": {
               "type": "string"

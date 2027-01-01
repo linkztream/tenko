@@ -34800,12 +34800,12 @@ export interface operations {
                 /**
                  * @description Addresses starting with this text (`192.0.2.`). An IPv6 address or prefix
                  *     (`2001:db8:180::/48`) also matches the DHCPv6 leases whose address or delegated
-                 *     prefix it holds and the delegated prefixes that hold it.
+                 *     prefix it holds and the delegated prefixes that hold it. At most 552 octets.
                  */
                 addr?: string;
                 /** @description The client's MAC address. */
                 mac?: string;
-                /** @description Host names or FQDNs containing this text. */
+                /** @description Host names or FQDNs containing this text, at most 552 octets. */
                 name?: string;
                 /** @description One binding state. */
                 state?: components["schemas"]["BindingState"];
@@ -48903,12 +48903,12 @@ export interface operations {
                 /**
                  * @description Addresses starting with this text (`192.0.2.`). An IPv6 address or prefix
                  *     (`2001:db8:180::/48`) also matches the DHCPv6 leases whose address or delegated
-                 *     prefix it holds and the delegated prefixes that hold it.
+                 *     prefix it holds and the delegated prefixes that hold it. At most 552 octets.
                  */
                 addr?: string;
                 /** @description The client's MAC address. */
                 mac?: string;
-                /** @description Host names or FQDNs containing this text. */
+                /** @description Host names or FQDNs containing this text, at most 552 octets. */
                 name?: string;
                 /** @description One binding state. */
                 state?: components["schemas"]["BindingState"];

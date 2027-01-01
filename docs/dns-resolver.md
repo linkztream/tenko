@@ -661,7 +661,7 @@ What it does not protect against:
 | `rcode` | The RCODE answered, 0 to 4,095 |
 | `from`, `until` | The arrival time window (RFC 3339, both ends included) |
 
-Lines come newest first. One read looks at 64 MiB of segments at most; a narrow filter may therefore answer a page with fewer lines than `limit` and a cursor, and the next read goes on from there. A malformed cursor or filter answers 400 `sys.invalid_value` with the field; a node whose log is off answers 409 `dns.node.not_dns`.
+Lines come newest first. One read looks at 64 MiB of segments at most; a narrow filter may therefore answer a page with fewer lines than `limit` and a cursor, and the next read goes on from there. A malformed filter answers 400 `sys.invalid_value` with the field; a malformed cursor, of any length, and a node whose log is off answer 409 `dns.node.not_dns`.
 
 **Audit.** Every page read is audited as `dns.log.read` before it is answered, with the principal, the client's address, the node, the cursor range (`from_cursor`, `to_cursor`), the number of lines and every filter (`filter.qname`, `filter.client`, `filter.rcode`, `filter.from`, `filter.until`). The audit trail therefore says who read whose queries and when. The record is all that a read stores. A `qname`, a `client` or a `cursor` over 552 octets is refused with 400 `sys.invalid_value` and the field.
 

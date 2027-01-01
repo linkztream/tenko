@@ -10,9 +10,9 @@
 //!
 //! The figures name the clients and the names they asked, personal data like the log
 //! (P2-Q7): the read is audited as `dns.blocking.stats`, with no command row, and a client
-//! address leaves the node only for a principal that may update the node (pseudonyms are shown to every
-//! reader). With an address shown, the DNS name IPAM records for it comes along for a
-//! principal that may read addresses.
+//! address leaves the node only for a principal that may update the node (pseudonyms are
+//! shown to every reader). With an address shown, the DNS name IPAM records for it comes
+//! along for a principal that may read addresses.
 
 use std::{collections::HashMap, net::IpAddr, sync::Arc};
 

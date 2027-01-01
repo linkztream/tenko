@@ -81,6 +81,8 @@ const NODE: NodeId = NodeId(1);
 /// The client of every request.
 const CLIENT: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 /// The octets a text in the record of a read may have: the longest cursor of the DNS cache.
+/// The number stands as text in `routes/dhcp/model.rs` and `routes/dns/nodes.rs` (the OpenAPI
+/// document) and in `docs/dhcp.md` and `docs/dns-resolver.md`: change it there too.
 const BOUND: usize = 552;
 const _: () = assert!(BOUND == 2 * KEY_MAX);
 
@@ -94,7 +96,7 @@ enum Fault {
     Refuse(fn() -> StoreError),
     /// Takes it and answers a timeout.
     Late,
-    /// Never answers, and says that the batch has come.
+    /// Says that the batch has come, and holds it until the store lets go.
     Hold,
     /// Refuses a batch that writes this table.
     Table(&'static str),
@@ -106,6 +108,7 @@ struct Faults {
     inner: MemStore,
     fault: Mutex<Option<Fault>>,
     reached: Notify,
+    released: Notify,
 }
 
 impl Faults {
@@ -126,7 +129,7 @@ impl Store for Faults {
             }
             Some(Fault::Hold) => {
                 self.reached.notify_one();
-                std::future::pending::<()>().await;
+                self.released.notified().await;
             }
             Some(Fault::Table(name))
                 if batch.mutations.iter().any(
@@ -1466,7 +1469,11 @@ async fn a_read_waits_for_its_record() {
             () = world.store.reached.notified() => {}
         }
     }
-    assert_eq!(world.grew(&before).await, BTreeMap::new());
+    // Nobody holds a batch of theirs: the next read is the only one on record.
+    world.store.set(None);
+    world.store.released.notify_waiters();
+    world.get("/dhcp/leases").await.assert_status(200);
+    assert_eq!(world.grew(&before).await, one_record());
 }
 
 /// Row 11: `rows` counts what the role answered in both families, before the leases that the
