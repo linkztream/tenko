@@ -62,7 +62,6 @@ use axum::{
 use tenko_auth::authz::anywhere;
 use tenko_core::{
     Action, CodedError, NodeId, ObjectKind, ObjectRef,
-    audit::AuditDraft,
     codec::to_cbor,
     dns::{DnsName, NtaId, audit, codes as dns_codes},
     error::codes as error_codes,
@@ -81,7 +80,7 @@ use super::{
     InfraParams, InfraServerItem, InfraSizes, NtaCreate, NtaItem, PrimingItem, RecursionCounters,
     RecursionStatus, RootServerItem, TrustAnchorAdd, TrustAnchorItem, Zones, invalid,
     model::{AnchorKeyState, RecursionBudget},
-    nodes::{Registry, Slot, command_failed, execute, local_role, record},
+    nodes::{Registry, Slot, act_audit, command_failed, execute, local_role, record},
     parse_id, parse_node, with_etag,
 };
 use crate::{
@@ -734,8 +733,8 @@ async fn prime_node_dns_recursion(
     app.authorize(&cx.principal, Action::Execute, &anywhere(ObjectKind::Zone))?;
     let role = recursing_role(&app, slot, registry, node).await?;
     let result = execute(role, status::RECURSION_PRIME, Vec::new()).await;
-    let draft = AuditDraft::success(audit::RECURSION_PRIME, vec![ObjectRef::node(node)])
-        .with_context("detail", result.detail.clone());
+    let error = failed(node, status::RECURSION_PRIME, &result);
+    let draft = act_audit(audit::RECURSION_PRIME, node, &result, &error);
     let record = record(
         zones,
         &cx,
@@ -747,7 +746,7 @@ async fn prime_node_dns_recursion(
     )
     .await?;
     if result.outcome != Outcome::Done {
-        return Err(failed(node, status::RECURSION_PRIME, &result));
+        return Err(error);
     }
     Ok((
         StatusCode::ACCEPTED,
@@ -858,8 +857,8 @@ async fn flush_node_dns_infra(
         Vec::new()
     };
     let result = execute(role, status::INFRA_FLUSH, args.clone()).await;
-    let mut draft = AuditDraft::success(audit::INFRA_FLUSH, vec![ObjectRef::node(node)])
-        .with_context("detail", result.detail.clone());
+    let error = failed(node, status::INFRA_FLUSH, &result);
+    let mut draft = act_audit(audit::INFRA_FLUSH, node, &result, &error);
     if let Some(suffix) = suffix {
         draft = draft.with_context("suffix", suffix);
     }
@@ -874,7 +873,7 @@ async fn flush_node_dns_infra(
     )
     .await?;
     let Output::Flushed(entries) = result.output else {
-        return Err(failed(node, status::INFRA_FLUSH, &result));
+        return Err(error);
     };
     Ok(Json(InfraFlushed { entries }).into_response())
 }

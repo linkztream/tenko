@@ -1578,8 +1578,8 @@ fn acts() -> Vec<Act> {
 
 impl World {
     /// Carries `act` out under `key` and says what its record lacks: one new job, one new
-    /// command row that the answer names, and one new audit record of the act that ended as
-    /// `done` says.
+    /// command row that the answer names, and one new audit record of the act, a success or,
+    /// when not `done`, a failure with the code of the answer.
     async fn recorded(&self, router: &Router, act: &Act, key: &str, done: bool) -> Option<String> {
         let (jobs, asked) = (self.stands().await["jobs.jobs"], self.asked());
         let (rows, seen) = (self.commands().await.len(), self.audit().await.len());
@@ -1596,8 +1596,13 @@ impl World {
         let state = |row: &CommandRecord| (row.kind.clone(), row.state.as_str() == "done");
         let row_stands =
             matches!(rows.as_slice(), [row] if state(row) == (act.kind.to_owned(), done));
-        let record_stands =
-            matches!(records.as_slice(), [outcome] if (*outcome == AuditOutcome::Success) == done);
+        let ended = match reply.body["code"].as_str() {
+            Some(code) => AuditOutcome::Failed {
+                code: code.to_owned().into(),
+            },
+            None => AuditOutcome::Success,
+        };
+        let record_stands = records == [ended];
         let name = reply.body["command_id"].as_str();
         let named =
             !act.named || !done || rows.first().map(|row| row.id.to_string()).as_deref() == name;
@@ -1644,6 +1649,30 @@ async fn an_act_with_a_used_key_leaves_its_record() {
         }
         world.stop().await;
     }
+    nothing_wrong(&wrong);
+}
+
+/// Row 8: an act that the role failed is recorded as failed with the code of the answer: a log
+/// can be stopped although its marker file was not written. So is a flush, a priming or a
+/// release that the role refused; a switch of the log that it refused leaves no record
+/// (`dns_log.rs`), and a pause is done or refused.
+#[tokio::test]
+async fn an_act_that_failed_is_recorded_as_failed() {
+    let mut world = World::new().await;
+    let mut wrong = Vec::new();
+    for outcome in [Outcome::Failed, Outcome::Rejected] {
+        world.refuse(Some(outcome));
+        let recorded = |act: &&Act| match act.kind {
+            "dns.blocking.pause" | "dns.blocking.resume" => false,
+            "dns.log.stop" | "dns.log.start" => outcome == Outcome::Failed,
+            _ => true,
+        };
+        for (n, act) in acts().iter().filter(recorded).enumerate() {
+            let key = format!("{outcome:?}-{n}");
+            wrong.extend(world.recorded(&world.router, act, &key, false).await);
+        }
+    }
+    world.stop().await;
     nothing_wrong(&wrong);
 }
 

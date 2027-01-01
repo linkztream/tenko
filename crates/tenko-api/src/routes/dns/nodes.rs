@@ -38,7 +38,7 @@ use tenko_cluster::{
 };
 use tenko_core::{
     Action, CodedError, NodeId, ObjectKind, ObjectRef, RequestCtx, Timestamp,
-    audit::AuditDraft,
+    audit::{AuditAction, AuditDraft, AuditOutcome},
     codec::to_cbor,
     dns::{audit, codes as dns_codes},
 };
@@ -158,6 +158,24 @@ pub(super) async fn execute(
             detail: format!("the command stopped: {join}"),
             output: Output::None,
         })
+}
+
+/// The audit record of an act, with how it ended: `error` is what an act that did not end
+/// `done` answers with.
+pub(super) fn act_audit(
+    action: AuditAction,
+    node: NodeId,
+    result: &CommandResult,
+    error: &ApiError,
+) -> AuditDraft {
+    let mut draft = AuditDraft::success(action, vec![ObjectRef::node(node)])
+        .with_context("detail", result.detail.clone());
+    if result.outcome != Outcome::Done {
+        draft.outcome = AuditOutcome::Failed {
+            code: error.coded_error().code.clone(),
+        };
+    }
+    draft
 }
 
 /// Records an act executed in place as a row of `cluster.node_commands` in its final state,
@@ -470,8 +488,8 @@ pub(super) async fn flush_node_dns_cache(
         Vec::new()
     };
     let result = execute(role, status::CACHE_FLUSH, args.clone()).await;
-    let draft = AuditDraft::success(audit::CACHE_FLUSH, vec![ObjectRef::node(node)])
-        .with_context("detail", result.detail.clone());
+    let error = command_failed(status::CACHE_FLUSH, &result);
+    let draft = act_audit(audit::CACHE_FLUSH, node, &result, &error);
     let record = record(
         zones,
         &cx,
@@ -483,7 +501,7 @@ pub(super) async fn flush_node_dns_cache(
     )
     .await?;
     if result.outcome != Outcome::Done {
-        return Err(command_failed(status::CACHE_FLUSH, &result));
+        return Err(error);
     }
     Ok((
         StatusCode::ACCEPTED,
@@ -762,13 +780,13 @@ async fn switch_log(
         (status::LOG_START, audit::LOG_START)
     };
     let result = execute(role, kind, Vec::new()).await;
-    let audit = (result.outcome == Outcome::Done).then(|| {
-        AuditDraft::success(action, vec![ObjectRef::node(node)])
-            .with_context("detail", result.detail.clone())
-    });
+    let error = command_failed(kind, &result);
+    // A switch that failed to write its marker file is switched all the same.
+    let audit =
+        (result.outcome != Outcome::Rejected).then(|| act_audit(action, node, &result, &error));
     let record = record(zones, cx, node, kind, Vec::new(), &result, audit).await?;
     if result.outcome != Outcome::Done {
-        return Err(command_failed(kind, &result));
+        return Err(error);
     }
     Ok((
         StatusCode::ACCEPTED,

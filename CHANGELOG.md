@@ -50,6 +50,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - A move to another network leaves an address alone that was given to another host while the move was open. When that was the new address, the moved host keeps its old one. Before, the move deleted the address when it ended, or left the moved host without one. **Worth a look:** reservations that you gave to another host while the old host was being moved.
 - An address that failed to move can be moved again. Before, when you had chosen the address and not its host, every later move of it rolled back after it was confirmed.
 - When something lies outside what an account has rights to, the web UI says so. Before, it said only **Forbidden**.
+- A flush or a priming that failed on the DNS role of a node stands in the audit log as failed. It stood there as a success. A stop or start of the query log that took effect, but could not be saved for the next start of the node, now has an entry too.
 
 ## [0.0.19] - 2027-01-01
 
