@@ -2,7 +2,7 @@
 // things the server judges about a password, as rows with a state. The server answers
 // (POST /auth/password/check); this module only arranges the answer, so the rules stay in one
 // place. And the lines a DNS node needs before its clients use it (`dnsChecklist`).
-import type { PasswordCheckResult, PolicyViolation } from "../api/types";
+import type { PasswordCheckResult, PolicyViolation, Profile } from "../api/types";
 import { t } from "../i18n";
 
 export type ItemState = "idle" | "ok" | "bad" | "off" | "pending";
@@ -106,15 +106,18 @@ export function violationMessage(v: PolicyViolation): string {
 // What a node needs before clients use it as their resolver (deploy/README.md, "DNS: the dns
 // role and port 53")
 
-export type DnsChecklistId = "role" | "port" | "capability" | "firewall" | "tls_ports";
+export type DnsChecklistId = "role" | "port" | "capability" | "firewall" | "networks" | "access_list" | "tls_ports";
 
 /**
- * The lines of the DNS checklist: the `dns` role in `tenko.toml`, port 53 free on the listen
- * addresses, `CAP_NET_BIND_SERVICE` on Linux (the systemd unit grants it), the firewall for UDP
- * and TCP 53, and ports 853 and 443 when DoT or DoH is served.
+ * The lines of the DNS checklist: the `dns` role, port 53 free on the listen addresses,
+ * `CAP_NET_BIND_SERVICE` on Linux (the systemd unit grants it), the firewall for UDP and TCP 53,
+ * who may ask for names outside the zones (docs/dns-resolver.md section 2.3: under Lab everybody,
+ * under Hardened nobody yet, else the networks in IPAM), and ports 853 and 443 when DoT or DoH is
+ * served.
  */
-export function dnsChecklist(served: { dot: boolean; doh: boolean }): DnsChecklistId[] {
+export function dnsChecklist(served: { dot: boolean; doh: boolean }, profile: Profile): DnsChecklistId[] {
   const ids: DnsChecklistId[] = ["role", "port", "capability", "firewall"];
+  if (profile !== "lab") ids.push(profile === "hardened" ? "access_list" : "networks");
   if (served.dot || served.doh) ids.push("tls_ports");
   return ids;
 }

@@ -2307,10 +2307,6 @@
         <notes><note category="description">Appended to the accessible name of a finished step.</note></notes>
         <segment><source>completed</source><target>klart</target></segment>
       </unit>
-      <unit id="setup.steps.roles_meta">
-        <notes><note category="description">Short line under the Roles step: how many of the four node roles are chosen.</note></notes>
-        <segment><source>{count} of 4 roles</source><target>{count} av 4 roller</target></segment>
-      </unit>
       <unit id="setup.stepno">
         <notes><note category="description">Small line above the heading of each wizard step.</note></notes>
         <segment><source>Step {step} of {total}</source><target>Steg {step} av {total}</target></segment>
@@ -2354,14 +2350,6 @@
       <unit id="setup.step.disk.title">
         <notes><note category="description">Heading of step 5.</note></notes>
         <segment><source>Data directory</source><target>Datakatalog</target></segment>
-      </unit>
-      <unit id="setup.step.roles.name">
-        <notes><note category="description">Name of step 6 in the step list.</note></notes>
-        <segment><source>Roles for this node</source><target>Roller för den här noden</target></segment>
-      </unit>
-      <unit id="setup.step.roles.title">
-        <notes><note category="description">Heading of step 6.</note></notes>
-        <segment><source>Roles for this node</source><target>Roller för den här noden</target></segment>
       </unit>
       <unit id="setup.step.done.name">
         <notes><note category="description">Name of the last step in the step list.</note></notes>
@@ -2434,20 +2422,6 @@
       </unit>
       <unit id="setup.welcome.token.help">
         <segment><source>Tenko printed the token to the console and wrote it to the log when this node started.</source><target>Tenko skrev ut token på konsolen och i loggen när noden startade.</target></segment>
-      </unit>
-      <unit id="setup.welcome.restore">
-        <notes><note category="description">link is the next message as a button.</note></notes>
-        <segment><source>Already have a Tenko backup? {link}</source><target>Har du redan en Tenko-säkerhetskopia? {link}</target></segment>
-      </unit>
-      <unit id="setup.welcome.restore_link">
-        <segment><source>Restore from a backup instead</source><target>Återställ från en säkerhetskopia i stället</target></segment>
-      </unit>
-      <unit id="setup.welcome.restore_title">
-        <notes><note category="description">Title of the toast shown when the restore link is used.</note></notes>
-        <segment><source>Restore from a backup</source><target>Återställ från en säkerhetskopia</target></segment>
-      </unit>
-      <unit id="setup.welcome.restore_body">
-        <segment><source>Restoring from a backup arrives in a later build. Continue with a new setup for now.</source><target>Återställning från säkerhetskopia kommer i en senare version. Fortsätt med en ny installation så länge.</target></segment>
       </unit>
       <unit id="setup.profile.lede">
         <segment><source>A profile sets the starting value of {total} security settings. Every profile runs the same code; only the settings differ.</source><target>En profil sätter startvärdet för {total} säkerhetsinställningar. Alla profiler kör samma kod; det är bara inställningarna som skiljer.</target></segment>
@@ -2705,51 +2679,8 @@
       <unit id="setup.tls.title">
         <segment><source>Encryption of the API and UI (TLS)</source><target>Kryptering av API och gränssnitt (TLS)</target></segment>
       </unit>
-      <unit id="setup.tls.default">
-        <segment><source>Default</source><target>Standard</target></segment>
-      </unit>
-      <unit id="setup.tls.internal_ca.name">
-        <segment><source>Internal certificate authority</source><target>Intern certifikatutfärdare</target></segment>
-      </unit>
-      <unit id="setup.tls.internal_ca.description">
-        <segment><source>Tenko creates a certificate authority for this installation and signs the certificate of the API and UI. After setup, the root certificate is offered so you can trust it on your admin computers.</source><target>Tenko skapar en certifikatutfärdare för den här installationen och signerar certifikatet för API och gränssnitt. Efter installationen erbjuds rotcertifikatet så att du kan lita på det på administratörernas datorer.</target></segment>
-      </unit>
-      <unit id="setup.tls.imported.name">
-        <segment><source>Imported certificate</source><target>Importerat certifikat</target></segment>
-      </unit>
-      <unit id="setup.tls.imported.description">
-        <segment><source>You add your own certificate and key in the settings after setup. Until then the internal certificate authority covers the node.</source><target>Du lägger till ditt eget certifikat och din nyckel i inställningarna efter installationen. Tills dess täcker den interna certifikatutfärdaren noden.</target></segment>
-      </unit>
-      <unit id="setup.tls.reverse_proxy.name">
-        <segment><source>TLS in a reverse proxy</source><target>TLS i en omvänd proxy</target></segment>
-      </unit>
-      <unit id="setup.tls.reverse_proxy.description">
-        <segment><source>A proxy such as HAProxy ends TLS, for example with ACME certificates, and passes plain HTTP on to Tenko. Only the proxies you list may send forwarded headers; Tenko refuses them from anyone else.</source><target>En proxy som HAProxy avslutar TLS, till exempel med ACME-certifikat, och skickar vanlig HTTP vidare till Tenko. Bara de proxyer du anger får skicka vidarebefordringsrubriker; Tenko avvisar dem från alla andra.</target></segment>
-      </unit>
-      <unit id="setup.tls.plain.name">
-        <segment><source>Plain HTTP</source><target>Okrypterad HTTP</target></segment>
-      </unit>
-      <unit id="setup.tls.plain.description">
-        <segment><source>No encryption: passwords travel in plain text. For the Lab profile only.</source><target>Ingen kryptering: lösenord skickas i klartext. Bara för profilen Labb.</target></segment>
-      </unit>
-      <unit id="setup.tls.plain.disabled">
-        <segment><source>Not available: plain HTTP is allowed only with the Lab profile.</source><target>Inte tillgängligt: okrypterad HTTP tillåts bara med profilen Labb.</target></segment>
-      </unit>
-      <unit id="setup.tls.proxies.label">
-        <segment><source>Trusted proxies</source><target>Betrodda proxyer</target></segment>
-      </unit>
-      <unit id="setup.tls.proxies.help">
-        <segment><source>One IPv4 or IPv6 address or prefix per line, for example 192.0.2.10 or 198.51.100.0/24. Forwarded headers from any other address are refused.</source><target>En IPv4- eller IPv6-adress eller ett prefix per rad, till exempel 192.0.2.10 eller 198.51.100.0/24. Vidarebefordringsrubriker från andra adresser avvisas.</target></segment>
-      </unit>
-      <unit id="setup.tls.proxies.invalid">
-        <notes><note category="description">entries is the list of invalid lines; count how many.</note></notes>
-        <segment><source>{count, plural, one {This entry is not an IP address or prefix: {entries}} other {These entries are not IP addresses or prefixes: {entries}}}</source><target>{count, plural, one {Det här är ingen IP-adress eller något prefix: {entries}} other {De här är inga IP-adresser eller prefix: {entries}}}</target></segment>
-      </unit>
       <unit id="setup.tls.passkey_note">
         <segment><source>Passkeys work only over HTTPS, or on localhost, under the host name above. Open Tenko by that name after setup.</source><target>Nycklar fungerar bara över HTTPS, eller på localhost, under värdnamnet ovan. Öppna Tenko med det namnet efter installationen.</target></segment>
-      </unit>
-      <unit id="setup.tls.passkey_note_plain">
-        <segment><source>Passkeys do not work over plain HTTP, except on localhost. In the Lab profile, sign in with a PIN or password.</source><target>Nycklar fungerar inte över okrypterad HTTP, utom på localhost. I profilen Labb loggar du in med PIN-kod eller lösenord.</target></segment>
       </unit>
       <unit id="setup.disk.lede">
         <segment><source>Tenko keeps its replicated store, leases and keys in one directory, and it needs a disk that can take constant small writes. This is the directory the node started with.</source><target>Tenko lagrar sin replikerade databas, sina adresslån och sina nycklar i en katalog och behöver en disk som tål ständiga små skrivningar. Det här är katalogen som noden startade med.</target></segment>
@@ -2875,68 +2806,6 @@
       <unit id="setup.disk.total_size">
         <segment><source>about 1.1 GB</source><target>cirka 1,1 GB</target></segment>
       </unit>
-      <unit id="setup.roles.lede">
-        <segment><source>Choose what this node does.</source><target>Välj vad den här noden gör.</target></segment>
-      </unit>
-      <unit id="setup.roles.hint.home">
-        <segment><source>Home: one box runs all roles, so all four are selected.</source><target>Hem: en och samma maskin kör alla roller, så alla fyra är valda.</target></segment>
-      </unit>
-      <unit id="setup.roles.hint.standard">
-        <segment><source>Standard: all four are selected on a first node. You can move roles to other nodes later.</source><target>Standard: alla fyra är valda på en första nod. Du kan flytta roller till andra noder senare.</target></segment>
-      </unit>
-      <unit id="setup.roles.hint.hardened">
-        <segment><source>Hardened: scanning is passive-only until you enable it per segment, so Probe starts unticked.</source><target>Härdad: skanning är bara passiv tills du slår på den per segment, så Sond är inte förbockad från början.</target></segment>
-      </unit>
-      <unit id="setup.roles.hint.lab">
-        <segment><source>Lab: one box runs all roles, so all four are selected.</source><target>Labb: en och samma maskin kör alla roller, så alla fyra är valda.</target></segment>
-      </unit>
-      <unit id="setup.roles.group">
-        <notes><note category="description">Accessible name of the group of role checkboxes.</note></notes>
-        <segment><source>Roles</source><target>Roller</target></segment>
-      </unit>
-      <unit id="setup.roles.controller.description">
-        <segment><source>API, UI, replicated store and jobs.</source><target>API, gränssnitt, replikerad databas och jobb.</target></segment>
-      </unit>
-      <unit id="setup.roles.dns.description">
-        <segment><source>Answers queries from a local copy.</source><target>Svarar på frågor från en lokal kopia.</target></segment>
-      </unit>
-      <unit id="setup.roles.dhcp.description">
-        <segment><source>Serves leases from a local copy.</source><target>Delar ut adresslån från en lokal kopia.</target></segment>
-      </unit>
-      <unit id="setup.roles.probe.description">
-        <segment><source>Discovers devices in the networks it is attached to.</source><target>Hittar enheter i de nät den är ansluten till.</target></segment>
-      </unit>
-      <unit id="setup.roles.hint">
-        <notes><note category="description">amount is a size such as 250 MB.</note></notes>
-        <segment><source>About {amount} of memory</source><target>Cirka {amount} minne</target></segment>
-      </unit>
-      <unit id="setup.roles.hint_probe">
-        <segment><source>About {amount} of memory, brief scan traffic</source><target>Cirka {amount} minne, kortvarig skanningstrafik</target></segment>
-      </unit>
-      <unit id="setup.roles.memory">
-        <segment><source>The selected roles need about {amount} of the {total} memory on this node.</source><target>De valda rollerna behöver cirka {amount} av nodens {total} minne.</target></segment>
-      </unit>
-      <unit id="setup.roles.memory_unknown_total">
-        <segment><source>The selected roles need about {amount} of memory.</source><target>De valda rollerna behöver cirka {amount} minne.</target></segment>
-      </unit>
-      <unit id="setup.roles.memory_none">
-        <segment><source>No roles selected.</source><target>Inga roller valda.</target></segment>
-      </unit>
-      <unit id="setup.roles.probe.title">
-        <segment><source>Probe networks</source><target>Nät för sonden</target></segment>
-      </unit>
-      <unit id="setup.roles.probe.aside">
-        <segment><source>The probe listens only on networks you tick</source><target>Sonden lyssnar bara på nät du bockar i</target></segment>
-      </unit>
-      <unit id="setup.roles.probe.none">
-        <segment><source>This node reported no networks to probe.</source><target>Noden har inte rapporterat några nät att undersöka.</target></segment>
-      </unit>
-      <unit id="setup.roles.dmz.note">
-        <segment><source>The DMZ needs its own probe: it is a separate trust zone.</source><target>DMZ behöver en egen sond: det är en separat förtroendezon.</target></segment>
-      </unit>
-      <unit id="setup.roles.dmz.ticked">
-        <segment><source>Ticking it here lets this node see both the LAN and the DMZ.</source><target>Om du bockar i den här kan den här noden se både LAN och DMZ.</target></segment>
-      </unit>
       <unit id="setup.cluster.title">
         <segment><source>Cluster</source><target>Kluster</target></segment>
       </unit>
@@ -2977,9 +2846,6 @@
       <unit id="setup.done.disk">
         <segment><source>Data directory</source><target>Datakatalog</target></segment>
       </unit>
-      <unit id="setup.done.roles">
-        <segment><source>Roles</source><target>Roller</target></segment>
-      </unit>
       <unit id="setup.done.cluster">
         <segment><source>Cluster</source><target>Kluster</target></segment>
       </unit>
@@ -2992,20 +2858,11 @@
       <unit id="setup.done.passkey_required">
         <segment><source>Required, added right after setup</source><target>Krävs, läggs till direkt efter installationen</target></segment>
       </unit>
-      <unit id="setup.done.proxies">
-        <segment><source>{count, plural, one {# trusted proxy} other {# trusted proxies}}</source><target>{count, plural, one {# betrodd proxy} other {# betrodda proxyer}}</target></segment>
-      </unit>
       <unit id="setup.done.disk_unknown">
         <segment><source>Not reported</source><target>Inte rapporterad</target></segment>
       </unit>
       <unit id="setup.done.disk_override">
         <segment><source>Unsupported disk, override on</source><target>Disk som inte stöds, åsidosatt</target></segment>
-      </unit>
-      <unit id="setup.done.probe_on">
-        <segment><source>The probe listens on {networks}.</source><target>Sonden lyssnar på {networks}.</target></segment>
-      </unit>
-      <unit id="setup.done.probe_none">
-        <segment><source>The probe listens on no networks.</source><target>Sonden lyssnar inte på några nät.</target></segment>
       </unit>
       <unit id="setup.done.lab_note">
         <segment><source>Lab stays visible: a banner shows at the top of every page for as long as the profile is active.</source><target>Labb förblir synligt: en banderoll visas överst på varje sida så länge profilen är aktiv.</target></segment>
@@ -3108,19 +2965,6 @@
       <unit id="setup.result.next.proxmox_description">
         <segment><source>Find virtual machines and containers and keep DNS and DHCP in step.</source><target>Hitta virtuella maskiner och containrar och håll DNS och DHCP i takt.</target></segment>
       </unit>
-      <unit id="setup.result.next.passkey_first">
-        <notes><note category="description">Tag, and title of the toast, when a connector would need credentials in the vault but the account signs in with a PIN only.</note></notes>
-        <segment><source>Add a passkey first</source><target>Lägg först till en nyckel</target></segment>
-      </unit>
-      <unit id="setup.result.next.passkey_first_unifi">
-        <segment><source>You signed in with a PIN, and connecting UniFi stores credentials in the vault. A PIN alone is no longer allowed after that.</source><target>Du loggade in med en PIN-kod, och när du kopplar UniFi lagras inloggningsuppgifter i valvet. Därefter räcker inte en PIN-kod ensam.</target></segment>
-      </unit>
-      <unit id="setup.result.next.passkey_first_proxmox">
-        <segment><source>You signed in with a PIN, and connecting Proxmox stores credentials in the vault. A PIN alone is no longer allowed after that.</source><target>Du loggade in med en PIN-kod, och när du kopplar Proxmox lagras inloggningsuppgifter i valvet. Därefter räcker inte en PIN-kod ensam.</target></segment>
-      </unit>
-      <unit id="setup.result.next.connector_later">
-        <segment><source>The connector arrives in a later build. Its credentials will be stored in the vault.</source><target>Kopplingen kommer i en senare version. Dess inloggningsuppgifter lagras i valvet.</target></segment>
-      </unit>
       <unit id="setup.gate.token">
         <notes><note category="description">Why Continue is blocked; the text is shown next to the button.</note></notes>
         <segment><source>Enter the setup token to continue.</source><target>Ange installationstoken för att fortsätta.</target></segment>
@@ -3152,32 +2996,14 @@
       <unit id="setup.gate.password_policy">
         <segment><source>The password does not meet every item on the checklist yet.</source><target>Lösenordet uppfyller inte alla punkter i checklistan än.</target></segment>
       </unit>
-      <unit id="setup.gate.tls_plain">
-        <segment><source>Plain HTTP is available only with the Lab profile.</source><target>Okrypterad HTTP finns bara med profilen Labb.</target></segment>
-      </unit>
       <unit id="setup.gate.host_empty">
         <segment><source>Enter the host name administrators will use.</source><target>Ange värdnamnet som administratörerna ska använda.</target></segment>
       </unit>
       <unit id="setup.gate.host_invalid">
         <segment><source>Enter a valid DNS host name, not an IP address.</source><target>Ange ett giltigt DNS-värdnamn, inte en IP-adress.</target></segment>
       </unit>
-      <unit id="setup.gate.proxies_empty">
-        <segment><source>List at least one trusted proxy address or prefix.</source><target>Ange minst en betrodd proxyadress eller ett betrott prefix.</target></segment>
-      </unit>
-      <unit id="setup.gate.proxies_invalid">
-        <segment><source>Fix the entries that are not IP addresses or prefixes.</source><target>Rätta de poster som inte är IP-adresser eller prefix.</target></segment>
-      </unit>
       <unit id="setup.gate.disk">
         <segment><source>Move the data directory to an SSD, or tick the override.</source><target>Flytta datakatalogen till en SSD, eller bocka i åsidosättandet.</target></segment>
-      </unit>
-      <unit id="setup.gate.roles_none">
-        <segment><source>Select at least one role.</source><target>Välj minst en roll.</target></segment>
-      </unit>
-      <unit id="setup.gate.roles_controller">
-        <segment><source>A new cluster needs the Controller role on its first node.</source><target>Ett nytt kluster behöver rollen Controller på sin första nod.</target></segment>
-      </unit>
-      <unit id="setup.gate.probe_networks">
-        <segment><source>Tick a network for the probe, or untick the Probe role.</source><target>Bocka i ett nät för sonden, eller avmarkera rollen Sond.</target></segment>
       </unit>
       <unit id="setup.gate.codes_loading">
         <segment><source>Creating the recovery codes</source><target>Skapar återställningskoderna</target></segment>
@@ -7620,9 +7446,6 @@
       </unit>
       <unit id="setup.modules.aside">
         <segment><source>Keep at least one. You can change this later.</source><target>Behåll minst en. Du kan ändra detta senare.</target></segment>
-      </unit>
-      <unit id="setup.modules.later">
-        <segment><source>Arrives in a later version</source><target>Kommer i en senare version</target></segment>
       </unit>
       <unit id="setup.modules.save_failed">
         <segment><source>The module choice could not be saved</source><target>Modulvalet kunde inte sparas</target></segment>

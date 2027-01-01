@@ -1,8 +1,8 @@
-// The DNS parts of the wizard as pure functions: the generated [dns] section, the step's problem,
+// The DNS parts of the wizard as pure functions: the lines for tenko.toml, the step's problem,
 // the checklist, the gate of the step, and the controller's helpers (the preset per profile and
 // the choice as the configuration and the root rule take it).
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type { NodeRole } from "../api/types";
 import { dnsChecklist } from "./checklist";
 import { dnsChoice, dnsPreset, profileCacheEntries, type DnsStepState } from "./controller";
 import { FOCUS, firstBlockedStep, gateFor, stepIndex, type GateInput } from "./gates";
@@ -10,66 +10,39 @@ import { generateDnsConfig, type DnsChoice } from "./generate";
 import { dnsStepProblem, MAX_CACHE_ENTRIES, type DnsStepInput } from "./validate";
 
 function choice(extra: Partial<DnsChoice> = {}): DnsChoice {
-  return { upstreams: [], transport: "plain", tlsName: null, cache: true, cacheEntries: null, dot: false, doh: false, log: false, ...extra };
+  return { upstreams: [], transport: "plain", tlsName: null, cache: true, cacheEntries: null, dot: false, doh: false, log: null, ...extra };
+}
+
+/** The headings of a configuration text: `[dns.cache]` and the like, each once per line. */
+function headings(text: string): string[] {
+  return [...text.matchAll(/^\[([\w.]+)\]/gm)].map((m) => m[1]!);
 }
 
 describe("generateDnsConfig", () => {
-  it("writes an empty forwarders list when no upstream was chosen", () => {
-    const text = generateDnsConfig(choice());
-    expect(text).toContain("forwarders = []");
-    expect(text).not.toContain("transport");
-    expect(text.startsWith("[dns]\n")).toBe(true);
+  it("writes nothing for a choice that is the profile's own", () => {
+    expect(generateDnsConfig(choice())).toBe("");
   });
 
-  it("writes plain upstreams without a transport key", () => {
-    const text = generateDnsConfig(choice({ upstreams: [{ address: "192.0.2.1" }, { address: "2001:db8::53" }] }));
-    expect(text).toContain("forwarders = [\n  { address = \"192.0.2.1\" },\n  { address = \"2001:db8::53\" },\n]");
-    expect(text).not.toContain("transport");
-    expect(text).not.toContain("tls_name");
-  });
-
-  it("writes DoT entries with the transport and the TLS name", () => {
-    const text = generateDnsConfig(choice({ upstreams: [{ address: "192.0.2.1" }], transport: "dot", tlsName: "dns.example.test" }));
-    expect(text).toContain('{ address = "192.0.2.1", transport = "dot", tls_name = "dns.example.test" },');
-  });
-
-  it("writes a port, and the path of a DoH upstream", () => {
-    const text = generateDnsConfig(
-      choice({ upstreams: [{ address: "192.0.2.80", port: 8443, path: "/dns-query" }], transport: "doh", tlsName: "doh.example.test" }),
+  it("writes only what differs from the profile, each heading once", () => {
+    expect(generateDnsConfig(choice({ cacheEntries: 250_000 }))).toBe("[dns.cache]\nentries = 250000\n");
+    expect(generateDnsConfig(choice({ cache: false }))).toBe("[dns.cache]\nenabled = false\n");
+    expect(generateDnsConfig(choice({ doh: true }))).toBe("[dns.tls]\ndoh = true\n");
+    expect(generateDnsConfig(choice({ cache: false, dot: true, doh: true, log: true }))).toBe(
+      "[dns.cache]\nenabled = false\n\n[dns.tls]\ndot = true\ndoh = true\n\n[dns.log]\nenabled = true\n",
     );
-    expect(text).toContain('{ address = "192.0.2.80", port = 8443, transport = "doh", tls_name = "doh.example.test", path = "/dns-query" },');
   });
 
-  it("writes a port of a plain upstream", () => {
-    const text = generateDnsConfig(choice({ upstreams: [{ address: "192.0.2.1", port: 5353 }] }));
-    expect(text).toContain('{ address = "192.0.2.1", port = 5353 },');
-  });
-
-  it("leaves out a TLS name that a plain transport does not take", () => {
-    const text = generateDnsConfig(choice({ upstreams: [{ address: "192.0.2.1" }], tlsName: "dns.example.test" }));
-    expect(text).not.toContain("tls_name");
-  });
-
-  it("writes the cache bound only when the choice sets one", () => {
-    expect(generateDnsConfig(choice())).toContain("[dns.cache]\nenabled = true\n\n");
-    expect(generateDnsConfig(choice())).not.toContain("entries");
-    expect(generateDnsConfig(choice({ cacheEntries: 250_000 }))).toContain("[dns.cache]\nenabled = true\nentries = 250000\n");
-    expect(generateDnsConfig(choice({ cache: false }))).toContain("[dns.cache]\nenabled = false\n");
-  });
-
-  it("writes the served transports and the query log", () => {
-    const off = generateDnsConfig(choice());
-    expect(off).toContain("[dns.tls]\ndot = false\ndoh = false\n");
-    expect(off).toContain("[dns.log]\nenabled = false\n");
-    const on = generateDnsConfig(choice({ dot: true, doh: true, log: true }));
-    expect(on).toContain("[dns.tls]\ndot = true\ndoh = true\n");
-    expect(on).toContain("[dns.log]\nenabled = true\n");
-    expect(on.endsWith("\n")).toBe(true);
-  });
-
-  it("escapes a string the way TOML needs", () => {
-    const text = generateDnsConfig(choice({ upstreams: [{ address: "192.0.2.1" }], transport: "dot", tlsName: 'a"b' }));
-    expect(text).toContain('tls_name = "a\\"b"');
+  // A heading that is in the file twice stops the node with status 3, and systemd does not retry.
+  it("never writes a heading that the Linux installer has written in the file already", () => {
+    const script = readFileSync("../deploy/install.sh", "utf8");
+    const written = ["config_dns_section", "config_dhcp_section"].flatMap((name) =>
+      headings(script.split(`\n${name}() {\n`)[1]!.split("\n}\n")[0]!.replaceAll("\\n", "\n")),
+    );
+    expect(written.sort()).toEqual(["dhcp", "dns", "dns.recursion"]);
+    const upstreams = [{ address: "192.0.2.1" }];
+    const text = generateDnsConfig(choice({ upstreams, cache: false, cacheEntries: 5, dot: true, doh: true, log: false }));
+    expect(headings(text).filter((h) => written.includes(h))).toEqual([]);
+    expect(text).not.toContain("forwarders");
   });
 });
 
@@ -132,19 +105,24 @@ describe("dnsStepProblem", () => {
 });
 
 describe("dnsChecklist", () => {
-  it("lists the role, the port, the capability and the firewall", () => {
-    expect(dnsChecklist({ dot: false, doh: false })).toEqual(["role", "port", "capability", "firewall"]);
+  it("lists the role, the port, the capability, the firewall and the clients' networks", () => {
+    expect(dnsChecklist({ dot: false, doh: false }, "home")).toEqual(["role", "port", "capability", "firewall", "networks"]);
+    expect(dnsChecklist({ dot: false, doh: false }, "standard")).toContain("networks");
+  });
+
+  it("says who may ask for outside names under each profile", () => {
+    // Hardened lets nobody in before an access list does, and Lab lets everybody in.
+    expect(dnsChecklist({ dot: false, doh: false }, "hardened")).toEqual(["role", "port", "capability", "firewall", "access_list"]);
+    expect(dnsChecklist({ dot: false, doh: false }, "lab")).toEqual(["role", "port", "capability", "firewall"]);
   });
 
   it("adds the TLS ports when DoT or DoH is served", () => {
-    const all = ["role", "port", "capability", "firewall", "tls_ports"];
-    expect(dnsChecklist({ dot: true, doh: false })).toEqual(all);
-    expect(dnsChecklist({ dot: false, doh: true })).toEqual(all);
-    expect(dnsChecklist({ dot: true, doh: true })).toEqual(all);
+    const all = ["role", "port", "capability", "firewall", "networks", "tls_ports"];
+    expect(dnsChecklist({ dot: true, doh: false }, "home")).toEqual(all);
+    expect(dnsChecklist({ dot: false, doh: true }, "home")).toEqual(all);
+    expect(dnsChecklist({ dot: true, doh: true }, "home")).toEqual(all);
   });
 });
-
-const ROLES: Record<NodeRole, boolean> = { controller: true, dns: true, dhcp: true, probe: false };
 
 function gateInput(dns: Partial<GateInput["dns"]> = {}): GateInput {
   return {
@@ -157,13 +135,8 @@ function gateInput(dns: Partial<GateInput["dns"]> = {}): GateInput {
     passwordKind: "password",
     passwordCheck: "ok",
     hostName: "tenko1.example.test",
-    tlsMode: "internal_ca",
-    proxies: "",
     diskRisk: false,
     acceptSlowDisk: false,
-    roles: ROLES,
-    probeNetworks: [],
-    hasNetworks: false,
     dns: { wanted: true, upstreams: "", transport: "plain", tlsName: "", cache: true, cacheEntries: "", ...dns },
   };
 }
@@ -171,8 +144,8 @@ function gateInput(dns: Partial<GateInput["dns"]> = {}): GateInput {
 describe("the gate of the DNS step", () => {
   const step = stepIndex("dns");
 
-  it("is the step after the roles", () => {
-    expect(step).toBe(stepIndex("roles") + 1);
+  it("is the step after the modules", () => {
+    expect(step).toBe(stepIndex("modules") + 1);
   });
 
   it("lets the step go while nothing is typed", () => {
@@ -254,15 +227,15 @@ describe("dnsChoice", () => {
     expect(dnsChoice(state(), "home")).toMatchObject({ upstreams: [], tlsName: null });
   });
 
-  it("carries the served transports and the log switch", () => {
+  it("carries the served transports, and the log switch only when it differs from the profile's", () => {
     expect(dnsChoice(state({ dot: true, doh: true, log: true }), "home")).toMatchObject({ dot: true, doh: true, log: true });
-    expect(dnsChoice(state(), "home")).toMatchObject({ dot: false, doh: false, log: false });
+    expect(dnsChoice(state(), "home")).toMatchObject({ dot: false, doh: false, log: null });
+    expect(dnsChoice(state({ log: false }), "standard").log).toBe(false);
+    expect(dnsChoice(state({ log: true }), "standard").log).toBeNull();
   });
 
   it("feeds the generated configuration", () => {
     const text = generateDnsConfig(dnsChoice(state({ upstreams: "9.9.9.9", transport: "dot", tlsName: "dns.quad9.net", dot: true }), "home"));
-    expect(text).toContain('{ address = "9.9.9.9", transport = "dot", tls_name = "dns.quad9.net" },');
-    expect(text).toContain("[dns.tls]\ndot = true\ndoh = false\n");
-    expect(text).not.toContain("entries");
+    expect(text).toBe("[dns.tls]\ndot = true\n");
   });
 });

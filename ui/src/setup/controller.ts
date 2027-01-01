@@ -10,7 +10,6 @@ import type {
   DataDirFacts,
   NetworkFacts,
   NodeFacts,
-  NodeRole,
   PasswordCheckResult,
   PasswordPolicy,
   Profile,
@@ -18,9 +17,7 @@ import type {
   SetupRequest,
   SetupResult,
   SetupState,
-  TlsMode,
 } from "../api/types";
-import { NODE_ROLES } from "../api/types";
 import { establish } from "../auth/session";
 import { toast } from "../components/toast";
 import { writeModules } from "../updates/api";
@@ -44,7 +41,7 @@ import {
 import { createForwarder } from "../dns/forwarders/api";
 import { checkRule, splitUpstreams, type ForwardTransport, type Upstream } from "../dns/forwarders/model";
 import { generatePassword, generatorFor, type DnsChoice, type GeneratorKind } from "./generate";
-import { ADMIN_MIN_LENGTH, forAdministrator, isDigitsOnly, parseProxyList, validateHostName } from "./validate";
+import { ADMIN_MIN_LENGTH, forAdministrator, isDigitsOnly, validateHostName } from "./validate";
 // WP8.6: the DHCP step.
 import { defaultPool, dhcpPlan, initialDhcp, saveDhcpScope, type DhcpOutcome, type DhcpPlan, type DhcpStepState } from "./dhcp";
 
@@ -104,7 +101,7 @@ function initialDns(profile: Profile): DnsStepState {
   return { resolve: "recurse", upstreams: "", transport: "plain", tlsName: "", ...dnsPreset(profile), touched: false };
 }
 
-/** The choice of the DNS step as the generated configuration and the root rule take it. */
+/** The choice of the DNS step as the lines for `tenko.toml` and the root rule take it. */
 export function dnsChoice(dns: DnsStepState, profile: Profile): DnsChoice {
   const checked = checkRule({ suffix: ".", upstreams: dns.upstreams, transport: dns.transport, tlsName: dns.tlsName });
   // WP10.4: a node that resolves names itself forwards nothing.
@@ -119,13 +116,8 @@ export function dnsChoice(dns: DnsStepState, profile: Profile): DnsChoice {
     cacheEntries: dns.cache ? bound : null,
     dot: dns.dot,
     doh: dns.doh,
-    log: dns.log,
+    log: dns.log === dnsPreset(profile).log ? null : dns.log,
   };
-}
-
-/** Roles a profile starts with: Hardened scans passively only, so Probe starts unticked. */
-export function defaultRoles(profile: Profile): Record<NodeRole, boolean> {
-  return { controller: true, dns: true, dhcp: true, probe: profile !== "hardened" };
 }
 
 export interface WizardState {
@@ -140,15 +132,9 @@ export interface WizardState {
   showPassword: boolean;
   generated: boolean;
   hostName: string;
-  tlsMode: TlsMode;
-  proxies: string;
   acceptSlowDisk: boolean;
-  roles: Record<NodeRole, boolean>;
-  rolesTouched: boolean;
   /** What the installation is for (OPS-25): the modules to run. At least one stays selected. */
   modules: Record<ModuleName, boolean>;
-  /** Probe networks by id: ticked or not. */
-  networks: Record<string, boolean>;
   /** The DNS step (P2-Q5). */
   dns: DnsStepState;
   // WP8.6: the DHCP step.
@@ -172,13 +158,8 @@ function initialState(): WizardState {
     showPassword: false,
     generated: false,
     hostName: "",
-    tlsMode: "internal_ca",
-    proxies: "",
     acceptSlowDisk: false,
-    roles: defaultRoles("home"),
-    rolesTouched: false,
     modules: allModules(),
-    networks: {},
     dns: initialDns("home"),
     // WP8.6: filled from the node's networks when they arrive.
     dhcp: initialDhcp(),
@@ -243,9 +224,6 @@ export function problemTarget(err: unknown): { step: number; focus?: string } | 
     if (field === "admin.name") return { step: 2, focus: FOCUS.userName };
     if (field.startsWith("admin.")) return { step: 2, focus: FOCUS.displayName };
     if (field === "host_name") return { step: 3, focus: FOCUS.hostName };
-    if (field.startsWith("tls")) return { step: 3, focus: FOCUS.hostName };
-    if (field === "accept_slow_disk") return { step: 4, focus: FOCUS.diskOverride };
-    if (field === "roles" || field === "probe_networks") return { step: 5, focus: FOCUS.roleController };
   }
   return null;
 }
@@ -285,16 +263,14 @@ export interface Wizard {
   review: (step: number) => void;
   // Choices with side effects on other choices
   setProfile: (profile: Profile) => void;
-  setRole: (role: NodeRole, on: boolean) => void;
   setModule: (module: ModuleName, on: boolean) => void;
-  selectedNetworks: Accessor<string[]>;
-  /** Whether the DNS step applies: the DNS module and the `dns` role are chosen. */
+  /** Whether the DNS step applies: the DNS module is chosen. */
   dnsWanted: Accessor<boolean>;
   setDns: <K extends keyof DnsStepState>(key: K, value: DnsStepState[K]) => void;
   /** Sets the switches of the Home preset (or of the chosen profile). */
   applyDnsPreset: () => void;
   // WP8.6: the DHCP step.
-  /** Whether the DHCP step applies: the DHCP module and the `dhcp` role are chosen. */
+  /** Whether the DHCP step applies: the DHCP module is chosen. */
   dhcpWanted: Accessor<boolean>;
   setDhcp: <K extends keyof DhcpStepState>(key: K, value: DhcpStepState[K]) => void;
   /** The scope the DHCP step describes, or null while it has a problem or is set up later. */
@@ -340,8 +316,6 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
       }
       batch(() => {
         setSetup(res);
-        // Every network is ticked for the probe except a DMZ, which is a separate trust zone.
-        setState("networks", Object.fromEntries((res.node?.networks ?? []).map((n) => [n.id, n.id !== "dmz"])));
         // WP8.6: the DHCP step starts from the node's first IPv4 network.
         setState("dhcp", initialDhcp(res.node?.networks ?? []));
       });
@@ -428,10 +402,9 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
 
   // ---- Gates and navigation
 
-  const selectedNetworks = createMemo(() => networks().filter((n) => state.networks[n.id]).map((n) => n.id));
-  const dnsWanted = createMemo(() => state.modules.dns && state.roles.dns);
-  // WP8.6: the DHCP step applies with the DHCP module and the `dhcp` role.
-  const dhcpWanted = createMemo(() => state.modules.dhcp && state.roles.dhcp);
+  const dnsWanted = () => state.modules.dns;
+  // WP8.6: the DHCP step applies with the DHCP module.
+  const dhcpWanted = () => state.modules.dhcp;
   const plan = createMemo(() => dhcpPlan(state.dhcp, dhcpWanted()));
 
   const gateInput = createMemo<GateInput>(() => ({
@@ -444,13 +417,8 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
     passwordKind: generatorKind(),
     passwordCheck: checkStatus(),
     hostName: state.hostName,
-    tlsMode: state.tlsMode,
-    proxies: state.proxies,
     diskRisk: disk() !== null,
     acceptSlowDisk: state.acceptSlowDisk,
-    roles: state.roles,
-    probeNetworks: selectedNetworks(),
-    hasNetworks: networks().length > 0,
     dns: {
       wanted: dnsWanted(),
       // WP10.4
@@ -465,9 +433,9 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
     dhcp: { wanted: dhcpWanted(), state: { ...state.dhcp } },
   }));
 
-  // The roles step also holds the module choice, which has its own gate (src/updates/wizardModules.ts).
+  // The module choice has its own gate (src/updates/wizardModules.ts).
   const gate = (step: number = state.step): Gate | null =>
-    gateFor(step, gateInput()) ?? (STEP_IDS[step] === "roles" ? modulesGate(state.modules) : null);
+    gateFor(step, gateInput()) ?? (STEP_IDS[step] === "modules" ? modulesGate(state.modules) : null);
 
   /** Focuses the control with this id, or the first control inside the element with it. */
   function focusById(id: string): void {
@@ -548,10 +516,7 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
     batch(() => {
       setState("profile", profile);
       if (profile === "lab") setState("labAck", false);
-      if (!state.rolesTouched) setState("roles", defaultRoles(profile));
       if (!state.dns.touched) setState("dns", { ...state.dns, ...dnsPreset(profile) });
-      // Plain HTTP exists only in the Lab profile.
-      if (profile !== "lab" && state.tlsMode === "plain") setState("tlsMode", "internal_ca");
       setState("problem", null);
     });
   }
@@ -584,13 +549,6 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
     });
   }
 
-  function setRole(role: NodeRole, on: boolean): void {
-    batch(() => {
-      setState("roles", role, on);
-      setState("rolesTouched", true);
-    });
-  }
-
   // ---- Finishing
 
   function routeProblem(err: unknown): void {
@@ -618,23 +576,18 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
     }
     const noModules = untrack(() => modulesGate(state.modules));
     if (noModules) {
-      setStep(STEP_IDS.indexOf("roles"));
+      setStep(STEP_IDS.indexOf("modules"));
       refuse(noModules);
       return;
     }
     const host = validateHostName(state.hostName);
     if (!host.ok) return;
-    const proxies = state.tlsMode === "reverse_proxy" ? parseProxyList(state.proxies).entries : [];
     const body: SetupRequest = {
       setup_token: state.token.trim(),
       profile: state.profile,
       admin: { name: state.userName.trim(), display_name: state.displayName.trim(), password: state.password },
       host_name: host.name,
       language: locale(),
-      tls: { mode: state.tlsMode, trusted_proxies: proxies },
-      accept_slow_disk: disk() !== null && state.acceptSlowDisk,
-      roles: NODE_ROLES.filter((r) => state.roles[r]),
-      probe_networks: state.roles.probe ? selectedNetworks() : [],
     };
     setState("submitting", true);
     setState("problem", null);
@@ -685,8 +638,8 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
    * Stores the upstreams of the DNS step as the root forwarding rule (the default forwarder of
    * the store, which wins over `[dns] forwarders` of the file), with the new session, when the
    * person chose to forward (WP10.4; a node that resolves names itself needs no rule). A refusal
-   * (the DNS module not running yet, a rule that exists) leaves the generated configuration and
-   * the forwarders page as the way; the result step says which.
+   * (the DNS module not running yet, a rule that exists) leaves the forwarders page as the way,
+   * which the result step says.
    */
   async function saveDns(): Promise<void> {
     if (!dnsWanted() || state.dns.resolve !== "forward" || splitUpstreams(state.dns.upstreams).length === 0) return;
@@ -812,9 +765,7 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
     focusHeading,
     review,
     setProfile,
-    setRole,
     setModule,
-    selectedNetworks,
     dnsWanted,
     setDns,
     applyDnsPreset,

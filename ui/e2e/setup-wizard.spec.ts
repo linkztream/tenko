@@ -9,13 +9,13 @@
 // - The DNS step (P2-Q5, WP5.5, WP10.4): it starts on "resolve names yourself" with the privacy
 //   sentence; under Home the person chooses to forward, enters the upstream and takes DNS over TLS
 //   from the well-known resolver offer; the review shows it and the result step shows whether it
-//   was stored as the default forwarder with the generated [dns] section. Under Lab the node
-//   resolves names itself: no upstream, no rule.
+//   was stored as the default forwarder. Under Lab the node resolves names itself: no upstream,
+//   no rule. Neither needs a line in tenko.toml.
 // - The DHCP step (WP8.6): under Home the first scope is filled in (the network, the proposed
 //   pool, the router, this server's address as the DNS server, relay mode), Continue waits for the
 //   confirmation that no other DHCP server answers, the review shows the network, and the result
-//   step shows the scope written through the real configuration routes with the generated [dhcp]
-//   section. Under Lab it is set up later and nothing is written.
+//   step shows the scope written through the real configuration routes with the listener's line
+//   for tenko.toml. Under Lab it is set up later and nothing is written.
 
 import type { Locator, Page } from "@playwright/test";
 import { ADMIN, type Schemas } from "./support/api";
@@ -53,19 +53,9 @@ async function completeWizard(page: Page, token: string, profile: "home" | "lab"
   await next(page, card, "host");
 
   await page.getByTestId("field-host-name").fill("localhost");
-  if (profile === "lab") {
-    await withKey(page, "setup-tls", "plain").check();
-  } else {
-    await expect(withKey(page, "setup-tls", "internal_ca")).toBeChecked();
-    // Plain HTTP is a Lab-only choice (TGL-08).
-    await expect(withKey(page, "setup-tls", "plain")).toBeDisabled();
-  }
   await next(page, card, "disk");
-  await next(page, card, "roles");
-
-  // The node reports no networks to probe, so the probe role is left out.
-  await withKey(page, "setup-role", "probe").uncheck();
-  await expect(withKey(page, "setup-role", "controller")).toBeChecked();
+  // The modules step goes as it stands: the node has the roles of its configuration.
+  await next(page, card, "modules");
   await next(page, card, "dns");
 
   await expect(page.getByTestId("setup-dns")).toHaveAttribute("data-state", "wanted");
@@ -114,26 +104,25 @@ async function completeWizard(page: Page, token: string, profile: "home" | "lab"
   const dns = page.getByTestId("setup-result-dns");
   await expect(dns).toBeVisible();
   if (profile === "home") {
-    // Stored as the root rule when the DNS module runs, else the section says what to put in the file.
+    // Stored as the root rule when the DNS module runs, else the page names the forwarders page.
     await expect(dns).toHaveAttribute("data-state", /^(saved|failed)$/);
     test.info().annotations.push({ type: "setup-dns", description: (await dns.getAttribute("data-state")) ?? "" });
-    await expect(page.getByTestId("setup-dns-config")).toContainText('tls_name = "dns.quad9.net"');
   } else {
     await expect(dns).toHaveAttribute("data-state", "none");
     await expect(page.getByTestId("setup-dns-none")).toHaveAttribute("data-resolve", "recurse");
-    await expect(page.getByTestId("setup-dns-config")).toContainText("forwarders = []");
   }
+  await expect(page.getByTestId("setup-dns-config-none")).toBeVisible();
   // WP8.6: the first scope is written through the configuration routes after setup, and the
-  // listener is the [dhcp] section to put in tenko.toml.
+  // listener is a line to put in tenko.toml.
   const dhcp = page.getByTestId("setup-result-dhcp");
   await expect(dhcp).toBeVisible();
   if (profile === "home") {
     await expect(dhcp).toHaveAttribute("data-state", "saved");
     await expect(page.getByTestId("setup-dhcp-saved")).toContainText("192.0.2.0/24");
-    await expect(page.getByTestId("setup-dhcp-config")).toContainText('listen = [{ address = "192.0.2.10", mode = "relay" }]');
+    await expect(page.getByTestId("setup-dhcp-config")).toHaveText('listen = [{ address = "192.0.2.10", mode = "relay" }]');
   } else {
     await expect(dhcp).toHaveAttribute("data-state", "none");
-    await expect(page.getByTestId("setup-dhcp-config")).toContainText("listen = []");
+    await expect(page.getByTestId("setup-dhcp-config")).toHaveCount(0);
   }
   return card;
 }

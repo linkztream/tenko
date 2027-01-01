@@ -5,6 +5,7 @@ import { MOCK_SETUP_TOKEN } from "../api/mock/fixtures";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
 import { authState, setSessionForTest } from "../auth/session";
+import { recordWrites } from "../dhcp/testkit";
 import { setLocale } from "../i18n";
 import Wizard from "./Wizard";
 
@@ -191,7 +192,7 @@ describe("first-run wizard", () => {
     await waitFor(() => expect(blocker()).toBe(""), { timeout: 3000 });
   });
 
-  it("refuses an IP address as host name and needs trusted proxies in reverse-proxy mode", async () => {
+  it("refuses an IP address as host name", async () => {
     await start();
     await passWelcome();
     fireEvent.click(screen.getByRole("radio", { name: /^Standard/ }));
@@ -203,26 +204,65 @@ describe("first-run wizard", () => {
       next();
       expect(blocker()).toBe("Enter a valid DNS host name, not an IP address.");
     }
-    type("Host name", "tenko1.example.test");
-    fireEvent.click(screen.getByRole("radio", { name: /^TLS in a reverse proxy/ }));
-    next();
-    expect(blocker()).toBe("List at least one trusted proxy address or prefix.");
-    type("Trusted proxies", "proxy.example.test");
-    next();
-    expect(blocker()).toBe("Fix the entries that are not IP addresses or prefixes.");
-    type("Trusted proxies", "192.0.2.1\n198.51.100.0/24\n2001:db8::/32");
-    next();
-    await heading("Data directory");
+    await passHost();
   });
 
-  it("offers plain HTTP only with Lab", async () => {
+  // The server takes five things and ignores the rest: what it ignores is not offered as a choice.
+  it("offers no roles, probe networks or TLS mode, says where they are set, and sends only what the server takes", async () => {
     await start();
     await passWelcome();
-    fireEvent.click(screen.getByRole("radio", { name: /^Standard/ }));
     next();
     await heading("Administrator");
     await passAdmin();
-    expect((screen.getByRole("radio", { name: /^Plain HTTP/ }) as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryAllByTestId("setup-tls")).toHaveLength(0);
+    expect(screen.getByTestId("setup-tls-where").textContent).toContain("[tls]");
+    await passHost();
+    next();
+    await heading("Modules");
+    expect(screen.queryAllByTestId("setup-role")).toHaveLength(0);
+    expect(screen.queryByText("Probe networks")).toBeNull();
+    expect(screen.getByTestId("setup-roles-where").textContent).toContain("Nodes page");
+    // A Home node passes the step as it stands.
+    expect(blocker()).toBe("");
+    next();
+    await heading("Where DNS asks next");
+    next();
+    await passDhcpLater();
+    expect(screen.getByTestId("setup-review-modules").textContent).toBe("IPAM, DNS, DHCP, and Discovery");
+    const writes = recordWrites();
+    next();
+    await heading("Setup complete");
+    const setup = writes().find((w) => w.url === "/api/v1/setup");
+    expect(Object.keys((setup?.body ?? {}) as object).sort()).toEqual(["admin", "host_name", "language", "profile", "setup_token"]);
+  });
+
+  it("says how a backup is restored, without a promise of a later build", async () => {
+    await start();
+    const restore = screen.getByTestId("setup-restore").textContent ?? "";
+    expect(restore).toContain("docs/backup.md, section 6");
+    expect(restore).toContain("aside");
+    expect(restore).not.toContain("later");
+  });
+
+  it("links to the connectors page for UniFi and Proxmox", async () => {
+    const view = await start();
+    await passWelcome();
+    next();
+    await heading("Administrator");
+    await passAdmin();
+    await passHost();
+    next();
+    await heading("Modules");
+    next();
+    await heading("Where DNS asks next");
+    next();
+    await passDhcpLater();
+    next();
+    await heading("Setup complete");
+    await screen.findByText(/Recovery codes are created together with your first passkey/);
+    expect(screen.getByRole("link", { name: /^Connect UniFi/ }).getAttribute("href")).toBe("/connectors");
+    fireEvent.click(screen.getByRole("link", { name: /^Connect Proxmox/ }));
+    await waitFor(() => expect(view.location()).toBe("/connectors"));
   });
 
   it("blocks a rotating disk until the override is ticked", async () => {
@@ -238,7 +278,7 @@ describe("first-run wizard", () => {
     expect(blocker()).toBe("Move the data directory to an SSD, or tick the override.");
     fireEvent.click(screen.getByRole("checkbox", { name: /Use it anyway for a short test/ }));
     next();
-    await heading("Roles for this node");
+    await heading("Modules");
   });
 
   it("completes setup, adds the first passkey, shows the recovery codes once and opens Tenko after they are saved", async () => {
@@ -251,7 +291,7 @@ describe("first-run wizard", () => {
     await passAdmin();
     await passHost();
     next();
-    await heading("Roles for this node");
+    await heading("Modules");
     next();
     await heading("Where DNS asks next");
     next();
@@ -284,7 +324,7 @@ describe("first-run wizard", () => {
     await passAdmin();
     await passHost();
     next();
-    await heading("Roles for this node");
+    await heading("Modules");
     next();
     await heading("Where DNS asks next");
     next();
@@ -322,7 +362,7 @@ describe("first-run wizard", () => {
     await passHost();
     expect(await axeViolations(container)).toEqual([]);
     next();
-    await heading("Roles for this node");
+    await heading("Modules");
     expect(await axeViolations(container)).toEqual([]);
     next();
     await heading("Where DNS asks next");

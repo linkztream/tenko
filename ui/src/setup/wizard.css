@@ -156,25 +156,8 @@ table.wz-tg { width: 100%; border-collapse: collapse; font-size: var(--fs-12); }
 .wz-pk .act { display: flex; align-items: center; gap: var(--sp-3); flex: none; }
 .wz-pk .err { margin-top: var(--sp-3); color: var(--danger-ink); font-size: var(--fs-12); }
 
-/* Host name and TLS */
+/* Host name */
 .wz-host { max-width: 460px; }
-.wz-proxies { margin-top: var(--sp-5); max-width: 460px; }
-.wz-proxies textarea { width: 100%; font-family: var(--font-data); font-variant-ligatures: none; resize: vertical; }
-
-/* Roles and networks */
-.wz-mem { display: flex; align-items: center; gap: var(--sp-5); margin-top: var(--sp-5); font-size: var(--fs-12); color: var(--ink-2); }
-.wz-mem .meter .bar { width: 160px; }
-.wz-segs { margin: 0; padding: 0; min-width: 0; border: 1px solid var(--line); border-radius: var(--r-3); overflow: hidden; }
-.wz-segs:disabled { opacity: 0.5; }
-.wz-segrow { display: grid; grid-template-columns: 18px 96px 150px minmax(0, 1fr); align-items: center; gap: var(--sp-5); padding: var(--sp-4) var(--sp-6); border-top: 1px solid var(--line); cursor: pointer; }
-.wz-segrow:first-of-type { border-top: 0; }
-.wz-segs > .wz-segnote + .wz-segrow, .wz-segrow + .wz-segrow { border-top: 1px solid var(--line); }
-.wz-segrow:hover { background: var(--surface-2); }
-.wz-segrow:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; }
-.wz-segs:disabled .wz-segrow { cursor: not-allowed; }
-.wz-segnote { padding-block: 0 var(--sp-4); padding-inline: calc(var(--sp-6) + 18px + var(--sp-5)) var(--sp-6); font-size: var(--fs-12); color: var(--ink-3); line-height: var(--lh-text); }
-.wz-segnote.warn { color: var(--warn-ink); }
-.wz-segs-empty { padding: var(--sp-5) var(--sp-6); }
 
 /* Done */
 .wz-sumrow { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: var(--sp-5); align-items: baseline; padding: 7px 0; border-bottom: 1px solid var(--line); }
@@ -207,8 +190,6 @@ table.wz-tg { width: 100%; border-collapse: collapse; font-size: var(--fs-12); }
   .wz-body { padding: var(--sp-6); }
   .wz-foot { padding: var(--sp-4) var(--sp-6); flex-wrap: wrap; }
   .wz-labwarn .cols, .wz-form, .wz-nexts { grid-template-columns: minmax(0, 1fr); }
-  .wz-segrow { grid-template-columns: 18px minmax(0, 1fr); }
-  .wz-segrow .mono, .wz-segrow .wz-help { grid-column: 2; }
   .wz-sumrow { grid-template-columns: 110px minmax(0, 1fr) auto; }
   .wz-choice { grid-template-columns: 18px minmax(0, 1fr); }
   .wz-choice .r { grid-column: 2; text-align: start; max-width: none; }
@@ -220,6 +201,8 @@ table.wz-tg { width: 100%; border-collapse: collapse; font-size: var(--fs-12); }
 .wz-dns-known { display: flex; align-items: center; gap: var(--sp-4); margin-top: var(--sp-4); }
 .wz-dns-tls, .wz-dns-entries { margin-top: var(--sp-4); max-width: 420px; }
 .wz-dns-checklist { margin: 0; padding-inline-start: var(--sp-6); display: grid; gap: var(--sp-2); font-size: var(--fs-12); color: var(--ink-2); }
+/* A command in the list on how to change tenko.toml stands on a line of its own. */
+.wz-dns-checklist code { display: block; margin-block: var(--sp-2); overflow-wrap: anywhere; color: var(--ink); }
 .wz-dns-config { margin: var(--sp-3) 0; padding: var(--sp-4); border: 1px solid var(--line); border-radius: var(--r-2); background: var(--surface-2); font-size: var(--fs-12); overflow-x: auto; white-space: pre; }
 /* WP8.6: the DHCP step: fields side by side where they fit, the safety note above the scope. */
 .wz-dhcp-safety { margin-block-start: var(--sp-6); }

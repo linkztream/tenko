@@ -20,6 +20,14 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The page of a zone file import says when Tenko could not read the zone.
 - `tenko dhcp shutdown` says that every active scope serves clients again after `tenko dhcp start`, and where you switch a scope off first. On a server that you updated from the web UI, the command says so after you run the installer of this version (on Windows the MSI). The page of a scope, the lease list, the DHCP settings and the finding in the web UI say the same while the role is stopped that way.
 - Before you take a cluster back to 0.0.19 or older, settle the changes in its queue: `docs/upgrades.md`, section 4.1.
+- The first-run wizard says what a new node needs before clients use it: the clients' network in IPAM before they may ask for names outside your zones, and the gateway among the trusted relay agents when it relays DHCP.
+
+### Fixed
+
+- The last page of the first-run wizard and the quick start no longer tell you to add a `[dns]` or `[dhcp]` section that `tenko.toml` has already. The second heading stopped Tenko at its next start, and DNS, DHCP and the web UI with it. The page shows only the lines that your choices need, where they go on Linux, on Windows and in a container, and how to check the file before a restart.
+- The first-run wizard no longer asks for the roles of the node, the networks of the probe and how TLS is done: setup never saved the answers. It says where they are set. With the Home profile you no longer have to clear the probe role to go on.
+- The first-run wizard says how you restore a backup, and its last page opens **Connectors** for UniFi and Proxmox. It said that both come in a later build.
+- The quick start says that the node needs a fixed address, gives the node's name an address record, and lists port 8445.
 
 ### Fixed
 

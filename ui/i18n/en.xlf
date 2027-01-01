@@ -2309,10 +2309,6 @@
         <notes><note category="description">Appended to the accessible name of a finished step.</note></notes>
         <segment><source>completed</source></segment>
       </unit>
-      <unit id="setup.steps.roles_meta">
-        <notes><note category="description">Short line under the Roles step: how many of the four node roles are chosen.</note></notes>
-        <segment><source>{count} of 4 roles</source></segment>
-      </unit>
       <unit id="setup.stepno">
         <notes><note category="description">Small line above the heading of each wizard step.</note></notes>
         <segment><source>Step {step} of {total}</source></segment>
@@ -2356,14 +2352,6 @@
       <unit id="setup.step.disk.title">
         <notes><note category="description">Heading of step 5.</note></notes>
         <segment><source>Data directory</source></segment>
-      </unit>
-      <unit id="setup.step.roles.name">
-        <notes><note category="description">Name of step 6 in the step list.</note></notes>
-        <segment><source>Roles for this node</source></segment>
-      </unit>
-      <unit id="setup.step.roles.title">
-        <notes><note category="description">Heading of step 6.</note></notes>
-        <segment><source>Roles for this node</source></segment>
       </unit>
       <unit id="setup.step.done.name">
         <notes><note category="description">Name of the last step in the step list.</note></notes>
@@ -2436,20 +2424,6 @@
       </unit>
       <unit id="setup.welcome.token.help">
         <segment><source>Tenko printed the token to the console and wrote it to the log when this node started.</source></segment>
-      </unit>
-      <unit id="setup.welcome.restore">
-        <notes><note category="description">link is the next message as a button.</note></notes>
-        <segment><source>Already have a Tenko backup? {link}</source></segment>
-      </unit>
-      <unit id="setup.welcome.restore_link">
-        <segment><source>Restore from a backup instead</source></segment>
-      </unit>
-      <unit id="setup.welcome.restore_title">
-        <notes><note category="description">Title of the toast shown when the restore link is used.</note></notes>
-        <segment><source>Restore from a backup</source></segment>
-      </unit>
-      <unit id="setup.welcome.restore_body">
-        <segment><source>Restoring from a backup arrives in a later build. Continue with a new setup for now.</source></segment>
       </unit>
       <unit id="setup.profile.lede">
         <segment><source>A profile sets the starting value of {total} security settings. Every profile runs the same code; only the settings differ.</source></segment>
@@ -2707,51 +2681,8 @@
       <unit id="setup.tls.title">
         <segment><source>Encryption of the API and UI (TLS)</source></segment>
       </unit>
-      <unit id="setup.tls.default">
-        <segment><source>Default</source></segment>
-      </unit>
-      <unit id="setup.tls.internal_ca.name">
-        <segment><source>Internal certificate authority</source></segment>
-      </unit>
-      <unit id="setup.tls.internal_ca.description">
-        <segment><source>Tenko creates a certificate authority for this installation and signs the certificate of the API and UI. After setup, the root certificate is offered so you can trust it on your admin computers.</source></segment>
-      </unit>
-      <unit id="setup.tls.imported.name">
-        <segment><source>Imported certificate</source></segment>
-      </unit>
-      <unit id="setup.tls.imported.description">
-        <segment><source>You add your own certificate and key in the settings after setup. Until then the internal certificate authority covers the node.</source></segment>
-      </unit>
-      <unit id="setup.tls.reverse_proxy.name">
-        <segment><source>TLS in a reverse proxy</source></segment>
-      </unit>
-      <unit id="setup.tls.reverse_proxy.description">
-        <segment><source>A proxy such as HAProxy ends TLS, for example with ACME certificates, and passes plain HTTP on to Tenko. Only the proxies you list may send forwarded headers; Tenko refuses them from anyone else.</source></segment>
-      </unit>
-      <unit id="setup.tls.plain.name">
-        <segment><source>Plain HTTP</source></segment>
-      </unit>
-      <unit id="setup.tls.plain.description">
-        <segment><source>No encryption: passwords travel in plain text. For the Lab profile only.</source></segment>
-      </unit>
-      <unit id="setup.tls.plain.disabled">
-        <segment><source>Not available: plain HTTP is allowed only with the Lab profile.</source></segment>
-      </unit>
-      <unit id="setup.tls.proxies.label">
-        <segment><source>Trusted proxies</source></segment>
-      </unit>
-      <unit id="setup.tls.proxies.help">
-        <segment><source>One IPv4 or IPv6 address or prefix per line, for example 192.0.2.10 or 198.51.100.0/24. Forwarded headers from any other address are refused.</source></segment>
-      </unit>
-      <unit id="setup.tls.proxies.invalid">
-        <notes><note category="description">entries is the list of invalid lines; count how many.</note></notes>
-        <segment><source>{count, plural, one {This entry is not an IP address or prefix: {entries}} other {These entries are not IP addresses or prefixes: {entries}}}</source></segment>
-      </unit>
       <unit id="setup.tls.passkey_note">
         <segment><source>Passkeys work only over HTTPS, or on localhost, under the host name above. Open Tenko by that name after setup.</source></segment>
-      </unit>
-      <unit id="setup.tls.passkey_note_plain">
-        <segment><source>Passkeys do not work over plain HTTP, except on localhost. In the Lab profile, sign in with a PIN or password.</source></segment>
       </unit>
       <unit id="setup.disk.lede">
         <segment><source>Tenko keeps its replicated store, leases and keys in one directory, and it needs a disk that can take constant small writes. This is the directory the node started with.</source></segment>
@@ -2877,68 +2808,6 @@
       <unit id="setup.disk.total_size">
         <segment><source>about 1.1 GB</source></segment>
       </unit>
-      <unit id="setup.roles.lede">
-        <segment><source>Choose what this node does.</source></segment>
-      </unit>
-      <unit id="setup.roles.hint.home">
-        <segment><source>Home: one box runs all roles, so all four are selected.</source></segment>
-      </unit>
-      <unit id="setup.roles.hint.standard">
-        <segment><source>Standard: all four are selected on a first node. You can move roles to other nodes later.</source></segment>
-      </unit>
-      <unit id="setup.roles.hint.hardened">
-        <segment><source>Hardened: scanning is passive-only until you enable it per segment, so Probe starts unticked.</source></segment>
-      </unit>
-      <unit id="setup.roles.hint.lab">
-        <segment><source>Lab: one box runs all roles, so all four are selected.</source></segment>
-      </unit>
-      <unit id="setup.roles.group">
-        <notes><note category="description">Accessible name of the group of role checkboxes.</note></notes>
-        <segment><source>Roles</source></segment>
-      </unit>
-      <unit id="setup.roles.controller.description">
-        <segment><source>API, UI, replicated store and jobs.</source></segment>
-      </unit>
-      <unit id="setup.roles.dns.description">
-        <segment><source>Answers queries from a local copy.</source></segment>
-      </unit>
-      <unit id="setup.roles.dhcp.description">
-        <segment><source>Serves leases from a local copy.</source></segment>
-      </unit>
-      <unit id="setup.roles.probe.description">
-        <segment><source>Discovers devices in the networks it is attached to.</source></segment>
-      </unit>
-      <unit id="setup.roles.hint">
-        <notes><note category="description">amount is a size such as 250 MB.</note></notes>
-        <segment><source>About {amount} of memory</source></segment>
-      </unit>
-      <unit id="setup.roles.hint_probe">
-        <segment><source>About {amount} of memory, brief scan traffic</source></segment>
-      </unit>
-      <unit id="setup.roles.memory">
-        <segment><source>The selected roles need about {amount} of the {total} memory on this node.</source></segment>
-      </unit>
-      <unit id="setup.roles.memory_unknown_total">
-        <segment><source>The selected roles need about {amount} of memory.</source></segment>
-      </unit>
-      <unit id="setup.roles.memory_none">
-        <segment><source>No roles selected.</source></segment>
-      </unit>
-      <unit id="setup.roles.probe.title">
-        <segment><source>Probe networks</source></segment>
-      </unit>
-      <unit id="setup.roles.probe.aside">
-        <segment><source>The probe listens only on networks you tick</source></segment>
-      </unit>
-      <unit id="setup.roles.probe.none">
-        <segment><source>This node reported no networks to probe.</source></segment>
-      </unit>
-      <unit id="setup.roles.dmz.note">
-        <segment><source>The DMZ needs its own probe: it is a separate trust zone.</source></segment>
-      </unit>
-      <unit id="setup.roles.dmz.ticked">
-        <segment><source>Ticking it here lets this node see both the LAN and the DMZ.</source></segment>
-      </unit>
       <unit id="setup.cluster.title">
         <segment><source>Cluster</source></segment>
       </unit>
@@ -2979,9 +2848,6 @@
       <unit id="setup.done.disk">
         <segment><source>Data directory</source></segment>
       </unit>
-      <unit id="setup.done.roles">
-        <segment><source>Roles</source></segment>
-      </unit>
       <unit id="setup.done.cluster">
         <segment><source>Cluster</source></segment>
       </unit>
@@ -2994,20 +2860,11 @@
       <unit id="setup.done.passkey_required">
         <segment><source>Required, added right after setup</source></segment>
       </unit>
-      <unit id="setup.done.proxies">
-        <segment><source>{count, plural, one {# trusted proxy} other {# trusted proxies}}</source></segment>
-      </unit>
       <unit id="setup.done.disk_unknown">
         <segment><source>Not reported</source></segment>
       </unit>
       <unit id="setup.done.disk_override">
         <segment><source>Unsupported disk, override on</source></segment>
-      </unit>
-      <unit id="setup.done.probe_on">
-        <segment><source>The probe listens on {networks}.</source></segment>
-      </unit>
-      <unit id="setup.done.probe_none">
-        <segment><source>The probe listens on no networks.</source></segment>
       </unit>
       <unit id="setup.done.lab_note">
         <segment><source>Lab stays visible: a banner shows at the top of every page for as long as the profile is active.</source></segment>
@@ -3110,19 +2967,6 @@
       <unit id="setup.result.next.proxmox_description">
         <segment><source>Find virtual machines and containers and keep DNS and DHCP in step.</source></segment>
       </unit>
-      <unit id="setup.result.next.passkey_first">
-        <notes><note category="description">Tag, and title of the toast, when a connector would need credentials in the vault but the account signs in with a PIN only.</note></notes>
-        <segment><source>Add a passkey first</source></segment>
-      </unit>
-      <unit id="setup.result.next.passkey_first_unifi">
-        <segment><source>You signed in with a PIN, and connecting UniFi stores credentials in the vault. A PIN alone is no longer allowed after that.</source></segment>
-      </unit>
-      <unit id="setup.result.next.passkey_first_proxmox">
-        <segment><source>You signed in with a PIN, and connecting Proxmox stores credentials in the vault. A PIN alone is no longer allowed after that.</source></segment>
-      </unit>
-      <unit id="setup.result.next.connector_later">
-        <segment><source>The connector arrives in a later build. Its credentials will be stored in the vault.</source></segment>
-      </unit>
       <unit id="setup.gate.token">
         <notes><note category="description">Why Continue is blocked; the text is shown next to the button.</note></notes>
         <segment><source>Enter the setup token to continue.</source></segment>
@@ -3154,32 +2998,14 @@
       <unit id="setup.gate.password_policy">
         <segment><source>The password does not meet every item on the checklist yet.</source></segment>
       </unit>
-      <unit id="setup.gate.tls_plain">
-        <segment><source>Plain HTTP is available only with the Lab profile.</source></segment>
-      </unit>
       <unit id="setup.gate.host_empty">
         <segment><source>Enter the host name administrators will use.</source></segment>
       </unit>
       <unit id="setup.gate.host_invalid">
         <segment><source>Enter a valid DNS host name, not an IP address.</source></segment>
       </unit>
-      <unit id="setup.gate.proxies_empty">
-        <segment><source>List at least one trusted proxy address or prefix.</source></segment>
-      </unit>
-      <unit id="setup.gate.proxies_invalid">
-        <segment><source>Fix the entries that are not IP addresses or prefixes.</source></segment>
-      </unit>
       <unit id="setup.gate.disk">
         <segment><source>Move the data directory to an SSD, or tick the override.</source></segment>
-      </unit>
-      <unit id="setup.gate.roles_none">
-        <segment><source>Select at least one role.</source></segment>
-      </unit>
-      <unit id="setup.gate.roles_controller">
-        <segment><source>A new cluster needs the Controller role on its first node.</source></segment>
-      </unit>
-      <unit id="setup.gate.probe_networks">
-        <segment><source>Tick a network for the probe, or untick the Probe role.</source></segment>
       </unit>
       <unit id="setup.gate.codes_loading">
         <segment><source>Creating the recovery codes</source></segment>
@@ -7622,9 +7448,6 @@
       </unit>
       <unit id="setup.modules.aside">
         <segment><source>Keep at least one. You can change this later.</source></segment>
-      </unit>
-      <unit id="setup.modules.later">
-        <segment><source>Arrives in a later version</source></segment>
       </unit>
       <unit id="setup.modules.save_failed">
         <segment><source>The module choice could not be saved</source></segment>

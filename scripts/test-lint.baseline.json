@@ -1234,7 +1234,6 @@
     {"rule":"deadline","file":"ui/src/setup/DhcpStep.test.tsx","scope":"toDhcp","text":"waitFor timeout: 3000"},
     {"rule":"deadline","file":"ui/src/setup/DhcpStep.test.tsx","scope":"toDhcpSwedish","text":"waitFor timeout: 3000"},
     {"rule":"deadline","file":"ui/src/setup/DnsStep.test.tsx","scope":"the DNS step of the wizard > has no accessibility violations on the DNS step","text":"waitFor timeout: 3000"},
-    {"rule":"deadline","file":"ui/src/setup/DnsStep.test.tsx","scope":"toRoles","text":"waitFor timeout: 3000"},
     {"rule":"deadline","file":"ui/src/setup/Wizard.test.tsx","scope":"first-run wizard > checks the administrator's password live against the profile and known breaches","text":"waitFor timeout: 3000","count":2},
     {"rule":"deadline","file":"ui/src/setup/Wizard.test.tsx","scope":"first-run wizard > generates a password that meets the policy","text":"waitFor timeout: 3000"},
     {"rule":"deadline","file":"ui/src/setup/Wizard.test.tsx","scope":"first-run wizard > states the administrator rule before anything is typed and refuses a PIN in every profile","text":"waitFor timeout: 3000","count":3},
@@ -1278,7 +1277,6 @@
     {"rule":"sleep","file":"ui/src/updates/WhatsNew.test.tsx","scope":"what is new > does nothing for a user who saw the running version","text":"settle()"},
     {"rule":"sleep","file":"ui/src/updates/WhatsNew.test.tsx","scope":"what is new > is shown once in a session, however often the shell mounts","text":"settle()"},
     {"rule":"sleep","file":"ui/src/updates/WhatsNew.test.tsx","scope":"what is new > says that there is nothing to show when it is asked for before any notes were shown","text":"settle()"},
-    {"rule":"sleep","file":"ui/src/updates/WhatsNew.test.tsx","scope":"what is new > stays quiet when the server has no update service","text":"settle()"},
-    {"rule":"deadline","file":"ui/src/updates/WizardModules.test.tsx","scope":"toRoles","text":"waitFor timeout: 3000"}
+    {"rule":"sleep","file":"ui/src/updates/WhatsNew.test.tsx","scope":"what is new > stays quiet when the server has no update service","text":"settle()"}
   ]
 }

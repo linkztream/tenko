@@ -2,13 +2,12 @@ import { A } from "@solidjs/router";
 import { errorMessage } from "../../api/problem";
 import { For, Show } from "solid-js";
 import { paths } from "../../app/paths";
-import { session } from "../../auth/session";
 import { webauthnAvailable } from "../../auth/webauthn";
 import { Icon } from "../../components/Icon";
 import { ErrorNotice, Notice } from "../../components/Notice";
 import { RecoveryCodes } from "../../components/RecoveryCodes";
 import { toast } from "../../components/toast";
-import { t } from "../../i18n";
+import { t, tx } from "../../i18n";
 import { fingerprintRows, fingerprintText } from "../format";
 import { CaRootLink } from "../../components/CaRootLink";
 import { FOCUS } from "../gates";
@@ -19,14 +18,18 @@ import { generateDnsConfig } from "../generate";
 import { dhcpPaths } from "../../dhcp/paths";
 import { generateDhcpConfig } from "../dhcp";
 
+// How a person checks the file: as the account of the service on Linux, where root has no `tenko`
+// (deploy/README.md, "Configure and check"), and from the folder of the MSI on Windows.
+const CHECK_LINUX = "runuser -u tenko -- /opt/tenko/cli/tenko config check --config /etc/tenko/tenko.toml && systemctl restart tenko";
+const CHECK_WINDOWS = String.raw`"C:\Program Files\Tenko\tenko.exe" config check --config C:\ProgramData\Tenko\tenko.toml`;
+
 /**
  * After the request succeeded: recovery codes, the passkey, the CA fingerprint, the DNS upstreams
- * (stored as the root forwarding rule or not) with the `[dns]` section for `tenko.toml` and the
- * DNS checklist, what to do next.
+ * (stored as the root forwarding rule or not) with the DNS checklist, the lines that `tenko.toml`
+ * needs and how they get there, what to do next.
  */
 export function Result() {
   const w = useWizard();
-  const needsPasskey = () => session()?.strength === "pin" && w.after.passkey.status !== "added";
   const passkeyTag = () =>
     w.state.profile === "hardened" ? t("common.required") : w.state.profile === "standard" ? t("common.recommended") : t("common.optional");
 
@@ -39,24 +42,6 @@ export function Result() {
     }
   };
 
-  const connect = (which: "unifi" | "proxmox") =>
-    w.open(() => {
-      if (needsPasskey()) {
-        toast({
-          title: t("setup.result.next.passkey_first"),
-          body: t(which === "unifi" ? "setup.result.next.passkey_first_unifi" : "setup.result.next.passkey_first_proxmox"),
-          kind: "info",
-          actions: [{ label: t("setup.result.passkey.add"), primary: true, run: () => document.getElementById(FOCUS.passkey)?.focus() }],
-        });
-        return;
-      }
-      toast({
-        title: t(which === "unifi" ? "setup.result.next.unifi" : "setup.result.next.proxmox"),
-        body: t("setup.result.next.connector_later"),
-        kind: "info",
-      });
-    });
-
   const dnsConfig = () => generateDnsConfig(dnsChoice(w.state.dns, w.state.profile));
   const copyDns = async () => {
     try {
@@ -67,11 +52,10 @@ export function Result() {
     }
   };
 
-  // WP8.6: the `[dhcp]` section for the listener of the DHCP step.
-  const dhcpConfig = () => generateDhcpConfig(w.dhcpPlan());
-  const copyDhcp = async () => {
+  // WP8.6: the line for the listener of the DHCP step.
+  const copyDhcp = async (line: string) => {
     try {
-      await navigator.clipboard.writeText(dhcpConfig());
+      await navigator.clipboard.writeText(line);
       toast({ title: t("setup.result.dhcp.copied"), kind: "ok" });
     } catch {
       toast({ title: t("setup.result.dns.copy_failed"), kind: "bad" });
@@ -214,18 +198,27 @@ export function Result() {
               {w.state.dns.resolve === "recurse" ? t("setup.result.dns.recurse") : t("setup.result.dns.none")}
             </p>
           </Show>
-          <p class="wz-help ink">{t("setup.result.dns.config_help")}</p>
-          <pre class="wz-dns-config mono" aria-labelledby="wz-dns-config-title" data-testid="setup-dns-config">
-            {dnsConfig()}
-          </pre>
-          <div class="form-row">
-            <button type="button" class="btn sm" data-testid="setup-dns-copy" onClick={() => void copyDns()}>
-              <Icon name="copy" size="sm" />
-              {t("setup.result.dns.copy")}
-            </button>
-          </div>
+          <Show
+            when={dnsConfig() !== ""}
+            fallback={
+              <p class="wz-help ink" data-testid="setup-dns-config-none">
+                {t("setup.result.dns.config_none")}
+              </p>
+            }
+          >
+            <p class="wz-help ink">{t("setup.result.dns.config_help")}</p>
+            <pre class="wz-dns-config mono" aria-labelledby="wz-dns-config-title" data-testid="setup-dns-config">
+              {dnsConfig()}
+            </pre>
+            <div class="form-row">
+              <button type="button" class="btn sm" data-testid="setup-dns-copy" onClick={() => void copyDns()}>
+                <Icon name="copy" size="sm" />
+                {t("setup.result.dns.copy")}
+              </button>
+            </div>
+          </Show>
           <ul class="wz-dns-checklist" data-testid="setup-dns-checklist">
-            <For each={dnsChecklist(w.state.dns)}>
+            <For each={dnsChecklist(w.state.dns, w.state.profile)}>
               {(id) => (
                 <li data-testid="setup-dns-check" data-key={id}>
                   {t(`setup.dns.check.${id}`)}
@@ -236,7 +229,7 @@ export function Result() {
         </div>
       </Show>
 
-      {/* WP8.6: the first DHCP scope and the `[dhcp]` section of tenko.toml. */}
+      {/* WP8.6: the first DHCP scope and the line of its listener; a scope set up later needs none yet. */}
       <Show when={w.dhcpWanted()}>
         <div class="wz-blk" data-testid="setup-result-dhcp" data-state={w.after.dhcp.status}>
           <h2 id="wz-dhcp-config-title">{t("setup.result.dhcp.title")}</h2>
@@ -260,19 +253,45 @@ export function Result() {
           <Show when={w.after.dhcp.status === "none"}>
             <p class="wz-help ink">{t("setup.result.dhcp.none")}</p>
           </Show>
-          <p class="wz-help ink">{t("setup.result.dhcp.config_help")}</p>
-          <pre class="wz-dns-config mono" aria-labelledby="wz-dhcp-config-title" data-testid="setup-dhcp-config">
-            {dhcpConfig()}
-          </pre>
-          <div class="form-row">
-            <button type="button" class="btn sm" data-testid="setup-dhcp-copy" onClick={() => void copyDhcp()}>
-              <Icon name="copy" size="sm" />
-              {t("setup.result.dhcp.copy")}
-            </button>
-          </div>
-          <p class="wz-help ink" data-testid="setup-dhcp-reminder">
-            {t("setup.dhcp.safety")}
-          </p>
+          <Show when={w.dhcpPlan()}>
+            {(plan) => (
+              <>
+                <p class="wz-help ink">{t("setup.result.dhcp.config_help")}</p>
+                <pre class="wz-dns-config mono" aria-labelledby="wz-dhcp-config-title" data-testid="setup-dhcp-config">
+                  {generateDhcpConfig(plan())}
+                </pre>
+                <div class="form-row">
+                  <button type="button" class="btn sm" data-testid="setup-dhcp-copy" onClick={() => void copyDhcp(generateDhcpConfig(plan()))}>
+                    <Icon name="copy" size="sm" />
+                    {t("setup.result.dhcp.copy")}
+                  </button>
+                </div>
+                <Show when={plan().listen === "relay"}>
+                  <p class="wz-help ink" data-testid="setup-dhcp-relay">
+                    {t("setup.result.dhcp.relay")} {t("setup.dhcp.relay_trust")}{" "}
+                    <A href={dhcpPaths.settings()} onClick={guard}>
+                      {t("setup.result.dhcp.open_settings")}
+                    </A>
+                  </p>
+                </Show>
+                <p class="wz-help ink" data-testid="setup-dhcp-reminder">
+                  {t("setup.dhcp.safety")}
+                </p>
+              </>
+            )}
+          </Show>
+        </div>
+      </Show>
+
+      <Show when={(w.dnsWanted() && dnsConfig() !== "") || w.dhcpPlan()}>
+        <div class="wz-blk" data-testid="setup-result-file">
+          <h2>{t("setup.result.file.title")}</h2>
+          <ul class="wz-dns-checklist">
+            <li>{t("setup.result.file.where")}</li>
+            <li>{t("setup.result.file.heading")}</li>
+            <li>{tx("setup.result.file.check", { linux: <code class="mono">{CHECK_LINUX}</code>, windows: <code class="mono">{CHECK_WINDOWS}</code> })}</li>
+            <li>{t("setup.result.file.container")}</li>
+          </ul>
         </div>
       </Show>
 
@@ -293,30 +312,20 @@ export function Result() {
               <span class="d">{t("setup.result.next.import_description")}</span>
             </span>
           </A>
-          <button type="button" class="wz-next" onClick={() => connect("unifi")}>
+          <A class="wz-next" href={paths.connectors()} onClick={guard}>
             <Icon name="wifi" />
             <span>
-              <span class="t">
-                {t("setup.result.next.unifi")}
-                <Show when={needsPasskey()}>
-                  <span class="tag discrepancy">{t("setup.result.next.passkey_first")}</span>
-                </Show>
-              </span>
+              <span class="t">{t("setup.result.next.unifi")}</span>
               <span class="d">{t("setup.result.next.unifi_description")}</span>
             </span>
-          </button>
-          <button type="button" class="wz-next" onClick={() => connect("proxmox")}>
+          </A>
+          <A class="wz-next" href={paths.connectors()} onClick={guard}>
             <Icon name="vm" />
             <span>
-              <span class="t">
-                {t("setup.result.next.proxmox")}
-                <Show when={needsPasskey()}>
-                  <span class="tag discrepancy">{t("setup.result.next.passkey_first")}</span>
-                </Show>
-              </span>
+              <span class="t">{t("setup.result.next.proxmox")}</span>
               <span class="d">{t("setup.result.next.proxmox_description")}</span>
             </span>
-          </button>
+          </A>
         </div>
       </div>
     </div>

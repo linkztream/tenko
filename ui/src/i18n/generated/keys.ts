@@ -8109,6 +8109,7 @@ export type MessageKey =
   | "setup.dhcp.pool_help"
   | "setup.dhcp.pool_last"
   | "setup.dhcp.privacy"
+  | "setup.dhcp.relay_trust"
   | "setup.dhcp.router"
   | "setup.dhcp.router_help"
   | "setup.dhcp.safety"
@@ -8160,8 +8161,10 @@ export type MessageKey =
   | "setup.disk.warn.slow_title"
   | "setup.dns.cache"
   | "setup.dns.cache_description"
+  | "setup.dns.check.access_list"
   | "setup.dns.check.capability"
   | "setup.dns.check.firewall"
+  | "setup.dns.check.networks"
   | "setup.dns.check.port"
   | "setup.dns.check.role"
   | "setup.dns.check.tls_ports"
@@ -8220,11 +8223,7 @@ export type MessageKey =
   | "setup.done.passkey"
   | "setup.done.passkey_optional"
   | "setup.done.passkey_required"
-  | "setup.done.probe_none"
-  | "setup.done.probe_on"
   | "setup.done.profile"
-  | "setup.done.proxies"
-  | "setup.done.roles"
   | "setup.footer.finish"
   | "setup.footer.finishing"
   | "setup.footer.open"
@@ -8258,12 +8257,6 @@ export type MessageKey =
   | "setup.gate.password_error"
   | "setup.gate.password_pending"
   | "setup.gate.password_policy"
-  | "setup.gate.probe_networks"
-  | "setup.gate.proxies_empty"
-  | "setup.gate.proxies_invalid"
-  | "setup.gate.roles_controller"
-  | "setup.gate.roles_none"
-  | "setup.gate.tls_plain"
   | "setup.gate.token"
   | "setup.gate.user_name"
   | "setup.host.error.address"
@@ -8299,7 +8292,6 @@ export type MessageKey =
   | "setup.modules.dns.name"
   | "setup.modules.ipam.description"
   | "setup.modules.ipam.name"
-  | "setup.modules.later"
   | "setup.modules.save_failed"
   | "setup.modules.title"
   | "setup.profile.group"
@@ -8336,9 +8328,12 @@ export type MessageKey =
   | "setup.result.dhcp.failed.scope"
   | "setup.result.dhcp.none"
   | "setup.result.dhcp.open_scope"
+  | "setup.result.dhcp.open_settings"
+  | "setup.result.dhcp.relay"
   | "setup.result.dhcp.saved"
   | "setup.result.dhcp.title"
   | "setup.result.dns.config_help"
+  | "setup.result.dns.config_none"
   | "setup.result.dns.copied"
   | "setup.result.dns.copy"
   | "setup.result.dns.copy_failed"
@@ -8347,15 +8342,16 @@ export type MessageKey =
   | "setup.result.dns.recurse"
   | "setup.result.dns.saved"
   | "setup.result.dns.title"
+  | "setup.result.file.check"
+  | "setup.result.file.container"
+  | "setup.result.file.heading"
+  | "setup.result.file.title"
+  | "setup.result.file.where"
   | "setup.result.lede"
-  | "setup.result.next.connector_later"
   | "setup.result.next.import"
   | "setup.result.next.import_description"
   | "setup.result.next.ipam"
   | "setup.result.next.ipam_description"
-  | "setup.result.next.passkey_first"
-  | "setup.result.next.passkey_first_proxmox"
-  | "setup.result.next.passkey_first_unifi"
   | "setup.result.next.proxmox"
   | "setup.result.next.proxmox_description"
   | "setup.result.next.title"
@@ -8372,26 +8368,7 @@ export type MessageKey =
   | "setup.result.passkey.waiting"
   | "setup.result.passkey_label"
   | "setup.result.title"
-  | "setup.roles.controller.description"
-  | "setup.roles.dhcp.description"
-  | "setup.roles.dmz.note"
-  | "setup.roles.dmz.ticked"
-  | "setup.roles.dns.description"
-  | "setup.roles.group"
-  | "setup.roles.hint"
-  | "setup.roles.hint.hardened"
-  | "setup.roles.hint.home"
-  | "setup.roles.hint.lab"
-  | "setup.roles.hint.standard"
-  | "setup.roles.hint_probe"
-  | "setup.roles.lede"
-  | "setup.roles.memory"
-  | "setup.roles.memory_none"
-  | "setup.roles.memory_unknown_total"
-  | "setup.roles.probe.aside"
-  | "setup.roles.probe.description"
-  | "setup.roles.probe.none"
-  | "setup.roles.probe.title"
+  | "setup.roles.where"
   | "setup.step.admin.name"
   | "setup.step.admin.title"
   | "setup.step.dhcp.name"
@@ -8404,10 +8381,10 @@ export type MessageKey =
   | "setup.step.done.title"
   | "setup.step.host.name"
   | "setup.step.host.title"
+  | "setup.step.modules.name"
+  | "setup.step.modules.title"
   | "setup.step.profile.name"
   | "setup.step.profile.title"
-  | "setup.step.roles.name"
-  | "setup.step.roles.title"
   | "setup.step.welcome.name"
   | "setup.step.welcome.title"
   | "setup.stepno"
@@ -8418,24 +8395,11 @@ export type MessageKey =
   | "setup.steps.dns_skipped"
   | "setup.steps.item"
   | "setup.steps.label"
-  | "setup.steps.roles_meta"
+  | "setup.steps.modules_meta"
   | "setup.title"
-  | "setup.tls.default"
-  | "setup.tls.imported.description"
-  | "setup.tls.imported.name"
-  | "setup.tls.internal_ca.description"
-  | "setup.tls.internal_ca.name"
   | "setup.tls.passkey_note"
-  | "setup.tls.passkey_note_plain"
-  | "setup.tls.plain.description"
-  | "setup.tls.plain.disabled"
-  | "setup.tls.plain.name"
-  | "setup.tls.proxies.help"
-  | "setup.tls.proxies.invalid"
-  | "setup.tls.proxies.label"
-  | "setup.tls.reverse_proxy.description"
-  | "setup.tls.reverse_proxy.name"
   | "setup.tls.title"
+  | "setup.tls.where"
   | "setup.welcome.cores"
   | "setup.welcome.fact.address"
   | "setup.welcome.fact.cpu"
@@ -8450,9 +8414,6 @@ export type MessageKey =
   | "setup.welcome.handy.passkey"
   | "setup.welcome.lede"
   | "setup.welcome.restore"
-  | "setup.welcome.restore_body"
-  | "setup.welcome.restore_link"
-  | "setup.welcome.restore_title"
   | "setup.welcome.token.help"
   | "setup.welcome.token.label"
   | "setup.welcome.token.title"
@@ -10726,8 +10687,6 @@ export interface MessageArgs {
   "setup.dns.known": { name: string | number; tls: string | number };
   "setup.done.change_item": { item: string | number };
   "setup.done.dhcp_detail": { first: string | number; last: string | number; router: string | number };
-  "setup.done.probe_on": { networks: string | number };
-  "setup.done.proxies": { count: number };
   "setup.host.placeholder": { name: string | number };
   "setup.profile.lede": { total: string | number };
   "setup.profile.table.aside": { shown: string | number; total: string | number };
@@ -10740,19 +10699,14 @@ export interface MessageArgs {
   "setup.result.dhcp.failed.scope": { reason: string | number };
   "setup.result.dhcp.saved": { network: string | number };
   "setup.result.dns.failed": { reason: string | number };
-  "setup.roles.hint": { amount: string | number };
-  "setup.roles.hint_probe": { amount: string | number };
-  "setup.roles.memory": { amount: string | number; total: string | number };
-  "setup.roles.memory_unknown_total": { amount: string | number };
+  "setup.result.file.check": { linux: string | number; windows: string | number };
   "setup.stepno": { step: string | number; total: string | number };
   "setup.steps.dns_meta": { count: number };
   "setup.steps.item": { name: string | number; number: string | number };
-  "setup.steps.roles_meta": { count: string | number };
-  "setup.tls.proxies.invalid": { count: number; entries: string | number };
+  "setup.steps.modules_meta": { count: string | number };
   "setup.welcome.cores": { count: number };
   "setup.welcome.fact.address": { count: number };
   "setup.welcome.lede": { count: string | number };
-  "setup.welcome.restore": { link: string | number };
   "shell.account.open": { name: string | number };
   "shell.account.who": { method: string | number; role: string | number };
   "shell.clock.confirm.body": { local: string | number; utc: string | number };
@@ -18986,6 +18940,7 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.dhcp.pool_help",
   "setup.dhcp.pool_last",
   "setup.dhcp.privacy",
+  "setup.dhcp.relay_trust",
   "setup.dhcp.router",
   "setup.dhcp.router_help",
   "setup.dhcp.safety",
@@ -19037,8 +18992,10 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.disk.warn.slow_title",
   "setup.dns.cache",
   "setup.dns.cache_description",
+  "setup.dns.check.access_list",
   "setup.dns.check.capability",
   "setup.dns.check.firewall",
+  "setup.dns.check.networks",
   "setup.dns.check.port",
   "setup.dns.check.role",
   "setup.dns.check.tls_ports",
@@ -19097,11 +19054,7 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.done.passkey",
   "setup.done.passkey_optional",
   "setup.done.passkey_required",
-  "setup.done.probe_none",
-  "setup.done.probe_on",
   "setup.done.profile",
-  "setup.done.proxies",
-  "setup.done.roles",
   "setup.footer.finish",
   "setup.footer.finishing",
   "setup.footer.open",
@@ -19135,12 +19088,6 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.gate.password_error",
   "setup.gate.password_pending",
   "setup.gate.password_policy",
-  "setup.gate.probe_networks",
-  "setup.gate.proxies_empty",
-  "setup.gate.proxies_invalid",
-  "setup.gate.roles_controller",
-  "setup.gate.roles_none",
-  "setup.gate.tls_plain",
   "setup.gate.token",
   "setup.gate.user_name",
   "setup.host.error.address",
@@ -19176,7 +19123,6 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.modules.dns.name",
   "setup.modules.ipam.description",
   "setup.modules.ipam.name",
-  "setup.modules.later",
   "setup.modules.save_failed",
   "setup.modules.title",
   "setup.profile.group",
@@ -19213,9 +19159,12 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.result.dhcp.failed.scope",
   "setup.result.dhcp.none",
   "setup.result.dhcp.open_scope",
+  "setup.result.dhcp.open_settings",
+  "setup.result.dhcp.relay",
   "setup.result.dhcp.saved",
   "setup.result.dhcp.title",
   "setup.result.dns.config_help",
+  "setup.result.dns.config_none",
   "setup.result.dns.copied",
   "setup.result.dns.copy",
   "setup.result.dns.copy_failed",
@@ -19224,15 +19173,16 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.result.dns.recurse",
   "setup.result.dns.saved",
   "setup.result.dns.title",
+  "setup.result.file.check",
+  "setup.result.file.container",
+  "setup.result.file.heading",
+  "setup.result.file.title",
+  "setup.result.file.where",
   "setup.result.lede",
-  "setup.result.next.connector_later",
   "setup.result.next.import",
   "setup.result.next.import_description",
   "setup.result.next.ipam",
   "setup.result.next.ipam_description",
-  "setup.result.next.passkey_first",
-  "setup.result.next.passkey_first_proxmox",
-  "setup.result.next.passkey_first_unifi",
   "setup.result.next.proxmox",
   "setup.result.next.proxmox_description",
   "setup.result.next.title",
@@ -19249,26 +19199,7 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.result.passkey.waiting",
   "setup.result.passkey_label",
   "setup.result.title",
-  "setup.roles.controller.description",
-  "setup.roles.dhcp.description",
-  "setup.roles.dmz.note",
-  "setup.roles.dmz.ticked",
-  "setup.roles.dns.description",
-  "setup.roles.group",
-  "setup.roles.hint",
-  "setup.roles.hint.hardened",
-  "setup.roles.hint.home",
-  "setup.roles.hint.lab",
-  "setup.roles.hint.standard",
-  "setup.roles.hint_probe",
-  "setup.roles.lede",
-  "setup.roles.memory",
-  "setup.roles.memory_none",
-  "setup.roles.memory_unknown_total",
-  "setup.roles.probe.aside",
-  "setup.roles.probe.description",
-  "setup.roles.probe.none",
-  "setup.roles.probe.title",
+  "setup.roles.where",
   "setup.step.admin.name",
   "setup.step.admin.title",
   "setup.step.dhcp.name",
@@ -19281,10 +19212,10 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.step.done.title",
   "setup.step.host.name",
   "setup.step.host.title",
+  "setup.step.modules.name",
+  "setup.step.modules.title",
   "setup.step.profile.name",
   "setup.step.profile.title",
-  "setup.step.roles.name",
-  "setup.step.roles.title",
   "setup.step.welcome.name",
   "setup.step.welcome.title",
   "setup.stepno",
@@ -19295,24 +19226,11 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.steps.dns_skipped",
   "setup.steps.item",
   "setup.steps.label",
-  "setup.steps.roles_meta",
+  "setup.steps.modules_meta",
   "setup.title",
-  "setup.tls.default",
-  "setup.tls.imported.description",
-  "setup.tls.imported.name",
-  "setup.tls.internal_ca.description",
-  "setup.tls.internal_ca.name",
   "setup.tls.passkey_note",
-  "setup.tls.passkey_note_plain",
-  "setup.tls.plain.description",
-  "setup.tls.plain.disabled",
-  "setup.tls.plain.name",
-  "setup.tls.proxies.help",
-  "setup.tls.proxies.invalid",
-  "setup.tls.proxies.label",
-  "setup.tls.reverse_proxy.description",
-  "setup.tls.reverse_proxy.name",
   "setup.tls.title",
+  "setup.tls.where",
   "setup.welcome.cores",
   "setup.welcome.fact.address",
   "setup.welcome.fact.cpu",
@@ -19327,9 +19245,6 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.welcome.handy.passkey",
   "setup.welcome.lede",
   "setup.welcome.restore",
-  "setup.welcome.restore_body",
-  "setup.welcome.restore_link",
-  "setup.welcome.restore_title",
   "setup.welcome.token.help",
   "setup.welcome.token.label",
   "setup.welcome.token.title",

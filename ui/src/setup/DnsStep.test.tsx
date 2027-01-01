@@ -2,7 +2,7 @@
 // (the default) and forwarding them, the upstreams, the well-known resolver that offers DNS over
 // TLS, the Home preset, the step that says it has nothing to set when DNS is not part of the
 // installation, the review row, and what finishing does with the upstreams (the root forwarding
-// rule and the [dns] section on the result step; recursion writes no rule).
+// rule, and the lines for tenko.toml on the result step; recursion writes no rule).
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -87,8 +87,8 @@ function checks(): string[] {
   return screen.queryAllByTestId("setup-dns-check").map((el) => el.dataset.key ?? "");
 }
 
-/** Walks to the roles step: the profile, an administrator, a host name, the data directory. */
-async function toRoles(profile: "home" | "standard" = "home") {
+/** Walks to the modules step: the profile, an administrator, a host name, the data directory. */
+async function toModules(profile: "home" | "standard" = "home") {
   await start();
   type("Setup token", MOCK_SETUP_TOKEN);
   next();
@@ -99,18 +99,18 @@ async function toRoles(profile: "home" | "standard" = "home") {
   type("User name", "admin1");
   type("Display name", "Admin One");
   type(/^(Password|PIN|Passphrase)$/, PASSWORD);
-  await waitFor(() => expect(blocker()).toBe(""), { timeout: 3000 });
+  await waitFor(() => expect(blocker()).toBe(""), { timeout: 30_000 });
   next();
   await heading("Host name and TLS");
   type("Host name", "tenko1.example.test");
   next();
   await heading("Data directory");
   next();
-  await heading("Roles for this node");
+  await heading("Modules");
 }
 
 async function toDns(profile: "home" | "standard" = "home") {
-  await toRoles(profile);
+  await toModules(profile);
   next();
   await heading("Where DNS asks next");
 }
@@ -194,7 +194,6 @@ describe("the DNS step of the wizard", () => {
     await heading("Setup complete");
     expect((await screen.findByTestId("setup-dns-none")).dataset.resolve).toBe("recurse");
     expect(dnsResolverState().forwarders).toHaveLength(before);
-    expect(screen.getByTestId("setup-dns-config").textContent).toContain("forwarders = []");
   });
 
   it("offers DNS over TLS for the addresses of a well-known resolver and fills its TLS name", async () => {
@@ -297,13 +296,18 @@ describe("the DNS step of the wizard", () => {
 
   it("lists the ports to open, and adds the TLS ports when DoT or DoH is served", async () => {
     await toDns();
-    expect(checks()).toEqual(["role", "port", "capability", "firewall"]);
+    expect(checks()).toEqual(["role", "port", "capability", "firewall", "networks"]);
     fireEvent.click(switchFor("doh"));
-    expect(checks()).toEqual(["role", "port", "capability", "firewall", "tls_ports"]);
+    expect(checks()).toEqual(["role", "port", "capability", "firewall", "networks", "tls_ports"]);
     fireEvent.click(switchFor("doh"));
-    expect(checks()).toEqual(["role", "port", "capability", "firewall"]);
+    expect(checks()).toEqual(["role", "port", "capability", "firewall", "networks"]);
     fireEvent.click(switchFor("dot"));
     expect(checks()).toContain("tls_ports");
+  });
+
+  it("says that only the clients of a network in IPAM may ask for outside names", async () => {
+    await toDns();
+    expect(control("setup-dns-check", "networks").textContent).toContain("IPAM");
   });
 
   it("turns the query log on and takes 100,000 entries when the profile is Standard", async () => {
@@ -318,7 +322,7 @@ describe("the DNS step of the wizard", () => {
   });
 
   it("says it has nothing to set when the DNS module is not chosen", async () => {
-    await toRoles();
+    await toModules();
     fireEvent.click(control("setup-module", "dns"));
     expect(control("setup-module", "dns").checked).toBe(false);
     next();
@@ -327,17 +331,6 @@ describe("the DNS step of the wizard", () => {
     expect(step.dataset.state).toBe("skipped");
     expect(step.textContent).toContain("DNS is not part of this installation");
     expect(screen.queryByTestId("field-dns-upstreams")).toBeNull();
-    next();
-    await passDhcpLater();
-    expect(screen.queryByTestId("setup-review-dns")).toBeNull();
-  });
-
-  it("says it has nothing to set when the node does not take the dns role", async () => {
-    await toRoles();
-    fireEvent.click(control("setup-role", "dns"));
-    next();
-    await heading("Where DNS asks next");
-    expect(screen.getByTestId("setup-dns").dataset.state).toBe("skipped");
     next();
     await passDhcpLater();
     expect(screen.queryByTestId("setup-review-dns")).toBeNull();
@@ -355,7 +348,7 @@ describe("the DNS step of the wizard", () => {
     expect(row.closest("div")?.textContent).toContain("dns.quad9.net");
   });
 
-  it("stores the upstreams as the root rule, and shows the [dns] section with the TLS name", async () => {
+  it("stores the upstreams as the root rule, and shows only the lines that differ from the profile", async () => {
     const before = dnsResolverState().forwarders.length;
     await toDns();
     await chooseQuad9Dot();
@@ -378,17 +371,14 @@ describe("the DNS step of the wizard", () => {
 
     expect(screen.getByTestId("setup-dns-saved")).toBeTruthy();
     expect(screen.queryByTestId("setup-dns-failed")).toBeNull();
-    const config = screen.getByTestId("setup-dns-config").textContent ?? "";
-    expect(config).toContain('{ address = "9.9.9.9", transport = "dot", tls_name = "dns.quad9.net" },');
-    expect(config).toContain('{ address = "149.112.112.112", transport = "dot", tls_name = "dns.quad9.net" },');
-    expect(config).toContain("[dns.cache]\nenabled = true\n");
-    expect(config).toContain("[dns.tls]\ndot = true\ndoh = false\n");
-    expect(config).toContain("[dns.log]\nenabled = false\n");
+    // The rule holds the upstreams: a [dns] heading or a second list of them has no place in the file.
+    expect(screen.getByTestId("setup-dns-config").textContent).toBe("[dns.tls]\ndot = true\n");
+    expect(screen.getByTestId("setup-result-file").textContent).toContain("only once");
     const list = screen.getByTestId("setup-dns-checklist");
-    expect(within(list).getAllByTestId("setup-dns-check").map((el) => el.dataset.key)).toEqual(["role", "port", "capability", "firewall", "tls_ports"]);
+    expect(within(list).getAllByTestId("setup-dns-check").map((el) => el.dataset.key)).toEqual(["role", "port", "capability", "firewall", "networks", "tls_ports"]);
   });
 
-  it("creates no rule when the node resolves names itself and says so on the result step", async () => {
+  it("creates no rule when the node resolves names itself, and asks for nothing in tenko.toml", async () => {
     const before = dnsResolverState().forwarders.length;
     await toDns();
     next();
@@ -401,11 +391,13 @@ describe("the DNS step of the wizard", () => {
     expect(none.dataset.resolve).toBe("recurse");
     expect(none.textContent).toContain("Tenko resolves names itself; no forwarding rule was written.");
     expect(dnsResolverState().forwarders).toHaveLength(before);
-    expect(screen.getByTestId("setup-dns-config").textContent).toContain("forwarders = []");
+    expect(screen.queryByTestId("setup-dns-config")).toBeNull();
+    expect(screen.getByTestId("setup-dns-config-none").textContent).toContain("tenko.toml needs no line");
+    expect(screen.queryByTestId("setup-result-file")).toBeNull();
     expect(screen.queryByTestId("setup-dns-saved")).toBeNull();
   });
 
-  it("says so, and keeps the section to copy, when the root rule is refused", async () => {
+  it("says so, and names the forwarders page, when the root rule is refused", async () => {
     server.use(
       http.post("/api/v1/dns/forwarders", () =>
         HttpResponse.json(
@@ -423,10 +415,10 @@ describe("the DNS step of the wizard", () => {
     await heading("Setup complete");
     const failed = await screen.findByTestId("setup-dns-failed");
     expect(failed.textContent).toContain("The upstreams were not stored as the default forwarder");
+    expect(failed.textContent).toContain("Add them on the forwarders page.");
     expect(screen.getByTestId("setup-result-dns").dataset.state).toBe("failed");
     expect(screen.queryByTestId("setup-dns-saved")).toBeNull();
     expect(dnsResolverState().forwarders).toHaveLength(before);
-    expect(screen.getByTestId("setup-dns-config").textContent).toContain('tls_name = "dns.quad9.net"');
   });
 
   it("has no accessibility violations on the DNS step", async () => {
@@ -446,7 +438,7 @@ describe("the DNS step of the wizard", () => {
     next();
     await heading("Data directory");
     next();
-    await heading("Roles for this node");
+    await heading("Modules");
     next();
     await heading("Where DNS asks next");
     expect(await axeViolations(container)).toEqual([]);

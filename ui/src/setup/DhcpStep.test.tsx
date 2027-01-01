@@ -1,7 +1,7 @@
 // WP8.6: the DHCP step of the first-run wizard: the first scope from the node's network, the
 // checks behind the step's gate, "later", the step that says it has nothing to set when DHCP is
 // not part of the installation, the review row, and what finishing does (the IPAM network, the
-// pool, the scope with its router and DNS servers, the [dhcp] section on the result step).
+// pool, the scope with its router and DNS servers, the listener's line on the result step).
 import { fireEvent, screen, waitFor } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -58,8 +58,8 @@ function control(testid: string, key: string): HTMLInputElement {
   return found as HTMLInputElement;
 }
 
-/** Walks to the roles step and, unless `stop` says otherwise, on to the DHCP step. */
-async function toDhcp(options: { roles?: (container: HTMLElement) => void } = {}) {
+/** Walks to the DHCP step; `modules` changes the choice on the modules step on the way. */
+async function toDhcp(options: { modules?: () => void } = {}) {
   resetMockDb("setup");
   setSessionForTest(null, "setup");
   const view = renderRoute(Wizard, { url: "/setup", path: "/setup", routes: { "/": () => <div data-testid="dashboard" /> } });
@@ -80,8 +80,8 @@ async function toDhcp(options: { roles?: (container: HTMLElement) => void } = {}
   next();
   await heading("Data directory");
   next();
-  await heading("Roles for this node");
-  options.roles?.(view.container);
+  await heading("Modules");
+  options.modules?.();
   next();
   await heading("Where DNS asks next");
   next();
@@ -141,7 +141,7 @@ describe("the DHCP step's rules", () => {
     expect(dhcpStepProblem({ ...STATE, mode: "later", router: "" }, true)).toBeNull();
   });
 
-  it("plans the scope with this server's address as the DNS server and writes the [dhcp] section", () => {
+  it("plans the scope with this server's address as the DNS server and writes the listener's line alone", () => {
     const plan = dhcpPlan({ ...STATE, network: "192.0.2.77/24" }, true);
     expect(plan).toEqual({
       network: "192.0.2.0/24",
@@ -154,11 +154,11 @@ describe("the DHCP step's rules", () => {
       address: "192.0.2.10",
       iface: null,
     });
-    expect(generateDhcpConfig(plan)).toContain('listen = [{ address = "192.0.2.10", mode = "relay" }]');
+    // No heading: the Linux installer writes [dhcp] itself, and a second one stops the node.
+    expect(generateDhcpConfig(plan!)).toBe('listen = [{ address = "192.0.2.10", mode = "relay" }]\n');
     const direct = dhcpPlan({ ...STATE, listen: "direct", iface: "eth0", dns: "192.0.2.53 198.51.100.53" }, true);
     expect(direct?.dns).toEqual(["192.0.2.53", "198.51.100.53"]);
-    expect(generateDhcpConfig(direct)).toContain('listen = [{ address = "192.0.2.10", mode = "direct", interface = "eth0" }]');
-    expect(generateDhcpConfig(null)).toContain("listen = []");
+    expect(generateDhcpConfig(direct!)).toBe('listen = [{ address = "192.0.2.10", mode = "direct", interface = "eth0" }]\n');
     expect(leaseSecs({ lease: "2", leaseUnit: "days" })).toBe(172_800);
     expect(scopeLease(86_400)).toEqual({ default_secs: 86_400, min_secs: 3600, max_secs: 604_800 });
     expect(scopeLease(1_209_600)).toEqual({ default_secs: 1_209_600, min_secs: 3600, max_secs: 1_209_600 });
@@ -196,8 +196,10 @@ describe("the DHCP step of the wizard", () => {
     fireEvent.click(control("setup-dhcp-network-choice", "198.51.100.0/24"));
     expect(field("field-dhcp-pool-first").value).toBe("198.51.100.128");
     expect(field("field-dhcp-address").value).not.toBe("192.0.2.13");
-    // Direct mode needs the interface.
+    // Relay mode names the relay agents to trust; direct mode needs the interface.
+    expect(screen.getByTestId("setup-dhcp-relay").textContent).toContain("Trusted relay agents");
     fireEvent.click(control("setup-dhcp-listen", "direct"));
+    expect(screen.queryByTestId("setup-dhcp-relay")).toBeNull();
     expect(screen.getByTestId("field-dhcp-iface")).toBeTruthy();
   });
 
@@ -216,7 +218,14 @@ describe("the DHCP step of the wizard", () => {
     await heading("Setup complete");
     await waitFor(() => expect(screen.getByTestId("setup-result-dhcp").dataset.state).toBe("saved"));
     expect(screen.getByTestId("setup-dhcp-saved").textContent).toContain("The scope for 192.0.2.0/24 was created");
-    expect(screen.getByTestId("setup-dhcp-config").textContent).toContain('listen = [{ address = "192.0.2.13", mode = "relay" }]');
+    expect(screen.getByTestId("setup-dhcp-config").textContent).toBe('listen = [{ address = "192.0.2.13", mode = "relay" }]\n');
+    // Where it goes, in words: under the heading that is there, and checked before the restart.
+    const file = screen.getByTestId("setup-result-file").textContent ?? "";
+    for (const part of ["only once", "/etc/tenko/tenko.toml", "C:\\ProgramData\\Tenko\\tenko.toml", "TENKO_DHCP__LISTEN", "config check"]) expect(file).toContain(part);
+    // A relay agent that nobody listed is refused outside Lab.
+    const relay = screen.getByTestId("setup-dhcp-relay");
+    expect(relay.textContent).toContain("Trusted relay agents");
+    expect(relay.querySelector("a")?.getAttribute("href")).toBe("/settings/dhcp");
 
     const state = dhcpState();
     const added = state.scopes.filter((s) => !before.has(s.prefix));
@@ -229,7 +238,7 @@ describe("the DHCP step of the wizard", () => {
     expect(screen.getByTestId("setup-dhcp-scope-link").getAttribute("href")).toContain(`/dhcp/scopes/${scope.prefix}`);
   });
 
-  it("creates nothing when the scope is set up later, and still shows the section to fill in", async () => {
+  it("creates nothing when the scope is set up later, and asks for nothing in tenko.toml", async () => {
     await toDhcp();
     const before = dhcpState().scopes.length;
     fireEvent.click(control("setup-dhcp-mode", "later"));
@@ -240,7 +249,10 @@ describe("the DHCP step of the wizard", () => {
     next();
     await heading("Setup complete");
     expect((await screen.findByTestId("setup-result-dhcp")).dataset.state).toBe("none");
-    expect(screen.getByTestId("setup-dhcp-config").textContent).toContain("listen = []");
+    expect(screen.queryByTestId("setup-dhcp-config")).toBeNull();
+    expect(screen.queryByTestId("setup-result-file")).toBeNull();
+    // Nothing answers yet, so the other DHCP server must stay on.
+    expect(screen.queryByTestId("setup-dhcp-reminder")).toBeNull();
     expect(dhcpState().scopes).toHaveLength(before);
   });
 
@@ -308,13 +320,8 @@ describe("the DHCP step of the wizard", () => {
     expect(dhcpState().optionSets.get(`scope:${added[0]!.prefix}`)?.values ?? []).toHaveLength(written);
   });
 
-  it("says it has nothing to set when the node does not take the dhcp role", async () => {
-    await toDhcp({
-      roles: (container) => {
-        const box = container.querySelector<HTMLInputElement>('[data-testid="setup-role"][data-key="dhcp"]');
-        if (box) fireEvent.click(box);
-      },
-    });
+  it("says it has nothing to set when the DHCP module is not chosen", async () => {
+    await toDhcp({ modules: () => fireEvent.click(control("setup-module", "dhcp")) });
     expect(screen.getByTestId("setup-dhcp").dataset.state).toBe("skipped");
     expect(screen.getByTestId("setup-dhcp").textContent).toContain("DHCP is not part of this installation");
     next();
@@ -358,7 +365,7 @@ async function toDhcpSwedish() {
   go();
   await waitFor(() => expect(screen.getByTestId("setup-card").dataset.key).toBe("disk"));
   go();
-  await waitFor(() => expect(screen.getByTestId("setup-card").dataset.key).toBe("roles"));
+  await waitFor(() => expect(screen.getByTestId("setup-card").dataset.key).toBe("modules"));
   go();
   await waitFor(() => expect(screen.getByTestId("setup-card").dataset.key).toBe("dns"));
   go();

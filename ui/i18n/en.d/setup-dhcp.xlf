@@ -19,8 +19,8 @@
         <segment><source>Later</source></segment>
       </unit>
       <unit id="setup.dhcp.skipped">
-        <notes><note category="description">Text of the DHCP step when the DHCP module or the dhcp role is not chosen.</note></notes>
-        <segment><source>DHCP is not part of this installation, so there is nothing to set here. Choose the DHCP module and the dhcp role on the roles step to set up a first scope.</source></segment>
+        <notes><note category="description">Text of the DHCP step when the DHCP module is not chosen.</note></notes>
+        <segment><source>DHCP is not part of this installation, so there is nothing to set here. Choose the DHCP module on the modules step to set up a first scope.</source></segment>
       </unit>
       <unit id="setup.dhcp.lede">
         <notes><note category="description">Introduction of the DHCP step.</note></notes>
@@ -267,16 +267,28 @@
         <segment><source>No scope was created. The DHCP pages create scopes from the networks in IPAM.</source></segment>
       </unit>
       <unit id="setup.result.dhcp.config_help">
-        <notes><note category="description">Help above the generated [dhcp] section for tenko.toml.</note></notes>
-        <segment><source>The role listens once this section is in tenko.toml and the server has restarted. With relay mode, set the DHCP relay of each network on the gateway to this server's address.</source></segment>
+        <notes><note category="description">Help above the generated listen line for tenko.toml. [dhcp] is a heading in that file.</note></notes>
+        <segment><source>Write this line in tenko.toml, under the heading [dhcp]. The DHCP role answers once Tenko has restarted.</source></segment>
       </unit>
       <unit id="setup.result.dhcp.copy">
-        <notes><note category="description">Button that copies the generated [dhcp] section.</note></notes>
-        <segment><source>Copy the [dhcp] section</source></segment>
+        <notes><note category="description">Button that copies the generated listen line.</note></notes>
+        <segment><source>Copy the line</source></segment>
       </unit>
       <unit id="setup.result.dhcp.copied">
-        <notes><note category="description">Toast after copying the [dhcp] section.</note></notes>
-        <segment><source>The [dhcp] section was copied</source></segment>
+        <notes><note category="description">Toast after copying the listen line.</note></notes>
+        <segment><source>The line was copied</source></segment>
+      </unit>
+      <unit id="setup.dhcp.relay_trust">
+        <notes><note category="description">Beside relay mode, in the DHCP step and on the last page: the relay agent must be listed as trusted. Trusted relay agents is a heading on the page DHCP settings.</note></notes>
+        <segment><source>Also add the gateway under Trusted relay agents in the DHCP settings, with the networks that it relays. Outside the Lab profile, Tenko answers no relay agent that is not listed there.</source></segment>
+      </unit>
+      <unit id="setup.result.dhcp.relay">
+        <notes><note category="description">Setup result in relay mode: what to set on the gateway.</note></notes>
+        <segment><source>On the gateway, set the DHCP relay of each network to this server's address.</source></segment>
+      </unit>
+      <unit id="setup.result.dhcp.open_settings">
+        <notes><note category="description">Link from the setup result to the page DHCP settings.</note></notes>
+        <segment><source>Open the DHCP settings</source></segment>
       </unit>
     </group>
   </file>

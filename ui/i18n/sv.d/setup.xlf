@@ -15,11 +15,11 @@
         <segment><source>{count, plural, =0 {No upstream} one {# upstream} other {# upstreams}}</source><target>{count, plural, =0 {Ingen uppströmsserver} one {# uppströmsserver} other {# uppströmsservrar}}</target></segment>
       </unit>
       <unit id="setup.steps.dns_skipped">
-        <notes><note category="description">Short line under the DNS step when the DNS module or role is not chosen.</note></notes>
+        <notes><note category="description">Short line under the DNS step when the DNS module is not chosen.</note></notes>
         <segment><source>Not used</source><target>Används inte</target></segment>
       </unit>
       <unit id="setup.dns.skipped">
-        <segment><source>DNS is not part of this installation (the DNS module or the dns role is not chosen in the previous step), so there is nothing to set here.</source><target>DNS ingår inte i installationen (DNS-modulen eller dns-rollen är inte vald i föregående steg), så det finns inget att ställa in här.</target></segment>
+        <segment><source>DNS is not part of this installation (the DNS module is not chosen in the previous step), so there is nothing to set here.</source><target>DNS ingår inte i installationen (DNS-modulen är inte vald i föregående steg), så det finns inget att ställa in här.</target></segment>
       </unit>
       <unit id="setup.dns.lede">
         <segment><source>Names outside the zones Tenko serves are resolved by Tenko itself from the root servers, or forwarded to resolvers you choose.</source><target>Namn utanför zonerna som Tenko besvarar slår Tenko upp själv från rotservrarna, eller skickar vidare till resolvrar som du väljer.</target></segment>
@@ -73,7 +73,7 @@
         <segment><source>Home preset</source><target>Förval för hemmet</target></segment>
       </unit>
       <unit id="setup.dns.preset_help">
-        <segment><source>The Home preset keeps a cache with the bound of the profile, serves no DNS over TLS or HTTPS to the clients and keeps no query log. These are settings of tenko.toml; the result step shows the section to put there.</source><target>Förvalet för hemmet behåller en cache med profilens gräns, tillhandahåller ingen DNS över TLS eller HTTPS till klienterna och för ingen frågelogg. Det är inställningar i tenko.toml; resultatsteget visar avsnittet som ska in där.</target></segment>
+        <segment><source>The Home preset keeps a cache with the bound of the profile, serves no DNS over TLS or HTTPS to the clients and keeps no query log. These are settings of tenko.toml; the last page shows the lines to write there, if any.</source><target>Förvalet för hemmet behåller en cache med profilens gräns, tillhandahåller ingen DNS över TLS eller HTTPS till klienterna och för ingen frågelogg. Det är inställningar i tenko.toml; sista sidan visar raderna som ska skrivas där, om det behövs några.</target></segment>
       </unit>
       <unit id="setup.dns.preset_apply">
         <segment><source>Use the Home preset</source><target>Använd förvalet för hemmet</target></segment>
@@ -109,7 +109,7 @@
         <segment><source>Before clients use this node</source><target>Innan klienterna använder noden</target></segment>
       </unit>
       <unit id="setup.dns.check.role">
-        <segment><source>The node runs the dns role: roles = "controller,dns" in tenko.toml.</source><target>Noden kör dns-rollen: roles = "controller,dns" i tenko.toml.</target></segment>
+        <segment><source>The node runs the dns role. The Nodes page shows its roles and changes them.</source><target>Noden kör rollen dns. Sidan Noder visar nodens roller och ändrar dem.</target></segment>
       </unit>
       <unit id="setup.dns.check.port">
         <segment><source>Port 53 (UDP and TCP) is free on the listen addresses: no other resolver such as systemd-resolved, dnsmasq or the Windows DNS Server role holds it.</source><target>Port 53 (UDP och TCP) är ledig på lyssnaradresserna: ingen annan resolver som systemd-resolved, dnsmasq eller Windows DNS Server-rollen håller den.</target></segment>
@@ -145,22 +145,78 @@
         <segment><source>The upstreams are the default forwarder of the store now; the forwarders page changes them.</source><target>Uppströmsservrarna är nu lagrets standardvidarebefordrare; de ändras på sidan för vidarebefordrare.</target></segment>
       </unit>
       <unit id="setup.result.dns.failed">
-        <segment><source>The upstreams were not stored as the default forwarder ({reason}). Add them on the forwarders page, or put the section below in tenko.toml.</source><target>Uppströmsservrarna sparades inte som standardvidarebefordrare ({reason}). Lägg till dem på sidan för vidarebefordrare, eller lägg avsnittet nedan i tenko.toml.</target></segment>
+        <segment><source>The upstreams were not stored as the default forwarder ({reason}). Add them on the forwarders page.</source><target>Uppströmsservrarna sparades inte som standardvidarebefordrare ({reason}). Lägg till dem på sidan för vidarebefordrare.</target></segment>
       </unit>
       <unit id="setup.result.dns.none">
         <segment><source>No upstream was entered: names outside the zones are refused until a forwarder exists.</source><target>Ingen uppströmsserver angavs: namn utanför zonerna nekas tills det finns en vidarebefordrare.</target></segment>
       </unit>
       <unit id="setup.result.dns.config_help">
-        <segment><source>Put this section in tenko.toml of the node and restart it: the cache, the served transports and the query log are read at start, and the forwarders apply while no rule of the store covers a name.</source><target>Lägg avsnittet i nodens tenko.toml och starta om den: cachen, de tillhandahållna transporterna och frågeloggen läses vid start, och vidarebefordrarna gäller så länge ingen regel i lagret täcker ett namn.</target></segment>
+        <segment><source>Write these lines in tenko.toml. They are the choices that differ from the profile's own values, and Tenko reads them when it starts.</source><target>Skriv de här raderna i tenko.toml. De är de val som skiljer sig från profilens egna värden, och Tenko läser dem när den startar.</target></segment>
       </unit>
       <unit id="setup.result.dns.copy">
-        <segment><source>Copy the section</source><target>Kopiera avsnittet</target></segment>
+        <segment><source>Copy the lines</source><target>Kopiera raderna</target></segment>
       </unit>
       <unit id="setup.result.dns.copied">
-        <segment><source>Section copied</source><target>Avsnittet kopierades</target></segment>
+        <segment><source>Lines copied</source><target>Raderna kopierades</target></segment>
       </unit>
       <unit id="setup.result.dns.copy_failed">
-        <segment><source>The section could not be copied</source><target>Avsnittet kunde inte kopieras</target></segment>
+        <segment><source>The lines could not be copied</source><target>Raderna kunde inte kopieras</target></segment>
+      </unit>
+      <unit id="setup.step.modules.name">
+        <notes><note category="description">Name of step 6 in the step list.</note></notes>
+        <segment><source>Modules</source><target>Moduler</target></segment>
+      </unit>
+      <unit id="setup.step.modules.title">
+        <notes><note category="description">Heading of step 6.</note></notes>
+        <segment><source>Modules</source><target>Moduler</target></segment>
+      </unit>
+      <unit id="setup.steps.modules_meta">
+        <notes><note category="description">Short line under the Modules step: how many of the four product modules are chosen.</note></notes>
+        <segment><source>{count} of 4 modules</source><target>{count} av 4 moduler</target></segment>
+      </unit>
+      <unit id="setup.roles.where">
+        <notes><note category="description">Under the module choice: the roles of the node are not chosen in setup. controller, dns, dhcp and probe are names of roles.</note></notes>
+        <segment><source>Setup does not choose the roles of this node (controller, dns, dhcp, probe). The node runs the roles it was installed with; the Nodes page shows them and changes them.</source><target>Nodens roller (controller, dns, dhcp, probe) väljs inte här. Noden kör de roller som den installerades med; sidan Noder visar dem och ändrar dem.</target></segment>
+      </unit>
+      <unit id="setup.tls.where">
+        <notes><note category="description">Under the heading about encryption: TLS is not chosen in setup. [tls] is a heading in tenko.toml, docs/certificates.md a file of the documentation.</note></notes>
+        <segment><source>Setup does not choose this. The node follows [tls] in tenko.toml, which starts with a certificate from Tenko's own certificate authority. Your own certificate, TLS in a reverse proxy and, under Lab, plain HTTP are set there: see docs/certificates.md.</source><target>Det här väljer du inte i guiden. Noden följer [tls] i tenko.toml, som från början ger ett certifikat från Tenkos egen certifikatutfärdare. Eget certifikat, TLS i en omvänd proxy och, under Labb, okrypterad HTTP ställs in där: se docs/certificates.md.</target></segment>
+      </unit>
+      <unit id="setup.welcome.restore">
+        <notes><note category="description">Last lines of step 1, for a person who has a backup. docs/backup.md is a file of the documentation; Restoring is the heading of its section 6.</note></notes>
+        <segment><source>Do you have a backup of Tenko? This page cannot restore it. Do not finish setup: you restore a backup with commands on the node, after you have moved this node's new store aside. docs/backup.md, section 6 (Restoring), has every step. On Windows, Tenko cannot restore a backup yet.</source><target>Har du en säkerhetskopia av Tenko? Den här sidan kan inte återställa den. Slutför inte installationen: du återställer säkerhetskopian med kommandon på noden, när du har flyttat undan nodens nya databas. docs/backup.md, avsnitt 6 (Restoring), har alla steg. På Windows kan Tenko inte återställa en säkerhetskopia ännu.</target></segment>
+      </unit>
+      <unit id="setup.dns.check.networks">
+        <notes><note category="description">Line of the DNS checklist under Home and Standard: who may ask for names outside the zones.</note></notes>
+        <segment><source>The clients' network is in IPAM. Tenko answers names outside your zones only for clients of a network in IPAM, and refuses the others.</source><target>Klienternas nät finns i IPAM. Tenko svarar på namn utanför dina zoner bara för klienter i ett nät som finns i IPAM, och nekar de andra.</target></segment>
+      </unit>
+      <unit id="setup.dns.check.access_list">
+        <notes><note category="description">Line of the DNS checklist under Hardened: who may ask for names outside the zones.</note></notes>
+        <segment><source>The clients' view has a recursion access list that lets them in. Without one, Tenko refuses every client names outside your zones under this profile.</source><target>Klienternas vy har en åtkomstlista för rekursion som släpper in dem. Utan en sådan nekar Tenko alla klienter namn utanför dina zoner under den här profilen.</target></segment>
+      </unit>
+      <unit id="setup.result.dns.config_none">
+        <notes><note category="description">In place of the lines for tenko.toml when the choices are those of the security profile.</note></notes>
+        <segment><source>tenko.toml needs no line for DNS: you chose what the profile does by itself. Tenko follows the profile from its next start.</source><target>tenko.toml behöver ingen rad för DNS: du valde det som profilen gör av sig själv. Tenko följer profilen från nästa start.</target></segment>
+      </unit>
+      <unit id="setup.result.file.title">
+        <notes><note category="description">Heading above the steps that bring the shown lines into the configuration file.</note></notes>
+        <segment><source>How to write the lines in tenko.toml</source><target>Så skriver du raderna i tenko.toml</target></segment>
+      </unit>
+      <unit id="setup.result.file.where">
+        <notes><note category="description">First step: where the file is.</note></notes>
+        <segment><source>The file is /etc/tenko/tenko.toml on Linux and C:\ProgramData\Tenko\tenko.toml on Windows.</source><target>Filen är /etc/tenko/tenko.toml på Linux och C:\ProgramData\Tenko\tenko.toml på Windows.</target></segment>
+      </unit>
+      <unit id="setup.result.file.heading">
+        <notes><note category="description">Second step. A heading is a name in square brackets on a line of its own in the file.</note></notes>
+        <segment><source>Each heading, such as [dhcp], may stand in the file only once: a second one stops Tenko at its next start. If the heading is there, write only the lines, directly under it. If it is not, write the heading and the lines last in the file. Replace a line that sets the same key.</source><target>Varje rubrik, till exempel [dhcp], får stå bara en gång i filen: en andra stoppar Tenko vid nästa start. Finns rubriken redan skriver du bara raderna, direkt under den. Saknas den skriver du rubriken och raderna sist i filen. Ersätt en rad som sätter samma nyckel.</target></segment>
+      </unit>
+      <unit id="setup.result.file.check">
+        <notes><note category="description">Third step; {linux} and {windows} are commands.</note></notes>
+        <segment><source>Check the file, and restart the service tenko only when the file is valid. On Linux, as root, one command does both: {linux} On Windows, in the Command Prompt as administrator, check with {windows}</source><target>Kontrollera filen och starta om tjänsten tenko först när filen är giltig. På Linux, som root, gör ett kommando båda delarna: {linux} På Windows, i Kommandotolken som administratör, kontrollerar du med {windows}</target></segment>
+      </unit>
+      <unit id="setup.result.file.container">
+        <notes><note category="description">Last step: a container is configured with environment variables.</note></notes>
+        <segment><source>A container without the file takes the values as environment variables, such as TENKO_DHCP__LISTEN for listen under [dhcp] and TENKO_DNS__TLS__DOT for dot under [dns.tls].</source><target>En container utan filen tar värdena som miljövariabler, till exempel TENKO_DHCP__LISTEN för listen under [dhcp] och TENKO_DNS__TLS__DOT för dot under [dns.tls].</target></segment>
       </unit>
     </group>
   </file>

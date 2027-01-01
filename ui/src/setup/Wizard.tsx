@@ -15,10 +15,10 @@ import { Dns } from "./steps/Dns";
 // WP8.6
 import { Dhcp } from "./steps/Dhcp";
 import { Host } from "./steps/Host";
+import { Modules } from "./steps/Modules";
 import { ProfileStep } from "./steps/Profile";
 import { Result } from "./steps/Result";
 import { Review } from "./steps/Review";
-import { Roles } from "./steps/Roles";
 import { Welcome } from "./steps/Welcome";
 import { isValidUserName, validateHostName } from "./validate";
 import { splitUpstreams } from "../dns/forwarders/model";
@@ -31,7 +31,7 @@ const STEP_NAME = {
   admin: "setup.step.admin.name",
   host: "setup.step.host.name",
   disk: "setup.step.disk.name",
-  roles: "setup.step.roles.name",
+  modules: "setup.step.modules.name",
   dns: "setup.step.dns.name",
   // WP8.6
   dhcp: "setup.step.dhcp.name",
@@ -44,7 +44,7 @@ const STEP_TITLE = {
   admin: "setup.step.admin.title",
   host: "setup.step.host.title",
   disk: "setup.step.disk.title",
-  roles: "setup.step.roles.title",
+  modules: "setup.step.modules.title",
   dns: "setup.step.dns.title",
   // WP8.6
   dhcp: "setup.step.dhcp.title",
@@ -132,8 +132,8 @@ export default function Wizard() {
         const path = w.dataDir()?.path;
         return path ? { text: path } : null;
       }
-      case "roles":
-        return { text: t("setup.steps.roles_meta", { count: Object.values(w.state.roles).filter(Boolean).length }) };
+      case "modules":
+        return { text: t("setup.steps.modules_meta", { count: Object.values(w.state.modules).filter(Boolean).length }) };
       case "dns":
         return w.dnsWanted()
           ? { text: t("setup.steps.dns_meta", { count: splitUpstreams(w.state.dns.upstreams).length }) }
@@ -319,7 +319,7 @@ export default function Wizard() {
                       <DataDir />
                     </Match>
                     <Match when={w.state.step === 5}>
-                      <Roles />
+                      <Modules />
                     </Match>
                     <Match when={w.state.step === 6}>
                       <Dns />

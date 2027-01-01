@@ -7,7 +7,7 @@
 // offers DNS over TLS, DoT with its certificate name is offered. The Home preset sets the
 // switches: the cache on with the profile's bound, DoT and DoH served off, the query log off.
 // The upstreams become the root forwarding rule after setup, and the result step shows the
-// `[dns]` section for `tenko.toml`. When DNS is not part of the installation, the step says so.
+// lines that the switches need in `tenko.toml`. When DNS is not part of the installation, the step says so.
 import { createMemo, For, Show } from "solid-js";
 import type { DnsResolve } from "../controller";
 import { t } from "../../i18n";
@@ -203,7 +203,7 @@ export function Dns() {
         <div class="wz-blk tight">
           <h2>{t("setup.dns.checklist")}</h2>
           <ul class="wz-dns-checklist" data-testid="setup-dns-checklist">
-            <For each={dnsChecklist(dns())}>
+            <For each={dnsChecklist(dns(), w.state.profile)}>
               {(id) => (
                 <li data-testid="setup-dns-check" data-key={id}>
                   {t(`setup.dns.check.${id}`)}

@@ -1,26 +1,11 @@
 import { Show, type JSX } from "solid-js";
-import { NODE_ROLES, type TlsMode } from "../../api/types";
 import { formatList, t } from "../../i18n";
-import { parseProxyList } from "../validate";
+import { chosenModules } from "../../updates/wizardModules";
 import { stepIndex } from "../gates";
 import { upstreamText } from "../../dns/forwarders/model";
 import { dnsChoice } from "../controller";
 import { ProblemNotice } from "../parts";
 import { useWizard } from "../controller";
-
-const TLS_NAME = {
-  internal_ca: "setup.tls.internal_ca.name",
-  imported: "setup.tls.imported.name",
-  reverse_proxy: "setup.tls.reverse_proxy.name",
-  plain: "setup.tls.plain.name",
-} as const satisfies Record<TlsMode, string>;
-
-const ROLE_NAME = {
-  controller: "node.role.controller",
-  dns: "node.role.dns",
-  dhcp: "node.role.dhcp",
-  probe: "node.role.probe",
-} as const;
 
 function Row(props: { label: string; change?: { step: number; item: string }; children: JSX.Element }) {
   const w = useWizard();
@@ -44,8 +29,6 @@ function Row(props: { label: string; change?: { step: number; item: string }; ch
 /** Step 8: the choices at a glance, before anything is written. */
 export function Review() {
   const w = useWizard();
-  const roleNames = () => NODE_ROLES.filter((r) => w.state.roles[r]).map((r) => t(ROLE_NAME[r]));
-  const networkNames = () => w.networks().filter((n) => w.state.networks[n.id]).map((n) => n.name);
   return (
     <div>
       <p class="wz-lede">{t("setup.done.lede")}</p>
@@ -74,12 +57,6 @@ export function Review() {
           </Row>
           <Row label={t("setup.done.host")} change={{ step: 3, item: t("setup.done.host") }}>
             <span class="mono">{w.state.hostName.trim()}</span>
-            <div class="wz-help">
-              {t(TLS_NAME[w.state.tlsMode])}
-              <Show when={w.state.tlsMode === "reverse_proxy"}>
-                {` (${t("setup.done.proxies", { count: parseProxyList(w.state.proxies).entries.length })})`}
-              </Show>
-            </div>
           </Row>
           <Row label={t("setup.done.disk")} change={{ step: 4, item: t("setup.done.disk") }}>
             <Show when={w.dataDir()} fallback={<span class="muted">{t("setup.done.disk_unknown")}</span>}>
@@ -98,15 +75,8 @@ export function Review() {
               )}
             </Show>
           </Row>
-          <Row label={t("setup.done.roles")} change={{ step: 5, item: t("setup.done.roles") }}>
-            {formatList(roleNames())}
-            <Show when={w.state.roles.probe}>
-              <div class="wz-help">
-                {networkNames().length > 0
-                  ? t("setup.done.probe_on", { networks: formatList(networkNames()) })
-                  : t("setup.done.probe_none")}
-              </div>
-            </Show>
+          <Row label={t("setup.step.modules.name")} change={{ step: stepIndex("modules"), item: t("setup.step.modules.name") }}>
+            <span data-testid="setup-review-modules">{formatList(chosenModules(w.state.modules).map((m) => t(`setup.modules.${m}.name`)))}</span>
           </Row>
           <Show when={w.dnsWanted()}>
             <Row label={t("setup.done.dns")} change={{ step: stepIndex("dns"), item: t("setup.done.dns") }}>

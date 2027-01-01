@@ -1,18 +1,18 @@
 // Why Continue is blocked on a step, and which control fixes it. Pure functions of plain
 // data, so the logic is tested without rendering (the mockup's `gate()`).
-import type { DataDirFacts, NodeRole, Profile, TlsMode } from "../api/types";
+import type { DataDirFacts, Profile } from "../api/types";
 import type { ForwardTransport } from "../dns/forwarders/model";
-import { dnsStepProblem, isValidUserName, parseProxyList, validateHostName } from "./validate";
+import { dnsStepProblem, isValidUserName, validateHostName } from "./validate";
 // WP8.6: the checks of the DHCP step.
 import { dhcpStepProblem, type DhcpStepProblem, type DhcpStepState } from "./dhcp";
 
 /**
- * The steps in order. The DNS step (P2-Q5) is always in the list; when the DNS module or the
- * `dns` role is not chosen it says so and has nothing to set.
+ * The steps in order. The DNS step (P2-Q5) is always in the list; when the DNS module is not
+ * chosen it says so and has nothing to set.
  */
-export const STEP_IDS = ["welcome", "profile", "admin", "host", "disk", "roles", "dns", "dhcp", "done"] as const;
-// WP8.6: the DHCP step (after the DNS step) asks for the first scope while the `dhcp` role and
-// the DHCP module are chosen; otherwise it says so and has nothing to set.
+export const STEP_IDS = ["welcome", "profile", "admin", "host", "disk", "modules", "dns", "dhcp", "done"] as const;
+// WP8.6: the DHCP step (after the DNS step) asks for the first scope while the DHCP module is
+// chosen; otherwise it says so and has nothing to set.
 export type StepId = (typeof STEP_IDS)[number];
 export const STEP_COUNT = STEP_IDS.length;
 export const LAST_STEP = STEP_COUNT - 1;
@@ -29,12 +29,7 @@ export const FOCUS = {
   displayName: "wz-name",
   password: "wz-pw",
   hostName: "wz-host",
-  proxies: "wz-proxies",
   diskOverride: "wz-disk-override",
-  roleController: "wz-role-controller",
-  roleProbe: "wz-role-probe",
-  tlsPlain: "wz-tls-plain",
-  firstNetwork: "wz-net-first",
   dnsUpstreams: "wz-dns-upstreams",
   dnsTlsName: "wz-dns-tls",
   dnsEntries: "wz-dns-entries",
@@ -68,15 +63,9 @@ export type GateMessage =
   | "setup.gate.password_pending"
   | "setup.gate.password_error"
   | "setup.gate.password_policy"
-  | "setup.gate.tls_plain"
   | "setup.gate.host_empty"
   | "setup.gate.host_invalid"
-  | "setup.gate.proxies_empty"
-  | "setup.gate.proxies_invalid"
   | "setup.gate.disk"
-  | "setup.gate.roles_none"
-  | "setup.gate.roles_controller"
-  | "setup.gate.probe_networks"
   | "setup.gate.dns_upstreams"
   | "setup.gate.dns_tls_name"
   | "setup.gate.dns_entries"
@@ -106,16 +95,9 @@ export interface GateInput {
   passwordKind: "pin" | "password" | "passphrase";
   passwordCheck: PasswordCheckStatus;
   hostName: string;
-  tlsMode: TlsMode;
-  proxies: string;
   diskRisk: boolean;
   acceptSlowDisk: boolean;
-  roles: Record<NodeRole, boolean>;
-  /** The probe networks that are ticked. */
-  probeNetworks: readonly string[];
-  /** Whether the node reported any networks to probe. */
-  hasNetworks: boolean;
-  /** The DNS step: whether it applies (the module and the role are chosen) and what it holds. */
+  /** The DNS step: whether it applies (the module is chosen) and what it holds. */
   dns: {
     wanted: boolean;
     // WP10.4: resolve names yourself or forward them.
@@ -126,7 +108,7 @@ export interface GateInput {
     cache: boolean;
     cacheEntries: string;
   };
-  // WP8.6: the DHCP step: whether it applies (the module and the role are chosen) and what it holds.
+  // WP8.6: the DHCP step: whether it applies (the module is chosen) and what it holds.
   dhcp?: { wanted: boolean; state: DhcpStepState };
 }
 
@@ -144,10 +126,6 @@ const DHCP_FOCUS: Readonly<Record<DhcpStepProblem, string>> = {
   iface: FOCUS.dhcpIface,
   others_off: FOCUS.dhcpOthersOff,
 };
-
-export function rolesSelected(roles: Record<NodeRole, boolean>): number {
-  return Object.values(roles).filter(Boolean).length;
-}
 
 const PASSWORD_MESSAGE = {
   pin: "setup.gate.password.pin",
@@ -172,26 +150,12 @@ export function gateFor(step: number, g: GateInput): Gate | null {
       if (g.passwordCheck === "error") return { message: "setup.gate.password_error", focus: FOCUS.password };
       if (g.passwordCheck !== "ok") return { message: "setup.gate.password_policy", focus: FOCUS.password };
       return null;
-    case "host": {
-      if (g.tlsMode === "plain" && g.profile !== "lab") return { message: "setup.gate.tls_plain", focus: FOCUS.tlsPlain };
+    case "host":
       if (g.hostName.trim() === "") return { message: "setup.gate.host_empty", focus: FOCUS.hostName };
       if (!validateHostName(g.hostName).ok) return { message: "setup.gate.host_invalid", focus: FOCUS.hostName };
-      if (g.tlsMode === "reverse_proxy") {
-        const list = parseProxyList(g.proxies);
-        if (list.entries.length === 0) return { message: "setup.gate.proxies_empty", focus: FOCUS.proxies };
-        if (list.invalid.length > 0) return { message: "setup.gate.proxies_invalid", focus: FOCUS.proxies };
-      }
       return null;
-    }
     case "disk":
       if (g.diskRisk && !g.acceptSlowDisk) return { message: "setup.gate.disk", focus: FOCUS.diskOverride };
-      return null;
-    case "roles":
-      if (rolesSelected(g.roles) === 0) return { message: "setup.gate.roles_none", focus: FOCUS.roleController };
-      if (!g.roles.controller) return { message: "setup.gate.roles_controller", focus: FOCUS.roleController };
-      if (g.roles.probe && g.probeNetworks.length === 0) {
-        return { message: "setup.gate.probe_networks", focus: g.hasNetworks ? FOCUS.firstNetwork : FOCUS.roleProbe };
-      }
       return null;
     case "dns": {
       if (!g.dns.wanted) return null;

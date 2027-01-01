@@ -400,7 +400,6 @@
     {"rule":"field-error","file":"ui/src/settings/languages/parts.tsx","scope":"fieldErrors","text":"const fieldErrors"},
     {"rule":"list-type","file":"ui/src/settings/reconciler/NameAuthority.tsx","scope":"fetchAll","text":"fetchAll<"},
     {"rule":"byte-format","file":"ui/src/setup/format.ts","scope":"formatDiskSize","text":"function formatDiskSize"},
-    {"rule":"byte-format","file":"ui/src/setup/format.ts","scope":"formatMegabytes","text":"function formatMegabytes"},
     {"rule":"byte-format","file":"ui/src/setup/format.ts","scope":"formatMemory","text":"function formatMemory"},
     {"rule":"field-kit","file":"ui/src/setup/steps/Dhcp.tsx","scope":"TextField","text":"function TextField"},
     {"rule":"clipboard","file":"ui/src/setup/steps/Result.tsx","scope":"","text":"navigator.clipboard","count":3},

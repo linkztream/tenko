@@ -1,27 +1,9 @@
-import { For, Show } from "solid-js";
-import type { TlsMode } from "../../api/types";
 import { Icon } from "../../components/Icon";
-import { formatList, t } from "../../i18n";
+import { t } from "../../i18n";
 import { FOCUS } from "../gates";
 import { ProblemNotice } from "../parts";
-import { parseProxyList, validateHostName, type HostNameProblem } from "../validate";
+import { validateHostName, type HostNameProblem } from "../validate";
 import { useWizard } from "../controller";
-
-const MODES: readonly TlsMode[] = ["internal_ca", "imported", "reverse_proxy", "plain"];
-
-const NAME = {
-  internal_ca: "setup.tls.internal_ca.name",
-  imported: "setup.tls.imported.name",
-  reverse_proxy: "setup.tls.reverse_proxy.name",
-  plain: "setup.tls.plain.name",
-} as const satisfies Record<TlsMode, string>;
-
-const DESCRIPTION = {
-  internal_ca: "setup.tls.internal_ca.description",
-  imported: "setup.tls.imported.description",
-  reverse_proxy: "setup.tls.reverse_proxy.description",
-  plain: "setup.tls.plain.description",
-} as const satisfies Record<TlsMode, string>;
 
 const PROBLEM = {
   empty: "setup.host.error.empty",
@@ -30,7 +12,7 @@ const PROBLEM = {
   length: "setup.host.error.length",
 } as const satisfies Record<HostNameProblem, string>;
 
-/** Step 4: the host name (certificate name and passkey relying party) and how TLS is done. */
+/** Step 4: the host name (certificate name and passkey relying party), and where TLS is set. */
 export function Host() {
   const w = useWizard();
   const check = () => validateHostName(w.state.hostName);
@@ -42,9 +24,6 @@ export function Host() {
     const p = problem();
     return p === null ? t("setup.host.help") : t(PROBLEM[p]);
   };
-  const proxies = () => parseProxyList(w.state.proxies);
-  const proxyProblem = () => w.state.tlsMode === "reverse_proxy" && proxies().invalid.length > 0;
-  const lab = () => w.state.profile === "lab";
 
   return (
     <div>
@@ -76,70 +55,16 @@ export function Host() {
       </div>
 
       <div class="wz-blk">
-        <h2 id="wz-tls-title">{t("setup.tls.title")}</h2>
-        <div role="radiogroup" aria-labelledby="wz-tls-title">
-          <For each={MODES}>
-            {(mode) => {
-              const disabled = () => mode === "plain" && !lab();
-              return (
-                <label class="wz-choice">
-                  <input
-                    id={mode === "plain" ? FOCUS.tlsPlain : undefined}
-                    class="wz-rd"
-                    type="radio"
-                    name="wz-tls"
-                    data-testid="setup-tls"
-                    data-key={mode}
-                    value={mode}
-                    checked={w.state.tlsMode === mode}
-                    disabled={disabled()}
-                    onChange={() => w.setState("tlsMode", mode)}
-                  />
-                  <span>
-                    <span class="t">
-                      {t(NAME[mode])}
-                      <Show when={mode === "internal_ca"}>
-                        <span class="tag accent">{t("setup.tls.default")}</span>
-                      </Show>
-                    </span>
-                    <span class="d">{disabled() ? t("setup.tls.plain.disabled") : t(DESCRIPTION[mode])}</span>
-                  </span>
-                  <span />
-                </label>
-              );
-            }}
-          </For>
-        </div>
-
-        <Show when={w.state.tlsMode === "reverse_proxy"}>
-          <div class="field wz-proxies">
-            <label for={FOCUS.proxies}>{t("setup.tls.proxies.label")}</label>
-            <textarea
-              id={FOCUS.proxies}
-              class="input mono"
-              classList={{ bad: proxyProblem() }}
-              rows={3}
-              value={w.state.proxies}
-              onInput={(e) => w.setState("proxies", e.currentTarget.value)}
-              autocomplete="off"
-              spellcheck={false}
-              aria-required="true"
-              aria-invalid={proxyProblem() ? "true" : undefined}
-              aria-describedby="wz-proxies-help"
-            />
-            <span class="help" classList={{ bad: proxyProblem() }} id="wz-proxies-help">
-              {proxyProblem()
-                ? t("setup.tls.proxies.invalid", { entries: formatList(proxies().invalid), count: proxies().invalid.length })
-                : t("setup.tls.proxies.help")}
-            </span>
-          </div>
-        </Show>
+        <h2>{t("setup.tls.title")}</h2>
+        <p class="wz-help ink" data-testid="setup-tls-where">
+          {t("setup.tls.where")}
+        </p>
       </div>
 
       <div class="wz-blk after">
-        <div class="note" classList={{ warn: w.state.tlsMode === "plain" }}>
-          <Icon name={w.state.tlsMode === "plain" ? "alert" : "lock"} size="sm" />
-          <div class="grow">{w.state.tlsMode === "plain" ? t("setup.tls.passkey_note_plain") : t("setup.tls.passkey_note")}</div>
+        <div class="note">
+          <Icon name="lock" size="sm" />
+          <div class="grow">{t("setup.tls.passkey_note")}</div>
         </div>
       </div>
     </div>

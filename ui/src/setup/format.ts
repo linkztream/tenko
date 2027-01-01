@@ -21,11 +21,6 @@ export function formatDiskSize(bytes: number): string {
   return unit(bytes / 1e6, "megabyte", 0);
 }
 
-/** An estimate in megabytes: "250 MB", "1.1 GB". */
-export function formatMegabytes(mb: number): string {
-  return mb >= 1000 ? unit(mb / 1000, "gigabyte", 1) : unit(mb, "megabyte", 0);
-}
-
 /** A latency given in microseconds, in milliseconds: "0.9 ms", "44.5 ms". */
 export function formatMicros(micros: number): string {
   return unit(micros / 1000, "millisecond", 1);

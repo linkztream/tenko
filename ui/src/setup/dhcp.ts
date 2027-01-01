@@ -1,9 +1,9 @@
-// The DHCP step of the first-run wizard (WP8.6): when the `dhcp` role and the DHCP module are
+// The DHCP step of the first-run wizard (WP8.6): when the DHCP module is
 // chosen, one step asks for the first scope (its network, the pool, the router, the DNS servers,
 // the lease time) and how the role listens (relay from the gateway, or direct on an interface).
 // Pure functions of plain data: the state and its defaults, the checks behind the step's gate,
-// the writes made with the new session at the end of setup, and the `[dhcp]` section of
-// `tenko.toml` the result step shows. The writes themselves are in `saveDhcpScope`.
+// the writes made with the new session at the end of setup, and the listener's line for
+// `tenko.toml` that the result step shows. The writes themselves are in `saveDhcpScope`.
 import { api } from "../api/client";
 import type { NetworkFacts, Profile } from "../api/types";
 import { createScope, getOptionSet, listNetworks, putOptionSet, updateScope, type Scope, type ScopeCreate } from "../dhcp/api";
@@ -195,29 +195,12 @@ function tomlString(text: string): string {
 }
 
 /**
- * The `[dhcp]` section of `tenko.toml` for the listener of the step (docs/dhcp.md section 10.2).
- * Comments are part of the file, so they are English like the example file.
+ * The line of `tenko.toml` for the listener of the step (docs/dhcp.md section 10.2), without its
+ * heading: the Linux installer has written `[dhcp]`, and a second one stops the node.
  */
-export function generateDhcpConfig(plan: DhcpPlan | null): string {
-  if (!plan) {
-    return ["[dhcp]", "# No listener yet: the role answers nothing until one is set (docs/dhcp.md section 10.2).", "listen = []", ""].join("\n");
-  }
-  const lines = ["[dhcp]"];
-  if (plan.listen === "relay") {
-    lines.push(
-      "# Relay mode (chosen in setup): the gateway relays each network to this address; giaddr and",
-      "# option 82 select the scope. Only UDP and CAP_NET_BIND_SERVICE are needed.",
-      `listen = [{ address = ${tomlString(plan.address)}, mode = "relay" }]`,
-    );
-  } else {
-    lines.push(
-      "# Direct mode (chosen in setup): the role answers the clients of this interface's network itself.",
-      "# On Linux it needs CAP_NET_RAW (deploy/systemd/dhcp-direct.conf).",
-      `listen = [{ address = ${tomlString(plan.address)}, mode = "direct", interface = ${tomlString(plan.iface ?? "")} }]`,
-    );
-  }
-  lines.push("");
-  return lines.join("\n");
+export function generateDhcpConfig(plan: DhcpPlan): string {
+  const iface = plan.listen === "direct" ? `, interface = ${tomlString(plan.iface ?? "")}` : "";
+  return `listen = [{ address = ${tomlString(plan.address)}, mode = "${plan.listen}"${iface} }]\n`;
 }
 
 /** Where the writes at the end of setup stopped. */

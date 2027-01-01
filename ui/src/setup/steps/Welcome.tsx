@@ -1,7 +1,6 @@
 import { For, Show } from "solid-js";
 import { Addr } from "../../components/Addr";
-import { toast } from "../../components/toast";
-import { t, tx } from "../../i18n";
+import { t } from "../../i18n";
 import { formatMemory } from "../format";
 import { FOCUS, STEP_COUNT } from "../gates";
 import { ProblemNotice } from "../parts";
@@ -11,9 +10,6 @@ import { useWizard } from "../controller";
 export function Welcome() {
   const w = useWizard();
   const node = () => w.node();
-
-  const restore = () =>
-    toast({ title: t("setup.welcome.restore_title"), body: t("setup.welcome.restore_body"), kind: "info" });
 
   return (
     <div>
@@ -88,14 +84,8 @@ export function Welcome() {
         </div>
       </div>
 
-      <p class="wz-help far">
-        {tx("setup.welcome.restore", {
-          link: (
-            <button type="button" class="linkbtn" onClick={restore}>
-              {t("setup.welcome.restore_link")}
-            </button>
-          ),
-        })}
+      <p class="wz-help far" data-testid="setup-restore">
+        {t("setup.welcome.restore")}
       </p>
     </div>
   );

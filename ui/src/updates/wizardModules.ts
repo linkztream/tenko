@@ -22,7 +22,7 @@ export function chosenModules(modules: Record<ModuleName, boolean>): ModuleName[
   return MODULE_NAMES.filter((name) => modules[name]);
 }
 
-/** The gate of the roles step for a choice, or null while at least one module is selected. */
+/** The gate of the modules step for a choice, or null while at least one module is selected. */
 export function modulesGate(modules: Record<ModuleName, boolean>): Gate | null {
   if (chosenModules(modules).length > 0) return null;
   // The union of gate messages belongs to gates.ts; the message text is a regular key.

@@ -1,9 +1,8 @@
-// WP8.6: the DHCP step. When the `dhcp` role and the DHCP module are chosen it asks for the first
-// scope: its network (one of the node's networks or a new one, which becomes an IPAM network at
+// WP8.6: the DHCP step. When the DHCP module is chosen it asks for the first scope: its network (one of the node's networks or a new one, which becomes an IPAM network at
 // the end of setup), the pool, the router, the DNS servers (this server's address unless others
 // are typed) and the lease time; and how the role listens: relay from the gateway (the reference
 // topology) or direct on an interface. The scope is written through the configuration routes after
-// setup; the listener goes into `tenko.toml`, whose `[dhcp]` section the result step shows. Another
+// setup; the listener goes into `tenko.toml`, and the result step shows its line. Another
 // DHCP server on the same network must be switched off first: the step asks the person to confirm.
 // When DHCP is not part of the installation, the step says so.
 import { For, Show } from "solid-js";
@@ -195,6 +194,11 @@ export function Dhcp() {
                 <TextField id={FOCUS.dhcpIface} key="iface" label={t("setup.dhcp.iface")} testid="field-dhcp-iface" />
               </Show>
             </div>
+            <Show when={dhcp().listen === "relay"}>
+              <p class="wz-help" data-testid="setup-dhcp-relay">
+                {t("setup.dhcp.relay_trust")}
+              </p>
+            </Show>
           </div>
 
           <div class="wz-blk tight">
