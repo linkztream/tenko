@@ -11,7 +11,7 @@ use tenko_core::{
     AddressId, Coded as _, CodedError, ConnectorId, HostId, InterfaceId, MacAddr, MessageKey,
     ObjectKind, ObjectRef, PrefixId, Timestamp, VlanId, VrfId,
     codec::from_cbor,
-    ipam::{Address, AssignmentMode, Host, Status},
+    ipam::{Address, AssignmentMode, Host, Interface, Status},
     net::Fqdn,
 };
 use tenko_jobs::{
@@ -25,7 +25,7 @@ use crate::{
     jobs::{check_step_plan, precheck_step, requester_principal},
     plan::{PlanOptions, plan},
     scope::{Requester, ScopeGuard},
-    tables::{ADDRESSES, HOSTS},
+    tables::{ADDRESSES, HOSTS, INTERFACES},
     vlan::controllers::{
         AttachmentChange, ControllerAttachments, Controllers, DiffEntry, NetworkReceipt,
     },
@@ -302,14 +302,20 @@ fn live_address(view: &dyn ReadView, id: AddressId) -> Result<Option<Address>, S
         .filter(|address| !address.meta.is_deleted()))
 }
 
-/// The live address `id` of the move, while it is on the interface that moves: one that a person
-/// put on another interface since the submit is no longer the move's, and a step leaves it alone.
+/// The live address `id`, unless another host has it by now: one that a person gave to another
+/// host since the submit is no longer the move's, and a step leaves it alone.
 fn moving_address(
     view: &dyn ReadView,
     id: AddressId,
     params: &MoveStepParams,
 ) -> Result<Option<Address>, StepError> {
-    Ok(live_address(view, id)?.filter(|address| address.interface == params.interface))
+    let Some(address) = live_address(view, id)? else {
+        return Ok(None);
+    };
+    let on = (address.interface).map(|on| view.get_typed(&INTERFACES, &on));
+    let given_away = (on.transpose()?.flatten())
+        .is_some_and(|(on, _): (Interface, _)| Some(on.host) != params.host);
+    Ok((!given_away).then_some(address))
 }
 
 /// Sets or clears the failure tag of the requested object, if it is live and still the move's.
@@ -420,7 +426,7 @@ impl StepHandler for MoveIntentStep {
                     crate::codes::REFERENCE_MISSING,
                     409,
                     format!(
-                        "the address {} to move is gone or on another interface",
+                        "the address {} to move is gone or on another host",
                         params.old_ip
                     ),
                 )
