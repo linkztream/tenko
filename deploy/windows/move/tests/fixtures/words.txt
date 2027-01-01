@@ -4,6 +4,8 @@
 This prepares only. Every device keeps its address.
 Network <net> "<name>", <N> devices. Windows servers: <W1> (this one) and <W2>.
 Are these the network and the two servers? [y/N]
+== B2 policy
+<W1>: the policy "<policy>" on the <level>. Windows gives its devices other options (<codes>), and Tenko will not: see the page.
 == B5
 Windows will stop giving out <first> to <last> (<size> addresses, nobody has one now).
 Later Tenko gives them to devices that are new. Every device you have keeps its address.
@@ -72,8 +74,8 @@ WINDOWS IS SILENT since <time>, <N> devices.  <W1>: silent.  <W2>: silent.
 ? [LEFT OUT]  These get a new address, once: <left>
  1. In Tenko, Import: <folder>\evening\pins.csv
     It must say to create + unchanged = <N>, and to update 0. Then Apply.
-    To update are only devices that you have reserved in Tenko yourself since the last evening?
-    Take their rows out of the file, for Tenko has them, and import it again.
+    Devices that you have reserved in Tenko yourself since the last evening may stand at "to
+    update": take their rows out of the file, for Tenko has them, and import it again.
  2. DHCP, Scopes, <net>, Settings: tick "Serve clients". Save.
  3. Turn the network of two devices off and on. BOTH must appear in Tenko, DHCP, Leases.
     An address on the device itself proves nothing.

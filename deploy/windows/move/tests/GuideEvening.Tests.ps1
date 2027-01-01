@@ -86,7 +86,7 @@ Describe 'C1 and C2: the evening begins' {
   BeforeEach { New-Office; $script:prep = Prepare; $script:before = Get-Windows }
   It 'C1 Enter changes nothing' { Assert-Words $prep 'C1'; $r = Guide 'Net?=y', 'Clean?=', 'Ready='; Assert-Words $r 'C1'; Get-Windows | Should -Be $before; @($r.Steps | Where-Object { $_.Step -eq 'Silence' }) | Should -BeNullOrEmpty }
   It 'C1 M reads everything anew: <what> since then is a refusal with the reason' -ForEach @(
-    @{ what = 'a policy'; make = { $w.W2.policy = 1 }; says = 'W2 has a policy' }, @{ what = 'T let in on W2'; make = { $w.W2.out = @() }; says = 'W2' }, @{ what = 'a pair that is not normal'; make = { $w.W2.states = @('CommunicationInterrupted') }; says = 'CommunicationInterrupted' }) {
+    @{ what = 'a policy with addresses of its own'; make = { $w.W2.policy = Pol 'Phones' 'scope' @() '192.0.2.150' }; says = 'W2 has the policy "Phones" on the scope' }, @{ what = 'T let in on W2'; make = { $w.W2.out = @() }; says = 'W2' }, @{ what = 'a pair that is not normal'; make = { $w.W2.states = @('CommunicationInterrupted') }; says = 'CommunicationInterrupted' }) {
     $global:onAsk = { param($q) if ($q -eq 'Ready') { & $make; $global:onAsk = $null; $script:before = Get-Windows } }; $r = Guide @{ Net = 'y'; Clean = ''; Ready = 'M', ''; Move = 'MOVE' }
     Get-Windows | Should -Be $before; (Serving) | Should -Be 'W1 W2'; (Split-At $r Ready M).after | Should -Match $says }
   It 'C1 another guide typed MOVE before M is typed here, and its silence <how>: the screen of the open move, and not a word that no move is open' -ForEach @(
@@ -164,7 +164,7 @@ Describe 'C3, C4 and C6: after MOVE' {
     Assert-Words $r 'C3'; $r.Asked[-1] | Should -Be 'Home'; $r.Text | Should -Match 'log\.txt cannot be written' }
   It 'C4 an error in the silence, undone: nothing has moved, with the reason' {
     $global:errAt = 'stop W2'; $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move=MOVE'; Serving | Should -Be 'W1 W2'; Assert-Words $r 'C4'; (Get-Claim $r.Text).says | Should -Match 'Nothing has moved'; $r.Text | Should -Match 'The reason: .*cut off here'; $r.Explorer | Should -BeNullOrEmpty }
-  It 'C4 a refusal before the first change: the same words' { $global:onAsk = { param($q) if ($q -eq 'Move') { $w.W2.policy = 1 } }; $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move=MOVE'; Assert-Words $r 'C4'; $r.Text | Should -Match 'The reason: .*W2 has a policy' }
+  It 'C4 a refusal before the first change: the same words' { $global:onAsk = { param($q) if ($q -eq 'Move') { $w.W2.policy = Pol 'Phones' 'scope' @() '192.0.2.150' } }; $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move=MOVE'; Assert-Words $r 'C4'; $r.Text | Should -Match 'The reason: .*W2 has the policy "Phones"' }
   It 'C4 undone, but W2 stays dark: the way home, and STILL SILENT stands last' {
     $global:errAt = 'stop W2'; $global:hook = { param($s, $on) if ($s -eq 'W2' -and $on) { $w.W2.on = $false; throw 'no such interface alias' } }; $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move=MOVE', 'Home=Q'
     Serving | Should -Be 'W1'; Assert-Words $r 'C5d'; $r.Text | Should -Match 'Never type the switches named above\. The reason:'; Get-Last $r | Should -Match 'STILL SILENT: W2'; (Get-Claim $r.Text).serves | Should -BeFalse }
@@ -210,7 +210,7 @@ Describe 'C5: an evening is open, and the state is read from Windows' {
     $r = Guide $goHome; Serving | Should -Be 'W1 W2'; (Guide @{ Net = 'y'; Clean = ''; Ready = '' } -On W1).Text | Should -Not -Match 'was cut off' -Because 'the way home ended whole' }
   It 'L1 a step cut off before its first word' { $null = [IO.Directory]::CreateDirectory("$(Folder W1)\words"); [IO.File]::WriteAllText("$(Folder W1)\words\20261231-210000000-Silence.txt", ''); (Guide @{ Home = 'Q' }).Text | Should -Match 'Silence was cut off at .* Its last line: none' }
   It 'L1 a step that ended whole, or was refused with a reason, is not said to be cut off' {
-    New-Office; $null = Prepare; (Guide 'Clean?=', 'Ready=').Text | Should -Not -Match 'cut off'; $global:onAsk = { param($q) if ($q -eq 'Move') { $w.W2.policy = 1 } }; $null = Guide 'Clean?=', 'Ready=M', 'Move=MOVE'; $w.W2.policy = $null; $global:onAsk = $null; (Guide 'Clean?=', 'Ready=').Text | Should -Not -Match 'cut off' }
+    New-Office; $null = Prepare; (Guide 'Clean?=', 'Ready=').Text | Should -Not -Match 'cut off'; $global:onAsk = { param($q) if ($q -eq 'Move') { $w.W2.policy = Pol 'Phones' 'scope' @() '192.0.2.150' } }; $null = Guide 'Clean?=', 'Ready=M', 'Move=MOVE'; $w.W2.policy = $null; $global:onAsk = $null; (Guide 'Clean?=', 'Ready=').Text | Should -Not -Match 'cut off' }
   It 'C5 W1 is home, W2 is not and cannot be read: W1 serves alone, and nothing is asked' { $null = Back W2; $w.W2.up = $false; $w.W2.why = 'the RPC server is unavailable'; $r = Guide; Assert-Words $r 'D7 one'; $r.Text | Should -Match 'W2: not known \(the RPC server' }
   It 'C5b W1 is home and W2 is not: S says "the whole way back", and one answers' { $null = Back W2; $r = Guide @{ Net = 'y'; Home = 'Q' }; Assert-Words $r 'C5b' @{ W2 = 'W1' }; Assert-Words $r 'C5 question' }
   It 'C5d the window died before the list' { New-Office; $null = M Fence -Go; $global:dieAt = 'card W2 False'; $null = M Silence -Go; $global:dead = $false; $global:dieAt = 0; $r = Guide @{ Net = 'y'; Home = 'Q' }; Assert-Words $r 'C5d'; Assert-Words $r 'C5 question' }

@@ -20,7 +20,8 @@ runbook".
   whoever can change the script on one of them acts on the other through you;
 - the servers reach each other with PowerShell remoting and the administrative share `C$`.
 
-It refuses an IPv6 or multicast scope that is on, a DHCP policy and a filter list that is on.
+It refuses an IPv6 or multicast scope that is on, a filter list that is on, and a DHCP policy that
+is on and has an address range, a lease time or DNS settings of its own.
 
 **Words.** *T*: the addresses that Windows keeps out and only Tenko gives, to devices that are
 new. *Pin*: a reservation in Tenko of the address that a device has now. *Cards*: the network
@@ -119,6 +120,14 @@ to a network boot client that gets a boot file. The guide shows a line `RAW OPTI
 the address of a controller for access points: look at the request of one such device
 (`tcpdump -vni <card> udp port 67` on Tenko's machine). Its list of wanted options does not
 have 43: set the controller's address on the device itself before the evening.
+
+### A policy that gives options
+
+The guide names a policy that gives some devices other options, such as a boot file for one kind
+of device. Tenko gives them what the whole network gets. Look at it in the DHCP console, under
+*Policies* of the server or of the scope: which devices, and which options? Nobody needs it: turn
+it off, and the guide does not name it any more. Somebody does: make a policy for those devices in
+Tenko, *DHCP*, *Policies*, after *Prepare*.
 
 ## The evening
 

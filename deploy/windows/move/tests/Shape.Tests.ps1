@@ -27,7 +27,7 @@ Describe 'A4 and L2: read in the file' {
 }
 
 Describe 'The page' {
-  It 'has a heading for each place that the screens and the steps point to: <_>' -ForEach 'That does not work either', 'One server is dead', 'STILL SILENT', 'A server woke up', 'The end of the move', 'Taking the preparations back' {
+  It 'has a heading for each place that the screens and the steps point to: <_>' -ForEach 'That does not work either', 'One server is dead', 'STILL SILENT', 'A server woke up', 'A policy that gives options', 'The end of the move', 'Taking the preparations back' {
     [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\README.md')) | Should -MatchExactly "(?m)^#+ [^\r\n]*$_" }
   It 'says <what>' -ForEach @(
     @{ what = 'to name the folder evening again before Tenko serves again: else the guide knows of no move, and says to turn Windows on'; x = 'rename the newest folder `evening-home-<time>` to `evening` on each server, and only then tick \*Serve clients\*' }

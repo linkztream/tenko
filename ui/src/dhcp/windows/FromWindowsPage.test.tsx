@@ -234,7 +234,7 @@ describe("before the button", () => {
     expect([...left.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
       "dhcp-renewal-time (58): Tenko sets its own value",
       "240: Tenko does not know this code. Define it before you press Prepare, then choose the file again. Define an option",
-      "vendor-encapsulated-options (43): only for devices of a certain class (on the scope)",
+      "vendor-encapsulated-options (43): only for some devices, by a class or a policy in Windows (on the scope)",
       "ms-classless-static-route (249): only for a reserved address (on a reservation)",
       "77: the script could not read its value (on the server)",
     ]);
@@ -267,7 +267,7 @@ describe("before the button", () => {
     });
     expect((await screen.findByTestId("windows-left")).textContent).not.toContain("For a reserved address");
     expect([...(await screen.findByTestId("windows-left")).querySelectorAll("li")].map((li) => li.textContent)).toEqual([
-      "vendor-encapsulated-options (43): only for devices of a certain class (on the scope)",
+      "vendor-encapsulated-options (43): only for some devices, by a class or a policy in Windows (on the scope)",
       "tftp-server-name (66): the script could not read its value (on the server)",
       "77: the script could not read its value (on the server)",
     ]);

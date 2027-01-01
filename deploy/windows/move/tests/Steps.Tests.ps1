@@ -54,10 +54,19 @@ Describe 'The wrong place, and what the silence must not hit' {
   It 'but Silence does not' { Use-Server W2; $r = M Silence -Go; Check ($r -like 'THROWN*on W1*' -and (Serving) -eq 'W1 W2') $r }
   It 'a STOP in Look, and no silence: <what>' -ForEach @(
     @{ what = 'IPv6 or a multicast'; make = { $w.W2.v6 = [pscustomobject]@{ State = 'Active' } } }
-    @{ what = 'policy'; make = { $w.W2.policy = 1 } }
+    @{ what = 'W2 has the policy "Phones" on the scope, with an address range of its own'; make = { $w.W2.policy = Pol 'Phones' 'scope' @() '192.0.2.150' } }
+    @{ what = 'W2 has the policy "Phones" on the scope, with an address range and a lease time of its own'; make = { $w.W2.policy = Pol 'Phones' 'scope' @(Opt 66 'boot') '192.0.2.150' '02:00:00' } }
+    @{ what = 'W1 has the policy "Phones" on the server, with a lease time of its own'; make = { $w.W1.policy = Pol 'Phones' 'server' @(Opt 51 '7200') } }
+    @{ what = 'W1 has the policy "Phones" on the server, with DNS settings of its own: [^\n]*If nobody needs it, take it away or turn it off in the DHCP console, under Policies\. Else this network cannot move yet'; make = { $w.W1.policy = Pol 'Phones' 'server' @(Opt 81 '52') } }
     @{ what = 'filter list'; make = { $w.W2.filter = $true } }
     @{ what = 'the clock of W2 is 10800 seconds'; make = { $w.W2.skew = 10800 } }) {
     $null = M Fence -Go; & $make; $r = (M Look) + (M Silence -Go); Check ($r -match "STOP, [^\n]*$what" -and $r -match 'THROWN' -and (Serving) -eq 'W1 W2') $r }
+  It 'a policy that <what> stops nothing, and Look says <says>' -ForEach @(
+    @{ what = 'gives only options'; says = 'so in one line'; line = 'W1 and W2: the policy "Phones" on the scope\. Windows gives its devices other options \(66, 67\), and Tenko will not'; make = { $w[$s].policy = Pol 'Phones' 'scope' @((Opt 66 'boot'), (Opt 67 'x.efi'), (Opt 67 'y.efi' 'MSFT')) } }
+    @{ what = 'Windows has made for the option of a user class'; says = 'so in one line'; line = 'W1 and W2: the policy "guests" on the server\. Windows gives its devices other options \(66\), and Tenko will not'; make = { $w[$s].opt += Opt 66 'boot' $null 'server' 'guests' } }
+    @{ what = 'is turned off'; says = 'nothing of it'; make = { $w[$s].policy = Pol 'Phones' 'scope' @(Opt 66 'boot') '192.0.2.150' '02:00:00' $false } }
+    @{ what = 'does nothing, as the one that Windows leaves behind when its option is taken away,'; says = 'nothing of it'; make = { $w[$s].policy = Pol 'guests' 'server' } }) {
+    Leases { Row 192.0.2.101 $a 20 }; foreach ($s in 'W1', 'W2') { & $make }; $null = M Fence -Go; $r = M Look; $r | Should -Not -Match 'STOP'; @($r -split "`r?`n" -match 'policy') -join "`n" | Should -Match "^$line$"; M Silence -Go | Should -Match 'silent since' }
   It 'options: whole, from both servers, and a raw 43 on a line of its own' {
     $w.W2.opt += Opt 121 (1..13); foreach ($s in 'W1', 'W2') { $w[$s].opt += (Opt 43 @('0x01', '0x04', '0xC0', '0x00', '0x02', '0x07')), (Opt 43 '0x09' 'MSFT') }
     $r = M Look; Check ($r -match '0x01 0x04 0xC0 0x00 0x02 0x07' -and $r -match 'STOP, an option on W2 alone: scope: 121 o121 = 1 2 3 4 5 6 7 8 9 10 11 12 13' -and @([regex]::Matches($r, 'RAW OPTION 43')).Count -eq 1) $r }

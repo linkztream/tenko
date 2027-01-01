@@ -113,7 +113,7 @@
       </unit>
       <unit id="dhcp.windows.reason.class">
         <notes><note category="description">Why an option is not carried over.</note></notes>
-        <segment><source>only for devices of a certain class</source><target>gäller bara enheter av en viss klass</target></segment>
+        <segment><source>only for some devices, by a class or a policy in Windows</source><target>gäller bara vissa enheter, genom en klass eller en princip i Windows</target></segment>
       </unit>
       <unit id="dhcp.windows.reason.reservation">
         <notes><note category="description">Why an option is not carried over.</note></notes>

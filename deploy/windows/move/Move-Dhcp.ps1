@@ -136,10 +136,22 @@ function Wait-Pair($names) {      # on is not serving: a server that starts whil
     if (-not $end) { "$(Now) $s MAY ANSWER NOBODY: its pair is still $is. The runbook, 'One server is dead'" }
   }
 }
+function Get-Policy {      # the policies that are on and do something, of every server. Windows leaves one that does nothing behind when its option is taken away. What it gives is asked for by its name: -All does not show it (measured)
+  foreach ($s in $servers) { foreach ($level in 'server', 'scope') {
+    $by = @{ ComputerName = $s }; if ($level -eq 'scope') { $by.ScopeId = $Scope }
+    foreach ($p in @(Get-DhcpServerv4Policy @by | Where-Object { $_.Enabled })) {
+      $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
+      $own = @(if ($level -eq 'scope' -and (Get-DhcpServerv4PolicyIPRange @by -Name $p.Name)) { 'an address range' }; if ($codes -contains 51 -or "$($p.LeaseDuration)" -notin '', '00:00:00') { 'a lease time' }; if ($codes -contains 81) { 'DNS settings' }) -join ' and '
+      if ($own -or $codes) { [pscustomobject]@{ Server = $s; Level = $level; Codes = $codes; Own = $own; Text = "the policy `"$($p.Name -replace '[\p{C}\p{Zl}\p{Zp}]', ' ')`" on the $level" } }
+    } } }
+}
+function Show-Policy {      # one that only gives options stops nothing: one line, for both servers when it is on both
+  foreach ($g in (Group-On @(Get-Policy | Where-Object { -not $_.Own } | Select-Object Server, @{ n = 'Text'; e = { "$($_.Text). Windows gives its devices other options ($($_.Codes -join ', ')), and Tenko will not" } }) 'Text').Values) { "$(@($g | ForEach-Object { $_.Server }) -join ' and '): $($g[0].Text)" }
+}
 function Get-Unfit {      # what the silence hits too, and what Tenko would not do the same
+  Get-Policy | Where-Object { $_.Own } | ForEach-Object { "$($_.Server) has $($_.Text), with $($_.Own) of its own: Tenko would not do the same. If nobody needs it, take it away or turn it off in the DHCP console, under Policies. Else this network cannot move yet" }
   foreach ($s in $servers) {
     if (@(Get-DhcpServerv6Scope -ComputerName $s) + @(Get-DhcpServerv4MulticastScope -ComputerName $s) | Where-Object { $_ -and "$($_.State)" -ne 'InActive' }) { "$s has an IPv6 or a multicast scope: the silence hits it too" }
-    if (@(Get-DhcpServerv4Policy -ComputerName $s) + @(Get-DhcpServerv4Policy -ComputerName $s -ScopeId $Scope)) { "$s has a policy: Tenko would not do the same" }
     $f = Get-DhcpServerv4FilterList -ComputerName $s; if ($f.Allow -or $f.Deny) { "$s has a filter list on: Tenko would not do the same" }
     $off = (Get-Service67 $s).Off; if ([math]::Abs($off) -gt 60) { "the clock of $s is $off seconds from this machine's: the end of a lease cannot be judged" }
   }
@@ -181,7 +193,7 @@ function Get-Option($s) {      # one line for each option of the server, the sco
     "$($l.On): $($o.OptionId) $($o.Name)$(if ($o.VendorClass) { ", vendor class $($o.VendorClass)" })$(if ($o.UserClass) { ", user class $($o.UserClass)" }) = $($o.Value -join ' ')" } } }
 }
 function Show-Look {
-  Get-Unfit | ForEach-Object { "STOP, $_" }
+  Get-Unfit | ForEach-Object { "STOP, $_" }; Show-Policy
   foreach ($s in $servers) {
     $x = Get-Service67 $s; $c = @(Get-Card $s)
     "$(Now) ${s}: service $($x.Status), $($x.Start); clock $($x.Off) s from this machine's; pair $(Get-State $s); lease $((Get-Pool $s).Lease); conflict detection $((Get-DhcpServerSetting -ComputerName $s).ConflictDetectionAttempts)"
@@ -701,6 +713,7 @@ function Read-Option($look) {      # the options that every device of the networ
     $by = @{}; if ($level -eq 'scope') { $by.ScopeId = $Scope }
     foreach ($o in @(Get-DhcpServerv4OptionValue -ComputerName $here -All @by) | Where-Object { $_ -and $_.OptionId -ne 81 }) {
       if ($o.VendorClass -or $o.UserClass) { $left["$($o.OptionId) $level class"] = 1 } elseif ($o.OptionId -ne 51) { $plain["$($o.OptionId)"] = $o, $level } } }
+  Get-Policy | ForEach-Object { foreach ($c in $_.Codes) { $left["$c $($_.Level) class"] = 1 } }
   $options = @(foreach ($code in $plain.Keys) {
     $o, $level = $plain[$code]; $d = $def[$code]; $type = "$($o.Type)"; $v = @($o.Value | ForEach-Object { "$_" }); $hex = ''; $why = $(if ($type -in 'BinaryData', 'EncapsulatedData') { 'binary' } else { 'unreadable' })
     # a value can be of another type than its definition, and is sent as it was (measured): BinaryData is the octets themselves. One without a type, a list of texts, and an address that is none, cannot be told
@@ -722,7 +735,7 @@ function Write-Prepare($look, $name) {      # the file for Tenko's page "Move fr
 function Show-TenkoSide($look, $name) {
   $no = Write-Prepare $look $name; $begin = $(if ($no) { "tenko-prepare.json is not written: $no. Do points 1 and 2 by hand." } else { 'Tenko 0.0.20 or later: DHCP, Scopes, Move from Windows, choose tenko-prepare.json. It does points 1 and 2.' })
   $n = $(if ("$($look.Lines)" -match '(\d+) devices, in pins-preview') { $Matches[1] }); $f = "$dir\tenko-side.txt"
-  $options = @($look.Lines | Where-Object { $_ -match '^  (server|scope|reservation \S+): (\d+) ' -and $Matches[2] -notin '51', '81' } | ForEach-Object { $_.Trim() }); if (-not $options) { $options = 'none' }
+  $options = @($look.Lines | Where-Object { $_ -match '^  (server|scope|reservation \S+): (\d+) ' -and $Matches[2] -notin '51', '81' } | ForEach-Object { $_.Trim() } | Select-Object -Unique); if (-not $options) { $options = 'none' }
   $text = @"
 IN TENKO, BEFORE THE EVENING (also in $f)
 Nodes, This controller: the role DHCP must be ticked. Else tick it, Save roles: Tenko restarts.
@@ -791,8 +804,8 @@ function Show-Silent($since, $n, $lines) {      # $since: when the step began. T
   Say @"
  1. In Tenko, Import: $dir\evening\pins.csv
     It must say to create + unchanged = $n, and to update 0. Then Apply.
-    To update are only devices that you have reserved in Tenko yourself since the last evening?
-    Take their rows out of the file, for Tenko has them, and import it again.
+    Devices that you have reserved in Tenko yourself since the last evening may stand at "to
+    update": take their rows out of the file, for Tenko has them, and import it again.
  2. DHCP, Scopes, $Scope/$Prefix, Settings: tick "Serve clients". Save.
  3. Turn the network of two devices off and on. BOTH must appear in Tenko, DHCP, Leases.
     An address on the device itself proves nothing.
@@ -925,7 +938,7 @@ function Step-Guide {
   if ($partner -and $(try { Test-Path -LiteralPath (At $partner) } catch { $false }) -and (Show-Off)) { return }      # its folder cannot be read: nobody knows that no move is open
   $found = Read-Network; $plan = Get-Plan $found
   if (-not $plan -and $agreed -ne "$Scope/$Prefix $($found.Partner)") {
-    Say "This prepares only. Every device keeps its address.`nNetwork $Scope/$Prefix `"$($found.Name)`", $((Resolve-Row @(Get-Row)).Keep.Count) devices. Windows servers: $here (this one) and $($found.Partner)."
+    Say "This prepares only. Every device keeps its address.`nNetwork $Scope/$Prefix `"$($found.Name)`", $((Resolve-Row @(Get-Row)).Keep.Count) devices. Windows servers: $here (this one) and $($found.Partner)."; Show-Policy | ForEach-Object { Say "${_}: see the page." }
     if ((Ask 'Are these the network and the two servers? [y/N]') -ne 'y') { Say 'Nothing is changed.'; return }
     $script:agreed = "$Scope/$Prefix $($found.Partner)"
   }

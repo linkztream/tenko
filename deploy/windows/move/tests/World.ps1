@@ -23,6 +23,10 @@ $global:own = [Security.Principal.WindowsIdentity]::GetCurrent()
 function global:Row($ip, $client, $min, $state = 'Active') { [pscustomobject]@{ IPAddress = [ipaddress]$ip; ClientId = $client; AddressState = $state; LeaseExpiryTime = (Get-Date).AddMinutes($min); HostName = "h$ip"; Name = "r$ip" } }
 # at: 'server', 'scope' or the address of a reservation; without it 6 is the server's and every other the scope's. type: the value's own, without it that of the definition; 'none': Windows names none
 function global:Opt($id, $value, $vendor, $at, $user = '', $type) { [pscustomobject]@{ OptionId = $id; Name = "o$id"; Type = $type; Value = $value; VendorClass = $vendor; UserClass = $user; At = $(if ($at) { $at } elseif ($id -eq 6) { 'server' } else { 'scope' }) } }
+# Measured: a policy stands on the server or on the scope, and is read only there. Neither its object nor -All shows what it gives: its range and its options are asked for by its name
+function global:Pol($name, $at = 'scope', [object[]]$opt = @(), $range, $lease = '00:00:00', [bool]$on = $true) { [pscustomobject]@{ Name = $name; At = $at; Opt = $opt; Range = $range; LeaseDuration = [timespan]$lease; Enabled = $on } }
+# and for the option of a user class Windows makes one by itself, with the name of the class and at the option's level
+function global:Get-Pol($x, $at) { $own = @($x.policy | Where-Object { $_ -and $_.At -eq $at }); $own; $x.opt | Where-Object { $_.UserClass -and $_.At -eq $at -and $own.Name -notcontains $_.UserClass } | ForEach-Object { $_.UserClass } | Select-Object -Unique | ForEach-Object { Pol $_ $at } }
 function global:Def($id, $type, [bool]$many, $vendor = '') { [pscustomobject]@{ OptionId = $id; Name = "o$id"; Type = $type; MultiValued = $many; VendorClass = $vendor } }
 function global:Folder($s) { "$global:Root\$s\Program Files\TenkoMove" }
 function global:Get-Short { "powershell -NoProfile -ExecutionPolicy Bypass -File `"$(Folder $env:COMPUTERNAME)\Move-Dhcp.ps1`"" }      # the short line of the server that this machine is now
@@ -124,10 +128,12 @@ function global:Add-DhcpServerv4ExclusionRange { param($ComputerName, $ScopeId, 
 function global:Remove-DhcpServerv4ExclusionRange { param($ComputerName, $ScopeId, $StartRange, $EndRange) Alive; $x = Srv $ComputerName; $x.out = @($x.out | Where-Object { $_.StartRange -ne "$StartRange" }); Changed "let in $ComputerName" }
 function global:Get-DhcpServerSetting { param($ComputerName) [pscustomobject]@{ ConflictDetectionAttempts = 0 } }
 function global:Get-DhcpServerv4DnsSetting { param($ComputerName, $ScopeId) [pscustomobject]@{ DynamicUpdates = (Srv $ComputerName).names; NameProtection = $true; DeleteDnsRROnLeaseExpiry = $true } }
-function global:Get-DhcpServerv4Policy { param($ComputerName, $ScopeId) if ($x = (Srv $ComputerName).policy) { $x } }
+function global:Get-DhcpServerv4Policy { param($ComputerName, $ScopeId) Get-Pol (Srv $ComputerName) $(if ($ScopeId) { 'scope' } else { 'server' }) | Select-Object Name, LeaseDuration, Enabled }
+function global:Get-DhcpServerv4PolicyIPRange { param($ComputerName, [Parameter(Mandatory)]$ScopeId, $Name) $p = @(Get-Pol (Srv $ComputerName) 'scope' | Where-Object { $_.Name -eq $Name }); if (-not $p) { throw "Failed to get the policy $Name in $ScopeId" }; if ($p[0].Range) { [pscustomobject]@{ Name = $Name; StartRange = [ipaddress]$p[0].Range; EndRange = [ipaddress]$p[0].Range } } }
 function global:Get-DhcpServerv4FilterList { param($ComputerName) [pscustomobject]@{ Allow = (Srv $ComputerName).filter; Deny = $false } }
-function global:Get-DhcpServerv4OptionValue { param($ComputerName, $ScopeId, $ReservedIP, [switch]$All) $at = $(if ($ReservedIP) { "$ReservedIP" } elseif ($ScopeId) { 'scope' } else { 'server' })
-  foreach ($o in (Srv $ComputerName).opt) { if ($o.At -eq $at) { $o = $o.PSObject.Copy(); if ($o.Type -eq 'none') { $o.Type = '' } elseif (-not $o.Type) { $o.Type = @($global:defs | Where-Object { $_.OptionId -eq $o.OptionId -and -not $_.VendorClass })[0].Type }; $o } } }
+function global:Get-DhcpServerv4OptionValue { param($ComputerName, $ScopeId, $ReservedIP, $PolicyName, [switch]$All) $at = $(if ($ReservedIP) { "$ReservedIP" } elseif ($ScopeId) { 'scope' } else { 'server' }); $x = Srv $ComputerName; $rows = @($x.opt | Where-Object { $_.At -eq $at })
+  if ($PolicyName) { $p = @(Get-Pol $x $at | Where-Object { $_.Name -eq $PolicyName }); if (-not $p) { throw "Failed to get the policy $PolicyName" }; $rows = @($p[0].Opt) + @($rows | Where-Object { $_.UserClass -eq $PolicyName }) }
+  foreach ($o in $rows) { if ($o) { $o = $o.PSObject.Copy(); if ($o.Type -eq 'none') { $o.Type = '' } elseif (-not $o.Type) { $o.Type = @($global:defs | Where-Object { $_.OptionId -eq $o.OptionId -and -not $_.VendorClass })[0].Type }; $o } } }
 function global:Get-DhcpServerv4OptionDefinition { param($ComputerName, $OptionId, $VendorClass, [switch]$All) $null = Srv $ComputerName; $global:defs | Where-Object { $All -or -not $_.VendorClass } }
 
 # ---- the network, the services, the clean-up, the rights
