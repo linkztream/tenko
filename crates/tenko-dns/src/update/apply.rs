@@ -54,13 +54,15 @@
 //! use, or a prerequisite or an operation of the type DHCID. A DHCP server sends that for a
 //! client's name (RFC 4703 section 5), and a client can call itself `*`.
 //!
-//! **A zone copied without a key.** In a zone with Kerberos settings that some client may
-//! transfer without a TSIG key ([`access::copied_without_a_key`]), an update from anybody but a
-//! privileged principal that adds a record of another type than [`COPIED_TYPES`], or one that
-//! fits in no ordinary message of a transfer ([`ordinary_rdata`]), is REFUSED as a whole with
-//! `dns.update.record_type`, after the prerequisites and before the first operation: a Windows
-//! DNS server, which copies without a key, drops the whole zone over one record of a type that it
-//! does not know, and whether it takes a larger message was not measured. Deletions pass.
+//! **The copies of the zone.** In a zone with Kerberos settings, an update from anybody but a
+//! privileged principal that adds a record which a copy may not take is REFUSED as a whole with
+//! `dns.update.record_type`, after the prerequisites and before the first operation. In every such
+//! zone that is a record that does not fit in a DNS message beside the longest signature
+//! ([`largest_rdata`]): it ends the transfers of the zone. Where some client may transfer the zone
+//! without a TSIG key ([`access::copied_without_a_key`]) it is also one of another type than
+//! [`COPIED_TYPES`], and one that fits in no ordinary message of a transfer: a Windows DNS server,
+//! which copies without a key, drops the whole zone over one record of a type that it does not
+//! know, and whether it takes a larger message was not measured. Deletions pass.
 //!
 //! **Ownership** (identity plan section 3.6, DNS-28). In a zone whose ownership rules are on
 //! ([`super::policy::ownership_on`]) the planner decides, before the first operation of an
@@ -116,7 +118,11 @@ use super::{
     policy::{self, Refusal, UpdateProfile},
     prereq::{self, Records, Unmet},
 };
-use crate::xfr::{access, message::ordinary_rdata};
+use crate::wire::MAX_MESSAGE_LEN;
+use crate::xfr::{
+    access,
+    message::{MAX_TRANSFER_MESSAGE, largest_rdata},
+};
 use crate::zone::{
     JournalLimits, Planned, ZoneError, ZoneResult, ZoneService,
     import::claim::is_address_tree,
@@ -652,25 +658,39 @@ impl Planner<'_> {
         }
     }
 
-    /// Why a copy of the zone may not take the first such record that `item` adds, where that
-    /// refuses the update: its type, or its size. Only such a record costs a read of the access
-    /// lists.
+    /// Why a copy of the zone may not take a record that `item` adds, where that refuses the
+    /// update: a signed message may not hold it, or, where a copy needs no key, its type or an
+    /// ordinary message's size. Only the last two cost a read of the access lists.
     fn unfit_for_a_copy(&self, item: &Item<'_>) -> ZoneResult<Option<String>> {
         if self.zone.update.kerberos.is_none() || self.is_privileged(&item.signer) {
             return Ok(None);
         }
-        let Some(reason) = item.message.updates.iter().find_map(|op| {
-            let Update::Add { name, rtype, rdata, .. } = op else {
-                return None;
-            };
-            let (len, most) = (rdata.as_bytes().len(), ordinary_rdata(&self.zone.name, name));
+        let added = || {
+            item.message.updates.iter().filter_map(|op| match op {
+                Update::Add {
+                    name, rtype, rdata, ..
+                } => Some((name, rtype, rdata.as_bytes().len())),
+                _ => None,
+            })
+        };
+        // In a scan of its own: it holds in every zone, the reasons below where a copy needs no key.
+        for (name, rtype, len) in added() {
+            let most = largest_rdata(MAX_MESSAGE_LEN, &self.zone.name, name);
+            if len > most {
+                return Ok(Some(format!(
+                    "too large for a zone transfer: {rtype} of {len} octets at {name}; it ends each transfer of the zone whose signature leaves no room for it in a DNS message; make it shorter, at most {most} octets"
+                )));
+            }
+        }
+        let Some(reason) = added().find_map(|(name, rtype, len)| {
+            let most = largest_rdata(MAX_TRANSFER_MESSAGE, &self.zone.name, name);
             if !COPIED_TYPES.contains(rtype) {
                 Some(format!(
                     "needs a privileged principal: {rtype} at {name}; a client may copy the zone without a TSIG key, and a Windows DNS server drops the whole zone over a record of a type that it does not know; if none copies the zone, require a TSIG key for its transfers"
                 ))
             } else if len > most {
                 Some(format!(
-                    "needs a privileged principal: {rtype} of {len} octets at {name}; a client may copy the zone without a TSIG key, and it is not known that a Windows DNS server takes a record of more than {most} octets there; make the record shorter, or if none copies the zone, require a TSIG key for its transfers"
+                    "needs a privileged principal: {rtype} of {len} octets at {name}; a client may copy the zone without a TSIG key, and a record of more than {most} octets there needs a message larger than the ordinary ones, which a Windows DNS server was not tested with; make the record shorter, or if none copies the zone, require a TSIG key for its transfers"
                 ))
             } else {
                 None

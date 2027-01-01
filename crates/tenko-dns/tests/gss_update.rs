@@ -4444,58 +4444,98 @@ async fn a_large_record_that_an_update_brings_reaches_every_secondary() {
     }
 }
 
-/// The largest record that a DNS message brings in an update goes out again to the key that
-/// signed it, the longest key name with the longest signature.
+/// Where a copy needs a key too, an ordinary signer adds no record that a signed message of a
+/// transfer may not hold, whatever its type and what the update adds before it. The largest that
+/// it adds goes out beside the longest signature, also to a client that writes the zone's name in
+/// capitals. A privileged principal, and a zone without Kerberos settings, are as before.
 #[tokio::test]
-async fn the_largest_record_that_a_key_brings_reaches_its_secondary() {
-    let open = open(Ownership::None, UpdateProfile::Standard).await;
+async fn no_ordinary_signer_adds_a_record_that_ends_a_signed_transfer() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    open.let_addresses_in().await;
     let label = "k".repeat(63);
     let longest = name(&format!("{label}.{label}.{label}.{}", "k".repeat(61)));
-    let zones = &open.lab.zones;
     let new = NewKey {
         name: longest.clone(),
         algorithm: TsigAlgorithm::HmacSha512,
         secret: None,
         description: None,
     };
-    let created = zones.create_key(&cx(), new).await.expect("key");
+    let created = open.lab.zones.create_key(&cx(), new).await.expect("key");
     let secret = tenko_dns::zone::encoding::base64_decode(created.secret.as_str()).expect("b64");
-    let key = Arc::new(TsigKey::new(&longest, TsigAlgorithm::HmacSha512, &secret));
+    let key = TsigKey::new(&longest, TsigAlgorithm::HmacSha512, &secret);
     let entry = AclEntry::Key {
         name: longest,
         deny: false,
     };
-    let list = open.let_copy(vec![entry], true).await;
-    let allow = |update: &mut UpdatePolicy| update.allowed.push(list);
-    open.bench().set_policy(allow).await;
+    open.let_copy(vec![entry], true).await;
     open.lab.indexed().await;
-    let server = open.serve().await;
-    let before = held(&open).await;
 
-    // The header, the zone, the owner with its pointer, the fixed part, and the signature.
-    let most = MAX_MESSAGE_LEN - 12 - (19 + 4) - 7 - 10 - (255 + 10 + 13 + 16 + 64);
-    let data = tenko_core::dns::Rdata::from_data(&support::txt_of(most));
-    let (mut update, mut request) = (Vec::new(), Vec::new());
-    let owner = b"\x04pc01\xc0\x0c";
-    push_record(&mut update, owner, 16, CLASS_IN, 300, data.as_bytes());
-    let none: &[u8] = &[];
-    write_request(
+    let (bench, at) = (open.bench(), format!("pc01.{ZONE}"));
+    // Beside the signature: the header, the question, the owner and the fixed part of a record.
+    let most = MAX_MESSAGE_LEN - TSIG_ROOM - 12 - (19 + 4) - (24 + 10);
+    let (largest, larger) = (support::txt_of(most), support::txt_of(most + 1));
+    let other = RecordData::Unknown {
+        rtype: Rtype(65_280),
+        data: tenko_core::serde_util::HexBytes(vec![7; most + 1]),
+    };
+    for by in [
+        open.account(),
+        open.proxy(),
+        open.keyed(),
+        Sender::unsigned("192.0.2.10"),
+    ] {
+        for ops in [
+            Ops::default().add(&at, &larger),
+            Ops::default().add(&at, &other),
+            Ops::default().add(&at, &an_https(1)).add(&at, &larger),
+        ] {
+            let before = (bench.rows().await, open.serials().await);
+            open.refusals();
+            let got = bench.send(&by, &ops).await;
+            let drafts = open.refusals();
+            assert!(got.refused(), "{}: {got:?}", by.what);
+            let reason = audited_reason(&drafts, &by, TYPE_REFUSED, &at).expect("audited");
+            assert!(reason.starts_with(&got.text), "{reason}");
+            let size = format!("of {} octets", most + 1);
+            assert!(got.text.contains(&size), "{reason}");
+            assert!(
+                reason.contains(&format!("at most {most} octets")),
+                "{reason}"
+            );
+            let after = (bench.rows().await, open.serials().await);
+            assert!(after == before, "{}: a row moved", by.what);
+        }
+    }
+
+    let got = bench
+        .send(&open.account(), &Ops::default().add(&at, &largest))
+        .await;
+    assert_eq!(got.rcode, 0, "{got:?}");
+    let mut request = Vec::new();
+    xfr::message::write_request(
         &mut request,
         1,
-        &name(ZONE).to_wire(),
-        (0, none),
-        (1, &update),
+        0,
+        &as_sent(&ZONE.to_uppercase()),
+        252,
+        None,
     );
-    let mut signer = Signer::request(Arc::clone(&key));
+    let mut signer = Signer::request(Arc::new(key));
     assert!(signer.sign(&mut request, now(), 0, &[], MAX_MESSAGE_LEN));
-    assert_eq!(request.len(), MAX_MESSAGE_LEN);
-    let answer = open.path.answer(&request, &conn("192.0.2.200")).await;
-    assert_eq!(read(&answer.expect("an answer")), NOERROR);
+    let mut answers = open.transfers().stream(request, conn("192.0.2.9"), false);
+    let mut records = Vec::new();
+    while let Some(message) = answers.recv().await {
+        records.extend(read_answer(&message).expect("an answer").answers);
+    }
+    let largest = tenko_core::dns::Rdata::from_data(&largest);
+    assert!(records.iter().any(|record| record.rdata == largest));
+    assert_eq!(records.last().map(|last| last.rtype), Some(Rtype::SOA));
 
-    let (zone, added) = copies(&server, Some(&key), &before).await;
-    assert!(zone == stored(&open).await, "the copy is another zone");
-    assert_eq!(added.last().map(|last| &last.rdata), Some(&data));
-    server.stop().await;
+    let ops = Ops::default().add(&format!("dc01.{ZONE}"), &larger);
+    assert_eq!(bench.send(&open.controller(), &ops).await.rcode, 0);
+    open.set_kerberos(None).await;
+    let ops = Ops::default().add(&format!("new.{ZONE}"), &larger);
+    assert_eq!(bench.send(&open.keyed(), &ops).await.rcode, 0);
 }
 
 /// The list as it stands now decides: a record from before it opened stays, its owner no more

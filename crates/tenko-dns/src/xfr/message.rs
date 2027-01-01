@@ -25,12 +25,12 @@ pub const MAX_TRANSFER_MESSAGE: usize = 16 * 1024;
 /// algorithm name and a 64-octet MAC).
 pub const TSIG_ROOM: usize = 255 + 10 + 13 + 10 + 64 + 6 + 6;
 
-/// The most octets of data with which a record at `owner` fits in an ordinary message of a
-/// transfer of `zone`, whoever asks: beside the longest signature, and with the owner whole, as
-/// where the question has the zone's name in other letter case.
-pub fn ordinary_rdata(zone: &DnsName, owner: &DnsName) -> usize {
+/// The most octets of data with which a record at `owner` fits in a message of at most `message`
+/// octets of a transfer of `zone`, whoever asks: beside the longest signature, and with the owner
+/// whole, as where the question has the zone's name in other letter case.
+pub fn largest_rdata(message: usize, zone: &DnsName, owner: &DnsName) -> usize {
     let (question, record) = (zone.wire_len() + 4, owner.wire_len() + 10);
-    MAX_TRANSFER_MESSAGE - TSIG_ROOM - HEADER_LEN - question - record
+    message - TSIG_ROOM - HEADER_LEN - question - record
 }
 
 /// The opcode of a query.
