@@ -143,17 +143,17 @@ function Wait-Pair($names) {      # on is not serving: a server that starts whil
     if (-not $end) { "$(Now) $s MAY ANSWER NOBODY: its pair is still $is. The runbook, 'One server is dead'" }
   }
 }
-function Get-Policy {      # the policies that are on and do something, of every server. Windows leaves one that does nothing behind when its option is taken away. What it gives is asked for by its name, which each of its rows then has: -All alone does not show it (measured)
+function Get-Policy {      # the policies that are on and do something, of every server. Windows leaves one that does nothing behind when its option is taken away. What it gives is asked for by its name: -All alone does not show it (measured)
   foreach ($s in $servers) { foreach ($level in 'server', 'scope') {
-    $by = @{ ComputerName = $s }; if ($level -eq 'scope') { $by.ScopeId = $Scope }
+    $by = @{ ComputerName = $s }; if ($level -eq 'scope') { $by.ScopeId = $Scope; if ((Get-DhcpServerv4Scope @by).ActivatePolicies -eq $false) { continue } }      # all of the scope turned off at once. What the same switch of the server does to a scope is not documented, so that one is not asked
     foreach ($p in @(Get-DhcpServerv4Policy @by | Where-Object { $_.Enabled })) {
-      $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | Where-Object { $_.PolicyName } | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
+      $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
       $own = @(if ($level -eq 'scope' -and (Get-DhcpServerv4PolicyIPRange @by -Name $p.Name)) { 'an address range' }; if ($codes -contains 51 -or "$($p.LeaseDuration)" -notin '', '00:00:00') { 'a lease time' }; if ($codes -contains 81) { 'DNS settings' }) -join ' and '
       if ($own -or $codes) { [pscustomobject]@{ Server = $s; Level = $level; Codes = $codes; Own = $own; Text = "the policy `"$($p.Name -replace '[\p{C}\p{Zl}\p{Zp}]', ' ')`" on the $level" } }
     } } }
 }
-function Show-Policy {      # one that only gives options stops nothing: one line, for both servers when it is on both
-  foreach ($g in (Group-On @(Get-Policy | Where-Object { -not $_.Own } | Select-Object Server, @{ n = 'Text'; e = { "$($_.Text). Windows gives its devices other options ($($_.Codes -join ', ')), and Tenko will not" } }) 'Text').Values) { "$(@($g | ForEach-Object { $_.Server }) -join ' and '): $($g[0].Text)" }
+function Show-Policy {      # one that only gives options stops nothing
+  Get-Policy | Where-Object { -not $_.Own } | ForEach-Object { "$($_.Server): $($_.Text). Windows gives its devices other options ($($_.Codes -join ', ')), and Tenko will not" }
 }
 function Get-Unfit {      # what the silence hits too, and what Tenko would not do the same
   Get-Policy | Where-Object { $_.Own } | ForEach-Object { "$($_.Server) has $($_.Text), with $($_.Own) of its own: Tenko would not do the same. If nobody needs it, take it away or turn it off in the DHCP console, under Policies. Else this network cannot move yet" }

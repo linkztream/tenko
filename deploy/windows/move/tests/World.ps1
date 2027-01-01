@@ -23,7 +23,7 @@ $global:own = [Security.Principal.WindowsIdentity]::GetCurrent()
 function global:Row($ip, $client, $min, $state = 'Active') { [pscustomobject]@{ IPAddress = [ipaddress]$ip; ClientId = $client; AddressState = $state; LeaseExpiryTime = (Get-Date).AddMinutes($min); HostName = "h$ip"; Name = "r$ip" } }
 # at: 'server', 'scope' or the address of a reservation; without it 6 is the server's and every other the scope's. type: the value's own, without it that of the definition; 'none': Windows names none
 function global:Opt($id, $value, $vendor, $at, $user = '', $type) { [pscustomobject]@{ OptionId = $id; Name = "o$id"; Type = $type; Value = $value; VendorClass = $vendor; UserClass = $user; At = $(if ($at) { $at } elseif ($id -eq 6) { 'server' } else { 'scope' }) } }
-# Measured: a policy stands on the server or on the scope, and is read only there. Neither its object nor -All shows what it gives: its range and its options are asked for by its name
+# Measured: a policy stands on the server or on the scope, and is read only there. Neither its object nor -All shows what it gives: its range and its options are asked for by its name. Not measured: that a row has that name with -All too, so it has none here
 function global:Pol($name, $at = 'scope', [object[]]$opt = @(), $range, $lease = '00:00:00', [bool]$on = $true) { [pscustomobject]@{ Name = $name; At = $at; Opt = $opt; Range = $range; LeaseDuration = [timespan]$lease; Enabled = $on } }
 # and for the option of a user class Windows makes one by itself, with the name of the class and at the option's level
 function global:Get-Pol($x, $at) { $own = @($x.policy | Where-Object { $_ -and $_.At -eq $at }); $own; $x.opt | Where-Object { $_.UserClass -and $_.At -eq $at -and $own.Name -notcontains $_.UserClass } | ForEach-Object { $_.UserClass } | Select-Object -Unique | ForEach-Object { Pol $_ $at } }
@@ -133,7 +133,7 @@ function global:Get-DhcpServerv4PolicyIPRange { param($ComputerName, [Parameter(
 function global:Get-DhcpServerv4FilterList { param($ComputerName) [pscustomobject]@{ Allow = (Srv $ComputerName).filter; Deny = $false } }
 function global:Get-DhcpServerv4OptionValue { param($ComputerName, $ScopeId, $ReservedIP, $PolicyName, [switch]$All) $at = $(if ($ReservedIP) { "$ReservedIP" } elseif ($ScopeId) { 'scope' } else { 'server' }); $x = Srv $ComputerName; $rows = @($x.opt | Where-Object { $_.At -eq $at })
   if ($PolicyName) { $p = @(Get-Pol $x $at | Where-Object { $_.Name -eq $PolicyName }); if (-not $p) { throw "Failed to get the policy $PolicyName" }; $rows = @($p[0].Opt) + @($rows | Where-Object { $_.UserClass -eq $PolicyName }) }
-  foreach ($o in $rows) { if ($o) { $o = $o.PSObject.Copy(); $o | Add-Member PolicyName "$PolicyName"; if ($PolicyName) { $o.UserClass = '' }; if ($o.Type -eq 'none') { $o.Type = '' } elseif (-not $o.Type) { $o.Type = @($global:defs | Where-Object { $_.OptionId -eq $o.OptionId -and -not $_.VendorClass })[0].Type }; $o } } }
+  foreach ($o in $rows) { if ($o) { $o = $o.PSObject.Copy(); $o | Add-Member PolicyName $(if (-not $All) { "$PolicyName" }); if ($PolicyName) { $o.UserClass = '' }; if ($o.Type -eq 'none') { $o.Type = '' } elseif (-not $o.Type) { $o.Type = @($global:defs | Where-Object { $_.OptionId -eq $o.OptionId -and -not $_.VendorClass })[0].Type }; $o } } }
 function global:Get-DhcpServerv4OptionDefinition { param($ComputerName, $OptionId, $VendorClass, [switch]$All) $null = Srv $ComputerName; $global:defs | Where-Object { $All -or -not $_.VendorClass } }
 
 # ---- the network, the services, the clean-up, the rights
