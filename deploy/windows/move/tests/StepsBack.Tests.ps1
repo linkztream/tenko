@@ -49,6 +49,12 @@ Describe 'also.csv' {
     @{ what = 'semicolons'; text = "address;client`n192.0.2.201;DEV" }, @{ what = 'no first line'; text = '192.0.2.201,DEV' }, @{ what = 'no such address'; text = "address,client`n192.0.2.300,DEV" }
     @{ what = 'another network'; text = "address,client`n198.18.0.9,DEV" }, @{ what = 'the first octet is there'; text = "address,client`n192.0.2.201,01-DEV" }, @{ what = 'half a row'; text = "address,client`n192.0.2.201," }) {
     Evening; $null = M Start -Say -Go; Also $text.Replace('DEV', $d); $global:tick = 0; $r = M Reserve -Say -Go; Check ($r -match 'STOP, also.csv' -and $r -match 'W2 line \d' -and $tick -eq 0) $r }
+  It 'also.csv, <what>: refused by Look with its line and the reason, both before the silence and with the services stopped, and by Reserve; nothing changed' -ForEach @(
+    @{ what = 'the address of a router'; ip = '192.0.2.1' }, @{ what = 'the address of a DNS server'; ip = '192.0.2.53' }, @{ what = 'an address of W1'; ip = '192.0.2.5' }, @{ what = 'an address of W2'; ip = '192.0.2.6' }) {
+    Reset-World; foreach ($s in 'W1', 'W2') { $w[$s].opt = (Opt 3 '192.0.2.1'), (Opt 6 @('198.51.100.53', '192.0.2.53') $null 'server') }; Leases { Row 192.0.2.101 $a 20 }; $null = M Fence -Go
+    $row = "address,client`n192.0.2.203,$c`n$ip,$d"; $says = "STOP, also.csv .*\nW1 line 3: '$([regex]::Escape($ip)),$d'\. it is the address of a router, of a DNS server or of one of the two servers"
+    Also $row; $r = (M Look) + (M Silence -Go); Check ([regex]::Matches($r, $says).Count -eq 2 -and (Serving) -eq 'W1 W2') $r; Also "address,client`n192.0.2.203,$c"; M Silence -Go | Should -Match 'silent since'
+    Also $row; M Look | Should -Match $says; $null = M Start -Say -Go; $global:tick = 0; $r = M Reserve -Say -Go; Check ($r -match $says -and $tick -eq 0) $r }
   It 'also.csv, an address outside the pool: named and left, the others and the cards go on' {
     Evening; $null = M Start -Say -Go; Also "address,client`n192.0.2.9,$d`n192.0.2.203,$c"; $r = (M Reserve -Say -Go) + (M Cards -Say -Go)
     Check ($r -match 'W1 refuses 192.0.2.9' -and $w.W2.res['192.0.2.203'] -eq $c -and (Serving) -eq 'W1 W2') $r }

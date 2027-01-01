@@ -86,8 +86,14 @@ function Close-Evening($s, $as) {      # the cards are on already, so this never
   try { if (Test-Path -LiteralPath "$(At $s)\evening") { Rename-Item -LiteralPath "$(At $s)\evening" -NewName $as }; "$(Now) ${s}: service and cards on, and it is left alone from now on" }
   catch { "$(Now) $s IS ON, but its folder evening cannot be renamed. Close the files in it, then rename it by hand to $as" }
 }
+function Get-Taken {      # what no row of also.csv may name: the routers and the DNS servers of the options, and every address of the two servers
+  @(foreach ($s in $servers) {
+    foreach ($by in @{}, @{ ScopeId = $Scope }) { Get-DhcpServerv4OptionValue -ComputerName $s -All @by | Where-Object { $_.OptionId -in 3, 6 } | ForEach-Object { $_.Value } }
+    On-Server $s { $env:PSModulePath = "$PSHOME\Modules"; Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object { $_.IPAddress } }
+  }) | ForEach-Object { "$_" } | Select-Object -Unique      # new texts: what Windows adds to one that comes from the partner would stand in the note
+}
 function Get-Also {      # also.csv: the devices that got an address while Tenko served. A bad row stops the step before anything is changed
-  $rows = @{}; $bad = @(); $say = @()
+  $rows = @{}; $bad = @(); $say = @(); $taken = $(if ($open) { $open[0].Note.taken } else { Get-Taken })      # while an evening is open the options cannot be read: the note has them
   foreach ($s in @($all | ForEach-Object { $_.Name })) {
     $f = "$(At $s)\also.csv"; $n = 0; $count = 0; $head = $false
     if (-not (Test-Path -LiteralPath $f)) { $say += "also.csv on ${s}: there is no such file, 0 devices"; continue }
@@ -96,6 +102,7 @@ function Get-Also {      # also.csv: the devices that got an address while Tenko
       $a, $c = @("$line,".Replace('"', '').Split(',') | ForEach-Object { $_.Trim().ToLower().Replace(':', '-') })[0, 1]
       if (-not $head) { $head = $true; if ("$a,$c" -ne 'address,client') { $bad += "$s line ${n}: '$line'. The first line is address,client with a comma" }; continue }
       $why = $(if ($a -notmatch '^\d+(\.\d+){3}$' -or "$($a -as [ipaddress])" -ne $a -or (Net $a) -ne (ToInt $Scope)) { "no address of $Scope/$Prefix" }
+        elseif ($taken -contains $a) { 'it is the address of a router, of a DNS server or of one of the two servers' }
         elseif ($c -notmatch '^([0-9a-f]{2}-)+[0-9a-f]{2}$') { 'the client is not octets such as aa-bb-cc-dd-ee-ff' }
         elseif ($c -match '^(01(-..){6}|ff(-..){4}-00-0[1-4]-.+)$') { 'leave out the first octet of the client: Windows does not use it' })
       if ($why) { $bad += "$s line ${n}: '$line'. $why" } else { $count++; if ($rows["$a $c"] -notcontains $s) { $rows["$a $c"] = [array]$rows["$a $c"] + $s } }
@@ -136,10 +143,22 @@ function Wait-Pair($names) {      # on is not serving: a server that starts whil
     if (-not $end) { "$(Now) $s MAY ANSWER NOBODY: its pair is still $is. The runbook, 'One server is dead'" }
   }
 }
+function Get-Policy {      # the policies that are on and do something, of every server. Windows leaves one that does nothing behind when its option is taken away. What it gives is asked for by its name: -All alone does not show it (measured)
+  foreach ($s in $servers) { foreach ($level in 'server', 'scope') {
+    $by = @{ ComputerName = $s }; if ($level -eq 'scope') { $by.ScopeId = $Scope; if ((Get-DhcpServerv4Scope @by).ActivatePolicies -eq $false) { continue } }      # all of the scope turned off at once. What the same switch of the server does to a scope is not documented, so that one is not asked
+    foreach ($p in @(Get-DhcpServerv4Policy @by | Where-Object { $_.Enabled })) {
+      $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
+      $own = @(if ($level -eq 'scope' -and (Get-DhcpServerv4PolicyIPRange @by -Name $p.Name)) { 'an address range' }; if ($codes -contains 51 -or "$($p.LeaseDuration)" -notin '', '00:00:00') { 'a lease time' }; if ($codes -contains 81) { 'DNS settings' }) -join ' and '
+      if ($own -or $codes) { [pscustomobject]@{ Server = $s; Level = $level; Codes = $codes; Own = $own; Text = "the policy `"$($p.Name -replace '[\p{C}\p{Zl}\p{Zp}]', ' ')`" on the $level" } }
+    } } }
+}
+function Show-Policy {      # one that only gives options stops nothing
+  Get-Policy | Where-Object { -not $_.Own } | ForEach-Object { "$($_.Server): $($_.Text). Windows gives its devices other options ($($_.Codes -join ', ')), and Tenko will not" }
+}
 function Get-Unfit {      # what the silence hits too, and what Tenko would not do the same
+  Get-Policy | Where-Object { $_.Own } | ForEach-Object { "$($_.Server) has $($_.Text), with $($_.Own) of its own: Tenko would not do the same. If nobody needs it, take it away or turn it off in the DHCP console, under Policies. Else this network cannot move yet" }
   foreach ($s in $servers) {
     if (@(Get-DhcpServerv6Scope -ComputerName $s) + @(Get-DhcpServerv4MulticastScope -ComputerName $s) | Where-Object { $_ -and "$($_.State)" -ne 'InActive' }) { "$s has an IPv6 or a multicast scope: the silence hits it too" }
-    if (@(Get-DhcpServerv4Policy -ComputerName $s) + @(Get-DhcpServerv4Policy -ComputerName $s -ScopeId $Scope)) { "$s has a policy: Tenko would not do the same" }
     $f = Get-DhcpServerv4FilterList -ComputerName $s; if ($f.Allow -or $f.Deny) { "$s has a filter list on: Tenko would not do the same" }
     $off = (Get-Service67 $s).Off; if ([math]::Abs($off) -gt 60) { "the clock of $s is $off seconds from this machine's: the end of a lease cannot be judged" }
   }
@@ -181,7 +200,7 @@ function Get-Option($s) {      # one line for each option of the server, the sco
     "$($l.On): $($o.OptionId) $($o.Name)$(if ($o.VendorClass) { ", vendor class $($o.VendorClass)" })$(if ($o.UserClass) { ", user class $($o.UserClass)" }) = $($o.Value -join ' ')" } } }
 }
 function Show-Look {
-  Get-Unfit | ForEach-Object { "STOP, $_" }
+  Get-Unfit | ForEach-Object { "STOP, $_" }; Show-Policy
   foreach ($s in $servers) {
     $x = Get-Service67 $s; $c = @(Get-Card $s)
     "$(Now) ${s}: service $($x.Status), $($x.Start); clock $($x.Off) s from this machine's; pair $(Get-State $s); lease $((Get-Pool $s).Lease); conflict detection $((Get-DhcpServerSetting -ComputerName $s).ConflictDetectionAttempts)"
@@ -249,7 +268,7 @@ function Undo-Silence($note) {      # Tenko has not spoken: everything on again,
 }
 function Start-Silence {
   $unfit = @(Get-Unfit); if ($unfit) { throw "STOP, $($unfit -join '; '). Nothing is changed" }
-  $note = [pscustomobject]@{ stamp = Get-Date -Format yyyyMMdd-HHmmss; scope = $Scope; prefix = $Prefix; first = $First; last = $Last; servers = @(foreach ($s in $servers) {
+  $note = [pscustomobject]@{ stamp = Get-Date -Format yyyyMMdd-HHmmss; scope = $Scope; prefix = $Prefix; first = $First; last = $Last; taken = @(Get-Taken); servers = @(foreach ($s in $servers) {
     $x = Get-Service67 $s; $c = @(Get-Card $s); $state = Get-State $s
     if ($x.Status -ne 'Running' -or $x.Start -eq 'Disabled') { throw "STOP, the service on $s is $($x.Status), $($x.Start). Nothing is changed" }
     if ($state -ne 'Normal') { throw "STOP, the pair is $state on $s. Nothing is changed" }
@@ -391,7 +410,7 @@ function Open-Lock {      # this server's own lock first, then a look at the par
 # ---- the guide: it reads, asks, and starts the steps above, each in a hidden window of its own. By itself it changes one thing in DHCP: the reservations that Add-Early asks for
 $short = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
 $anew = 'everything is read anew'      # thrown to begin again from what Windows says now
-$here = $env:COMPUTERNAME; $partner = $agreed = ''; $evening = $homeward = $mute = $ran = $shown = $false; $left = @{}      # evening: one is open. shown: the short line stands last already, or must not stand there. left: home, but the folder evening keeps its name
+$here = $env:COMPUTERNAME; $partner = $agreed = $warn = ''; $evening = $homeward = $mute = $shown = $false; $left = @{}      # evening: one is open. warn: what stands before a reason when a step has named a switch of this file. shown: the short line stands last already, or must not stand there. left: home, but the folder evening keeps its name
 function Say($text) {      # folded at 100 characters, but never a command: somebody pastes it
   foreach ($line in "$text" -split '\r?\n') {
     while ($line.Length -gt 100 -and $line -notmatch '^ (powershell|icacls|rmdir) ' -and ($at = $line.LastIndexOf(' ', 100)) -gt 4) { Write-Host $line.Substring(0, $at); $line = "    $($line.Substring($at + 1))" }
@@ -478,11 +497,11 @@ function Invoke-Step($step, $alone) {
   if ($step -in 'Start', 'Reserve', 'Cards') { $a += '-TenkoIsSilent' }
   if ($step -ne 'Look') { $a += '-Go' }
   if ($alone) { $a += '-Without', $partner }
-  Say "`n$step, $(Now):"; $script:ran = $true
+  Say "`n$step, $(Now):"
   $p = Start-Process "$PSHOME\powershell.exe" -ArgumentList $a -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir\words\$name.txt" -RedirectStandardError "$dir\words\$name-stop.txt"
   $null = $p.Handle      # or its exit code is lost
   $lines = @(Show-Words "$dir\words\$name.txt" { $p.HasExited } $p.Id); $stop = Get-Stop "$dir\words\$name-stop.txt"
-  if ($stop) { Write-Host "  $stop" }
+  if ($stop) { Write-Host "  $stop" }; if (@($lines) + $stop -match ' -(Go|Step|W1|W2|First|Last|TenkoIsSilent|Without)\b') { $script:warn = 'Never type the switches named above. ' }
   $r = [pscustomobject]@{ Step = $step; Done = $p.ExitCode -eq 0 -and (Test-Done $step $lines); Lines = $lines; Stop = $stop }
   Write-Log "$step, exit $($p.ExitCode), done: $($r.Done)`r`n$($lines -join "`r`n")`r`n$stop"
   if ($stop -match 'a step runs already') { Show-Running; throw $anew }      # the step's own look at the two locks is the only one here
@@ -491,17 +510,21 @@ function Invoke-Step($step, $alone) {
 }
 
 # ---- the guide, what is so now
+function Get-Why($e) {      # Windows' reason in one line, and the whole of it in log.txt: a server that cannot be read gives seven lines
+  $all = ("$e" -replace '\s+', ' ').Trim(); $one = ($all -replace '^.* error message : ' -split '(?<=\.) ')[0]; if ($one.Length -gt 70) { $one = "$($one.Substring(0, 70))..." }
+  if ($one -eq $all) { return $all }; Write-Log $all; "$one More in log.txt"
+}
 function Read-Server($s) {      # Read: Windows on that server answered. Open: its port 67. Shut: it answers nobody, whatever its service and its pair say
   $is = 'not known'; $why = ''; $read = $true; $x = $null
   try {
     $x = Get-Service67 $s
     if ($x.Port67) {      # and open is not enough: the pair must be in a state that answers, as in Wait-Pair
-      $p = try { Get-State $s } catch { $why = "$_" -replace '\s+', ' ' }
+      $p = try { Get-State $s } catch { $why = Get-Why $_ }
       if ($p -in 'Normal', 'CommunicationInterrupted', 'PartnerDown', 'ResolutionInterrupted', 'ConflictDone') { $is = 'ANSWERS DEVICES' } elseif ($p) { $is = 'starting, answers nobody yet' } elseif (-not $why) { $why = 'this network is in no pair there' }
     } elseif ($x.Status -eq 'Running') { $is = 'RUNS, ANSWERS NOBODY' }
     elseif ($x.Status -eq 'Stopped' -and $x.Start -eq 'Disabled') { $is = 'silent' } else { $why = "its service is $($x.Status), $($x.Start)" }
     $null = Test-Path -LiteralPath (At $s)      # measured: folders that Windows refuses are an error here, a dead server is not
-  } catch { $read = $false; $why = "$_" -replace '\s+', ' ' }
+  } catch { $read = $false; $why = Get-Why $_ }
   [pscustomobject]@{ Name = $s; Is = $is; Why = $why; Read = $read; Open = [bool]$x.Port67; Text = "${s}: $is$(if ($why) { " ($why)" })." }
 }
 function Test-Open($s) { $s -and (Test-Path -LiteralPath "$(At $s)\evening" -ErrorAction SilentlyContinue) }      # refused: whoever needs the partner's folders says so
@@ -525,7 +548,7 @@ function Show-Off {      # no move is open, and a server is off: two steps at on
     if ($off) { " powershell -NoProfile -Command `"$line`"" }
     $cards | Select-Object -Unique | ForEach-Object { " powershell -NoProfile -Command `"Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '$($_.Replace("'", "''"))' -BindingState 1`"" }
   })
-  if ($say) { if (Test-Evening) { throw $anew }; $say = $say -join "`n"; Write-Log $say; Say "`nTenko serves this network already? Then turn nothing on.`n$say`nThen start this again."; Show-Short; $true }
+  if ($say) { if (Test-Evening) { throw $anew }; $say = $say -join "`n"; Write-Log $say; Say "`nTenko serves this network already? Then turn nothing on. See the page, `"ANSWERS NOBODY`".`n$say`nThen start this again."; Show-Short; $true }
 }
 function Read-Network {      # from this server alone. Gives the network's name and the partner's
   try { $on = @(Get-DhcpServerv4Scope -ComputerName $here | Where-Object { "$($_.State)" -eq 'Active' }); $pairs = @(Get-DhcpServerv4Failover -ComputerName $here) }
@@ -536,7 +559,7 @@ function Read-Network {      # from this server alone. Gives the network's name 
   if ($with.Count -ne 1) { throw "STOP, $here shares $Scope in failover with $(if ($with) { $with -join ' and ' } else { 'no other server' }). It must be one" }
   if ($with[0] -as [ipaddress]) { throw "STOP, the partner of $Scope is $($with[0]). Windows knows the partner by an address. Make the pair with its name" }      # the steps refuse such a pair, too: there is no way by hand
   if ($with[0] -notmatch '^([a-z0-9-]{1,15})(\.[a-z0-9-]+)*\.?\z') { throw "STOP, the partner of $Scope is written '$($with[0])' in the failover pair. It must be a plain computer name" }
-  [pscustomobject]@{ Name = "$($on[0].Name)" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' '; Partner = $Matches[1] }
+  [pscustomobject]@{ Name = "$($on[0].Name)" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' '; Partner = $Matches[1].ToUpperInvariant() }      # as Windows writes this server's name
 }
 function Get-Plan($found) {      # this server's plan, if Windows still matches it. Else it is put aside
   if (-not (Test-Path -LiteralPath "$dir\plan.json")) { return }
@@ -549,7 +572,7 @@ function Get-Plan($found) {      # this server's plan, if Windows still matches 
 # ---- the guide, before the evening
 function Send-File {      # the partner gets the folder and this file. No evening is open on either
   $to = At $partner; $file = "$to\$(Split-Path $PSCommandPath -Leaf)"
-  try { $null = Get-Service67 $partner } catch { throw "STOP, $partner does not answer, or refuses this account: $_. $here $(if (Test-Serves $here) { 'answers' } else { 'is not known to answer' }) devices" }
+  try { $null = Get-Service67 $partner } catch { throw "STOP, $partner does not answer, or refuses this account: $(Get-Why $_). $here $(if (Test-Serves $here) { 'answers' } else { 'is not known to answer' }) devices" }
   try {
     if (-not (Test-Path -LiteralPath $to)) { $null = New-Item -ItemType Directory -Path $to }
     Protect-Folder $partner
@@ -601,7 +624,7 @@ Until the move Windows has $(Get-FreeCount $from $to) other free addresses for n
 }
 function Test-T { (Test-Fence $here $First $Last) -and (Test-Fence $partner $First $Last) }
 function Add-T {
-  $r = Invoke-Step Fence; if ($r.Done) { return }
+  Say "`nSetting them aside takes about a minute, and the step is silent meanwhile."; $r = Invoke-Step Fence; if ($r.Done) { return }
   if ($r.Stop -match 'T is in use(?: now)?: ([\d., ]*\d)' -and -not (Test-Fence $here $First $Last) -and -not (Test-Fence $partner $First $Last)) {
     Remove-Item -LiteralPath "$dir\plan.json"; throw "These addresses are in use, though Windows does not know it: $($Matches[1])`nKeep them out in Windows first: DHCP, the scope, Address Pool, New Exclusion Range" }
   throw $r.Stop
@@ -620,7 +643,7 @@ function Stop-CleanUp {
 
 Windows deletes DNS names that nobody has renewed for some days (often 14).
 While Tenko gives the addresses, nobody renews the names of phones and things.
-The clean-up stops on $($on -join ' and '), for ALL their DNS zones, until YOU turn it on again
+The clean-up stops on $($on -join ' and '), for ALL $(if ($on.Count -gt 1) { 'their' } else { 'its' }) DNS zones, until YOU turn it on again
 at the end of the move. This script does not do that by itself.
 "@
   if ((Ask 'Stop the clean-up? [y/N]') -ne 'y') { Say 'The clean-up goes on: the names of phones and things begin to go some days after the move.'; return }
@@ -645,15 +668,15 @@ function Get-Unreserved {      # what each server has no reservation for: the li
 }
 function Add-Early {      # every device's address reserved in Windows now, so that a way home takes no name away. Each start asks for what is left: only what is new
   if (-not @($here, $partner | Where-Object { "$((Get-DhcpServerv4DnsSetting -ComputerName $_ -ScopeId $Scope).DynamicUpdates)" -ne 'Never' })) { return }
-  $todo = @(Get-Unreserved); if (-not $todo) { return }
+  $todo = @(Get-Unreserved); if (-not $todo) { return }; $m = @($todo | ForEach-Object { $_.Address } | Select-Object -Unique).Count; $n = (Resolve-Row @(Get-Row)).Keep.Count
   Say @"
 
 A way home normally takes the DNS names of devices away for a while. It does not, if each
 device's address is reserved in Windows some days before the move.
 Doing it now takes each name away until the device renews: at most half a lease ($(Get-Lease -Half)).
-A Windows PC that is set not to register its own name does not get it back by itself: see the page.
+A Windows PC that is set not to register its own name does not get it back by itself: see the page.$(if ($n -ne $m) { "`n$n devices, $m with a lease now and not yet reserved on both servers." })
 "@
-  if ((Ask "Reserve all $(@($todo | ForEach-Object { $_.Address } | Select-Object -Unique).Count) addresses now? [y/N]") -ne 'y') { return }
+  if ((Ask "Reserve all $m addresses now? [y/N]") -ne 'y') { return }
   if (Test-Evening) { throw $anew }
   $todo = @(Get-Unreserved); $all = @{}; foreach ($d in $todo) { $all[$d.Address] = $d.Client }      # read again: the question can have stood for hours, and Windows takes a reservation of an address that another device has by now
   Say "Reserving on $here and $partner. Thousands of devices take some minutes."; $no = @{}; $say = @()
@@ -683,7 +706,7 @@ function Get-Lease([switch]$Half) { $t = (Get-Pool $here).Lease; if ($Half) { $t
 function Get-Octets($type, $values) {      # in hexadecimal, what Windows sends for the text it writes of a value. The forms are measured, and those of crates/tenko-migrate/src/mirror/diff.rs. Another form: nothing, never a guess
   $hex = @(foreach ($v in $values) { switch ($type) {
     'IPv4Address' { if ($v -cmatch '^[0-9]+(\.[0-9]+){3}\z' -and "$($v -as [ipaddress])" -eq $v) { '{0:x8}' -f (ToInt $v) } }
-    'Byte' { if ($v -cmatch '^0x([0-9A-Fa-f]{2})\z') { $Matches[1].ToLower() } }
+    { $_ -in 'Byte', 'BinaryData' } { if ($v -cmatch '^0x([0-9A-Fa-f]{2})\z') { $Matches[1].ToLower() } }
     'Word' { if ($v -cmatch '^[0-9]{1,5}\z' -and [long]$v -le 65535) { '{0:x4}' -f [long]$v } }
     'DWord' { if ($v -cmatch '^[0-9]{1,10}\z' -and [long]$v -le 4294967295) { '{0:x8}' -f [long]$v } }
     'String' { if ($v -cmatch '^[\x00-\x7F]+\z') { -join ([Text.Encoding]::ASCII.GetBytes($v) | ForEach-Object { '{0:x2}' -f $_ }) } }
@@ -697,10 +720,11 @@ function Read-Option($look) {      # the options that every device of the networ
     $by = @{}; if ($level -eq 'scope') { $by.ScopeId = $Scope }
     foreach ($o in @(Get-DhcpServerv4OptionValue -ComputerName $here -All @by) | Where-Object { $_ -and $_.OptionId -ne 81 }) {
       if ($o.VendorClass -or $o.UserClass) { $left["$($o.OptionId) $level class"] = 1 } elseif ($o.OptionId -ne 51) { $plain["$($o.OptionId)"] = $o, $level } } }
+  Get-Policy | ForEach-Object { foreach ($c in $_.Codes) { $left["$c $($_.Level) class"] = 1 } }
   $options = @(foreach ($code in $plain.Keys) {
-    $o, $level = $plain[$code]; $d = $def[$code]; $v = @($o.Value | ForEach-Object { "$_" }); $hex = ''; $why = $(if ($d.Type -in 'BinaryData', 'EncapsulatedData') { 'binary' } else { 'unreadable' })
-    # a value can be of another type than its definition, and is sent as it was (measured). One without a type, a list of texts, and an address that is none, cannot be told
-    if ("$($o.Type)" -eq $d.Type -and ($v.Count -eq 1 -or ($d.MultiValued -and $d.Type -ne 'String')) -and ($code -notin '3', '6' -or $d.Type -eq 'IPv4Address')) { $hex = Get-Octets $d.Type $v }
+    $o, $level = $plain[$code]; $d = $def[$code]; $type = "$($o.Type)"; $v = @($o.Value | ForEach-Object { "$_" }); $hex = ''; $why = $(if ($type -in 'BinaryData', 'EncapsulatedData') { 'binary' } else { 'unreadable' })
+    # a value can be of another type than its definition, and is sent as it was (measured): BinaryData is the octets themselves. One without a type, a list of texts, and an address that is none, cannot be told
+    if (($type -eq 'BinaryData' -or ($type -eq $d.Type -and ($v.Count -eq 1 -or ($d.MultiValued -and $type -ne 'String')))) -and ($code -notin '3', '6' -or $type -eq 'IPv4Address')) { $hex = Get-Octets $type $v }
     if ($hex -and $hex.Length -le 510 -and [int]$code -in 1..254) { [pscustomobject]@{ code = [int]$code; data = $hex } } else { $left["$code $level $why"] = 1 }
   })
   $look.Lines | ForEach-Object { if ($_ -match '^  reservation \S+: (\d+) ' -and $Matches[1] -ne '81') { $left["$($Matches[1]) reservation reservation"] = 1 } }
@@ -718,23 +742,28 @@ function Write-Prepare($look, $name) {      # the file for Tenko's page "Move fr
 function Show-TenkoSide($look, $name) {
   $no = Write-Prepare $look $name; $begin = $(if ($no) { "tenko-prepare.json is not written: $no. Do points 1 and 2 by hand." } else { 'Tenko 0.0.20 or later: DHCP, Scopes, Move from Windows, choose tenko-prepare.json. It does points 1 and 2.' })
   $n = $(if ("$($look.Lines)" -match '(\d+) devices, in pins-preview') { $Matches[1] }); $f = "$dir\tenko-side.txt"
-  $options = @($look.Lines | Where-Object { $_ -match '^  (server|scope|reservation \S+): (\d+) ' -and $Matches[2] -notin '51', '81' } | ForEach-Object { $_.Trim() }); if (-not $options) { $options = 'none' }
+  $options = @($look.Lines | Where-Object { $_ -match '^  (server|scope|reservation \S+): (\d+) ' -and $Matches[2] -notin '51', '81' } | ForEach-Object { $_.Trim() } | Select-Object -Unique); if (-not $options) { $options = 'none' }
   $text = @"
 IN TENKO, BEFORE THE EVENING (also in $f)
+Nodes, This controller: the role DHCP must be ticked. Else tick it, Save roles: Tenko restarts.
 $begin
- 1. IPAM: network $Scope/$Prefix. In it ONE range with the role DHCP pool: $First to $Last.
- 2. DHCP, a scope for $Scope/${Prefix}: "Serve clients" OFF. "Authoritative" OFF. All three lease times
-    $(Get-Lease). Names in DNS off. These options: $($options -join "`r`n      ")
+ 1. IPAM: network $Scope/$Prefix, "Reverse zones" Off. In it ONE range with the role DHCP pool:
+    $First to $Last.
+ 2. DHCP, a scope for $Scope/${Prefix}: "Serve clients" OFF. "Authoritative" OFF. Names in DNS off.
+    All three lease times $(Get-Lease). These options (one stands twice: the scope's counts):
+      $($options -join "`r`n      ")
  3. The machine that runs Tenko has an address in $Scope/$Prefix, or a relay sends to it: see the page.
  4. The scope's Settings, "Requests from this network", shows a request.
- 5. Import: pins-preview.csv, only to the preview: $n to create, 0 to update. Then discard it.
+ 5. Import: pins-preview.csv, only to the preview: $n to create or unchanged, 0 to update. Then
+    discard it. A device that you have reserved in Tenko yourself, at the same address with the
+    same MAC address, may stand at "to update". Any other row there: see the page.
 "@
   Set-Content -LiteralPath $f -Value $text -Encoding UTF8; Say "`n$text"
 }
 
 # ---- the guide, the evening
 function Start-Evening {
-  Say "`nREADY FOR THE EVENING.`n Q = quit, change nothing (Enter)     M = move now: shows what happens, then asks once more"
+  Say "`nREADY FOR THE EVENING, when Tenko's points are done.`n Q = quit, change nothing (Enter)     M = move now: shows what happens, then asks once more"
   if ((Ask 'Q or M') -ne 'M') { return }
   if (Test-Evening) { throw $anew }      # another guide typed MOVE meanwhile
   $plan = Get-Plan (Read-Network); if (-not $plan) { throw $anew }
@@ -742,61 +771,68 @@ function Start-Evening {
   if (-not (Test-T)) { throw "STOP, $here and $partner do not both keep $First to $Last out" }
   $two = @($look.Lines -like 'STOP, two devices for one address*')
   if ($two) { Say "`n$($two -replace '^STOP, ' -replace ' Mend it in Windows first$' -join "`n")`nBoth devices of such an address get a new one, once."; if ((Ask 'Go on? [y/N]') -ne 'y') { Say 'Nothing is changed.'; return } }
-  $n = $(if ("$($look.Lines)" -match '(\d+) devices, in pins-preview') { $Matches[1] }); Say ''; $null = Show-CleanUp
+  $n = $(if ("$($look.Lines)" -match '(\d+) devices, in pins-preview') { $Matches[1] }); Say ''; $null = Show-CleanUp; $new = @((Resolve-Row @(Get-Row)).Keep | Where-Object { $_.kind -ne 'reserved' }).Count      # only a new reservation takes a name
   Say @"
 
 FIRST LOOK IN TENKO. Sign in there now.
  1. DHCP, Scopes, $Scope/${Prefix}: the scope says Inactive. Its only pool is $First to $Last.
  2. Its Settings, "Requests from this network": a request from today.
     None? Turn the network of one device off and on.
- 3. pins-preview.csv has been through Import, to the preview: 0 to update.
+ 3. pins-preview.csv has been through Import, to the preview: 0 to update, but for devices that
+    you have reserved in Tenko yourself, at the same address with the same MAC address.
 Is one of them not so: press Enter. Nothing is changed.
 
 WHEN YOU TYPE MOVE
  Both Windows servers stop giving addresses, for all $n devices. It takes about 20 seconds.
  Stay signed in until this window says WINDOWS IS SILENT. Signing out stops it halfway.
  Devices keep the address they have. You then have 30 minutes to make Tenko serve.
- You can always go home. $(if (Test-Renewed) { 'Going home then takes no DNS names away.' } else { "After this step that takes the DNS names of devices away,`n for up to most of a lease ($(Get-Lease))." })
+ You can always go home. $(if (Test-Renewed) { 'Going home then takes no DNS names away.' } else { "Going home then takes the DNS names of $(if ($new) { "$new of $n " })devices away,`n for up to most of a lease ($(Get-Lease))." })
 WRITE THIS LINE DOWN OR TAKE A PICTURE. It is the way home, on $here or $partner, also when Tenko is dead:
  $short
 "@
   if ((Ask 'Type MOVE to begin') -cne 'MOVE') { Say 'Nothing is changed.'; return }
   $script:evening = $true      # from here on a log that cannot be written stops nothing
-  $r = Invoke-Step Silence; $script:evening = Test-Evening
-  if ($r.Done) { $null = $r.Lines[-1] -match ', (\d+) devices'; Show-Silent (Get-Date) $Matches[1] $r.Lines; return }
+  $since = Get-Date; $r = Invoke-Step Silence; $script:evening = Test-Evening
+  if ($r.Done) { $null = $r.Lines[-1] -match ', (\d+) devices'; Show-Silent $since $Matches[1] $r.Lines; return }
   if ($evening) { Show-Evening $r; return }
   $last = @($r.Lines -match 'STILL SILENT|MAY ANSWER NOBODY') -join "`n"
   $dark = Get-Dark; if (-not $dark) { throw "Nothing has moved. Windows serves on $here and $partner. The reason: $($r.Stop)`n$last" }
   throw "No move is open. Not known to answer devices: $dark. The reason: $($r.Stop)`n$last"
 }
-function Show-Silent($since, $n, $lines) {
+function Show-Silent($since, $n, $lines) {      # $since: when the step began. The time shown is the one in its last words, if they are there
+  if ("$(@($lines) -match '^silent since ')" -match '\d\d:\d\d:\d\d') { $at = $since.Date + [timespan]$Matches[0]; $since = $(if ($at -lt $since.AddMinutes(-1)) { $at.AddDays(1) } else { $at }) }
   $pins = @($lines | ForEach-Object { if ($_ -match '^OLD PIN: delete the host (\S+) ') { $Matches[1] } })
   $new = @($lines | ForEach-Object { if ($_ -match '^LEFT OUT, two devices for one address: (.+?)\. Neither|^Note: (.+), once$') { "$($Matches[1])$($Matches[2])" } })
   Say "`nWINDOWS IS SILENT since $($since.ToString('yyyy-MM-dd HH:mm')), $n devices.  ${here}: silent.  ${partner}: silent."
   if ((Get-Date) -lt $since.AddMinutes(30)) { Say "Tenko not serving by $($since.AddMinutes(30).ToString('HH:mm')): go home (H)." }
   if ((Get-Date) -gt $since.AddMinutes(1)) { Say 'Tenko serves already? Then skip 1 to 3, and delete nothing.' }      # a later start: the list can be in Tenko since long
-  if ($pins) { Say " [OLD PIN]   FIRST delete these hosts in Tenko, with what they contain: $($pins -join ', ')" }
+  if ($pins) { Say " [OLD PIN]   FIRST delete these hosts in Tenko, IPAM, Hosts, with what they contain: $($pins -join ', ')" }
   if ($new) { Say " [LEFT OUT]  These get a new address, once: $($new -join '; ')" }
   $lines | Where-Object { $_ -like 'Note:*' -and $_ -notlike '*, once' } | ForEach-Object { Say " $_" }
   Say @"
- 1. In Tenko, Import: pins.csv (its folder opens now). It must say
-    to create + unchanged = $n, and to update 0. Then Apply.
+ 1. In Tenko, Import: $dir\evening\pins.csv
+    It must say to create + unchanged = $n, and to update 0. Then Apply.
+    A row at "to update": Tenko has that address already. Did you reserve it there yourself, for
+    the same MAC address? Take the row out of the copy, with Notepad, and the sum above is one
+    less for each. Else delete the host that has it (IPAM, Addresses), with what it contains.
+    Then import again.
  2. DHCP, Scopes, $Scope/$Prefix, Settings: tick "Serve clients". Save.
  3. Turn the network of two devices off and on. BOTH must appear in Tenko, DHCP, Leases.
-    An address on the device itself proves nothing.
+    An address on the device itself proves nothing. One is missing: try a third. Two are: go home.
 "@
-  try { Start-Process explorer.exe "/select,`"$dir\evening\pins.csv`"" } catch { Say "The folder does not open: $_ The file is $dir\evening\pins.csv" }
-  if (Ask-Home 'H = go home to Windows    Q = close this window. Windows stays silent.') { return Go-Home }
+  if (Ask-Home 'F = open the folder    H = go home to Windows    Q = close this window. Windows stays silent.') { return Go-Home }
   $off = @($here, $partner | ForEach-Object { Get-Item -LiteralPath "$(At $_)\scavenging-before.xml" -ErrorAction SilentlyContinue } | ForEach-Object { $_.LastWriteTime } | Sort-Object)[0]
   Say @"
 
 A device that you reserve in Tenko from now on is unknown to Windows. Going home gives it a new
-address, once, unless also.csv has it: see the page. Turn your alarm for DHCP on again.
+address, once, unless also.csv has it: see the page.
 "@
   if ($off) { Say "The clean-up of old DNS names is off since $($off.ToString('yyyy-MM-dd')): the page, `"The end of the move`"." }
   Show-Short
 }
-function Ask-Home($keys) { do { $k = Ask $keys } until ($k -in 'H', 'Q', ''); $k -eq 'H' }
+function Ask-Home($keys) {
+  do { $k = Ask $keys; if ($k -eq 'F' -and $keys -like 'F*') { try { Start-Process explorer.exe "/select,`"$dir\evening\pins.csv`"" } catch { Say "The folder does not open: $_" } } } until ($k -in 'H', 'Q', ''); $k -eq 'H'
+}
 function Show-Evening($failed) {      # an evening is open on one of the two. $failed: the step that has just failed, its reason stands last
   $note = @(Get-Note $here 'evening') + @(Get-Note $partner 'evening') | Select-Object -First 1
   if (-not $note) { throw "STOP, a folder evening is open, but no note in it can be read. Copy note.json there from the other server. Neither has one: see the page, `"That does not work either`"" }
@@ -805,7 +841,8 @@ function Show-Evening($failed) {      # an evening is open on one of the two. $f
   if (-not $b.Read -and -not (Test-Open $here)) { Say $b.Text; return Show-End }
   if ($b.Read -and (Test-Path -LiteralPath (At $partner))) { Protect-Folder $partner }
   $look = Invoke-Step Look (-not $b.Read); $whole = "$($look.Lines)" -match 'the whole way back'
-  if (-not $look.Done) { Say "`nNever type the switches named above. Mend this before a way home: $($look.Stop)" }
+  if (-not $look.Done) { Say "`n${warn}Mend this before a way home: $($look.Stop)" }
+  if ($homeward) { Say "`nThe way home from this window did NOT happen: another step ran at the same time.`nPress H again, unless the window on the other server is going home." }      # its step was refused, and all is read anew
   $open = @($both | Where-Object { $_.Open }); $on = @($open | ForEach-Object { $_.Name }) -join ' and '      # one that is starting answers in two minutes: Tenko is not to be left beside it
   if ($whole -and $a.Is -eq 'silent' -and $b.Is -eq 'silent') {      # the words of the step that made this evening, by whichever server ran it
     $f = @($here, $partner | ForEach-Object { Get-ChildItem -Path "$(At $_)\words\*-Silence.txt" -ErrorAction SilentlyContinue } | Where-Object { $_.LastWriteTime -ge $since -and (Select-String -LiteralPath $_.FullName -Pattern '^silent since ' -Quiet) } | Sort-Object LastWriteTime -Descending)[0]      # a Silence that was refused has words, too
@@ -814,9 +851,9 @@ function Show-Evening($failed) {      # an evening is open on one of the two. $f
   }
   $now = "$($a.Text) $($b.Text)"; $dim = @($both | Where-Object { $_.Is -eq 'not known' }).Count
   if ($whole -and $on) { Say "`n$now`nA MOVE IS OPEN since $when, but $on $(if (@($open | Where-Object { $_.Is -ne 'ANSWERS DEVICES' })) { 'IS ON' } else { 'ANSWERS DEVICES' }). Tenko and $on may both serve.`nSee the page, `"A server woke up`"." }
-  elseif ($whole -and $dim -eq 1) { Say "`nA MOVE IS OPEN since $when. $now`nTenko serves already: leave it as it is. Tenko does not serve: do not import, go home." }
+  elseif ($whole -and $dim -eq 1) { Say "`nA MOVE IS OPEN since $when. $now`nIf Tenko serves already, leave it as it is. If it does not, do not import: go home." }
   else { Say "`n$now`nA MOVE WAS BEGUN $when and not finished. Perhaps NOBODY SERVES.`nDo not import, do not tick `"Serve clients`". Go home." }
-  if ($failed) { Say "`nNever type the switches named above. The reason: $($failed.Stop)"; $failed.Lines -match 'STILL SILENT|MAY ANSWER NOBODY' | ForEach-Object { Say $_ } }
+  if ($failed) { Say "`n${warn}The reason: $($failed.Stop)"; $failed.Lines -match 'STILL SILENT|MAY ANSWER NOBODY' | ForEach-Object { Say $_ } }
   if (Ask-Home 'H = go home to Windows    Q = close this window, change nothing') { Go-Home }
 }
 
@@ -841,7 +878,7 @@ function Go-Home {
   if (-not $look.Done -and -not $alone -and (Get-FailedServer $look) -eq $partner) { $alone = Confirm-Alone 'failed at Look'; if ($alone) { $look = Invoke-Step Look $true } }
   if (-not $look.Done) { throw $look.Stop }      # also a row of also.csv that cannot be used, while Tenko may still serve
   $whole = "$($look.Lines)" -match 'the whole way back'; $list = @($here, $partner | Where-Object { Test-Open $_ })[0]
-  $names = $(if ($whole -and @(Import-Csv "$(At $list)\evening\way-back.csv" | Where-Object { $_.kind -ne 'reserved' })) { ' DNS names of devices are away for up to most of a lease.' })      # only a new reservation takes a name
+  $of = @(if ($whole) { Import-Csv "$(At $list)\evening\way-back.csv" }); $new = @($of | Where-Object { $_.kind -ne 'reserved' }).Count; $names = $(if ($new) { "`nDNS names of $new of $($of.Count) devices are away for up to most of a lease." })
   if (-not $whole) { Say "`nTenko never got a list from this evening, so no DNS name is lost on the way home." }
   Say @"
 
@@ -851,10 +888,19 @@ and look for it in Tenko, DHCP, Leases. Go home when several devices get none.
 FIRST make Tenko silent:
  Its page works:  DHCP, Scopes, $Scope/$Prefix, Settings: take away "Serve clients". Save.
                   Tenko's other networks go on.
- It does not:     turn off the machine that runs Tenko. ALL its networks stop, also those that
-                  Windows never had. Start it again only without its network cable, and take away
-                  "Serve clients" before the cable goes in.
- Proof:           on a Windows PC, ipconfig /renew must END WITH an error. A phone proves nothing.
+ It does not:     on the console of Tenko's machine, the first two again until they do as it says:
+                   sudo /usr/local/sbin/tenko dhcp shutdown   # says: already stopped
+                   sudo systemctl restart tenko               # ends without an error
+                   sudo ss -Hulpn 'sport = :67'               # prints nothing: the proof
+                  If they never do: as for "No console". ALL its networks stop, also those that
+                  Windows never had. "Serve clients" is still on behind it: take it away on the
+                  page before anybody types tenko dhcp start.
+ No console:      turn off that machine. Start it again only without its network cable, and make
+                  Tenko silent as above before the cable goes in.
+ Proof:           on any Windows PC that gets its address from this network, ipconfig /renew must
+                  END WITH an error: unable to contact your DHCP server. A line about "media
+                  disconnected" is no proof. The PC asks for its address again, and keeps it.
+                  A phone proves nothing.
 Then this takes about one minute.$names
 "@
   if ((Ask 'Type TENKO IS OFF to go on') -ne 'TENKO IS OFF') { Say 'Nothing is changed.'; return }
@@ -878,21 +924,21 @@ function Get-FailedServer($r) {      # the one that the reason names, else the f
 }
 function Rename-Evening($s, $as) {      # or the next way home would turn a serving card off
   while (Test-Open $s) {
-    Say "`n$s serves, but a file in its folder evening is open. Close pins.csv in every program, on every machine."
+    Say "`n$s serves, but a file in its folder evening is open. You need not rename it by hand:`nclose pins.csv in every program, on every machine, and press Enter."
     if ((Ask 'Enter = it is closed    Q = leave it') -eq 'Q') { $script:left[$s] = $as; return }
     try { Rename-Item -LiteralPath "$(At $s)\evening" -NewName $as } catch { Say "$_" }
   }
 }
 function Show-Serving {      # one line, from Windows and from both servers, not only from the step's words
   $on = @($here, $partner | Where-Object { Test-Serves $_ }); $in = @($on | Where-Object { $left[$_] -or $(try { -not (Test-Path -LiteralPath "$(At $_)\evening") } catch { $false }) })
-  if ($in.Count -eq 2) { Say "WINDOWS SERVES AGAIN: $here and $partner." }
+  if ($in.Count -eq 2) { Say "WINDOWS SERVES AGAIN: $here and $partner. Turn your alarm for DHCP on again." }
   elseif ($on) { $one = @($in + $on)[0]; Say "$one SERVES ALONE. $($here, $partner -ne $one) is not home yet: when it is back, start this again." }
   else { Say 'NOT KNOWN THAT ANYBODY SERVES. Do not go to bed. See the page, "One server is dead".' }
   foreach ($s in $left.Keys | Where-Object { Test-Open $_ }) { Say "Rename $(At $s)\evening to $($left[$s]) by hand, before you start this again." }
 }
 function Show-End {
   Say ''; Show-Serving
-  Say "Try a Windows PC: ipconfig /renew must end WITHOUT an error. Turn another device's network off and on.`nThey get none: on each server Restart-Service DHCPServer, wait two minutes, try again."
+  Say "Try a Windows PC: ipconfig /renew must end WITHOUT an error, but for `"media disconnected`". Turn the`nnetwork of another device off and on.`nThey get none: on each server Restart-Service DHCPServer, wait two minutes, try again."
 }
 
 # ---- the guide, from the top
@@ -905,7 +951,7 @@ function Step-Guide {
   if ($partner -and $(try { Test-Path -LiteralPath (At $partner) } catch { $false }) -and (Show-Off)) { return }      # its folder cannot be read: nobody knows that no move is open
   $found = Read-Network; $plan = Get-Plan $found
   if (-not $plan -and $agreed -ne "$Scope/$Prefix $($found.Partner)") {
-    Say "This prepares only. Every device keeps its address.`nNetwork $Scope/$Prefix `"$($found.Name)`", $((Resolve-Row @(Get-Row)).Keep.Count) devices. Windows servers: $here (this one) and $($found.Partner)."
+    Say "This prepares only. Every device keeps its address.`nNetwork $Scope/$Prefix `"$($found.Name)`", $((Resolve-Row @(Get-Row)).Keep.Count) devices. Windows servers: $here (this one) and $($found.Partner)."; Show-Policy | ForEach-Object { Say "${_}: see the page." }
     if ((Ask 'Are these the network and the two servers? [y/N]') -ne 'y') { Say 'Nothing is changed.'; return }
     $script:agreed = "$Scope/$Prefix $($found.Partner)"
   }
@@ -926,7 +972,7 @@ function Start-Guide {
       try { Step-Guide } catch {
         if ("$_" -eq $anew -or (-not $evening -and (Test-Evening))) { $again = $true } else {      # another guide typed MOVE meanwhile, whatever the error says. The next pass knows of the move, so this comes once
           $why = "$_"; try { Write-Log "ended: $why" } catch { $null = $_ }
-          if (-not $shown) { Say "`n$(if ($ran) { 'Never type the switches named above. ' })Mend the reason, then start this again:"; Show-Short }; Say "`n$why"
+          if (-not $shown) { Say "`n${warn}Mend the reason, then start this again:"; Show-Short }; Say "`n$why"
           if ($homeward) { Show-Serving }
         }
       }
