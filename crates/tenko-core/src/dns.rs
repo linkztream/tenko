@@ -54,6 +54,7 @@ pub use rrset::{MAX_TTL, RrSet, RrSetKey, check_apex, check_node};
 pub use recursion::{
     AnchorData, AnchorKey, AnchorSource, AnchorState, ClientFlags, ExtendedError,
     NegativeTrustAnchor, NtaId, Rendering, ResolutionMode, RuleMode, SecurityState, TrustAnchor,
+    ds_digest_len,
 };
 // WP10.0: end.
 // WP13.0: the identity of a secure update.

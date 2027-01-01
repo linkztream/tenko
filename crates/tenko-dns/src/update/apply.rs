@@ -102,7 +102,7 @@ use tenko_core::{
     audit::AuditDraft,
     dns::{
         DnsName, NameOwner, NameOwnerKey, Origin, OwnerSource, Rdata, RecordData, RrSet, RrSetKey,
-        Rtype, ScopeName, Zone, ZoneId, audit, check_apex, check_node, codes,
+        Rtype, ScopeName, Zone, ZoneId, audit, check_apex, check_node, codes, ds_digest_len,
         tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::Stamp,
@@ -669,18 +669,26 @@ impl Planner<'_> {
         if self.zone.update.kerberos.is_none() || self.is_privileged(signer) {
             return Ok(());
         }
-        let lengths = || records.iter().map(|held| held.as_bytes().len());
-        let (count, octets) = (records.len(), lengths().sum::<usize>());
-        // The model checks the data of the other types of the list.
-        let whole = match rtype {
-            DHCID => 3,
-            Rtype::TLSA => 4,
-            _ => 0,
+        let data = || records.iter().map(Rdata::as_bytes);
+        let (count, octets) = (records.len(), data().map(<[u8]>::len).sum::<usize>());
+        // How long a whole record may be. The model checks the data of the other types of the list.
+        let whole = |data: &[u8]| match (rtype, data) {
+            (DHCID, _) => 3..=usize::MAX,
+            (Rtype::TLSA, _) => 4..=usize::MAX,
+            (Rtype::DS, [_, _, _, digest_type, ..]) => match ds_digest_len(*digest_type) {
+                Some(len) => 4 + len..=4 + len,
+                None => 5..=usize::MAX,
+            },
+            _ => 0..=usize::MAX,
         };
         let why = if !COPIED_TYPES.contains(&rtype) {
             "not every server that copies the zone takes a record of this type".to_owned()
-        } else if let Some(cut) = lengths().find(|len| *len < whole) {
-            format!("a record of {cut} octets is cut, a whole one has at least {whole}")
+        } else if let Some(broken) = data().find(|data| !whole(data).contains(&data.len())) {
+            format!(
+                "a record of {} octets is not whole, one has {}, or more where the type leaves that open",
+                broken.len(),
+                whole(broken).start()
+            )
         } else if count > COPIED_RECORDS || octets > COPIED_OCTETS {
             format!(
                 "the set would hold {count} records with {octets} octets of data, and at most {COPIED_RECORDS} records and {COPIED_OCTETS} octets are sure to be copied"

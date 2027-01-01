@@ -537,13 +537,7 @@ impl AnchorKey {
                 {
                     return invalid("the DS does not match the key tag, algorithm or digest type");
                 }
-                let expected = match digest_type {
-                    1 => Some(20),
-                    2 => Some(32),
-                    4 => Some(48),
-                    _ => None,
-                };
-                if expected.is_some_and(|len| rdata.len() - 4 != len) {
+                if ds_digest_len(digest_type).is_some_and(|len| rdata.len() - 4 != len) {
                     return invalid("the digest has the wrong length for its type");
                 }
             }
@@ -572,6 +566,17 @@ impl AnchorKey {
             return invalid("a key enters its state after it was added");
         }
         Ok(())
+    }
+}
+
+/// The octets of a DS digest of `digest_type`, where the type is a known one: SHA-1 (RFC 4034),
+/// SHA-256 (RFC 4509) or SHA-384 (RFC 6605).
+pub const fn ds_digest_len(digest_type: u8) -> Option<usize> {
+    match digest_type {
+        1 => Some(20),
+        2 => Some(32),
+        4 => Some(48),
+        _ => None,
     }
 }
 

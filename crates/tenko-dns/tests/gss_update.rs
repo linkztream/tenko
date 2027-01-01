@@ -4079,6 +4079,16 @@ fn nth(rtype: Rtype, n: u16, len: usize) -> RecordData {
     }
 }
 
+/// A DS record with `len` octets of digest of `digest_type`.
+fn a_ds(digest_type: u8, len: usize) -> RecordData {
+    RecordData::Ds {
+        key_tag: 7,
+        algorithm: 13,
+        digest_type,
+        digest: tenko_core::serde_util::HexBytes(vec![7; len]),
+    }
+}
+
 /// Four TXT records of 8,192 octets in all.
 fn in_four() -> Vec<RecordData> {
     [2_047, 2_049, 2_046, 2_050].map(support::txt_of).to_vec()
@@ -4093,6 +4103,7 @@ fn beyond() -> Vec<Vec<RecordData>> {
         vec![support::txt_of(5_000), support::txt_of(5_001)],
         vec![raw(DHCID, 0)],
         vec![raw(Rtype::TLSA, 3)],
+        vec![a_ds(2, 1)],
     ]);
     sets
 }
@@ -4100,7 +4111,7 @@ fn beyond() -> Vec<Vec<RecordData>> {
 /// Whether the rules of what answers for other names let `by`, who is not privileged, write a
 /// record of `rtype` at a free name of a zone without owners.
 fn may_write(by: &Sender, rtype: Rtype) -> bool {
-    rtype != Rtype::DNAME || by.key_name.is_some()
+    !matches!(rtype, Rtype::DNAME | Rtype::DS) || by.key_name.is_some()
 }
 
 /// An update that adds `records` at `at`, in this order.
@@ -4464,6 +4475,38 @@ async fn an_ordinary_signer_adds_no_dhcid_or_tlsa_that_is_cut() {
     assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
 }
 
+/// Row S5, for a DS. A key, the only ordinary signer that may write one, adds none whose digest is
+/// shorter or longer than its type makes it, and none without a digest where the type has no
+/// known length.
+#[tokio::test]
+async fn a_key_adds_no_ds_whose_digest_has_another_length_than_its_type() {
+    let open = served(Ownership::None, Copied::WithAKey).await;
+    let (bench, by) = (open.bench(), open.keyed());
+    let mut wrong = Vec::new();
+    for (digest_type, whole, others) in [
+        (1, 20, vec![0, 1, 19, 21]),
+        (2, 32, vec![0, 1, 31, 33]),
+        (4, 48, vec![0, 1, 47, 49]),
+        (250, 1, vec![0]),
+    ] {
+        let at = format!("of-{digest_type}.{ZONE}");
+        for len in others {
+            let ops = Ops::default().add(&at, &a_ds(digest_type, len));
+            // The data is the digest and the four octets before it.
+            let numbers = [len + 4, whole + 4].map(|n| n.to_string());
+            match open.stops(&by, &ops, Rtype::DS, &at).await {
+                Ok((_, why)) if numbers.iter().all(|n| words(&why).any(|word| word == *n)) => {}
+                other => wrong.push(format!("type {digest_type}, {len} octets: {other:?}")),
+            }
+        }
+        let record = a_ds(digest_type, whole);
+        let ops = Ops::default().add(&at, &record);
+        let after = [(at.as_str(), Rtype::DS, vec![record])];
+        wrong.extend(bench.step(&by, "a whole one", ops, &after).await);
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
 /// Row S6. A record that stands is added again, alone and with the rest of its set, also where
 /// the set is one that a person made and the signer may not: nothing is added. Another record
 /// beside it is refused.
@@ -4496,6 +4539,7 @@ async fn a_record_that_stands_is_added_again_whatever_its_set_holds() {
                     Rtype::TXT => txt("more"),
                     // A whole record beside one that is cut.
                     DHCID | Rtype::TLSA => raw(rtype, 35),
+                    Rtype::DS => a_ds(2, 32),
                     _ => continue,
                 };
                 let ops = Ops::default().add(&at, &more);
@@ -4698,7 +4742,9 @@ async fn a_controller_a_person_an_import_and_a_zone_without_settings_take_all_of
 /// Row S11. The answer starts with what the signer needs, the type and the name, all within the
 /// 64 octets that it holds. The audit and the log say the whole reason, with the number that the
 /// set would have and the bound. None sends anybody for a key to the zone's transfers, which
-/// changes nothing here.
+/// changes nothing here. It needs a process of its own, as nextest gives each test: under plain
+/// `cargo test` another test of the file can reach the log line first, and `tracing` then
+/// remembers that nobody wants it.
 #[tokio::test]
 async fn a_refusal_says_first_what_it_needs_and_in_the_log_and_the_audit_why() {
     let lines = Lines::default();
@@ -4749,7 +4795,7 @@ async fn a_refusal_says_first_what_it_needs_and_in_the_log_and_the_audit_why() {
 /// Windows takes a zone that holds NS, DS and SOA records, so those keep the rules of every
 /// other zone: who may write for other names adds an NS and a DS, and an SOA is ignored.
 #[tokio::test]
-async fn in_a_zone_copied_without_a_key_a_delegation_and_an_soa_keep_their_own_rules() {
+async fn in_a_zone_with_kerberos_settings_a_delegation_and_an_soa_keep_their_own_rules() {
     for ownership in [Ownership::None, Ownership::Windows] {
         let open = copied(ownership, Copied::WithoutAKey).await;
         let (bench, at) = (open.bench(), format!("branch.{ZONE}"));
@@ -4781,7 +4827,7 @@ async fn in_a_zone_copied_without_a_key_a_delegation_and_an_soa_keep_their_own_r
 /// One record of another type refuses the whole update, in any place of it and with a TTL of
 /// zero; deletions and prerequisites that name such a type pass.
 #[tokio::test]
-async fn in_a_zone_copied_without_a_key_only_an_addition_is_refused() {
+async fn in_a_zone_with_kerberos_settings_only_an_addition_is_refused() {
     let open = copied(Ownership::None, Copied::WithoutAKey).await;
     let bench = open.bench();
     let (pc, at) = (open.account(), format!("pc01.{ZONE}"));
@@ -4837,7 +4883,7 @@ async fn in_a_zone_copied_without_a_key_only_an_addition_is_refused() {
 
 /// The rule is the zone's, whatever scope of it the client's view shows.
 #[tokio::test]
-async fn in_a_zone_copied_without_a_key_every_scope_refuses_the_type() {
+async fn in_a_zone_with_kerberos_settings_every_scope_has_the_type_rule_and_the_bounds() {
     let open = copied(Ownership::Windows, Copied::WithoutAKey).await;
     let inside = support::internal();
     let scopes = [ScopeName::DEFAULT, inside.clone()].map(|name| tenko_core::dns::ZoneScope {
@@ -4882,16 +4928,15 @@ async fn in_a_zone_copied_without_a_key_every_scope_refuses_the_type() {
     assert_eq!(sets[0].scope, inside, "the view's scope takes the address");
     let before = open.serials().await;
     assert_eq!(before.len(), 2, "one serial per scope");
+    let addresses: Vec<_> = (1..=101).map(|n| nth(Rtype::A, n, 4)).collect();
     for by in [account, Sender::unsigned("192.0.2.10")] {
         let other = format!("new.{ZONE}");
-        let got = bench
-            .send(&by, &Ops::default().add(&other, &an_https(1)))
-            .await;
-        assert!(
-            got.refused() && got.text.contains("HTTPS"),
-            "{}: {got:?}",
-            by.what
-        );
+        for set in [&[an_https(1)][..], &addresses] {
+            let refused = open
+                .stops(&by, &adds(&other, set), set[0].rtype(), &other)
+                .await;
+            assert!(refused.is_ok(), "{refused:?}");
+        }
     }
     assert_eq!(open.serials().await, before);
 }

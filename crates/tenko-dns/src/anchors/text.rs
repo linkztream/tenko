@@ -5,7 +5,7 @@
 
 use tenko_core::{
     Timestamp,
-    dns::{AnchorData, AnchorKey, AnchorSource, AnchorState, DnsError, codes},
+    dns::{AnchorData, AnchorKey, AnchorSource, AnchorState, DnsError, codes, ds_digest_len},
     serde_util::HexBytes,
 };
 
@@ -68,13 +68,7 @@ pub fn parse_ds(text: &str) -> Result<Vec<u8>, DnsError> {
     let digest = hex(&fields.collect::<Vec<_>>().join(""))
         .filter(|digest| !digest.is_empty())
         .ok_or_else(|| invalid("the DS digest is hexadecimal"))?;
-    let expected = match digest_type {
-        1 => Some(20),
-        2 => Some(32),
-        4 => Some(48),
-        _ => None,
-    };
-    if expected.is_some_and(|len| digest.len() != len) {
+    if ds_digest_len(digest_type).is_some_and(|len| digest.len() != len) {
         return Err(invalid("the digest has the wrong length for its type"));
     }
     let mut rdata = key_tag.to_be_bytes().to_vec();
