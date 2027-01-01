@@ -40,6 +40,7 @@ use crate::{
     cluster::ClusterCommand,
     config,
     kek::KekCommand,
+    local_node::CONFIG_ENV,
     node::{NodeCommand, NodeDirArgs, scan::cli::ScanCommand},
     platform::ServiceCommand,
     plugin::PluginCommand,
@@ -161,6 +162,8 @@ pub struct Refusal {
     pub owner: Result<Owner, String>,
     /// This binary's own file, as the account has no `tenko` on its `PATH`.
     pub exe: PathBuf,
+    /// The configuration file that `TENKO_CONFIG` names in root's environment.
+    pub config: Option<String>,
     /// The arguments of the command line after the program name.
     pub arguments: Vec<String>,
     /// Why the process counts as privileged.
@@ -181,15 +184,22 @@ impl Refusal {
     /// terminal: the two forms of `docs/backup.md`, section 3.
     pub fn as_owner(&self) -> String {
         let account = shell_word(self.owner.as_ref().map_or("<owner>", Owner::account));
+        // Without the file, `backup create` would be another operation, the online backup.
+        let config = |option: &str| {
+            self.config.as_ref().map_or_else(String::new, |file| {
+                format!("{option}{} ", shell_word(&format!("{CONFIG_ENV}={file}")))
+            })
+        };
         let (mut line, end) = if self.asks() {
             (
-                format!("systemd-run -tqG -p User={account} "),
+                format!("systemd-run -tqG -p User={account} {}", config("-E ")),
                 " | stdbuf -o0 tr -cd '\\n[:print:]'",
             )
         } else {
             (
                 format!(
-                    "env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u {account} -- "
+                    "env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin {}setsid -w runuser -u {account} -- ",
+                    config("")
                 ),
                 " </dev/null 2>&1 | tr -cd '\\n[:print:]'",
             )
@@ -356,10 +366,11 @@ impl fmt::Display for Refusal {
         } else if self.command == "serve" {
             f.write_str("start the server as its service instead (`systemctl start tenko`)")
         } else {
-            // Root's own command for the local stop of a role (ADR 0040).
+            // Where a person signs in, and root's own command for the local stop (ADR 0040).
             let hint = self.binary().then_some(
-                "; to stop or start a role on this machine, root runs its own command: sudo \
-                 /usr/local/sbin/tenko dns shutdown",
+                "; a command that signs in runs from a workstation or as a member of tenko-cli \
+                 instead (docs/upgrades.md, section 9.2); to stop or start a role on this \
+                 machine, root runs its own command: sudo /usr/local/sbin/tenko dns shutdown",
             );
             let (owner, hint) = (self.as_owner(), hint.unwrap_or_default());
             let paths = if self.asks() {
@@ -622,6 +633,7 @@ fn check_with(
         object,
         owner,
         exe: facts.exe().unwrap_or_else(|| PathBuf::from("tenko")),
+        config: std::env::var(CONFIG_ENV).ok(),
         arguments: arguments.to_vec(),
         why: why.clone(),
         unread,
@@ -1489,6 +1501,36 @@ mod tests {
         assert!(line.starts_with("systemd-run -tqG "), "{line}");
     }
 
+    /// Without the file that root's `TENKO_CONFIG` names, `backup create` would be the online
+    /// backup.
+    #[test]
+    fn the_command_for_the_account_keeps_the_configuration_file_of_the_environment() {
+        let (_dir, data) = data_dir();
+        let data_arg = data.to_str().expect("UTF-8");
+        for (args, expected) in [
+            (
+                ["backup", "create", "--data-dir", data_arg],
+                "systemd-run -tqG -p User=tenko -E 'TENKO_CONFIG=/srv/a $b.toml' /var/lib/",
+            ),
+            (
+                ["upgrade", "check", "--data-dir", data_arg],
+                "env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin 'TENKO_CONFIG=/srv/a $b.toml' setsid ",
+            ),
+        ] {
+            let refusal = Refusal {
+                config: Some("/srv/a $b.toml".to_owned()),
+                ..check(
+                    &parse(&args),
+                    &facts(Some(true), root(), &data, account()),
+                    &arguments(&args),
+                )
+                .expect("refused")
+            };
+            let line = refusal.as_owner();
+            assert!(line.starts_with(expected), "{line}");
+        }
+    }
+
     #[test]
     fn a_binary_of_another_account_is_refused_before_the_data_directory() {
         let (_dir, data) = data_dir();
@@ -1509,7 +1551,8 @@ mod tests {
         assert!(line.contains("this executable"));
         // Root on Linux is pointed at its own command for the local role verbs.
         assert_eq!(
-            line.contains("sudo /usr/local/sbin/tenko dns shutdown"),
+            line.contains("as a member of tenko-cli instead")
+                && line.contains("sudo /usr/local/sbin/tenko dns shutdown"),
             cfg!(not(windows)),
             "{line}"
         );
