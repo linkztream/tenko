@@ -7,6 +7,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 ### Security
 
 - In a zone with Kerberos updates, any account of the domain could add a record of a type that a Windows DNS server does not know, and a Windows server that copies the zone from Tenko then has none of it. In such a zone, while a client may copy it without a key, a dynamic update now adds only A, AAAA, CNAME, DHCID, MX, PTR, SRV and TXT records unless a privileged account signs it, and that holds for a program with a TSIG key too.
+- An API token of an administrator could name a secret of the vault in the scan configuration of a probe, and the probe then used it, although a token must never put a secret to use. A secret that the stored configuration does not name now needs the right to reveal and to change it, which only the session of an administrator has; who could save a configuration with the same secrets still can.
 
 ### Added
 

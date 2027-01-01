@@ -9,8 +9,11 @@ use axum::{
     http::{Request, header},
 };
 use serde_json::{Value, json};
+use tenko_auth::settings::Profile;
 use tenko_cluster::model::{CertificateRef, NodeRecord, ProtocolState, tables::NODES};
-use tenko_core::{NodeId, RequestCtx, Role, SystemComponent, Timestamp, secret::SecretRef};
+use tenko_core::{
+    Authenticator, NodeId, RequestCtx, Role, SystemComponent, Timestamp, secret::SecretRef,
+};
 use tenko_jobs::{EngineConfig, JobEngine};
 use tenko_scan::control::ScanControl;
 use tenko_store::{MemStore, Store, WriteBatch};
@@ -24,7 +27,11 @@ use uuid::Uuid;
 use super::routes;
 use crate::{
     API_BASE,
-    routes::tenancy::testkit::{Policy, Reply},
+    routes::{
+        auth::testkit::{Credential, request, send_to},
+        secrets::tests::Harness,
+        tenancy::testkit::{Policy, Reply},
+    },
     state::AppState,
 };
 
@@ -510,4 +517,79 @@ async fn without_the_scan_control_every_endpoint_is_a_stub() {
             .await
             .assert_problem(501, "sys.not_implemented");
     }
+}
+
+/// The scan routes of this controller's own probe behind real accounts, sessions and tokens.
+async fn signed_in() -> (Harness, Router) {
+    let h = Harness::new(Profile::Home).await;
+    let store = h.env.store.clone() as Arc<dyn Store>;
+    let control = ScanControl::new(
+        Arc::clone(&store),
+        &JobEngine::new(Arc::clone(&store), EngineConfig::default()),
+        Some(h.env.vault.clone() as Arc<dyn Vault>),
+        Some(NodeId(LOCAL)),
+    );
+    let mut state = AppState::new(store);
+    state.auth = Some(h.env.service.clone() as Arc<dyn Authenticator>);
+    state.authorizer = Some(h.env.service.authorizer());
+    let router = Api::router(state, &control);
+    (h, router)
+}
+
+/// A configuration that polls 192.0.2.`last` with each of these secrets.
+fn polls(prefix: &str, secrets: &[(u8, &str)]) -> Value {
+    let devices: Vec<Value> = secrets
+        .iter()
+        .map(|(last, secret)| {
+            json!({ "address": format!("192.0.2.{last}"), "user": "monitor", "auth": "sha256",
+                    "auth_secret": secret })
+        })
+        .collect();
+    json!({ "prefixes": [prefix], "snmp": { "enabled": true, "devices": devices } })
+}
+
+/// A secret that the stored configuration does not name goes to the probe only from who may
+/// reveal and manage it: an administrator's session, never a token of the administrator
+/// (`docs/secrets.md`, section 2). Who could save the configuration still saves it with the
+/// secrets that it holds.
+#[tokio::test]
+async fn a_configuration_names_a_new_secret_only_from_who_may_reveal_it() {
+    let (h, router) = signed_in().await;
+    let first = h.create_secret("switch one", "monitor", "example-1").await;
+    let second = h.create_secret("switch two", "monitor", "example-2").await;
+    let token = h.personal_token().await;
+    let (token, admin) = (Credential::Bearer(&token), Credential::Cookie(&h.admin));
+    let put = async |by: Credential<'_>, body: Value| {
+        let request = request("PUT", "/nodes/1/scan-config", by, Some(&body), &[]);
+        send_to(router.clone(), request).await
+    };
+    let refuses = async |body: Value| {
+        let refused = put(token, body).await;
+        refused.assert_problem(403, "auth.forbidden");
+        assert_eq!(refused.body["params"]["kind"], "secret", "{}", refused.body);
+    };
+    put(token, polls("192.0.2.0/24", &[]))
+        .await
+        .assert_status(200);
+    refuses(polls("192.0.2.0/24", &[(2, &first)])).await;
+    // Whether the secret exists is not told either.
+    let unknown = Uuid::now_v7().to_string();
+    refuses(polls("192.0.2.0/24", &[(2, &unknown)])).await;
+    let read = request("GET", "/nodes/1/scan-config", token, None, &[]);
+    let stored = send_to(router.clone(), read).await;
+    assert_eq!(stored.body["config"]["snmp"]["devices"], json!([]));
+
+    put(admin, polls("192.0.2.0/24", &[(2, &first)]))
+        .await
+        .assert_status(200);
+    // The same secrets with another network; then one more secret.
+    let same = put(token, polls("198.51.100.0/24", &[(2, &first)])).await;
+    same.assert_status(200);
+    assert_eq!(same.body["config"]["prefixes"][0], "198.51.100.0/24");
+    refuses(polls("198.51.100.0/24", &[(2, &first), (3, &second)])).await;
+    // A secret that left the configuration is a new one again.
+    put(token, polls("192.0.2.0/24", &[]))
+        .await
+        .assert_status(200);
+    refuses(polls("192.0.2.0/24", &[(2, &first)])).await;
 }

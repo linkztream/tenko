@@ -298,6 +298,20 @@ impl Harness {
         reply.body["id"].as_str().expect("an id").to_owned()
     }
 
+    /// A personal API token of the administrator.
+    pub(crate) async fn personal_token(&self) -> String {
+        let token = self
+            .call(
+                "POST",
+                "/auth/tokens",
+                Credential::Cookie(&self.admin),
+                Some(&json!({ "name": "automation" })),
+            )
+            .await;
+        token.assert_status(201);
+        token.body["token"].as_str().expect("a token").to_owned()
+    }
+
     /// Creates a host `name` with the interface `eth0` and the address `ip` (with the DNS
     /// name `<name>.example.test` when `dns`), under the prefix `cidr`; returns the ids of the
     /// host and the interface.
@@ -666,16 +680,7 @@ async fn viewers_see_nothing_and_operators_read_and_reveal_but_do_not_manage() {
 async fn a_personal_token_never_reveals() {
     let h = Harness::new(Profile::Home).await;
     let id = h.create_secret("nas admin", "admin", "example-value").await;
-    let token = h
-        .call(
-            "POST",
-            "/auth/tokens",
-            Credential::Cookie(&h.admin),
-            Some(&json!({ "name": "automation" })),
-        )
-        .await;
-    token.assert_status(201);
-    let token = token.body["token"].as_str().expect("a token").to_owned();
+    let token = h.personal_token().await;
     h.call("GET", "/secrets", Credential::Bearer(&token), None)
         .await
         .assert_status(200);

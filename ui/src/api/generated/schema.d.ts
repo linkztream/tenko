@@ -50080,7 +50080,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not allowed to change nodes */
+            /** @description Not allowed to change nodes, or to reveal and update a secret that the stored configuration does not name (`auth.forbidden`) */
             403: {
                 headers: {
                     [name: string]: unknown;

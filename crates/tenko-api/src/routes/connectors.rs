@@ -172,22 +172,18 @@ fn authorize(
     app.authorize(principal, action, object)
 }
 
-/// Every referenced secret needs [`Action::Reveal`]: a plugin can use it against the
-/// target the settings name. It also needs [`Action::Update`] on the secret (WP2.1):
-/// operators may reveal secrets under the reveal policy (TGL-24), but pointing a plugin at
-/// a target with a secret bypasses that policy, so it stays with the people who manage
-/// secrets.
+/// Checks that `principal` may hand the referenced `secrets` to the plugin
+/// ([`AppState::authorize_secrets`]), which can use them against the target that the
+/// settings name.
 fn authorize_secrets<'a>(
     app: &AppState,
     principal: &Principal,
     secrets: impl IntoIterator<Item = &'a SecretRef>,
 ) -> Result<(), ApiError> {
-    for reference in secrets {
-        let object = ObjectRef::from(reference.secret);
-        authorize(app, principal, Action::Reveal, &object)?;
-        authorize(app, principal, Action::Update, &object)?;
-    }
-    Ok(())
+    app.authorize_secrets(
+        principal,
+        secrets.into_iter().map(|reference| reference.secret),
+    )
 }
 
 fn may_read_any(app: &AppState, principal: &Principal) -> bool {

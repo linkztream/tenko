@@ -24,7 +24,7 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-use tenko_core::{Action, Authenticator, Authorizer, ObjectRef, Principal, Timestamp};
+use tenko_core::{Action, Authenticator, Authorizer, ObjectRef, Principal, SecretId, Timestamp};
 use tenko_store::{MemStore, Store};
 
 use crate::{
@@ -261,5 +261,27 @@ impl AppState {
             Some(authorizer) => Ok(authorizer.check(principal, action, object)?),
             None => Ok(()),
         }
+    }
+
+    /// Checks that `principal` may hand `secrets` to what uses them without showing them: a
+    /// connector's plugin, a probe. It needs [`Action::Reveal`] on each, and
+    /// [`Action::Update`] (WP2.1): operators may reveal secrets under the reveal policy
+    /// (TGL-24), but pointing a plugin or a probe at a target with a secret bypasses that
+    /// policy, so it stays with the people who manage secrets.
+    ///
+    /// # Errors
+    ///
+    /// The first denial, which names the action and the secret.
+    pub(crate) fn authorize_secrets(
+        &self,
+        principal: &Principal,
+        secrets: impl IntoIterator<Item = SecretId>,
+    ) -> Result<(), ApiError> {
+        for secret in secrets {
+            let object = ObjectRef::from(secret);
+            self.authorize(principal, Action::Reveal, &object)?;
+            self.authorize(principal, Action::Update, &object)?;
+        }
+        Ok(())
     }
 }
