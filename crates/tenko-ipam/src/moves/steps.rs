@@ -331,7 +331,8 @@ fn tag_command(
             .get_typed(&HOSTS, &object.id.into())?
             .map(|(host, _): (Host, _)| host.meta)
             .filter(|meta| !meta.is_deleted()),
-        ObjectKind::Address => {
+        // A confirmed move deletes the address, and the tag with it.
+        ObjectKind::Address if failed => {
             moving_address(view, object.id.into(), params)?.map(|address| address.meta)
         }
         _ => None,
@@ -483,11 +484,12 @@ impl StepHandler for MoveIntentStep {
 }
 
 /// `ipam.move.cleanup`: removes the old address, makes the new one active and clears a
-/// `move-failed` tag of the requested object. With the `dhcp` role in the process it also
+/// `move-failed` tag of the requested host. With the `dhcp` role in the process it also
 /// releases the old lease, when the moved interface's MAC address still holds it, through
 /// the node command `dhcp.lease.release` ([`super::dhcp::release_held`]); the old
 /// reservation goes with the old address. A release that fails is logged and left to the
-/// lease's expiry: the cleanup never rolls a confirmed move back.
+/// lease's expiry: the cleanup never rolls a confirmed move back. When the new address is no
+/// longer the move's, the old one stays, and so does its lease.
 #[derive(Debug, Clone)]
 pub struct MoveCleanupStep {
     guard: ScopeGuard,
@@ -583,17 +585,29 @@ impl StepHandler for MoveCleanupStep {
     async fn execute(&self, params: &[u8], cx: &StepContext) -> Result<StepOutcome, StepError> {
         let params = MoveStepParams::decode(params)?;
         let view = view_of(cx).await?;
+        let old = moving_address(view.as_ref(), params.address, &params)?;
+        let new = moving_address(view.as_ref(), params.new_address, &params)?;
+        if old.is_none() || new.is_none() {
+            tracing::warn!(
+                job = %cx.job,
+                old_ip = %params.old_ip,
+                new_ip = %params.new_ip,
+                has_old = old.is_some(),
+                has_new = new.is_some(),
+                "a confirmed move leaves an address alone that is gone or on another host; without the new address it keeps the old one"
+            );
+        }
+        // It may be the last address that the host has.
+        let keeps_old = old.is_some() && new.is_none();
         let mut commands = Vec::new();
-        if moving_address(view.as_ref(), params.address, &params)?.is_some() {
+        if old.is_some() && !keeps_old {
             commands.push(IpamCommand::Delete {
                 object: params.address.into(),
                 expected: None,
                 cascade: false,
             });
         }
-        if let Some(new) = moving_address(view.as_ref(), params.new_address, &params)?
-            && new.status == Status::Planned
-        {
+        if new.is_some_and(|new| new.status == Status::Planned) {
             commands.push(IpamCommand::UpdateAddress(UpdateAddress {
                 id: params.new_address,
                 expected: None,
@@ -613,7 +627,7 @@ impl StepHandler for MoveCleanupStep {
             params: &params,
         };
         let checked = planned(cx, view.as_ref(), &commands, write_as)?;
-        let released_old_lease = self.release_old(view.as_ref(), &params, cx).await;
+        let released_old_lease = !keeps_old && self.release_old(view.as_ref(), &params, cx).await;
         if let Some(checked) = &checked {
             stage_planned(cx, checked).await?;
         }

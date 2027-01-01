@@ -31,7 +31,7 @@ use tenko_core::{
 };
 use tenko_ipam::{
     IpamCommand, IpamConfig, IpamService,
-    command::{HostPatch, RangeInput, UpdateHost},
+    command::{AddressPatch, HostPatch, RangeInput, UpdateAddress, UpdateHost},
     jobs::register_steps,
     moves::{
         MoveRequest,
@@ -497,6 +497,48 @@ async fn the_step_waits_for_the_image_and_the_cleanup_releases_the_old_lease() {
     let output: serde_json::Value =
         serde_json::from_slice(&cleanup.output.as_ref().expect("output").0).expect("json");
     assert_eq!(output["released_old_lease"], true, "{output}");
+}
+
+#[tokio::test]
+async fn a_cleanup_that_keeps_the_old_address_keeps_its_lease() {
+    let moving = Moving::new(true, Duration::from_secs(10)).await;
+    moving.role.image.store(u64::MAX / 2, Ordering::SeqCst);
+    let printer = moving
+        .host("printer", AssignmentMode::Reserved, Some(MAC), "192.0.2.15")
+        .await;
+    let old = moving.address_at("192.0.2.15").await.expect("old");
+    moving
+        .lease(old.vrf, moving.source, "192.0.2.15", MAC)
+        .await;
+    let job = moving.submit(printer).await;
+    moving.tick_until(job, "ipam.move.l2").await;
+    // Another host gets the new address.
+    let new = moving.address_at("198.51.100.15").await.expect("new");
+    let (input, interface) = host(
+        "successor",
+        AssignmentMode::Reserved,
+        Some("00:00:5e:00:53:39"),
+    );
+    let give = UpdateAddress {
+        id: new.id,
+        expected: None,
+        patch: AddressPatch {
+            interface: Some(Some(interface)),
+            ..AddressPatch::default()
+        },
+    };
+    run(
+        &moving.world.service,
+        vec![
+            IpamCommand::CreateHost(input),
+            IpamCommand::UpdateAddress(give),
+        ],
+    )
+    .await;
+    let state = moving.tick_until(job, "none").await;
+    assert_eq!(state.state, JobState::Succeeded, "{state:?}");
+    assert!(moving.address_at("192.0.2.15").await.is_some());
+    assert!(moving.role.released().is_empty(), "the host still has it");
 }
 
 #[tokio::test]

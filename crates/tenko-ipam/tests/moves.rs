@@ -661,11 +661,18 @@ fn move_failed(address: &Address) -> bool {
 
 #[tokio::test]
 async fn a_confirmed_move_leaves_the_addresses_that_another_host_got() {
-    for ip in ["192.0.2.15", "198.51.100.15"] {
+    let (old, new) = ("192.0.2.15", "198.51.100.15");
+    for (ip, other) in [(old, new), (new, old)] {
         let (world, job, cx) = address_move_at_its_observation().await;
         let given = world.give_over(ip).await;
+        let host = world.host_at(other).await;
         confirm(&world, job, &cx).await;
         assert_eq!(world.address_at(ip).await, Some(given), "{ip}");
+        // The moved host keeps the address that was not given away.
+        let kept = world.address_at(other).await.expect("the other address");
+        assert!(!kept.meta.is_deleted(), "{other}");
+        assert_eq!(kept.status, Status::Active, "{other}");
+        assert_eq!(world.host_at(other).await, host, "{other}");
     }
 }
 
@@ -709,6 +716,18 @@ async fn a_rolled_back_move_of_a_decommissioned_host_removes_the_new_address() {
     assert!(new.meta.is_deleted());
     let old = world.address_at("192.0.2.15").await.expect("old");
     assert!(!old.meta.is_deleted() && move_failed(&old), "{old:?}");
+}
+
+#[tokio::test]
+async fn an_address_that_failed_to_move_moves_the_next_time() {
+    let (world, job, _) = address_move_at_its_observation().await;
+    time_out(&world, job).await;
+    let old = world.address_at("192.0.2.15").await.expect("old");
+    assert!(move_failed(&old), "{old:?}");
+    let (job, cx) = move_the_address(&world).await;
+    confirm(&world, job, &cx).await;
+    let old = world.address_at("192.0.2.15").await.expect("old");
+    assert!(old.meta.is_deleted());
 }
 
 /// A host's move that has not started yet.
