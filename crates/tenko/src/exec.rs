@@ -1531,6 +1531,41 @@ mod tests {
         }
     }
 
+    /// [`check`] itself reads `TENKO_CONFIG`. A process sets no variable of its own here, so
+    /// the test runs itself again with it.
+    #[test]
+    fn the_refusal_reads_the_configuration_file_of_the_environment() {
+        const FILE: &str = "/srv/named-by-root.toml";
+        if std::env::var(CONFIG_ENV).as_deref() != Ok(FILE) {
+            let test = "exec::tests::the_refusal_reads_the_configuration_file_of_the_environment";
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", test, "--test-threads", "1"])
+                .env(CONFIG_ENV, FILE)
+                .output()
+                .expect("the test binary runs");
+            let printed = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && printed.contains("1 passed"),
+                "{printed}"
+            );
+            return;
+        }
+        let (_dir, data) = data_dir();
+        let args = [
+            "upgrade",
+            "check",
+            "--data-dir",
+            data.to_str().expect("UTF-8"),
+        ];
+        let refusal = check(
+            &parse(&args),
+            &facts(Some(true), root(), &data, account()),
+            &arguments(&args),
+        )
+        .expect("refused");
+        assert_eq!(refusal.config.as_deref(), Some(FILE));
+    }
+
     #[test]
     fn a_binary_of_another_account_is_refused_before_the_data_directory() {
         let (_dir, data) = data_dir();

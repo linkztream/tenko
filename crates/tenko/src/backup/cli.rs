@@ -616,8 +616,8 @@ pub fn restore(args: &RestoreArgs) -> Result<Output, Failure> {
     } else {
         format!(
             "restored into {}. Read the notes above: one may name what the node needs before it \
-             starts. Then start the server with the configuration of this host. Copy files from \
-             {} into place as needed.",
+             starts. Then start the server with the configuration of this host. The service \
+             account reads the files in {}; docs/backup.md, section 6, says how to take one out.",
             resolved.data_dir.display(),
             resolved.data_dir.join(restore::EXTRAS_DIR).display()
         )

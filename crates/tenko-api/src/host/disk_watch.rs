@@ -54,9 +54,10 @@ const LEFT: [f64; 3] = [7.0 * 86_400.0, 86_400.0, 7_200.0];
 /// level alone is to review; what needs action is decided by the rates and the store's line.
 const LEVEL: Severity = Severity::Review;
 /// What a person does about it: no page frees disk space.
-const NEXT_STEP: &str = "Free space outside Tenko's store: the system journal, backups (move them \
-                         to another disk), and copies under upgrade-backups/ of versions you will \
-                         not go back to. Never delete anything under store/.";
+const NEXT_STEP: &str = "Free space outside Tenko's store: the system journal, backups (have \
+                         Tenko's service account move them to another disk), and copies under \
+                         upgrade-backups/ of versions you will not go back to (have it delete \
+                         them). Never delete anything under store/.";
 
 /// `tenko_node_disk_low`: the severity of the warning.
 pub(crate) static DISK_LOW_GAUGE: Gauge = Gauge::new(Desc::gauge(

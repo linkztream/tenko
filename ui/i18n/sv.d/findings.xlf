@@ -30,7 +30,7 @@
       </unit>
       <unit id="finding.disk.next">
         <notes><note category="description">What to do about a disk short of room, after its sentence: no page frees disk space.</note></notes>
-        <segment><source>Free space outside Tenko's store: the system journal, backups (move them to another disk), and copies under upgrade-backups/ of versions you will not go back to. Never delete anything under store/.</source><target>Frigör utrymme utanför Tenkos lager: systemjournalen, säkerhetskopior (flytta dem till en annan disk) och kopior under upgrade-backups/ av versioner du inte tänker gå tillbaka till. Ta aldrig bort något under store/.</target></segment>
+        <segment><source>Free space outside Tenko's store: the system journal, backups (have Tenko's service account move them to another disk), and copies under upgrade-backups/ of versions you will not go back to (have it delete them). Never delete anything under store/.</source><target>Frigör utrymme utanför Tenkos lager: systemjournalen, säkerhetskopior (låt Tenkos tjänstekonto flytta dem till en annan disk) och kopior under upgrade-backups/ av versioner du inte tänker gå tillbaka till (låt det ta bort dem). Ta aldrig bort något under store/.</target></segment>
       </unit>
     </group>
   </file>

@@ -22,9 +22,9 @@
 //! after the wait. One that needs a person ends on Linux also by hand, on a controller whose UI
 //! cannot be reached and on every node without the controller role (which has no API): root first
 //! sets the host's time right, because a start without the file trusts the clock as it is, then
-//! stops the service, deletes `<data dir>/clock.json` and starts it. On Windows only the confirm
-//! in the web UI ends such a hold, and nobody deletes the file by hand (ADR 0023, I2); a Windows
-//! node without the controller role has no way out in this version.
+//! stops the service, has the service account delete `<data dir>/clock.json` (ADR 0023, I2) and
+//! starts it. On Windows only the confirm in the web UI ends such a hold, and nobody deletes the
+//! file by hand; a Windows node without the controller role has no way out in this version.
 
 use std::{
     io,
@@ -92,7 +92,8 @@ fn quiet((held, destroy, issue, _): &Now) -> bool {
 fn way_out(path: &Path, api: bool, windows: bool) -> String {
     let web = "an administrator confirms the clock in the web UI";
     let root = format!(
-        "root first sets the host's time right, then stops the service, deletes {} and starts it",
+        "root first sets the host's time right, then stops the service, has the service account \
+         delete {} and starts it",
         path.display()
     );
     match (api, windows) {

@@ -118,7 +118,7 @@ describe("the words of the vault", () => {
       warningText({ code: "vault.kek.downgrade", detail: "x", params: { cause, ...(file && { file }) } });
     const left = downgrade("plain_left", "kek-000001.plain");
     expect(left).toBe(
-      "The key file kek-000001.plain lies in clear beside the data. First rotate the key. Delete the file only when the rotation is done and names no controller as unreachable: until then secrets may need it.",
+      "The key file kek-000001.plain lies in clear beside the data. First rotate the key. Have Tenko's service account delete the file only when the rotation is done and names no controller as unreachable: until then secrets may need it.",
     );
     expect(downgrade("unread")).toBe(
       "The key directory cannot be read, so it is not known whether a key lies in clear beside the data.",
@@ -130,7 +130,7 @@ describe("the words of the vault", () => {
     await setLocale("sv");
     try {
       expect(downgrade("plain_left", "kek-000001.plain")).toBe(
-        "Nyckelfilen kek-000001.plain ligger okrypterad bredvid datan. Rotera nyckeln först. Ta bort filen först när rotationen är klar och inte nämner någon controller som onåbar: innan dess kan hemligheter behöva den.",
+        "Nyckelfilen kek-000001.plain ligger okrypterad bredvid datan. Rotera nyckeln först. Låt Tenkos tjänstekonto ta bort filen först när rotationen är klar och inte nämner någon controller som onåbar: innan dess kan hemligheter behöva den.",
       );
       expect(downgrade("unread")).toBe(
         "Nyckelkatalogen går inte att läsa, så det är inte känt om en nyckel ligger okrypterad bredvid datan.",

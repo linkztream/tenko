@@ -621,8 +621,9 @@ async fn an_empty_node_id_file_is_refused_with_the_repair() {
             refused.to_string(),
             format!(
                 "storage failure: the node id file {} is empty (a write cut by a power loss \
-                 leaves it so). If this data directory belongs to this node, write its id \
-                 (1, [node] id) into the file and start again",
+                 leaves it so). If this data directory belongs to this node, have the service \
+                 account write its id (1, [node] id) into the file (docs/cluster.md, section \
+                 12.1) and start again",
                 file.display()
             )
         );

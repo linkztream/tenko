@@ -653,6 +653,7 @@ fn a_root_key_left_in_clear_is_named_and_can_be_deleted_after_a_rotation() {
     rotated.assert_code(0);
     rotated.assert_stdout_contains("kek-000001.plain in the key directory still holds a key");
     rotated.assert_stdout_contains("in clear, and it is a root key");
+    rotated.assert_stdout_contains("have the service account delete it");
     rotated.assert_stdout_contains("docs/secrets.md, section 8");
     assert!(left.is_file(), "a rotation deletes no root key");
 
@@ -685,6 +686,7 @@ fn a_root_key_left_in_clear_is_named_and_can_be_deleted_after_a_rotation() {
     restored.assert_code(0);
     restored.assert_stdout_contains("note ");
     restored.assert_stderr_contains("Read the notes above");
+    restored.assert_stderr_contains("The service account reads the files in");
 }
 
 /// On Linux, as `docs/backup.md` section 6 says: the commands that guess the key provider are

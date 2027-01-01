@@ -261,8 +261,8 @@ async fn rotate_open(
                 let _ = writeln!(
                     report,
                     "{file} in the key directory still holds a key in clear{root}. No secret \
-                     needs the file now: delete it. When somebody may have a copy, \
-                     docs/secrets.md, section 8, says what to replace"
+                     needs the file now: have the service account delete it. When somebody may \
+                     have a copy, docs/secrets.md, section 8, says what to replace"
                 );
             }
         }

@@ -74,7 +74,7 @@
         <segment><source>The key of this controller is protected less well than before, or a plain key file beside sealed ones was refused.</source></segment>
       </unit>
       <unit id="vault.warning.downgrade_plain_left">
-        <segment><source>The key file {file} lies in clear beside the data. First rotate the key. Delete the file only when the rotation is done and names no controller as unreachable: until then secrets may need it.</source></segment>
+        <segment><source>The key file {file} lies in clear beside the data. First rotate the key. Have Tenko's service account delete the file only when the rotation is done and names no controller as unreachable: until then secrets may need it.</source></segment>
       </unit>
       <unit id="vault.warning.downgrade_unread">
         <segment><source>The key directory cannot be read, so it is not known whether a key lies in clear beside the data.</source></segment>

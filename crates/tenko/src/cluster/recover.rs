@@ -1066,7 +1066,8 @@ async fn force_with(
             codes::INTERRUPTED,
             exit::USAGE,
             format!(
-                "{} or {} exists from an earlier step; move it away first",
+                "{} or {} exists from an earlier step; have the service account move it away \
+                 first",
                 dirs.kept.display(),
                 dirs.work.display()
             ),
@@ -2442,6 +2443,38 @@ pub(crate) mod tests {
         let error = second.create(data).expect_err("a notice is there");
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(data.join(NOTICE_FILE)).expect("notice"), first);
+    }
+
+    /// A copy that an earlier step left is never written over, and the refusal names who moves
+    /// it away: root changes nothing in the data directory (ADR 0023, I2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_step_beside_the_copy_of_an_earlier_one_is_refused() {
+        let root = TempDir::new("recover-leftover");
+        let resolved = three_voter_copy(root.path(), false).await;
+        let copy = inspect(&resolved.layout().store()).await.expect("copy");
+        let facts = Facts::read(&resolved, &copy).expect("facts");
+        drop(copy);
+        let dirs = Dirs::new(&resolved, facts.next());
+        fs::create_dir_all(&dirs.kept).expect("an earlier step's copy");
+        let outcome = force_with(
+            &resolved,
+            &args(),
+            &facts,
+            Vec::new(),
+            String::new(),
+            &|_| None,
+        )
+        .await;
+        let Err(Stopped::Failed(failure)) = outcome else {
+            panic!("forced beside {}", dirs.kept.display());
+        };
+        let text = format!("{failure:?}");
+        assert!(
+            text.contains(codes::INTERRUPTED)
+                && text.contains("have the service account move it away first"),
+            "{text}"
+        );
+        assert!(Notice::load(&resolved.data_dir).expect("notice").is_none());
     }
 
     /// A copy that holds its controller's removal, still listing it as a voter, is refused

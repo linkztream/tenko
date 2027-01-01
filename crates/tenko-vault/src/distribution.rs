@@ -1038,8 +1038,8 @@ fn warnings(
             DOWNGRADE_CODE,
             format!(
                 "a plain key generation ({}) beside sealed ones was refused; no secret needs it, \
-                 since the server runs without it: find out who wrote it, then delete it \
-                 (docs/secrets.md, section 8)",
+                 since the server runs without it: find out who wrote it, then have the service \
+                 account delete it (docs/secrets.md, section 8)",
                 refused.file
             ),
             &[
@@ -1057,10 +1057,11 @@ fn warnings(
                         DOWNGRADE_CODE,
                         format!(
                             "the key directory holds a key in clear, {file}: whoever has a copy of \
-                             it and of the data opens the secrets. First rotate the key. Delete \
-                             the file only when the rotation is done and names no controller as \
-                             unreachable: until then secrets may need it (docs/secrets.md, section \
-                             8, says how, and what to replace when somebody may have a copy)"
+                             it and of the data opens the secrets. First rotate the key. Have the \
+                             service account delete the file only when the rotation is done and \
+                             names no controller as unreachable: until then secrets may need it \
+                             (docs/secrets.md, section 8, says how, and what to replace when \
+                             somebody may have a copy)"
                         ),
                         &[("cause", "plain_left".to_owned()), ("file", file)],
                     ));

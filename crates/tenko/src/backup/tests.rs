@@ -659,6 +659,12 @@ async fn a_leftover_notice_is_refused_before_anything_is_written() {
         matches!(&error, BackupError::Io { path, .. } if *path == leftover),
         "{error}"
     );
+    assert!(
+        error
+            .to_string()
+            .contains("have the service account move it away"),
+        "{error}"
+    );
     assert!(!data_dir.join("store").exists());
     assert!(!data_dir.join(restore::EXTRAS_DIR).exists());
 

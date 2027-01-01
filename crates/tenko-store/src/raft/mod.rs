@@ -1790,8 +1790,9 @@ fn check_node_id(dir: &Path, node: NodeId) -> Result<(), StoreError> {
             // never re-derived: only the operator knows whose directory this is.
             "" => Err(StoreError::Storage(format!(
                 "the node id file {} is empty (a write cut by a power loss leaves it \
-                 so). If this data directory belongs to this node, write its id ({node}, \
-                 [node] id) into the file and start again",
+                 so). If this data directory belongs to this node, have the service account \
+                 write its id ({node}, [node] id) into the file (docs/cluster.md, section 12.1) \
+                 and start again",
                 path.display()
             ))),
             recorded => Err(StoreError::Storage(format!(

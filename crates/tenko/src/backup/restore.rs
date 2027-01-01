@@ -477,7 +477,8 @@ fn refuse_leftovers(data_dir: &Path) -> Result<(), BackupError> {
             &path,
             std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                "left by an earlier restore; move it away, then restore again",
+                "left by an earlier restore; have the service account move it away, then restore \
+                 again",
             ),
         )),
         None => Ok(()),

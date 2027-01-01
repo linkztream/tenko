@@ -895,7 +895,9 @@ async fn a_key_file_in_clear_is_named_until_it_is_gone() {
     assert_eq!(in_clear(&one.admin).await, std::slice::from_ref(&left));
     // The text says when the file may go, not only the order (docs/secrets.md section 8).
     let found = one.admin.status().await.expect("status").warnings;
-    let when = "only when the rotation is done and names no controller as unreachable";
+    // And who deletes it: root changes nothing in the data directory (ADR 0023, I2).
+    let when = "Have the service account delete the file only when the rotation is done and names \
+                no controller as unreachable";
     assert!(
         found.iter().any(|warning| warning.detail.contains(when)),
         "{found:?}"
@@ -952,6 +954,12 @@ async fn a_refused_key_file_is_named_once_until_it_is_gone() {
     assert_eq!(
         in_clear(&admin).await,
         [("plain_generation".to_owned(), "kek-000002.plain".to_owned())]
+    );
+    let found = admin.status().await.expect("status").warnings;
+    let who = "then have the service account delete it";
+    assert!(
+        found.iter().any(|warning| warning.detail.contains(who)),
+        "{found:?}"
     );
     std::fs::remove_file(dir.join("kek-000002.plain")).expect("deleted by hand");
     assert_eq!(in_clear(&admin).await, []);

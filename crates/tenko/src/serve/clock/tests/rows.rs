@@ -780,8 +780,8 @@ fn c12_a_move_of_the_tolerance_is_no_line_and_a_millisecond_more_is_one() {
 fn texts_the_way_out_names_what_the_node_has() {
     let path = Path::new("/srv/tenko/clock.json");
     let web = "an administrator confirms the clock in the web UI";
-    let root = "root first sets the host's time right, then stops the service, deletes \
-                /srv/tenko/clock.json and starts it";
+    let root = "root first sets the host's time right, then stops the service, has the \
+                service account delete /srv/tenko/clock.json and starts it";
     for (api, windows, want) in [
         (true, false, format!("{web}, or {root}")),
         (false, false, root.to_owned()),
