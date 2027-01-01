@@ -12,6 +12,7 @@ import { signInAlex } from "../../auth/account/testkit";
 import { setSessionForTest } from "../../auth/session";
 import { dnsNotBuilt } from "../../dns/testkit";
 import { setLocale } from "../../i18n";
+import { rolesAre } from "../../nodes/testkit";
 import DnsSettingsPage from "./DnsSettingsPage";
 
 beforeEach(async () => {
@@ -186,6 +187,35 @@ describe("the DNS settings page", () => {
     expect(notice.textContent).toContain("This node does not run the dns role.");
     expect(notice.textContent).toContain('roles = "controller,dns"');
     expect(screen.queryByTestId("dns-settings-listeners")).toBeNull();
+  });
+
+  it("says that the DNS role is stopped on the machine, and who can start it again", async () => {
+    server.use(http.get("/api/v1/nodes/:id/dns", () => problem(409, "dns.node.not_dns", "Not a DNS node", { node: "1" })));
+    rolesAre(["controller", "dns"], ["dns"]);
+    const view = open();
+    const notice = await screen.findByTestId("dns-settings-stopped");
+    expect(notice.textContent).toContain("only the administrator of the machine can, there, with sudo /usr/local/sbin/tenko dns start");
+    expect(notice.textContent).not.toContain("scope");
+    expect(screen.queryByTestId("dns-settings-no-role")).toBeNull();
+    expect(await axeViolations(view.container)).toEqual([]);
+  });
+
+  it("says where the role is added when the stop stands on a node that was not given it", async () => {
+    server.use(http.get("/api/v1/nodes/:id/dns", () => problem(409, "dns.node.not_dns", "Not a DNS node", { node: "1" })));
+    rolesAre(["controller"], ["dns"]);
+    open();
+    expect(await screen.findByTestId("dns-settings-no-role")).toBeTruthy();
+    expect(screen.queryByTestId("dns-settings-stopped")).toBeNull();
+  });
+
+  it("gives no advice about the role while it is not known why it does not run", async () => {
+    server.use(
+      http.get("/api/v1/nodes/:id/dns", () => problem(409, "dns.node.not_dns", "Not a DNS node", { node: "1" })),
+      http.get("/api/v1/nodes/:id/roles", () => problem(503, "node.roles.store", "No")),
+    );
+    open();
+    expect((await screen.findByRole("alert")).textContent).toContain("The node does not run the DNS role.");
+    expect(screen.queryByTestId("dns-settings-no-role")).toBeNull();
   });
 
   it("says so when the server reports the node without the dns role and the read fails", async () => {

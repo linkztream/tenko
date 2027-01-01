@@ -9,8 +9,7 @@ import { dnsPaths } from "../dns/paths";
 import type { IconName } from "../components/Icon";
 import { formatDateTime, formatNumber, t, tDynamic } from "../i18n";
 import { jobTitle } from "../jobs/words";
-import { DISK_CODES, diskText } from "../nodes/format";
-import { findingText } from "../nodes/roles";
+import { machineText } from "../nodes/format";
 
 export type Finding = components["schemas"]["Finding"];
 export type FindingKind = components["schemas"]["FindingKind"];
@@ -61,8 +60,8 @@ function percent(text: string | undefined): string {
 
 /**
  * One line of evidence: the MACs of a conflict (in the data font), the share and threshold of an
- * alarm, the step a job waits at, a disk short of room and what to free; for anything else the server's
- * summary of the finding.
+ * alarm, the step a job waits at, a disk short of room and what to free, a role stopped on its machine;
+ * for anything else the server's summary of the finding.
  */
 export function findingEvidence(finding: Finding): { text: string; mono: boolean } {
   const params = finding.params ?? {};
@@ -82,13 +81,13 @@ export function findingEvidence(finding: Finding): { text: string; mono: boolean
       return { text: t("dashboard.finding.evidence.job_step", { step: Number.isFinite(step) ? step + 1 : 1 }), mono: false };
     }
     case "health":
-      if (DISK_CODES.includes(finding.code)) return { text: diskText(finding), mono: false };
-      // In the words of the roles editor, which also say what a role serves once it starts again.
-      if (finding.code === "node.roles.stopped_locally") return { text: findingText({ ...finding, detail: finding.summary }), mono: false };
       // One text per (code, case); the server sends the evidence "none" when no mirror is left,
       // and a finding without it reads "none" too, never an empty list.
       return {
-        text: tDynamic(`dashboard.finding.health.${finding.code}${params.case ? `.${params.case}` : ""}`, { evidence: "none", ...laggingWords(clockWords(params)) }) ?? finding.summary,
+        text:
+          machineText(finding) ??
+          tDynamic(`dashboard.finding.health.${finding.code}${params.case ? `.${params.case}` : ""}`, { evidence: "none", ...laggingWords(clockWords(params)) }) ??
+          finding.summary,
         mono: false,
       };
     default:

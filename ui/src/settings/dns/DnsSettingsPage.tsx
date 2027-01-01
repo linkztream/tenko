@@ -4,17 +4,20 @@
 // entries, octets and hit ratio, the TCP connections, the query
 // log, and the problems the node reports. Each figure names the `tenko.toml` key that sets it
 // and the section of the documentation; the settings are read at start, so they change in the
-// file and with a restart. A node without the `dns` role, a switched-off module and a server
-// without the route (501) each get their notice.
+// file and with a restart. A node without the `dns` role, one whose administrator stopped the role
+// on its machine, a switched-off module and a server without the route (501) each get their notice.
 import { A } from "@solidjs/router";
 import { createResource, For, Match, Show, Switch, type JSX } from "solid-js";
 import { api } from "../../api/client";
+import { latest } from "../../api/live";
+import { getNodeRoles } from "../../api/nodes";
 import { ApiError } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { ErrorNotice, Notice } from "../../components/Notice";
 import { PageHead } from "../../components/PageHead";
 import { formatDateTime, formatNumber, t } from "../../i18n";
 import { formatBytes } from "../../nodes/format";
+import { localStop } from "../../nodes/roles";
 import { nodeDns } from "../../dns/log/api";
 import { moduleOff, notBuilt } from "../../dns/Parts";
 import { dnsPaths } from "../../dns/paths";
@@ -166,6 +169,9 @@ export default function DnsSettingsPage() {
   const [status, { refetch }] = createResource(id, (n) => nodeDns(n));
   const current = () => (status.error ? undefined : status.latest);
   const roleMissing = () => !!here() && !here()?.roles.includes("dns");
+  const noRole = () => notDns(status.error) || (roleMissing() && !!status.error);
+  // Why it does not run: without an answer the page gives no advice, only the error of the read.
+  const [roles] = createResource(() => (noRole() ? id() : undefined), (n) => getNodeRoles(n));
 
   return (
     <div class="page" data-testid="page-dns-settings">
@@ -202,11 +208,25 @@ export default function DnsSettingsPage() {
               {t("dns.state.not_built_body")}
             </Notice>
           </Match>
-          <Match when={notDns(status.error) || (roleMissing() && status.error)}>
-            <Notice kind="info" role="status" title={t("dns.node.no_role_title")} testid="dns-settings-no-role">
-              {t("dns.node.no_role_body", { roles: "roles = \"controller,dns\"" })}
-            </Notice>
+          <Match when={noRole() && latest(roles)}>
+            {(read) => (
+              <Show
+                when={localStop("dns", read())}
+                fallback={
+                  <Notice kind="info" role="status" title={t("dns.node.no_role_title")} testid="dns-settings-no-role">
+                    {t("dns.node.no_role_body", { roles: "roles = \"controller,dns\"" })}
+                  </Notice>
+                }
+              >
+                {(stop) => (
+                  <Notice kind="warn" role="status" testid="dns-settings-stopped">
+                    {stop()}
+                  </Notice>
+                )}
+              </Show>
+            )}
           </Match>
+          <Match when={roles.loading}>{null}</Match>
           <Match when={status.error}>
             <ErrorNotice error={status.error} />
           </Match>

@@ -1,6 +1,7 @@
 // A size in bytes in the current language with a decimal unit (B, kB, MB, GB), through
 // Intl's unit formatting; at most three significant digits so a cell never grows.
 import { formatDuration, formatNumber, t } from "../i18n";
+import { findingText, LOCAL_STOP_CODES } from "./roles";
 
 const UNITS = ["byte", "kilobyte", "megabyte", "gigabyte"] as const;
 
@@ -45,4 +46,11 @@ export function diskText(finding: { code: string; summary: string; params?: Reco
             ? t("finding.disk.level", { free: bytes("available"), total: bytes("total") })
             : finding.summary;
   return `${first} ${t("finding.disk.next")}`;
+}
+
+/** A finding about the node's machine in words: a disk short of room, or a stop that root made there; undefined for any other. */
+export function machineText(finding: { code: string; summary: string; params?: Record<string, string> | null }): string | undefined {
+  if (DISK_CODES.includes(finding.code)) return diskText(finding);
+  if (LOCAL_STOP_CODES.includes(finding.code)) return findingText({ ...finding, detail: finding.summary });
+  return undefined;
 }

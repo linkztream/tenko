@@ -12,6 +12,7 @@ import { paths } from "../../app/paths";
 import { isAdmin } from "../../auth/session";
 import { Notice } from "../../components/Notice";
 import { formatDateTime, formatRelative, t, tx } from "../../i18n";
+import { localStop } from "../../nodes/roles";
 import { DEADLINE_MS, now } from "../../shell/known";
 import type { Scope } from "../api";
 import { nodeDhcp, thisNode } from "../leases/api";
@@ -25,8 +26,8 @@ export const POLL_MS = 4000;
 
 const TIME: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "medium" };
 
-/** Why a node has no report: it was never given the role, or root keeps the role off on its machine (docs/cluster.md section 13.6). */
-export type NoRole = "not_dhcp" | "stopped";
+/** Why a node has no report: the stop that keeps the role off on its machine, in words, or empty when it was not given the role. */
+type NoRole = string;
 
 interface Watched {
   /** The report read last, or why there is none; undefined while nothing is known. */
@@ -39,9 +40,7 @@ interface Watched {
 const nodeOrWhyNot = (id: number, signal: AbortSignal): Promise<NodeStatus | NoRole> =>
   nodeDhcp(id, signal).catch(async (err: unknown) => {
     if (!isApiError(err, "dhcp.node.not_dhcp")) throw err;
-    const roles = await getNodeRoles(id, signal);
-    // A stop that cannot be read keeps the role off on a node that was never given it, too.
-    return roles.stopped?.includes("dhcp") && roles.configured.includes("dhcp") ? "stopped" : "not_dhcp";
+    return localStop("dhcp", await getNodeRoles(id, signal)) ?? "";
   });
 
 /** The report of this server's node, read again while the page is visible, and at once when it is shown again. */
@@ -146,16 +145,18 @@ function Fineprint(props: { node: NodeStatus }) {
 export function NotDhcp(props: { why: NodeStatus | NoRole | undefined }) {
   return (
     <Show
-      when={props.why === "stopped"}
+      when={typeof props.why === "string" && props.why}
       fallback={
         <Notice kind="info" role="status" title={t("dhcp.strip.not_dhcp_title")} testid="heard-not-dhcp">
           {tx("dhcp.strip.not_dhcp_body", { nodes: <A href={paths.nodes()}>{t("shell.nav.nodes")}</A> })}
         </Notice>
       }
     >
-      <Notice kind="warn" role="status" title={t("dhcp.strip.stopped_title")} testid="heard-stopped">
-        {t("dhcp.strip.stopped_body")}
-      </Notice>
+      {(stop) => (
+        <Notice kind="warn" role="status" testid="heard-stopped">
+          {stop()}
+        </Notice>
+      )}
     </Show>
   );
 }

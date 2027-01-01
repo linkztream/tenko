@@ -13,7 +13,8 @@ import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
 import { session, setSessionForTest } from "../../auth/session";
-import { setLocale, t } from "../../i18n";
+import { formatDateTime, setLocale, t } from "../../i18n";
+import { rolesAre, STOPPED_AT } from "../../nodes/testkit";
 import type { NodeStatus } from "../leases/model";
 import ScopePage from "../ScopePage";
 import DhcpSettingsPage from "../settings/DhcpSettingsPage";
@@ -89,10 +90,6 @@ function refuses(status: number, code: string) {
   );
   return reads;
 }
-
-/** The roles of the node as its answer of `GET /nodes/{id}/roles` gives them. */
-const rolesAre = (configured: string[], stopped: string[]) =>
-  server.use(http.get("/api/v1/nodes/:id/roles", () => HttpResponse.json({ node: 1, configured, running: configured.filter((role) => !stopped.includes(role)), stopped, stored: true, pinned: false, controller: true, restart: "none", findings: [] })));
 
 const stored = () => dhcpState().scopes.find((s) => s.prefix === DHCP_IDS.lan)!;
 const openScope = (prefix: string = DHCP_IDS.lan) => renderRoute(ScopePage, { url: `/dhcp/scopes/${prefix}`, path: "/dhcp/scopes/:prefix/:tab?" });
@@ -438,7 +435,7 @@ describe("a scope that is active", () => {
     const view = openScope();
     const notice = within(await block()).getByTestId("heard-stopped");
     expect(notice.textContent).toBe(
-      "The DHCP role is stopped on this machine. Only the administrator of the machine can start it again, there, with tenko dhcp start. Every active scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.",
+      `The administrator of this machine stopped the role(s) dhcp at ${formatDateTime(STOPPED_AT)}. Nothing the controllers store or send lifts the stop; only the administrator of the machine can, there, with sudo /usr/local/sbin/tenko dhcp start (on Windows in an elevated PowerShell). If the node has the DHCP role, every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.`,
     );
     // By the names that the page has there.
     expect([t("dhcp.scope.field.enabled"), t("dhcp.scope.tab.settings")]).toEqual(["Serve clients", "Settings"]);
@@ -457,6 +454,26 @@ describe("a scope that is active", () => {
     openScope();
     expect(within(await block()).getByTestId("heard-not-dhcp")).toBeTruthy();
     expect(screen.queryByTestId("heard-stopped")).toBeNull();
+  });
+
+  it("row 18: names the file of a stop that cannot be read, and what the role then serves", async () => {
+    refuses(409, "dhcp.node.not_dhcp");
+    rolesAre(["controller", "dhcp"], ["dns", "dhcp"], {
+      findings: [{ code: "node.roles.local_stop_unreadable", detail: "no", params: { file: "/etc/tenko/local-stop", problem: "it names no role" } }],
+    });
+    openScope();
+    const text = within(await block()).getByTestId("heard-stopped").textContent;
+    expect(text).toContain("The local stop /etc/tenko/local-stop cannot be read (it names no role)");
+    expect(text).toContain("every active DHCP scope then serves clients again");
+  });
+
+  it("row 18: does not send a reader to an editor that --roles pins", async () => {
+    refuses(409, "dhcp.node.not_dhcp");
+    // The stored set is from before the pin, and the node does not use it.
+    rolesAre(["controller", "dns"], ["dhcp"], { pinned: true });
+    openScope();
+    expect(within(await block()).getByTestId("heard-stopped")).toBeTruthy();
+    expect(screen.queryByTestId("heard-not-dhcp")).toBeNull();
   });
 
   it("row 18: says nothing about the role while it is not known why it does not run", async () => {
@@ -557,7 +574,7 @@ describe("the DHCP settings page", () => {
     rolesAre(["controller", "dhcp"], ["dhcp"]);
     openSettings();
     expect(within(await list()).getByTestId("heard-stopped").textContent).toBe(
-      "DHCP-rollen är stoppad på den här maskinen. Bara maskinens administratör kan starta den igen, på maskinen, med tenko dhcp start. Då betjänar varje aktivt omfång klienter igen. Bocka före det ur Betjäna klienter på fliken Inställningar i de omfång som inte ska göra det.",
+      `Maskinens administratör stoppade rollen/rollerna dhcp ${formatDateTime(STOPPED_AT)}. Inget som kontrollerna lagrar eller skickar häver stoppet; det kan bara maskinens administratör göra, på maskinen, med sudo /usr/local/sbin/tenko dhcp start (i Windows i ett PowerShell-fönster som körs som administratör). Om noden har DHCP-rollen betjänar varje aktivt DHCP-omfång då klienter igen. Bocka före det ur Betjäna klienter på fliken Inställningar i de omfång som inte ska göra det.`,
     );
     expect([t("dhcp.scope.field.enabled"), t("dhcp.scope.tab.settings")]).toEqual(["Betjäna klienter", "Inställningar"]);
   });

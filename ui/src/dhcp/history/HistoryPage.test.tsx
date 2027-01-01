@@ -2,9 +2,11 @@
 // a link, the MAC address, the scope, the kind, the time range as RFC 3339), paging with the cursor,
 // the link back to the leases, the live view, the states without a service, Swedish.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { events, type ApiEvent } from "../../api/events";
 import { db } from "../../api/mock/db";
+import { server } from "../../api/mock/node";
 import { dhcpLeaseState, docMac, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
@@ -50,6 +52,13 @@ describe("the lease history", () => {
     expect(kinds).toContain("expired");
     expect(kinds).toContain("released");
     expect(await axeViolations(view.container)).toEqual([]);
+  });
+
+  it("does not say that the role is missing when it can be stopped on the machine", async () => {
+    const problem = { type: "about:blank", status: 409, code: "dhcp.node.not_dhcp", title: "No", detail: "no", params: { node: "1" } };
+    server.use(http.get("/api/v1/dhcp/history", () => HttpResponse.json(problem, { status: 409, headers: { "content-type": "application/problem+json" } })));
+    open();
+    expect((await screen.findByRole("alert")).textContent).toContain("The DHCP role does not run on this server. It can be switched off, or stopped on the machine.");
   });
 
   it("links an address to its leases", async () => {

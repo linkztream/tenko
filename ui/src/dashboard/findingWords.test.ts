@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { paths } from "../app/paths";
-import { setLocale } from "../i18n";
+import { formatDateTime, setLocale } from "../i18n";
+import { STOPPED_AT, stopFinding } from "../nodes/testkit";
 import { findingAction, findingEvidence, findingGlyph, findingKindWord, findingSubject, humanDuration, type Finding, type FindingKind } from "./findingWords";
 
 afterEach(async () => {
@@ -187,16 +188,17 @@ describe("findingEvidence", () => {
   });
 
   it("says who can start a role that is stopped on its machine, and what the DHCP role then serves", async () => {
-    const words = (roles: string) =>
-      findingEvidence(finding({ kind: "health", source: "health", code: "node.roles.stopped_locally", params: { roles, since: "2026-12-31T22:10:00Z" } })).text;
-    const who = (roles: string) =>
-      `The administrator of this machine stopped the role(s) ${roles} at 2026-12-31T22:10:00Z. Nothing the controllers store or send lifts the stop; only the administrator of the machine can, there, with`;
-    const scopes = "Every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.";
-    expect(words("dns")).toBe(`${who("dns")} tenko dns start.`);
-    expect(words("dhcp")).toBe(`${who("dhcp")} tenko dhcp start. ${scopes}`);
-    expect(words("dns,dhcp")).toBe(`${who("dns,dhcp")} tenko dns start and tenko dhcp start. ${scopes}`);
+    const words = (...roles: string[]) => findingEvidence(finding({ kind: "health", source: "health", ...stopFinding(roles) })).text;
+    const who = (roles: string, command: string) =>
+      `The administrator of this machine stopped the role(s) ${roles} at ${formatDateTime(STOPPED_AT)}. Nothing the controllers store or send lifts the stop; only the administrator of the machine can, there, with ${command} (on Windows in an elevated PowerShell).`;
+    const scopes = "If the node has the DHCP role, every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.";
+    // The command is the server's: it alone knows the machine's own form.
+    const [dns, dhcp] = ["sudo /usr/local/sbin/tenko dns start", "sudo /usr/local/sbin/tenko dhcp start"];
+    expect(words("dns")).toBe(who("dns", dns));
+    expect(words("dhcp")).toBe(`${who("dhcp", dhcp)} ${scopes}`);
+    expect(words("dns", "dhcp")).toBe(`${who("dns,dhcp", `${dns}; ${dhcp}`)} ${scopes}`);
     await setLocale("sv");
-    expect(words("dhcp")).toContain("med tenko dhcp start. Då betjänar varje aktivt DHCP-omfång klienter igen.");
+    expect(words("dhcp")).toContain("Om noden har DHCP-rollen betjänar varje aktivt DHCP-omfång då klienter igen.");
   });
 
   it("words a takeover finding by its code and case, and one without a case by its code", () => {

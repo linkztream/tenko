@@ -117,8 +117,10 @@ unit_checks() {
     expect "root command: the stop file, mode 0644" "644 dns" "$(stop_file)"
     has "$(as_root dns shutdown)" "dns: already stopped on this machine; nothing changed." "root command: shutdown twice"
     expect "root command: shutdown twice restarts once" "show active try-restart tenko.service" "$(paste -sd' ' "${rc}/restarts")"
-    has "$(as_root dhcp shutdown)" "every active scope then serves clients again: before that, untick Serve clients" \
-      "root command: dhcp shutdown says what a start brings back, and where it is switched off"
+    for out in first second; do
+      has "$(as_root dhcp shutdown)" "lifts the stop; if the node has the DHCP role, every active scope then serves clients again: before that, untick Serve clients" \
+        "root command: the ${out} dhcp shutdown says what a start brings back, and where it is switched off"
+    done
     expect "root command: both stopped" "644 dhcp,dns" "$(stop_file)"
     out="$(as_root dns restart)"
     expect "root command: restart of a stopped role is refused" "2" "$?"

@@ -1,7 +1,7 @@
 // The rules of the roles editor (docs/cluster.md, "Changing a node's roles"): the four roles in
 // their order, which of them an administrator may switch on a node, the words of the findings
 // of the server, and how the editor follows a node through its restart.
-import { tDynamic } from "../i18n";
+import { formatDateTime, tDynamic } from "../i18n";
 import type { NodeRoles } from "../api/nodes";
 
 type PreparedRoles = NonNullable<NodeRoles["prepared"]>;
@@ -48,7 +48,19 @@ export function changeOf(from: readonly string[], to: readonly string[]): { on: 
 /** A finding of the server in words: `nodes.roles.finding.<last segment of the code>`, else its English detail. */
 export function findingText(finding: { code: string; detail: string; params?: Record<string, string> | null }): string {
   const name = finding.code.split(".").pop() ?? finding.code;
-  return tDynamic(`nodes.roles.finding.${name}`, finding.params ?? {}) ?? finding.detail;
+  const params = finding.params ?? {};
+  return tDynamic(`nodes.roles.finding.${name}`, params.since ? { ...params, since: formatDateTime(params.since) } : params) ?? finding.detail;
+}
+
+/** The findings of a stop that root made on the node's machine (docs/cluster.md section 13.6). */
+export const LOCAL_STOP_CODES: readonly string[] = ["node.roles.stopped_locally", "node.roles.local_stop_unreadable"];
+
+/** The stop that keeps `role` off on the node's machine, in words; undefined without one, and for a node that was not given the role. */
+export function localStop(role: RoleName, roles: NodeRoles): string | undefined {
+  // A pinned node does not use `configured`, and its roles are given on the machine too.
+  if (!roles.stopped?.includes(role) || !(roles.pinned || roles.configured.includes(role))) return undefined;
+  const stop = roles.findings.find((finding) => LOCAL_STOP_CODES.includes(finding.code));
+  return stop && findingText(stop);
 }
 
 /** What the installer recorded for `role`, or undefined when the node reports no preparation. */

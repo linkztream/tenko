@@ -18,13 +18,13 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The preview of a spreadsheet import that would change nothing says so and offers nothing to apply. It fits a phone, and the lease list has the DHCPv6 columns only where there is DHCPv6.
 - The findings open from the status bar and the start page when the Discovery module is off too. **Updates** points to the box for a file when only the download is blocked.
 - The page of a zone file import says when Tenko could not read the zone.
-- `tenko dhcp shutdown` says that every active scope serves clients again after `tenko dhcp start`, and where you switch a scope off first. The page of a scope, the lease list, the DHCP settings and the finding on the start page say the same while the role is stopped that way.
+- `tenko dhcp shutdown` says that every active scope serves clients again after `tenko dhcp start`, and where you switch a scope off first. On a server that you updated from the web UI, the command says so after you run the installer of this version (on Windows the MSI). The page of a scope, the lease list, the DHCP settings and the finding in the web UI say the same while the role is stopped that way.
 - Before you take a cluster back to 0.0.19 or older, settle the changes in its queue: `docs/upgrades.md`, section 4.1.
 
 ### Fixed
 
 - The built-in recursion asks a name server that sends DNS cookies over TCP alone with one query again. Since 0.0.19 it asked such a server twice for every name, and those names took longer. Its UDP answers are used without a cookie, as before 0.0.19. The metric `tenko_dns_authority_queries_total` counts the answers without a due cookie as `no_cookie`.
-- When `tenko dhcp shutdown` has stopped DHCP on the server, the DHCP pages say so, and who can start it again. Before, they said that the server did not have the DHCP role and told you to switch it on.
+- When `tenko dhcp shutdown` or `tenko dns shutdown` has stopped a role on the server, the page of a scope, the lease list, the DHCP settings and the DNS settings say so, and with which command it starts again. Before, they said that the server did not have the role and told you to add it.
 
 ## [0.0.19] - 2027-01-01
 

@@ -20,6 +20,7 @@ import { signInAlex } from "../../auth/account/testkit";
 import { signInWithRoles } from "../../auth/scope-testkit";
 import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
+import { rolesAre } from "../../nodes/testkit";
 import { cell, dhcpNotBuilt, dhcpSwitchedOff, recordWrites, row, rowAction, rowActions, loaded, rows } from "../testkit";
 import LeasesPage from "./LeasesPage";
 
@@ -430,14 +431,14 @@ describe("the leases", () => {
     it("says that the DHCP role is stopped on the machine, and what it serves once it is started again", async () => {
       server.use(
         http.get("/api/v1/nodes/:id/dhcp", () => problem(409, "dhcp.node.not_dhcp")),
-        http.get("/api/v1/nodes/:id/roles", () =>
-          HttpResponse.json({ node: 1, configured: ["controller", "dhcp"], running: ["controller"], stopped: ["dhcp"], stored: true, pinned: false, controller: true, restart: "none", findings: [] }),
-        ),
+        // The list is the role's too.
+        http.get("/api/v1/dhcp/leases", () => problem(409, "dhcp.node.not_dhcp")),
       );
+      rolesAre(["controller", "dhcp"], ["dhcp"]);
       open();
-      expect((await screen.findByTestId("heard-stopped")).textContent).toContain("Every active scope then serves clients again");
+      expect((await screen.findByTestId("heard-stopped")).textContent).toContain("every active DHCP scope then serves clients again");
       expect([screen.queryByTestId("heard-not-dhcp"), screen.queryByTestId("dhcp-strip")]).toEqual([null, null]);
-      await loaded(GRID);
+      expect(await screen.findByText("It can be switched off, or stopped on the machine.", { exact: false })).toBeTruthy();
     });
 
     it("hides the strip when the node is unknown, and the list still works", async () => {

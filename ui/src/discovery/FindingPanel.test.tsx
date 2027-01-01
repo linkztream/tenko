@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { components } from "../api/generated/schema";
 import { renderRoute } from "../app/testing/render";
 import { setLocale } from "../i18n";
+import { stopFinding } from "../nodes/testkit";
 import { FindingPanel } from "./FindingPanel";
+import { evidenceOf } from "./findings";
 
 afterEach(async () => {
   await setLocale("en");
@@ -25,6 +27,16 @@ const disk: components["schemas"]["Finding"] = {
   since: "2026-11-23T08:00:00Z",
   source: "health",
 };
+
+describe("a role that the administrator stopped on its machine", () => {
+  it("says in the list and in the panel what the DHCP role then serves", async () => {
+    const stopped = { ...disk, severity: "review" as const, ...stopFinding(["dhcp"]), summary: "the server's English words" };
+    const scopes = "every active DHCP scope then serves clients again";
+    expect(evidenceOf(stopped).text).toContain(scopes);
+    renderRoute(() => <FindingPanel finding={stopped} onClose={() => undefined} />, { url: "/discovery" });
+    expect((await screen.findByTestId("finding-panel")).textContent).toContain(scopes);
+  });
+});
 
 describe("the panel of a disk short of room", () => {
   it("says the sentence in Swedish, without the server's figures", async () => {

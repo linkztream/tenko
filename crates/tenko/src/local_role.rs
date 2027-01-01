@@ -78,17 +78,11 @@ fn elevated(name: &str) -> (&'static str, String) {
     }
 }
 
-/// What the start of `role` after a stop brings back beside the role itself, and where that is
+/// What a start of the `dhcp` role brings back beside the role itself, and where that is
 /// switched off; `deploy/install.sh` says the same.
-const fn comes_back(role: Role) -> &'static str {
-    match role {
-        Role::Dhcp => {
-            "every active scope then serves clients again: before that, untick Serve clients in \
-             the web UI, on the Settings tab of each scope that must not; "
-        }
-        _ => "",
-    }
-}
+const SCOPES_COME_BACK: &str = "if the node has the DHCP role, every active scope then serves \
+    clients again: before that, untick Serve clients in the web UI, on the Settings tab of each \
+    scope that must not";
 
 /// How root lifts the stop of `role`.
 fn lift(role: Role) -> String {
@@ -137,6 +131,9 @@ pub fn read(path: &Path) -> Option<LocalStop> {
         Ok(None) => return None,
         Ok(Some((roles, since))) => {
             let lifts: Vec<String> = roles.roles().map(lift).collect();
+            let starts: Vec<String> = (roles.roles())
+                .map(|role| elevated(&format!("{role} start")).1)
+                .collect();
             LocalStop {
                 roles,
                 finding: StatusWarning {
@@ -149,6 +146,7 @@ pub fn read(path: &Path) -> Option<LocalStop> {
                     params: BTreeMap::from([
                         ("roles".to_owned(), roles.to_string()),
                         ("since".to_owned(), since),
+                        ("command".to_owned(), starts.join("; ")),
                     ]),
                 },
             }
@@ -220,6 +218,10 @@ pub fn apply(role: Role, verb: Verb, stop: Option<&LocalStop>) -> Result<Change,
     let text = (new != now).then(|| Some(lines).filter(|lines| !lines.is_empty()));
     let still = new.to_string() + if new.is_empty() { "none" } else { "" };
     let (_, start) = elevated(&format!("{role} start"));
+    let scopes = |before: &str, after: &str| match role {
+        Role::Dhcp => format!("{before}{SCOPES_COME_BACK}{after}"),
+        _ => String::new(),
+    };
     let said = match (verb, now.contains(role)) {
         (Verb::Restart, true) => {
             let line = format!(
@@ -231,15 +233,18 @@ pub fn apply(role: Role, verb: Verb, stop: Option<&LocalStop>) -> Result<Change,
         (Verb::Shutdown, false) => format!(
             "stopped on this machine; nothing the controllers store or send starts it again, and \
              {start} lifts the stop; {}",
-            comes_back(role)
+            scopes("", "; ")
         ),
         (Verb::Start, true) => format!(
             "the local stop is lifted (still stopped: {still}); the role runs if the node's role \
              set has it (the Nodes page); "
         ),
-        (Verb::Shutdown, true) => "already stopped on this machine; nothing changed (a service \
-             that started before the stop still runs the role: Restart-Service tenko applies it)."
-            .to_owned(),
+        // Said again: a first call whose restart failed has not said it.
+        (Verb::Shutdown, true) => format!(
+            "already stopped on this machine; nothing changed (a service that started before the \
+             stop still runs the role: Restart-Service tenko applies it).{}",
+            scopes(&format!(" {start} lifts the stop; "), ".")
+        ),
         (Verb::Start, false) => "not stopped on this machine; nothing changed.".to_owned(),
     };
     Ok((text.clone(), verb == Verb::Restart || text.is_some(), said))
@@ -389,6 +394,10 @@ pub(crate) mod tests {
             assert_eq!(stop.roles, set(roles), "{text:?}");
             assert_eq!(stop.finding.code, STOPPED_LOCALLY);
             assert_eq!(stop.finding.params["roles"], roles);
+            let starts: Vec<String> = (roles.split(','))
+                .map(|role| elevated(&format!("{role} start")).1)
+                .collect();
+            assert_eq!(stop.finding.params["command"], starts.join("; "));
             assert!(!stop.finding.params["since"].is_empty(), "{stop:?}");
         }
     }
@@ -551,19 +560,24 @@ pub(crate) mod tests {
     }
 
     /// A stop of `dhcp` says that the active scopes come back with the role, and where they are
-    /// switched off; a stop of `dns` says nothing of scopes.
+    /// switched off, also when the role is stopped already: the restart of the first call may
+    /// have failed. A stop of `dns` says nothing of scopes.
     #[test]
     fn a_stop_of_dhcp_names_the_scopes_that_come_back() {
-        for before in [None, Some("dns\n")] {
+        for before in [None, Some("dns\n"), Some("dhcp\n")] {
             let (_, _, said) = on(before, Role::Dhcp, Verb::Shutdown).expect("stopped");
             assert!(
-                said.contains("every active scope then serves clients again")
-                    && said.contains("untick Serve clients in the web UI, on the Settings tab"),
-                "{said}"
+                said.contains(
+                    "lifts the stop; if the node has the DHCP role, every active scope then \
+                     serves clients again"
+                ) && said.contains("untick Serve clients in the web UI, on the Settings tab"),
+                "{before:?}: {said}"
             );
         }
-        let (_, _, said) = on(None, Role::Dns, Verb::Shutdown).expect("stopped");
-        assert!(!said.contains("scope"), "{said}");
+        for before in [None, Some("dns\n")] {
+            let (_, _, said) = on(before, Role::Dns, Verb::Shutdown).expect("stopped");
+            assert!(!said.contains("scope"), "{said}");
+        }
     }
 
     /// What the command writes is what the service reads, for every stop it can write.
