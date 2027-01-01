@@ -21,6 +21,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Changed
 
+- **Reserve in DHCP** can give an address that is reserved for another host to the host you choose. It asks first, names the old host and says that the DNS name stays with the address. Before, you had to delete the address, and the old device could get it again in between. A script says the same yes in the new optional field `expect.reserved_for`; without it, and in `tenko ipam address reserve`, Tenko refuses as before.
 - The lease list says **Serving** only while a DHCP scope is active, and says why when a new device would get no address. The page of a scope keeps **Save** in view until a change is saved, and says how long ago the last request of the network came.
 - The DHCP pages say where to switch on the DHCP role, where to add a listener, what the server has when **Authoritative** follows it, and what to write between two values of an option.
 - The preview of a spreadsheet import that would change nothing says so and offers nothing to apply. It fits a phone, and the lease list has the DHCPv6 columns only where there is DHCPv6.

@@ -84,6 +84,12 @@ const leasedTo = (lease: Lease | null | undefined) => {
   return lease && (holds(lease) ? "" : null);
 };
 
+/** Which reserved host has the address, as a request says it: null when none has it, undefined when the row shows no host for its interface. */
+const reservedFor = (row: AddressRow | undefined) => {
+  if (row?.interface && !row.host) return undefined;
+  return row?.host?.mode === "reserved" ? row.host.id : null;
+};
+
 /** What the dialog reads once when it opens. */
 interface Loaded {
   ip: string;
@@ -406,14 +412,19 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   /** Whether the box asks, and the device that has the address, when it is known. */
   const [asking, setAsking] = createSignal(false);
   const [holder, setHolder] = createSignal<string>();
-  /** The address and its lease as the last preview showed them: the server refuses a yes to anything else. */
+  /** The address as the last preview read it, when it is taken from another host. */
+  const [taken, setTaken] = createSignal<AddressRow>();
+  /** The address, its reserved host and its lease as the last preview showed them: the server refuses a yes to anything else. */
   let seen: ReserveInput["expect"];
   const send = async (o: SendOptions, again = o.dryRun): Promise<ReserveResponse> => {
     const [row, lease] = o.dryRun ? await Promise.all([findAddress(ipNow(), data.vrf), leaseAt(ipNow(), data.vrf)]) : [];
-    if (o.dryRun) seen = { address: row?.ip ?? null, interface: row?.interface ?? null, leased_to: leasedTo(lease) };
+    if (o.dryRun) seen = { address: row?.ip ?? null, interface: row?.interface ?? null, leased_to: leasedTo(lease), reserved_for: reservedFor(row) };
     try {
       const result = await api.post("/api/v1/addresses/reserve", { query: writeQuery(o.dryRun, o.acknowledge), body: { ...reserveRequest(draft(), ctx()!), expect: seen } });
-      if (o.dryRun) setHolder(result.warnings.some((w) => HELD.includes(w.code)) ? deviceOf(lease) : undefined);
+      if (o.dryRun) {
+        setHolder(result.warnings.some((w) => HELD.includes(w.code)) ? deviceOf(lease) : undefined);
+        setTaken(result.warnings.some((w) => w.code === "dhcp.reservation.other_host") ? row : undefined);
+      }
       return result;
     } catch (err) {
       // Something changed between the reads and the preview.
@@ -665,7 +676,13 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
         <PlanDialog
           title={t("dhcp.reserve.title", { ip: ipNow() })}
           confirmLabel={t("dhcp.reserve.anyway")}
-          intro={<Show when={holder()}>{(device) => <p data-testid="reserve-holder">{t("dhcp.reserve.holder", { device: device() })}</p>}</Show>}
+          intro={
+            <>
+              <Show when={holder()}>{(device) => <p data-testid="reserve-holder">{t("dhcp.reserve.holder", { device: device() })}</p>}</Show>
+              <Show when={reservedFor(taken()) ? taken()?.host : undefined}>{(old) => <p data-testid="reserve-old-host">{t("dhcp.reserve.old_host", { ip: ipNow(), host: old().name })}</p>}</Show>
+              <Show when={taken()?.dns_name}>{(name) => <p data-testid="reserve-dns-name">{t("dhcp.reserve.dns_name", { ip: ipNow(), name: name() })}</p>}</Show>
+            </>
+          }
           send={send}
           onDone={saved}
           onClose={() => setAsking(false)}

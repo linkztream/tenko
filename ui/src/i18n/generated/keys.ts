@@ -2515,6 +2515,7 @@ export type MessageKey =
   | "dhcp.reserve.check.ip"
   | "dhcp.reserve.check.mac"
   | "dhcp.reserve.check.windows_same"
+  | "dhcp.reserve.dns_name"
   | "dhcp.reserve.field.address"
   | "dhcp.reserve.field.address_help"
   | "dhcp.reserve.field.client_id"
@@ -2544,6 +2545,7 @@ export type MessageKey =
   | "dhcp.reserve.mode.static"
   | "dhcp.reserve.mode.unmanaged"
   | "dhcp.reserve.no_scope"
+  | "dhcp.reserve.old_host"
   | "dhcp.reserve.open_host"
   | "dhcp.reserve.outside"
   | "dhcp.reserve.preview"
@@ -9451,11 +9453,13 @@ export interface MessageArgs {
   "dhcp.reservations.lease_ends": { when: string | number };
   "dhcp.reservations.lease_other": { client: string | number };
   "dhcp.reservations.state_duplicate": { ip: string | number };
+  "dhcp.reserve.dns_name": { ip: string | number; name: string | number };
   "dhcp.reserve.find_retired": { host: string | number };
   "dhcp.reserve.holder": { device: string | number };
   "dhcp.reserve.host_option": { mode: string | number; name: string | number };
   "dhcp.reserve.mac_on_host": { host: string | number };
   "dhcp.reserve.no_scope": { ip: string | number };
+  "dhcp.reserve.old_host": { host: string | number; ip: string | number };
   "dhcp.reserve.open_host": { host: string | number };
   "dhcp.reserve.outside": { cidr: string | number; ip: string | number };
   "dhcp.reserve.saved": { host: string | number; ip: string | number };
@@ -13343,6 +13347,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.check.ip",
   "dhcp.reserve.check.mac",
   "dhcp.reserve.check.windows_same",
+  "dhcp.reserve.dns_name",
   "dhcp.reserve.field.address",
   "dhcp.reserve.field.address_help",
   "dhcp.reserve.field.client_id",
@@ -13372,6 +13377,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.mode.static",
   "dhcp.reserve.mode.unmanaged",
   "dhcp.reserve.no_scope",
+  "dhcp.reserve.old_host",
   "dhcp.reserve.open_host",
   "dhcp.reserve.outside",
   "dhcp.reserve.preview",

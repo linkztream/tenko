@@ -198,6 +198,14 @@
         <notes><note category="description">In the same box: the device that has the address now. {device} is its host name and MAC address, as far as they are known.</note></notes>
         <segment><source>The other device: {device}.</source><target>Den andra enheten: {device}.</target></segment>
       </unit>
+      <unit id="dhcp.reserve.old_host">
+        <notes><note category="description">In the same box: the address is the reservation of another host, {host}, which loses it.</note></notes>
+        <segment><source>{ip} is reserved for {host} now. {host} stays registered, without {ip}. If {host} still has a device of its own, that device needs another address: from the pool, or by another reservation.</source><target>{ip} är reserverad för {host} nu. {host} är kvar som registrerad värd, utan {ip}. Om {host} fortfarande har en egen enhet behöver den enheten en annan adress: från poolen, eller genom en annan reservation.</target></segment>
+      </unit>
+      <unit id="dhcp.reserve.dns_name">
+        <notes><note category="description">In the same box: the address is taken from another host and has the DNS name {name}.</note></notes>
+        <segment><source>The DNS name {name} stays with {ip}, so it names the device that gets the address. Change it in IPAM if that is wrong.</source><target>DNS-namnet {name} stannar hos {ip}, så det pekar ut den enhet som får adressen. Ändra det i IPAM om det är fel.</target></segment>
+      </unit>
       <unit id="dhcp.reserve.check.ip">
         <notes><note category="description">The typed address is not an IP address.</note></notes>
         <segment><source>Enter an IP address such as 192.0.2.20.</source><target>Ange en IP-adress, till exempel 192.0.2.20.</target></segment>
