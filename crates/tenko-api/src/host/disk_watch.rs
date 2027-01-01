@@ -57,7 +57,8 @@ const LEVEL: Severity = Severity::Review;
 const NEXT_STEP: &str = "Free space outside Tenko's store: the system journal, backups (have \
                          Tenko's service account move them to another disk), and copies under \
                          upgrade-backups/ of versions you will not go back to (have it delete \
-                         them). Never delete anything under store/.";
+                         them). Never delete anything under store/. The commands are in \
+                         docs/cluster.md, section 12.12.";
 
 /// `tenko_node_disk_low`: the severity of the warning.
 pub(crate) static DISK_LOW_GAUGE: Gauge = Gauge::new(Desc::gauge(

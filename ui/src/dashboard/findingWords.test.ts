@@ -125,7 +125,7 @@ describe("findingEvidence", () => {
 
   it("says when a disk fills, or how much room it has, and then what to free", () => {
     const next =
-      "Free space outside Tenko's store: the system journal, backups (have Tenko's service account move them to another disk), and copies under upgrade-backups/ of versions you will not go back to (have it delete them). Never delete anything under store/.";
+      "Free space outside Tenko's store: the system journal, backups (have Tenko's service account move them to another disk), and copies under upgrade-backups/ of versions you will not go back to (have it delete them). Never delete anything under store/. The commands are in docs/cluster.md, section 12.12.";
     const disk = (params: Record<string, string>, code = "node.disk.low") => findingEvidence(finding({ kind: "health", source: "health", code, params })).text;
     expect(disk({ cause: "hour", seconds_left: "6000", bytes: "3000000000", free: "9100000000" })).toBe(
       `At the last hour's rate, 3 GB an hour, changes are refused in about 100 min. 9.1 GB free. ${next}`,

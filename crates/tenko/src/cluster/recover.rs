@@ -1307,8 +1307,8 @@ fn confirmation(
          If this host is a clone or a restored copy of a controller (a virtual machine clone, \
          a snapshot, a lab restore), stop here: the addresses above are the ones the step \
          reaches, and a clone that reaches them stops the real cluster.\n\n\
-         The copy this controller has now is kept in recover-gen{generation}/ until you remove \
-         it; `--undo` restores it until the first start.\n"
+         The copy this controller has now is kept in recover-gen{generation}/ until you \
+         have the service account remove it; `--undo` restores it until the first start.\n"
     );
     text
 }

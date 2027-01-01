@@ -806,7 +806,16 @@ journalctl --vacuum-size=200M                 # the system journal, if it shares
 ls -l /var/lib/tenko/upgrade-backups/         # copies kept for a switch back to an older version
 ```
 
-Free space outside the store first: the system journal, backups written onto the same disk (have the service account move them to another one), copies under `upgrade-backups/` of versions you will not switch back to (have it delete them, in the form of [backup.md](backup.md) section 3), and other files of the host. Never delete or move anything under `store/` (the Raft log, the state file and the snapshots): the store needs all three to start. Once the free space is above the margin again (10 percent above, after a refusal), the store takes every write again within a second; a store that stopped on a full disk restarts by itself once the free space is above its reserve.
+Free space outside the store first: the system journal, backups written onto the same disk (the two lines below move them to another one), copies under `upgrade-backups/` of versions you will not switch back to (have it delete them, in the form of [backup.md](backup.md) section 3), and other files of the host. Never delete or move anything under `store/` (the Raft log, the state file and the snapshots): the store needs all three to start. Once the free space is above the margin again (10 percent above, after a refusal), the store takes every write again within a second; a store that stopped on a full disk restarts by itself once the free space is above its reserve.
+
+As root, for the default directory of the backups; the new one lies in a directory that only root can write, here the mount point `/mnt/other` of another disk:
+
+```sh
+install -d -m 0700 -o tenko -g tenko /mnt/other/tenko-backup
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- sh -c 'mv /var/lib/tenko/backups/*.tkbk /mnt/other/tenko-backup/' </dev/null 2>&1 | tr -cd '\n[:print:]'
+```
+
+On Windows, free space outside the data directory: an elevated prompt changes nothing in it.
 
 | Code | Status | Meaning |
 |---|---|---|
