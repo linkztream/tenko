@@ -124,17 +124,23 @@ use crate::zone::{
     stage_change,
 };
 
-/// The types that computers, domain controllers and DHCP servers register: what an ordinary
-/// signer adds in a zone with Kerberos settings that is copied without a key. A type joins them
-/// once a Windows DNS server was seen to take a zone that holds it.
-pub const COPIED_TYPES: [Rtype; 8] = [
+/// The types that an ordinary signer adds in a zone with Kerberos settings that is copied without
+/// a key: what computers, domain controllers and DHCP servers register, NS and SOA, which every
+/// zone holds, and DS and TLSA, which a Windows DNS server was seen to take (`docs/dns.md`
+/// section 10.3). Another type joins them once one was seen to take a zone that holds it. An
+/// added SOA is ignored, and who adds an NS or a DS is decided as in every other zone.
+pub const COPIED_TYPES: [Rtype; 12] = [
     Rtype::A,
     Rtype::AAAA,
     Rtype::CNAME,
     DHCID,
+    Rtype::DS,
     Rtype::MX,
+    Rtype::NS,
     Rtype::PTR,
+    Rtype::SOA,
     Rtype::SRV,
+    Rtype::TLSA,
     Rtype::TXT,
 ];
 

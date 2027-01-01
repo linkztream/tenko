@@ -3939,22 +3939,14 @@ fn unfit() -> Vec<RecordData> {
             tag: "issue".to_owned(),
             value: tenko_core::dns::TextBytes(b"ca.example.test".to_vec()),
         },
-        RecordData::Tlsa {
-            usage: 3,
-            selector: 1,
-            matching_type: 1,
-            data: tenko_core::serde_util::HexBytes(vec![7; 32]),
-        },
         unknown(44, &[4, 2, 7, 7]),
         unknown(65280, &[192, 0, 2, 1]),
-        ns("ns.other.test"),
         dname("other.test"),
-        support::guarded::ds(7),
-        support::soa(ZONE, 300),
     ]
 }
 
-/// A record of every type that computers, controllers and DHCP servers register.
+/// A record of every type that computers, controllers and DHCP servers register, and the TLSA
+/// record that a mail server renews.
 fn fit() -> Vec<RecordData> {
     let target = name("pc01.corp.example.test");
     vec![
@@ -3973,6 +3965,12 @@ fn fit() -> Vec<RecordData> {
             target,
         },
         txt("x"),
+        RecordData::Tlsa {
+            usage: 3,
+            selector: 1,
+            matching_type: 1,
+            data: tenko_core::serde_util::HexBytes(vec![7; 32]),
+        },
     ]
 }
 
@@ -4100,17 +4098,45 @@ async fn in_a_zone_copied_without_a_key_the_ordinary_types_and_a_controller_pass
     let open = copied(Ownership::Windows).await;
     let bench = open.bench();
     let (account, controller) = (open.account(), open.controller());
-    let others: Vec<_> = unfit()
-        .into_iter()
-        .filter(|record| record.rtype() != Rtype::SOA)
-        .collect();
-    for (by, records) in [(&account, fit()), (&controller, others)] {
+    for (by, records) in [(&account, fit()), (&controller, unfit())] {
         for record in records {
             let rtype = record.rtype();
             let at = format!("of-{}.{ZONE}", rtype.to_string().to_ascii_lowercase());
             let got = bench.send(by, &Ops::default().add(&at, &record)).await;
             assert_eq!(got.rcode, 0, "{rtype} by {}: {got:?}", by.what);
             assert!(bench.set(&at, rtype).await.is_some(), "{rtype}");
+        }
+    }
+}
+
+/// Windows takes a zone that holds NS, DS and SOA records, so those keep the rules of every
+/// other zone: who may write for other names adds an NS and a DS, and an SOA is ignored.
+#[tokio::test]
+async fn in_a_zone_copied_without_a_key_a_delegation_and_an_soa_keep_their_own_rules() {
+    for ownership in [Ownership::None, Ownership::Windows] {
+        let open = copied(ownership).await;
+        let (bench, at) = (open.bench(), format!("branch.{ZONE}"));
+        for (by, delegates) in [
+            (open.account(), false),
+            (open.proxy(), false),
+            (Sender::unsigned("192.0.2.10"), false),
+            (open.keyed(), ownership == Ownership::None),
+            (open.controller(), true),
+        ] {
+            for record in [ns("ns.other.test"), support::guarded::ds(7)] {
+                let what = format!("{ownership:?}, {} by {}", record.rtype(), by.what);
+                open.refusals();
+                let got = bench.send(&by, &Ops::default().add(&at, &record)).await;
+                let drafts = open.refusals();
+                let refused = audited_reason(&drafts, &by, "dns.update.refused", &at);
+                assert_eq!(got.rcode == 0, delegates, "{what}: {got:?}");
+                assert_eq!(refused.is_none(), delegates, "{what}: {drafts:?}");
+            }
+            let before = (bench.rows().await, open.serials().await);
+            let soa = Ops::default().add(&format!("soa.{ZONE}"), &support::soa(ZONE, 300));
+            let got = bench.send(&by, &soa).await;
+            assert_eq!(got.rcode, 0, "{ownership:?}, SOA by {}: {got:?}", by.what);
+            assert_eq!((bench.rows().await, open.serials().await), before);
         }
     }
 }
