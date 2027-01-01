@@ -4,9 +4,9 @@
 
 mod dhcp_support;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use dhcp_support::{App, Reply, send};
+use dhcp_support::{App, DUID_EN, DUID_LL, Reply, lease4, lease6, send};
 use serde_json::{Value, json};
 use tenko_api::routes::dhcp::DhcpNodeSlot;
 use tenko_api::state::AppState;
@@ -14,12 +14,7 @@ use tenko_auth::authz;
 use tenko_core::{
     Action, Authorizer, Denied, DenyReason, NodeId, ObjectKind, ObjectRef, PrefixId, Principal,
     Revision, ScopeFilter, ScopeRule, SystemComponent, Timestamp, VrfId,
-    dhcp::{
-        BindingState, ClientKey, DdnsState, HistoryRow, Lease, Lease6, Lease6Event, Lease6Kind,
-        LeaseEvent, LeaseEventKind, tables,
-    },
-    net::Duid,
-    serde_util::HexBytes,
+    dhcp::{HistoryRow, Lease6Event, LeaseEvent, LeaseEventKind, tables},
     testing::wait_until_async,
 };
 use tenko_dhcp::{
@@ -31,77 +26,9 @@ use tenko_dhcp::{
 use tenko_ipam::scope::ScopeIndex;
 use tenko_store::{DerivedIndex, Store, WriteBatch};
 
-const MAC: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
-/// A DUID-LL of hardware type 1 over [`MAC`].
-const DUID_LL: &str = "0003000100005e005301";
-/// A DUID-EN, which names no MAC address.
-const DUID_EN: &str = "0002000000090c0c0c0c";
-
-fn later(seconds: u64) -> Timestamp {
-    Timestamp::now()
-        .checked_add(Duration::from_secs(seconds))
-        .expect("time")
-}
-
 fn earlier(seconds: i128) -> Timestamp {
     Timestamp::from_unix_nanos(Timestamp::now().unix_nanos() - seconds * 1_000_000_000)
         .expect("time")
-}
-
-fn lease4(vrf: VrfId, scope: PrefixId, addr: &str) -> Lease {
-    Lease {
-        addr: addr.parse().expect("address"),
-        vrf,
-        scope,
-        client: ClientKey {
-            htype: 1,
-            chaddr: HexBytes(MAC.to_vec()),
-            client_id: None,
-        },
-        state: BindingState::Active,
-        cltt: Timestamp::now(),
-        ends: later(3_600),
-        tstp: None,
-        tsfp: None,
-        atsfp: None,
-        node: NodeId(1),
-        share: None,
-        hostname: Some("laptop".to_owned()),
-        fqdn: None,
-        fqdn_flags: None,
-        ddns_policy: None,
-        ddns: DdnsState::default(),
-        fingerprint: None,
-        relay: None,
-        observed_at: None,
-        granted: None,
-        adopted: None,
-    }
-}
-
-fn lease6(vrf: VrfId, scope: PrefixId, addr: &str, duid: &str, mac: bool) -> Lease6 {
-    Lease6 {
-        addr: addr.parse().expect("address"),
-        prefix_len: 128,
-        kind: Lease6Kind::Na,
-        vrf,
-        scope,
-        iaid: 7,
-        duid: duid.parse::<Duid>().expect("duid"),
-        link_layer: mac.then(|| HexBytes(MAC.to_vec())),
-        link_layer_type: mac.then_some(1),
-        state: BindingState::Active,
-        cltt: Timestamp::now(),
-        ends: later(3_600),
-        preferred_ends: later(2_250),
-        node: NodeId(1),
-        fqdn: Some("laptop.example.net".to_owned()),
-        fqdn_flags: None,
-        relay: None,
-        observed_at: None,
-        granted: None,
-        ddns: DdnsState::default(),
-    }
 }
 
 struct World {
@@ -642,7 +569,7 @@ fn scoped_router(world: &World, rules: &[ScopeRule]) -> axum::Router {
         .store
         .register_index(Arc::clone(&index) as Arc<dyn DerivedIndex>)
         .expect("register the anchors index");
-    let mut state = AppState::default();
+    let mut state = AppState::new(Arc::clone(&world.app.store) as Arc<dyn Store>);
     state.authorizer = Some(Arc::new(Scoped {
         rules: rules.to_vec(),
         index,

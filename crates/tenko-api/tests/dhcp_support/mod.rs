@@ -1,10 +1,10 @@
 //! The router of the DHCP route tests: the API with the IPAM service and the DHCP
-//! configuration service on one in-memory store, the request helpers and the IPAM rows
-//! the scopes need, written through the IPAM routes.
+//! configuration service on one in-memory store, which is the state's too, the request
+//! helpers, the IPAM rows the scopes need, written through the IPAM routes, and lease rows.
 
 #![allow(dead_code, reason = "each test binary uses a part of the support")]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -14,7 +14,11 @@ use axum::{
 use serde_json::{Value, json};
 use tenko_api::state::AppState;
 use tenko_core::{
-    Action, Authorizer, Denied, ObjectKind, ObjectRef, Principal, ScopeFilter, ScopeRule,
+    Action, Authorizer, Denied, NodeId, ObjectKind, ObjectRef, PrefixId, Principal, ScopeFilter,
+    ScopeRule, Timestamp, VrfId,
+    dhcp::{BindingState, ClientKey, DdnsState, Lease, Lease6, Lease6Kind},
+    net::Duid,
+    serde_util::HexBytes,
 };
 use tenko_dhcp::config::ConfigService;
 use tenko_ipam::IpamService;
@@ -90,7 +94,8 @@ impl App {
         let ipam =
             IpamService::with_direct_jobs(Arc::clone(&store) as Arc<dyn Store>).expect("IPAM");
         let config = ConfigService::with_direct_jobs(Arc::clone(&store) as Arc<dyn Store>);
-        let (router, _) = tenko_api::api(AppState::default());
+        let state = AppState::new(Arc::clone(&store) as Arc<dyn Store>);
+        let (router, _) = tenko_api::api(state);
         let router = router
             .layer(axum::Extension(ipam))
             .layer(axum::Extension(Arc::clone(&config)));
@@ -104,7 +109,7 @@ impl App {
     /// The routes over the same services for a principal whose every check passes and
     /// whose DHCP right does not reach every network.
     pub fn limited(&self) -> Router {
-        let mut state = AppState::default();
+        let mut state = AppState::new(Arc::clone(&self.store) as Arc<dyn Store>);
         state.authorizer = Some(Arc::new(DhcpLimited));
         let ipam =
             IpamService::with_direct_jobs(Arc::clone(&self.store) as Arc<dyn Store>).expect("IPAM");
@@ -269,5 +274,77 @@ pub async fn send(
         status,
         headers,
         body,
+    }
+}
+
+/// The MAC address of the lease rows.
+pub const MAC: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
+/// A DUID-LL of hardware type 1 over [`MAC`].
+pub const DUID_LL: &str = "0003000100005e005301";
+/// A DUID-EN, which names no MAC address.
+pub const DUID_EN: &str = "0002000000090c0c0c0c";
+
+/// The time `seconds` from now.
+pub fn later(seconds: u64) -> Timestamp {
+    Timestamp::now()
+        .checked_add(Duration::from_secs(seconds))
+        .expect("time")
+}
+
+/// An active DHCPv4 lease row of [`MAC`], named `laptop`.
+pub fn lease4(vrf: VrfId, scope: PrefixId, addr: &str) -> Lease {
+    Lease {
+        addr: addr.parse().expect("address"),
+        vrf,
+        scope,
+        client: ClientKey {
+            htype: 1,
+            chaddr: HexBytes(MAC.to_vec()),
+            client_id: None,
+        },
+        state: BindingState::Active,
+        cltt: Timestamp::now(),
+        ends: later(3_600),
+        tstp: None,
+        tsfp: None,
+        atsfp: None,
+        node: NodeId(1),
+        share: None,
+        hostname: Some("laptop".to_owned()),
+        fqdn: None,
+        fqdn_flags: None,
+        ddns_policy: None,
+        ddns: DdnsState::default(),
+        fingerprint: None,
+        relay: None,
+        observed_at: None,
+        granted: None,
+        adopted: None,
+    }
+}
+
+/// An active DHCPv6 lease row of `duid`, named `laptop.example.net`; of [`MAC`] with `mac`.
+pub fn lease6(vrf: VrfId, scope: PrefixId, addr: &str, duid: &str, mac: bool) -> Lease6 {
+    Lease6 {
+        addr: addr.parse().expect("address"),
+        prefix_len: 128,
+        kind: Lease6Kind::Na,
+        vrf,
+        scope,
+        iaid: 7,
+        duid: duid.parse::<Duid>().expect("duid"),
+        link_layer: mac.then(|| HexBytes(MAC.to_vec())),
+        link_layer_type: mac.then_some(1),
+        state: BindingState::Active,
+        cltt: Timestamp::now(),
+        ends: later(3_600),
+        preferred_ends: later(2_250),
+        node: NodeId(1),
+        fqdn: Some("laptop.example.net".to_owned()),
+        fqdn_flags: None,
+        relay: None,
+        observed_at: None,
+        granted: None,
+        ddns: DdnsState::default(),
     }
 }

@@ -847,7 +847,7 @@ mod node_routes {
     }
 
     #[tokio::test]
-    async fn the_infrastructure_cache_is_listed_in_pages_and_recorded_without_audit() {
+    async fn the_infrastructure_cache_is_listed_in_pages_and_nothing_is_written() {
         let lab = open(Some(report()));
         let (status, first) = call(&lab.router, "GET", "/nodes/1/dns/infra?limit=2").await;
         assert_eq!(status, StatusCode::OK, "{first}");
@@ -919,13 +919,8 @@ mod node_routes {
                 limit: 200
             }
         );
-        let rows = rows(&lab).await;
-        assert_eq!(rows.len(), 3);
-        assert!(
-            rows.iter()
-                .all(|(_, kind, state, _)| kind == "dns.infra.list" && state == "done")
-        );
-        // The cache holds no client data: nothing is audited.
+        // The cache holds no client data: the read leaves no row and no audit record.
+        assert_eq!(rows(&lab).await, []);
         assert_eq!(audit(&lab, "dns.infra.list").await, Vec::<Value>::new());
         assert_eq!(audit(&lab, "dns.cache.read").await, Vec::<Value>::new());
     }
