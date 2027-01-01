@@ -149,6 +149,7 @@ A restore creates a new data directory; it never writes into a directory that ho
 
 - **On a new host**, install with `bash install.sh --no-start` (and the answers you need): everything is in place, and there is no store yet.
 - **On a node that has started**, stop the service and move the old data aside, as "A node that has data already" below says.
+- **On Windows**, an installed node cannot restore a backup yet (section 3, "Who runs the offline commands"). Restore it on a new node on Linux or in a container.
 
 Prepare the host as for a new installation: install Tenko, write the `tenko.toml` of this host (its own KEK provider, listen addresses and data directory; the restored copy of the old one in `restored/` helps, step 6 below), and with the `file` provider create its key file. The restore runs as the account that owns the data directory (section 3, "Who runs the offline commands"), which must be able to read the backup file, and with the key settings of the service.
 
@@ -227,7 +228,7 @@ Run as root while the data directory belongs to `tenko`, the command exits with 
 3. compares the store digest, verifies the audit chain and opens every envelope;
 4. seals the key generations with this host's KEK provider, keeping their identifiers (the same import a controller does when it joins a cluster); a key that the host holds already, as its root key or in `kek/`, is skipped;
 5. writes the restore notice into the restored store (the row `backup.restore_pending`, after the digest was compared), then writes the format marker from the data format of the snapshot: a backup of an older format is migrated at the first start like any older data directory, a newer one is refused (`backup.format_newer`);
-6. writes the imported TLS files and the configuration of the backup to `<data_dir>/restored/` (mode `0600`) for you to put in place; a configuration is never overwritten. Root takes a file out through the service account, into a directory of its own, and reads it there first: `(umask 077; env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- cat /var/lib/tenko/restored/tenko.toml </dev/null >/root/restored.toml 2>&1)`;
+6. writes the imported TLS files and the configuration of the backup to `<data_dir>/restored/` (mode `0600`) for you to put in place; a configuration is never overwritten. Root takes a file out through the service account, into a directory of its own, and reads it there first: `(umask 077; env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- cat /var/lib/tenko/restored/tenko.toml </dev/null 2>&1 | tr -cd '\n[:print:]' >/root/restored.toml)`. The filter drops every sign outside ASCII;
 7. leaves `<data_dir>/restored.json`, the restore notice, with the archive id and the SHA-256 of the backup.
 
 **A backup without the installation's active key** (section 5) is restored, also when `verify` fails it for that reason: it may be the last copy. The report and the dry run say in a note which key is missing. The restored node starts when the `[kek]` section of its `tenko.toml` was one of these before the restore:

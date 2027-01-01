@@ -1,18 +1,26 @@
-// Root changes nothing in a directory that the service account can write (ADR 0023, I2): the
-// account can put a link there, which root would follow. So the documents give a command that
-// writes there only in a form that runs it as the account (docs/backup.md, section 3). The
-// same holds for /srv/backup, where the account writes the backups of the examples.
+// Root, or an elevated prompt on Windows, changes nothing in a directory that the service
+// account can write (ADR 0023, I2): the account can put a link there, which root would follow.
+// So the documents give a command that writes there only in a form that runs it as the account
+// (docs/backup.md, section 3); Windows has no such form. The same holds for /srv/backup, where
+// the account writes the backups of the examples.
 //
-// What no pattern here sees: a sentence without a command, a path in a variable, and a copy
-// into a directory of root that holds something of the account, such as an earlier copy under
-// /srv/upgrade (docs/upgrades.md, section 7.3, step 3). A reader looks for those.
+// What no pattern here sees: a sentence without a command, a verb that is not in the list, a
+// `cd` into the directory first, a command that only reads there, a path in a variable, and a
+// copy into a directory of root that holds something of the account, such as an earlier copy
+// under /srv/upgrade (docs/upgrades.md, section 7.3, step 3). A reader looks for those.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const ROOT = new URL("../", import.meta.url);
-const WRITES =
-  /(?:(?:^|[\s;&|(])(?:mv|rm|rmdir|cp|ln|install|mkdir|touch|tee|dd|truncate|shred|chown|chmod|chgrp|sed -i)\s[^;&|]*?|(?<!-)>\s*"?)(?:\/var\/(?:lib|log)\/tenko|\/srv\/backup|<data[ _]dir>)(?![\w.-])/;
+const PLACE =
+  /(?:\/var\/(?:lib|log)\/tenko|\/srv\/backup|<data[ _]dir>|(?:C:\\ProgramData|%ProgramData%|\$env:ProgramData)\\Tenko)(?![\w.-])/;
+const WRITES = [
+  /(?:^|[\s;&|(])(?:mv|rm|rmdir|unlink|cp|rsync|ln|(?<!service )install|mkdir|touch|tee|dd|truncate|shred|chown|chmod|chgrp|tar|sed -i\S*|find(?=[^;&|]*\s-delete))\s[^;&|]*?/,
+  /(?:^|[\s;&|(])(?:Rename-Item|Move-Item|Remove-Item|Copy-Item|robocopy|Set-Content|Out-File|icacls)\s[^;&|]*?/,
+  /(?:^|[\s;&|(])curl(?:\s[^;&|]*?)?\s-\w*o\s+"?/,
+  /(?<!-)>\s*"?/,
+].map((start) => new RegExp(start.source + PLACE.source));
 // What the account does on a line: from `runuser` to the next sign of root's shell outside
 // quotes. A quote that stays open goes on to the end of the line.
 const BY_ACCOUNT = /runuser -u (?:'[^']*(?:'|$)|"[^"]*(?:"|$)|[^'"|;&<>])*/g;
@@ -23,6 +31,11 @@ const ALLOWED = new Set([
   'cp -a /var/lib/tenko "$copy"',
   // Makes the directory itself, which lies in one of root's.
   "install -d -m 0711 -o tenko -g tenko /var/lib/tenko",
+  // What `tenko service install` does itself, before the account can write there.
+  'icacls <data_dir> /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"',
+  'icacls <data_dir> /grant:r "<account>:(OI)(CI)F"',
+  // On a Windows DHCP server; the text leaves out a host where a Tenko service can write there.
+  'cmd /c rmdir /s /q "%ProgramData%\\Tenko\\mirror"',
 ]);
 
 // The command lines of a document: the lines of its code blocks, with a continued line as
@@ -38,7 +51,8 @@ function commands(text) {
   return found;
 }
 
-const asRoot = (command) => WRITES.test(command.replace(BY_ACCOUNT, "")) && !ALLOWED.has(command);
+const asRoot = (command) =>
+  WRITES.some((write) => write.test(command.replace(BY_ACCOUNT, ""))) && !ALLOWED.has(command);
 
 // One line per verb, directory and form: each fails when its part of the pattern goes.
 test("a command that writes in a directory of the account as root is found", () => {
@@ -59,10 +73,24 @@ test("a command that writes in a directory of the account as root is found", () 
     "chmod 0600 /var/lib/tenko/a",
     "chgrp tenko /var/lib/tenko/a",
     "sed -i s/a/b/ /var/lib/tenko/a",
+    "sed -i.bak s/a/b/ /var/lib/tenko/a",
+    "unlink /var/lib/tenko/a",
+    "rsync -a /root/a/ /var/lib/tenko/a/",
+    "tar -xzf a.tgz -C /var/lib/tenko",
+    "curl -fLo /var/lib/tenko/a https://ddi.example.org/a",
+    "find /var/lib/tenko/a -mindepth 1 -delete",
     "echo 1 > /var/lib/tenko/a",
     'env -i setsid -w runuser -u tenko -- cat a </dev/null >"/var/lib/tenko/b"',
     "env -i setsid -w runuser -u tenko -- cat a </dev/null | tee /var/lib/tenko/b",
     "env -i setsid -w runuser -u tenko -- true; rm /var/lib/tenko/a",
+    String.raw`Rename-Item C:\ProgramData\Tenko\a b`,
+    String.raw`Move-Item "$env:ProgramData\Tenko\a" D:\a`,
+    String.raw`Remove-Item -Recurse %ProgramData%\Tenko\a`,
+    String.raw`Copy-Item .\a C:\ProgramData\Tenko\a`,
+    String.raw`robocopy C:\ProgramData\Tenko D:\a /E`,
+    String.raw`Set-Content C:\ProgramData\Tenko\a 1`,
+    String.raw`1 | Out-File C:\ProgramData\Tenko\a`,
+    String.raw`icacls C:\ProgramData\Tenko /reset`,
   ];
   const fine = [
     "cp -a /var/lib/tenko.old /srv/upgrade/copy",
@@ -71,6 +99,9 @@ test("a command that writes in a directory of the account as root is found", () 
     "env -i setsid -w runuser -u tenko -- sh -c 'echo 1 > /var/lib/tenko/a' </dev/null",
     "env -i setsid -w runuser -u tenko -- sh -c 'cd /root; rm /var/lib/tenko/a",
     "env -i setsid -w runuser -u tenko -- cat /var/lib/tenko/a </dev/null >/root/a",
+    "find /var/lib/tenko -name a",
+    "curl --cacert /var/lib/tenko/tls/ca-root.pem -o /root/a https://ddi.example.org/a",
+    String.raw`Remove-Item C:\ProgramData\TenkoSmoke`,
   ];
   assert.deepEqual([...found, ...fine].filter(asRoot), found);
 });

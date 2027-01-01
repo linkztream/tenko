@@ -143,7 +143,8 @@ carried over. Replace the token on the mirror card first (the old one stops at o
 
 Delete the earlier tree only once the old task is gone and its account runs no process,
 with `cmd /c rmdir /s /q "%ProgramData%\Tenko\mirror"`, which removes a link in it without
-following it, then check that the folder is gone. Never use `Remove-Item -Recurse` in
+following it, then check that the folder is gone. Leave the tree where `%ProgramData%\Tenko` is
+itself the data directory of a Tenko service on the same host. Never use `Remove-Item -Recurse` in
 Windows PowerShell 5.1 there: it follows a junction and deletes what it points to.
 
 A data directory of an earlier or unfinished install in the new place (no `config.json`, no

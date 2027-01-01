@@ -1293,7 +1293,7 @@ roll back, stop the unit and move the link back as the account, with the command
 version migrated the data (`store/format` names a newer format than the old binary
 writes), the old binary refuses the directory: restore the store from
 `upgrade-backups/<name>/store` or from the backup first. Containers and the Windows
-service follow the same steps with their own commands.
+service have their own steps there (sections 7.4 to 7.6).
 
 A start that has to migrate first checks that the file system has room for the copy of the
 store (`upgrade.no_space`, exit status 4, nothing changed) and, under systemd, keeps

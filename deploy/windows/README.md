@@ -194,8 +194,8 @@ MSI of a version the web UI has already passed) is left alone: the layout only m
 forward, and the log says `the installer's file is not newer than the running version;
 nothing to adopt`. With the remembered `TENKO_START=0` the installer does not start the
 service, and the adoption happens at the next start you ask for. The configuration is not
-touched unless `TENKO_RECONFIGURE=1` is given. Back up the data directory first as under
-"Upgrades" below; the installer does not.
+touched unless `TENKO_RECONFIGURE=1` is given. Take a backup first as under "Upgrades"
+below; the installer does not.
 
 Updates installed from the web UI keep working after an MSI install, because the service runs
 the version layout and not the file in Program Files. After such an update, `C:\Program
@@ -428,9 +428,9 @@ accounts are shared with other services. There is no password option on purpose;
 not belong on a command line.
 
 Nodes installed by hand under one of the three accounts before this rule existed keep
-running until the service is installed again. Plan that move with a backup and a restore
-([../../docs/backup.md](../../docs/backup.md)): the DPAPI-sealed keys of the vault do not
-move between accounts (next paragraph).
+running until the service is installed again. That move needs a backup and a restore, which an
+installed Windows node cannot do yet ([../../docs/backup.md](../../docs/backup.md), section 6):
+the DPAPI-sealed keys of the vault do not move between accounts (next paragraph).
 
 The account matters for the vault. With the default `[kek] provider = "platform"` and
 `scope = "user"`, the key-encryption keys in `<data_dir>\kek` are sealed with DPAPI to the
@@ -488,8 +488,8 @@ Also:
 - A `log.file` outside the data directory is not covered. Grant the account write access
   to that directory yourself.
 - The account cannot change once the directory holds data: install refuses the directory
-  for another account, and the DPAPI-sealed keys belong to the old one. Move the data with a
-  backup and a restore into a new directory instead.
+  for another account, and the DPAPI-sealed keys belong to the old one. The move needs a
+  backup and a restore, which an installed Windows node cannot do yet.
 
 ## Logs and first-run setup
 
@@ -637,18 +637,14 @@ only in Program Files, where the service account cannot. In an elevated PowerShe
 the checksum of the download was compared with the `SHA256SUMS` of the release:
 
 ```
+tenko backup create --url https://ddi.example.org:8443 --ca-file ca-root.pem --user admin
 tenko service stop
-New-Item -ItemType Directory -Force "$env:ProgramFiles\TenkoUpgrade"
-icacls "$env:ProgramFiles\TenkoUpgrade" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
-robocopy C:\ProgramData\Tenko "$env:ProgramFiles\TenkoUpgrade\Tenko-$(Get-Date -Format yyyyMMdd-HHmmss)" /E /SEC /XJD /R:1 /W:1
 Copy-Item .\tenko-0.2.0-windows-x86_64.exe "C:\Program Files\Tenko\tenko.exe"
 tenko service start
-Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'tenko' } -MaxEvents 10 | Format-List TimeCreated, Message
 ```
 
-- `robocopy` statuses below 8 mean success. The copy of the data directory holds the
-  DPAPI-sealed key files, which unseal only under the same account on the same machine.
-  `docs/upgrades.md`, section 7.4, says why it goes to this folder and to a new name.
+- `docs/upgrades.md`, section 7.4, says in step 2 where the backup goes and what opens it, and
+  in step 4 how to find the event below.
 - `tenko service start` waits through the restart and prints `the service runs version
   0.2.0`. When the new version refuses the store, it fails with exit status 11 and `did not
   adopt this binary`; the Application log (source `tenko`) has the check's reason
@@ -665,15 +661,15 @@ back by the service itself (the probation of `docs/upgrades.md`, section 8.6: th
 or the second start points `current` at `previous` and stops with exit status 12). A
 deliberate return to the previous version is an action of the service too, from the web UI
 and the API (ADR 0023, item 5: `POST /api/v1/system/updates/rollback`, with the restore of
-the pre-update backup when the data format was raised); until that route ships, a return is
-a restore of the backup taken before the upgrade onto a new data directory, as in
-[../../docs/backup.md](../../docs/backup.md). Do not move the junction `updates\current` with
+the pre-update backup when the data format was raised); until that route ships, section 7.6
+of `docs/upgrades.md` says what the way back is. Do not move the junction `updates\current` with
 `rmdir` and `mklink /J` in an elevated prompt: that is an elevated process writing in the
 service's directory, which ADR 0023 forbids, and an installer's file of an older version is
 not adopted either (the layout moves forward only). A service installed before the layout
 existed gets it with `tenko service uninstall` and a new `tenko service install` over a new
 or empty data directory; over its old data directory install refuses
-(`service.data_dir_no_layout`), so restore a backup into the new one. The full procedure,
+(`service.data_dir_no_layout`), and an installed Windows node cannot restore a backup into the
+new one yet. The full procedure,
 updates from the web UI and the recovery from a version that crash-loops are in
 [../../docs/upgrades.md](../../docs/upgrades.md).
 

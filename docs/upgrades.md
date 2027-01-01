@@ -1361,7 +1361,7 @@ the same on every platform:
 |---|---|---|
 | 1 | Read the release notes and get the files | An action may be required; the file must be the published one |
 | 2 | Stop the server | The files of an open store are not consistent, so they cannot be copied or checked |
-| 3 | Back up | The way back if everything else fails |
+| 3 | Back up (on Windows before step 2: the running service writes the backup) | The way back if everything else fails |
 | 4 | Check with the new binary | Finds a refusal or a failing migration while nothing has changed |
 | 5 | Switch to the new binary | The only step that changes what runs |
 | 6 | Start | A needed migration runs now |
@@ -1431,7 +1431,7 @@ written, section 6 how one is restored and section 7 what changes for a cluster.
 before every upgrade. The copy that `tenko serve` makes before a migration (section 3.4)
 does not replace it.
 
-Where a node is stopped anyway, as in the procedures below, a copy of the files is an
+On Linux and in a container, where the node is stopped anyway, a copy of the files is an
 alternative. It consists of two parts that must be kept in different places, because
 together they open the vault.
 
@@ -1443,7 +1443,7 @@ together they open the vault.
 | Installation | The key | What to keep |
 |---|---|---|
 | Linux, the shipped unit | `/etc/tenko/kek.cred`, an encrypted credential bound to the host, read through the `systemd_credential` provider | The offline copy of the key (64 hexadecimal digits) made at install, and `/etc/tenko`. A copy of the files opens on another host only after `systemd-creds encrypt` was run there with the same key. A backup file does not need the old key: the new host seals the backup's keys with its own ([backup.md](backup.md) section 6). |
-| Windows, the default provider | Key files in `<data_dir>\kek`, sealed with DPAPI to the service account | They travel with the data directory but unseal only under the same account on the same machine (`deploy/windows/README.md`). |
+| Windows, the default provider | Key files in `<data_dir>\kek`, sealed with DPAPI to the service account | Nothing: the backup carries the keys, and the files open only under the same account on the same machine (`deploy/windows/README.md`). |
 | Containers | A Docker secret, `TENKO_KEK__PATH` | The source of the secret. It is not on the data volume. |
 
 A restored data directory without its key cannot open its secrets. Keep the copy of the
@@ -1571,7 +1571,15 @@ version with `/opt/tenko/cli/tenko health --live …` and a CA root of its own (
   upgrade shows what is new.
 
 Keep the copy until the new version has run for as long as you need to trust it; `ls
-/srv/upgrade` shows its name.
+/srv/upgrade` shows its name. Then the account empties it, because what lies in it is the
+account's, and root removes what is left:
+
+```
+cd /  # the account must be able to enter the directory that find starts in
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- find /srv/upgrade/tenko-20261009-201455 -mindepth 1 -delete </dev/null 2>&1 | tr -cd '\n[:print:]'
+rmdir /srv/upgrade/tenko-20261009-201455
+rm /srv/upgrade/tenko-20261009-201455.toml
+```
 
 **The installer does steps 1, 2, 4, 5 and 6.** On a node installed with `deploy/install.sh`
 (deploy/README.md, "Install in one command"), running the same command again with a newer
@@ -1614,19 +1622,27 @@ service `tenko`, the data directory `C:\ProgramData\Tenko` and the file
 **1. Get the files and verify them.** Download `tenko-0.2.0-windows-x86_64.exe` and
 `SHA256SUMS` from the release and compare the checksum (section 6.5).
 
-**2. Stop and back up.** Copy the stopped data directory with its access control lists. The
-copy goes into a folder in `C:\Program Files`, where only administrators make folders, and
-only Administrators and SYSTEM can write in that folder. The service account can write the
-copy itself, so nothing is copied into it again: every run makes one with a new name.
-`/XJD` leaves out the junctions `current` and `previous` under `updates`. Robocopy exit
-statuses below 8 mean success.
+**2. Back up and stop.** The backup goes to the target directory of the backup settings. Its
+default lies in the data directory, where an elevated prompt fetches nothing, so set another
+one on the Backup page before the first backup. This makes one that the service can write
+and you can read:
 
 ```
-tenko service stop
-New-Item -ItemType Directory -Force "$env:ProgramFiles\TenkoUpgrade"
-icacls "$env:ProgramFiles\TenkoUpgrade" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
-robocopy C:\ProgramData\Tenko "$env:ProgramFiles\TenkoUpgrade\Tenko-$(Get-Date -Format yyyyMMdd-HHmmss)" /E /SEC /XJD /R:1 /W:1
+New-Item -ItemType Directory D:\TenkoBackup
+icacls D:\TenkoBackup /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "NT SERVICE\tenko:(OI)(CI)M" "$(whoami):(OI)(CI)RX"
 ```
+
+The running service writes the backup, with **Back up now** on the Backup page or with the
+first command here ([backup.md](backup.md) section 3), which prints the name of the file.
+Without a recipient in the backup settings, add `--passphrase-file FILE`.
+
+```
+tenko backup create --url https://ddi.example.org:8443 --ca-file ca-root.pem --user admin
+tenko service stop
+```
+
+Keep the file, and the passphrase or key file that opens it, off this host. Tenko on Windows
+cannot restore it yet: read in section 7.6, **Windows**, what the way back is before you go on.
 
 **3. Stage the file and start.**
 
@@ -1643,14 +1659,16 @@ reason, and the old version keeps running.
 **4. Verify.**
 
 ```
-Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'tenko' } -MaxEvents 10 | Format-List TimeCreated, Message
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'tenko' } |
+    ForEach-Object { "$($_.TimeCreated) $($_.Properties.Value)" } |
+    Select-String "adopted the installer's file" | Select-Object -First 1
 tenko health --live --url https://ddi.example.org:8443 --ca-file ca-root.pem
 sc.exe query tenko
 ```
 
-The event `adopted the installer's file`, whose `migrations` counts the steps of the data
-format, the version printed by `tenko health --live`, and the service state RUNNING are the
-evidence, as on Linux (section 7.3). `ca-root.pem` is your own copy of the CA root
+The newest event `adopted the installer's file`, whose `migrations` counts the steps of the
+data format, the version printed by `tenko health --live`, and the service state RUNNING are
+the evidence, as on Linux (section 7.3). `ca-root.pem` is your own copy of the CA root
 ([certificates.md](certificates.md)). `tenko` in these commands is the installer's file in
 Program Files, which Administrators own.
 
@@ -1771,32 +1789,34 @@ store for diagnosis.
 systemctl stop tenko
 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- ln -sfn 0.1.0 /var/lib/tenko/updates/current.new </dev/null 2>&1 | tr -cd '\n[:print:]'
 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- mv -T /var/lib/tenko/updates/current.new /var/lib/tenko/updates/current </dev/null 2>&1 | tr -cd '\n[:print:]'
-
-env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- mv /var/lib/tenko/store /var/lib/tenko/store.failed-20261009 </dev/null 2>&1 | tr -cd '\n[:print:]'
-env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- cp -a /var/lib/tenko/upgrade-backups/20261009T201502Z-format-1-to-2/store /var/lib/tenko/store </dev/null 2>&1 | tr -cd '\n[:print:]'
-
-systemctl start tenko
 ```
 
-Every change inside the data directory is made by the service account, which owns it; root
-stops and starts the unit ([ADR 0023](adr/0023-no-root-after-installation.md), I2).
+Only when the format was raised, put the store back:
 
-The second block is only for the case where the format was raised. The copy in
-`upgrade-backups` was taken at the moment of the migration; the backup of step 3 holds the
-same data, and the account can read it: to use it, name its `store`
-(`/srv/upgrade/tenko-20261009-201455/store`) in place of the one in `upgrade-backups`. A copy
-made by the account keeps the account as the owner. The unit's start-up step moves no
+```
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- mv /var/lib/tenko/store /var/lib/tenko/store.failed-20261009 </dev/null 2>&1 | tr -cd '\n[:print:]'
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- cp -a /var/lib/tenko/upgrade-backups/20261009T201502Z-format-1-to-2/store /var/lib/tenko/store </dev/null 2>&1 | tr -cd '\n[:print:]'
+```
+
+Then, in both cases, `systemctl start tenko`. Every change inside the data directory is made
+by the service account, which owns it; root stops and starts the unit ([ADR
+0023](adr/0023-no-root-after-installation.md), I2).
+
+The copy in `upgrade-backups` was taken at the moment of the migration; the backup of step 3
+holds the same data, and the account can read it: to use it, name its `store`
+(`/srv/upgrade/tenko-20261009-201455/store`) in place of the one in `upgrade-backups`. A
+copy made by the account keeps the account as the owner. The unit's start-up step moves no
 version, so `current` stays where you put it (section 9.2).
 
 **Windows.** A version that does not become ready is switched back by the service itself
-(section 8.6). A deliberate return to the previous version, and the restore of the store
-that goes with it after a migration, are actions of the service from the web UI and the API
-(ADR 0023, items 5 and 6) that are not built yet ([ROADMAP.md](ROADMAP.md)); they replace
-any step by hand inside the data directory, which an elevated prompt must not take there
-(the commands of the layout's binary refuse it, `exec.unsafe_owner`). Until they ship, the
-return after a migration is a restore of the backup of step 3 onto a new data directory, as in
-[backup.md](backup.md), and an installer's file of an older version is not adopted (the
-layout moves forward only).
+(section 8.6). There is no other way back on the same node yet. A deliberate return to the
+previous version, and the restore that goes with it after a migration, are actions of the
+service from the web UI and the API (ADR 0023, items 5 and 6) that are not built
+([ROADMAP.md](ROADMAP.md)); an elevated prompt changes nothing inside the data directory
+(the commands of the layout's binary refuse it, `exec.unsafe_owner`); and the service adopts
+no installer's file of an older version. Until they ship, stop the service and restore the
+backup of section 7.4, step 2, on a new node on Linux or in a container
+([backup.md](backup.md) section 6).
 
 **Containers.** Run the previous tag. When the format was raised, restore the archive of step
 3 into a new volume and mount that one; the failed volume stays for diagnosis.
@@ -1815,9 +1835,9 @@ docker run -d --name tenko -p 8443:8443 -v tenko-data-restored:/var/lib/tenko \
 
 Leave out the volume block when the format was not raised, and mount `tenko-data` again.
 
-After a rollback, verify as in step 7: the log shows the previous version and its `data
-format`. Keep the failed store and the output of `tenko upgrade check --json` of the new
-binary when you report the failure.
+After a rollback, verify as in step 7; on Linux, step 1 stages the file again that step 7
+deleted. The log shows the previous version and its `data format`. Keep the failed store and
+the output of `tenko upgrade check --json` of the new binary when you report the failure.
 
 ### 7.7 A controller cluster
 
@@ -2157,28 +2177,24 @@ updates page says that an update is in progress or that its record cannot be rea
 start is refused with the full path and the error, and the next start of `tenko serve` stops
 with the code `upgrade.attempt_unreadable` and the error.
 
-When another program holds the file open, close that program; nothing is lost. When the file
-is damaged, or the service account has no right to it, the file goes aside: the account owns
-the directory, so it can move also a file that it cannot read. First make sure that no
-install job runs (the Jobs page shows no open job of kind `sys.update`) and that no DHCP
-takeover is open (no open job of a takeover there, and no takeover window that waits for its
-next step): while the service is stopped, this node answers no DHCP. Then stop the service,
-move the file aside and start the service. On Linux, as root; the service account moves the
-file ([backup.md](backup.md) section 3):
+When another program holds the file open, close that program; nothing is lost. On Windows
+nothing else can be done by hand: an elevated prompt changes nothing in the data directory,
+and the service adopts no installer's file while it cannot read the record. A server that
+still runs does not start again once it stops, so take a backup first, and restore it as
+section 7.6 says for Windows.
+
+On Linux, when the file is damaged, or the service account has no right to it, the file goes
+aside: the account owns the directory, so it can move also a file that it cannot read. First
+make sure that no install job runs (the Jobs page shows no open job of kind `sys.update`)
+and that no DHCP takeover is open (no open job of a takeover there, and no takeover window
+that waits for its next step): while the service is stopped, this node answers no DHCP. Then
+stop the service, move the file aside and start the service, as root; the service account
+moves the file ([backup.md](backup.md) section 3):
 
 ```sh
 systemctl stop tenko
 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- mv /var/lib/tenko/updates/attempt.json /var/lib/tenko/updates/attempt.json.damaged </dev/null 2>&1 | tr -cd '\n[:print:]'
 systemctl start tenko
-```
-
-On Windows, in PowerShell as an administrator; when `attempt.json.damaged` is there already,
-choose another name:
-
-```powershell
-Stop-Service tenko
-Rename-Item C:\ProgramData\Tenko\updates\attempt.json attempt.json.damaged
-Start-Service tenko
 ```
 
 Without the record, the start finds nothing pending, and installs are possible again. What the
@@ -2766,10 +2782,9 @@ systemctl start tenko
 On Windows the failure actions of the service stop restarting it after the third failure
 (section 9.3). Moving the junction back takes a write inside the data directory, which an
 elevated prompt must not make, and running maintenance as the service account by hand is
-not built yet ([ROADMAP.md](ROADMAP.md)). What works today: install a newer release that
-starts (the MSI, or the file staged as in section 7.4), which the service adopts as its own
-account, or restore the backup taken before the upgrade onto a new data directory
-([backup.md](backup.md)).
+not built yet ([ROADMAP.md](ROADMAP.md)). The service adopts no newer installer's file either
+while the attempt record says `restarting` or cannot be read. Restore the backup taken before
+the upgrade as section 7.6 says for Windows.
 
 On Linux, two details decide whether this is enough.
 
