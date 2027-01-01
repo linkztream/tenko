@@ -75,6 +75,8 @@ fn every_algorithm_signs_and_verifies() {
         let tsig = find(&signed).expect("parse").expect("tsig");
         let verified = verify_request(&ring, &signed, &tsig, NOW + 10).expect("verifies");
         assert_eq!(verified.mac, mac);
+        let added = Signer::answer(verified.key, mac).record_len();
+        assert_eq!(added, signed.len() - tsig.record_start);
         assert_eq!(algorithm_of(algorithm_wire(algorithm)), Some(algorithm));
     }
 }

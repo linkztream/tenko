@@ -10,7 +10,9 @@
 //! came on, as for its queries.
 //!
 //! - AXFR streams the scope from the index: the SOA, every other RRset in canonical order,
-//!   the SOA again, in messages of at most 16 KiB, each signed in the MAC chain.
+//!   the SOA again, in messages of at most 16 KiB, each signed in the MAC chain. A record
+//!   that fits in none goes alone in a message of up to 65,535 octets, its signature included.
+//!   One that does not fit there either ends the transfer; the log and the audit name it.
 //! - IXFR answers the single SOA when the client's serial is current, the deltas from the
 //!   journal when its serial is in it (only the change, M19), and the zone in AXFR form
 //!   when it is not or the journal was reset. Over UDP an IXFR is answered with the SOA
@@ -38,7 +40,7 @@ use std::{
 use tenko_core::{
     ObjectRef,
     audit::AuditDraft,
-    dns::{AclId, KeyName, Rtype, Zone, audit},
+    dns::{AclId, DnsName, KeyName, Rtype, Zone, audit},
 };
 use tokio::sync::mpsc;
 
@@ -453,10 +455,13 @@ impl XfrOut {
             return;
         };
         let current = message::soa_serial(&soa).unwrap_or_default();
+        let signer = signed.signer();
         let mut stream = Stream {
             writer: MessageWriter::new(&message, &request, self.message_limit),
-            signer: signed.signer(),
+            largest: MAX_MESSAGE_LEN - signer.as_ref().map_or(0, Signer::record_len),
+            signer,
             sink,
+            unsendable: None,
             messages: 0,
             records: 0,
             bytes: 0,
@@ -549,6 +554,15 @@ impl XfrOut {
             .with_context("serial", current.to_string())
             .with_context("records", stream.records.to_string())
             .with_context("messages", stream.messages.to_string());
+        if let Some(reason) = stream.unsendable {
+            tracing::warn!(
+                zone = %zone.name,
+                %client,
+                kind = answered,
+                "a zone transfer ended before its last message: {reason}"
+            );
+            draft = draft.with_context("reason", reason);
+        }
         if let Some(from) = from_serial {
             draft = draft.with_context("from_serial", from.to_string());
         }
@@ -601,31 +615,37 @@ fn soa_in(catalog: &Catalog, zone: &Zone, scopes: &dyn ScopeOf) -> Option<(u32, 
 /// The messages of a transfer as they are written: signed and sent one by one.
 struct Stream {
     writer: MessageWriter,
+    /// The octets of a message that holds one record alone, its signature not counted.
+    largest: usize,
     signer: Option<Signer>,
     sink: mpsc::Sender<Vec<u8>>,
     messages: usize,
     records: usize,
     bytes: usize,
+    /// The record that fits in no message, and what to do, when one ended the transfer.
+    unsendable: Option<String>,
 }
 
 impl Stream {
-    /// Adds a record, sending the current message first when it is full.
+    /// Adds a record, sending the current message first when it is full; a record larger than
+    /// an ordinary message goes alone.
     async fn push(&mut self, owner: &[u8], rtype: u16, ttl: u32, rdata: &[u8]) -> Result<(), ()> {
-        if self.writer.push(owner, rtype, ttl, rdata) {
-            self.records += 1;
-            return Ok(());
+        if !self.writer.push(owner, rtype, ttl, rdata) {
+            self.flush().await?;
+            let largest = self.largest;
+            if !self.writer.push_within(largest, owner, rtype, ttl, rdata) {
+                let name = DnsName::from_wire(owner).map(|(name, _)| name.to_string());
+                self.unsendable = Some(format!(
+                    "{} of {} octets at {} does not fit in a DNS message of this transfer: delete the record or make it shorter",
+                    Rtype(rtype),
+                    rdata.len(),
+                    name.unwrap_or_default()
+                ));
+                return Err(());
+            }
         }
-        if self.writer.is_empty() {
-            // A record larger than a message.
-            return Err(());
-        }
-        self.flush().await?;
-        if self.writer.push(owner, rtype, ttl, rdata) {
-            self.records += 1;
-            Ok(())
-        } else {
-            Err(())
-        }
+        self.records += 1;
+        Ok(())
     }
 
     /// Signs and sends the current message.

@@ -31,6 +31,7 @@ use tenko_dns::{
     catalog::{self, CatalogHandle},
     index::{DefaultScopes, Index as _, Lookup},
     respond::{Conn, ReplyPath},
+    server::{Hooks, Server, ServerConfig},
     store_feed,
     tkey::{
         GssContext, GssSettings, Tkey,
@@ -44,7 +45,12 @@ use tenko_dns::{
         policy::{ProfileCell, UpdateProfile},
     },
     wire::{self, MAX_MESSAGE_LEN, TsigRecord},
-    xfr::{self, Directory, StoreJournal, TransferAudit, TransferSink as _, out::XfrOut},
+    xfr::{
+        self, Directory, StoreJournal, TransferAudit, TransferSink as _,
+        inbound::{self, Fetched, Held, Primary},
+        message::Record,
+        out::XfrOut,
+    },
     zone::{
         NewZone, ZoneChange, ZoneConfig, ZoneService,
         acl::NewAcl,
@@ -2381,6 +2387,32 @@ async fn open(ownership: Ownership, profile: UpdateProfile) -> Open {
 }
 
 impl Open {
+    /// The transfer path over the store of the zone.
+    fn transfers(&self) -> Arc<XfrOut> {
+        Arc::new(XfrOut::new(
+            self.lab.catalog.clone(),
+            Arc::clone(&self.directory),
+            Arc::new(StoreJournal::new(self.lab.memory.clone())),
+            Arc::clone(&self.audit) as Arc<dyn TransferAudit>,
+            None,
+        ))
+    }
+
+    /// A server of the node on a loopback socket that answers transfers of the zone.
+    async fn serve(&self) -> Server {
+        let config = ServerConfig {
+            listen: vec!["127.0.0.1:0".parse().expect("address")],
+            ..ServerConfig::default()
+        };
+        let hooks = Hooks {
+            transfers: Some(self.transfers()),
+            ..Hooks::default()
+        };
+        Server::start_authoritative(config, self.lab.catalog.clone(), hooks)
+            .await
+            .expect("the server")
+    }
+
     fn bench(&self) -> Bench<'_> {
         Bench {
             zones: &self.lab.zones,
@@ -4232,6 +4264,157 @@ async fn a_zone_that_nobody_copies_without_a_key_takes_every_type_as_before() {
     }
 }
 
+/// The records of the zone in the store, each with its name and type.
+async fn stored(open: &Open) -> Vec<(String, Rtype, Vec<u8>)> {
+    let rows = open.lab.zones.view(None).await.expect("view");
+    let sets = rows
+        .scan_typed(
+            &tenko_core::dns::tables::RRSETS,
+            tenko_store::KeyRange::all(),
+            usize::MAX,
+            false,
+        )
+        .expect("RRsets");
+    let mut out: Vec<_> = sets
+        .into_iter()
+        .flat_map(|(_, set, _)| {
+            let (at, rtype) = (set.name.to_string(), set.rtype);
+            set.rdata
+                .into_iter()
+                .map(move |data| (at.clone(), rtype, data.as_bytes().to_vec()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// What a secondary on `server` copies with `key`: the whole zone, and the step from `held`.
+async fn copies(
+    server: &Server,
+    key: Option<&Arc<TsigKey>>,
+    held: &Held,
+) -> (Vec<(String, Rtype, Vec<u8>)>, Vec<Record>) {
+    let primary = Primary {
+        address: server.tcp_addresses()[0],
+        key: key.cloned(),
+        tls: None,
+    };
+    let limits = inbound::Limits::default();
+    let whole = inbound::fetch(&primary, &name(ZONE), None, limits).await;
+    let Ok(Fetched::Full { records, .. }) = whole else {
+        panic!("not the whole zone: {whole:?}");
+    };
+    let mut zone: Vec<_> = records
+        .iter()
+        .map(|record| {
+            let data = record.rdata.as_bytes().to_vec();
+            (record.name.to_string(), record.rtype, data)
+        })
+        .collect();
+    zone.sort();
+    let step = inbound::fetch(&primary, &name(ZONE), Some(held), limits).await;
+    let Ok(Fetched::Delta { mut steps, .. }) = step else {
+        panic!("not the step alone: {step:?}");
+    };
+    (zone, steps.pop().expect("a step").added)
+}
+
+/// The SOA that a secondary holds now.
+async fn held(open: &Open) -> Held {
+    let set = open.lab.rrset(ZONE, Rtype::SOA).await.expect("the SOA");
+    let rdata = set.rdata[0].as_bytes().to_vec();
+    Held {
+        serial: xfr::message::soa_serial(&rdata).expect("a serial"),
+        ttl: set.ttl,
+        rdata,
+    }
+}
+
+/// A TXT record of 20,000 octets that an update brings reaches a secondary of the node's own
+/// server whole, with the records beside it, in AXFR and in IXFR: from an account where the
+/// copy needs a key, from a controller where it needs none.
+#[tokio::test]
+async fn a_large_record_that_an_update_brings_reaches_every_secondary() {
+    let key = AclEntry::Key {
+        name: name(KEY),
+        deny: false,
+    };
+    for signed in [true, false] {
+        let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+        let (by, list) = if signed {
+            (open.account(), key.clone())
+        } else {
+            (open.controller(), prefix("127.0.0.0/8", false))
+        };
+        open.let_copy(vec![list], signed).await;
+        let server = open.serve().await;
+        let (before, at) = (held(&open).await, format!("pc01.{ZONE}"));
+        let large = support::txt_of(20_000);
+        let ops = Ops::default().add(&at, &a(21)).add(&at, &large);
+        let got = open.bench().send(&by, &ops).await;
+        assert_eq!(got.rcode, 0, "{got:?}");
+        let (zone, added) = copies(&server, signed.then_some(&open.lab.hmac), &before).await;
+        assert!(zone == stored(&open).await, "signed: {signed}");
+        let added: Vec<_> = added.iter().map(|record| record.rtype).collect();
+        assert_eq!(added, [Rtype::SOA, Rtype::A, Rtype::TXT], "{signed}");
+        server.stop().await;
+    }
+}
+
+/// The largest record that a DNS message brings in an update goes out again to the key that
+/// signed it, the longest key name with the longest signature.
+#[tokio::test]
+async fn the_largest_record_that_a_key_brings_reaches_its_secondary() {
+    let open = open(Ownership::None, UpdateProfile::Standard).await;
+    let label = "k".repeat(63);
+    let longest = name(&format!("{label}.{label}.{label}.{}", "k".repeat(61)));
+    let zones = &open.lab.zones;
+    let new = NewKey {
+        name: longest.clone(),
+        algorithm: TsigAlgorithm::HmacSha512,
+        secret: None,
+        description: None,
+    };
+    let created = zones.create_key(&cx(), new).await.expect("key");
+    let secret = tenko_dns::zone::encoding::base64_decode(created.secret.as_str()).expect("b64");
+    let key = Arc::new(TsigKey::new(&longest, TsigAlgorithm::HmacSha512, &secret));
+    let entry = AclEntry::Key {
+        name: longest,
+        deny: false,
+    };
+    let list = open.let_copy(vec![entry], true).await;
+    let allow = |update: &mut UpdatePolicy| update.allowed.push(list);
+    open.bench().set_policy(allow).await;
+    open.lab.indexed().await;
+    let server = open.serve().await;
+    let before = held(&open).await;
+
+    // The header, the zone, the owner with its pointer, the fixed part, and the signature.
+    let most = MAX_MESSAGE_LEN - 12 - (19 + 4) - 7 - 10 - (255 + 10 + 13 + 16 + 64);
+    let data = tenko_core::dns::Rdata::from_data(&support::txt_of(most));
+    let (mut update, mut request) = (Vec::new(), Vec::new());
+    let owner = b"\x04pc01\xc0\x0c";
+    push_record(&mut update, owner, 16, CLASS_IN, 300, data.as_bytes());
+    let none: &[u8] = &[];
+    write_request(
+        &mut request,
+        1,
+        &name(ZONE).to_wire(),
+        (0, none),
+        (1, &update),
+    );
+    let mut signer = Signer::request(Arc::clone(&key));
+    assert!(signer.sign(&mut request, now(), 0, &[], MAX_MESSAGE_LEN));
+    assert_eq!(request.len(), MAX_MESSAGE_LEN);
+    let answer = open.path.answer(&request, &conn("192.0.2.200")).await;
+    assert_eq!(read(&answer.expect("an answer")), NOERROR);
+
+    let (zone, added) = copies(&server, Some(&key), &before).await;
+    assert!(zone == stored(&open).await, "the copy is another zone");
+    assert_eq!(added.last().map(|last| &last.rdata), Some(&data));
+    server.stop().await;
+}
+
 /// The list as it stands now decides: a record from before it opened stays, its owner no more
 /// refreshes or adds to it, and may delete it.
 #[tokio::test]
@@ -4615,13 +4798,7 @@ async fn a_lost_context_changes_the_answer_to_an_update_alone() {
     let got = ask(&open.path, &signed(&delete, |_| {}), Tcp).await;
     assert_eq!((read(&got).rcode, read(&got).tsig_error), (9, None));
 
-    let transfers = Arc::new(XfrOut::new(
-        open.lab.catalog.clone(),
-        Arc::clone(&open.directory),
-        Arc::new(StoreJournal::new(open.lab.memory.clone())),
-        Arc::clone(&open.audit) as Arc<dyn TransferAudit>,
-        None,
-    ));
+    let transfers = open.transfers();
     // A query for AXFR, and a NOTIFY.
     for (opcode, rtype) in [(0, 252), (4, 6)] {
         let (mut request, zone) = (Vec::new(), name(ZONE).to_wire());

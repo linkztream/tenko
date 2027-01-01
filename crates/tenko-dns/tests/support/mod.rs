@@ -11,8 +11,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use tenko_core::{
     dns::{
-        DnsName, Origin, Rdata, RecordData, RrSet, ScopeName, SoaDefaults, Zone, ZoneId, ZoneKind,
-        ZoneScope,
+        DnsName, Origin, Rdata, RecordData, RrSet, Rtype, ScopeName, SoaDefaults, Zone, ZoneId,
+        ZoneKind, ZoneScope,
     },
     ipam::Stamp,
     principal::{Principal, SystemComponent},
@@ -138,6 +138,16 @@ pub fn mx(preference: u16, exchange: &str) -> RecordData {
 
 pub fn txt(text: &str) -> RecordData {
     RecordData::txt(text)
+}
+
+/// A TXT record whose data is exactly `len` octets.
+pub fn txt_of(len: usize) -> RecordData {
+    let mut data = vec![b'x'; len];
+    for string in data.chunks_mut(256) {
+        string[0] = u8::try_from(string.len() - 1).expect("a string");
+    }
+    let rdata = Rdata::from_wire(Rtype::TXT, &data).expect("TXT data");
+    rdata.decode(Rtype::TXT).expect("TXT")
 }
 
 pub fn soa(apex: &str, minimum: u32) -> RecordData {

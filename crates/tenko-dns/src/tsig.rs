@@ -794,6 +794,15 @@ impl Signer {
         &self.key
     }
 
+    /// The octets that [`Self::sign`] adds to a message without other data.
+    pub fn record_len(&self) -> usize {
+        let mac = match &self.key {
+            MacKey::Hmac(key) => mac_len(key.algorithm),
+            MacKey::Gss(_) => mic::TOKEN_LEN,
+        };
+        self.key.name_wire().len() + 10 + self.key.algorithm_wire().len() + 16 + mac
+    }
+
     /// The MAC of the last message signed (what the answer to a request covers).
     pub fn last_mac(&self) -> Option<Mac> {
         self.prior

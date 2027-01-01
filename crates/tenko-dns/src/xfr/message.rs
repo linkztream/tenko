@@ -16,8 +16,9 @@ use crate::{
     wire::{self, HEADER_LEN},
 };
 
-/// The largest transfer message Tenko writes (RFC 5936 leaves the size to the server; 16
-/// KiB keeps a message within a few TCP segments and below every client's buffer).
+/// The largest ordinary transfer message (RFC 5936 leaves the size to the server; 16 KiB
+/// keeps a message within a few TCP segments and below every client's buffer). Only a record
+/// that fits in none goes in a larger one, alone.
 pub const MAX_TRANSFER_MESSAGE: usize = 16 * 1024;
 
 /// Room kept free in a message for its TSIG record (the longest key name, the longest
@@ -173,9 +174,24 @@ impl MessageWriter {
     /// Adds a record to the current message; `false` when it does not fit (finish the
     /// message and add it to the next).
     pub fn push(&mut self, owner: &[u8], rtype: u16, ttl: u32, rdata: &[u8]) -> bool {
+        self.push_within(self.limit, owner, rtype, ttl, rdata)
+    }
+
+    /// [`Self::push`] into a message of at most `limit` octets, its signature not counted. After
+    /// a record past the writer's own limit no other fits beside it.
+    pub fn push_within(
+        &mut self,
+        limit: usize,
+        owner: &[u8],
+        rtype: u16,
+        ttl: u32,
+        rdata: &[u8],
+    ) -> bool {
         let mark = self.buf.len();
         self.write_owner(owner);
-        let Ok(rdlen) = u16::try_from(rdata.len()) else {
+        // Before the data is written, so that a message keeps no room for what it does not hold.
+        let fits = self.buf.len() + 10 + rdata.len() <= limit && self.count < u16::MAX;
+        let (true, Ok(rdlen)) = (fits, u16::try_from(rdata.len())) else {
             self.buf.truncate(mark);
             return false;
         };
@@ -184,10 +200,6 @@ impl MessageWriter {
         self.buf.extend_from_slice(&ttl.to_be_bytes());
         self.buf.extend_from_slice(&rdlen.to_be_bytes());
         self.buf.extend_from_slice(rdata);
-        if self.buf.len() > self.limit || self.count == u16::MAX {
-            self.buf.truncate(mark);
-            return false;
-        }
         self.count += 1;
         let count = self.count.to_be_bytes();
         self.buf[6..8].copy_from_slice(&count);
@@ -499,6 +511,30 @@ mod tests {
             total += read_answer(message).expect("answer").answers.len();
         }
         assert_eq!(total, 200);
+    }
+
+    #[test]
+    fn a_record_past_the_limit_goes_alone_and_leaves_the_others_their_room() {
+        let mut query = Vec::new();
+        let zone = b"\x07example\x04test\x00";
+        write_request(&mut query, 1, OPCODE_QUERY, zone, TYPE_AXFR, None);
+        let request = read_request(&query).expect("request");
+        let mut writer = MessageWriter::new(&query, &request, 1024);
+        let large = vec![20; 60_000];
+        assert!(writer.push(zone, 16, 60, &[20; 21]));
+        assert!(!writer.push(zone, 16, 60, &large));
+        let before = writer.take();
+        assert!(before.capacity() <= 1024, "{} octets", before.capacity());
+        assert!(!writer.push(zone, 16, 60, &large));
+        assert!(writer.push_within(crate::wire::MAX_MESSAGE_LEN, zone, 16, 60, &large));
+        assert!(!writer.push(zone, 16, 60, &[20; 21]));
+        assert_eq!(
+            writer.take().len(),
+            HEADER_LEN + zone.len() + 4 + 12 + 60_000
+        );
+        assert!(writer.push(zone, 16, 60, &[20; 21]));
+        let after = writer.take();
+        assert!(after == before && after.capacity() <= 1024);
     }
 
     #[test]

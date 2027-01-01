@@ -16,10 +16,10 @@ use std::{
 use bytes::Bytes;
 use tenko_core::{
     Revision, Timestamp,
-    audit::AuditDraft,
+    audit::{AuditDraft, AuditOutcome},
     dns::{
         Acl, AclEntry, AclId, JournalEntry, JournalRecord, MatchRule, PrimaryServer,
-        QueryTransport, Rdata, RrSet, Rtype, ScopeName, ScopeWeight, SecondarySource,
+        QueryTransport, Rdata, RecordData, RrSet, Rtype, ScopeName, ScopeWeight, SecondarySource,
         TransferPolicy, TsigAlgorithm, View, ViewId, Zone, ZoneId, ZoneKind,
     },
 };
@@ -33,8 +33,8 @@ use tenko_dns::{
     xfr::{
         Directory, JournalSource, NotifyHandler, TransferAudit, TransferSink,
         message::{
-            OPCODE_NOTIFY, OPCODE_QUERY, Record, TYPE_AXFR, TYPE_IXFR, TYPE_SOA, read_answer,
-            soa_serial, write_request,
+            MAX_TRANSFER_MESSAGE, OPCODE_NOTIFY, OPCODE_QUERY, Record, TYPE_AXFR, TYPE_IXFR,
+            TYPE_SOA, read_answer, soa_serial, write_request,
         },
         out::XfrOut,
     },
@@ -161,9 +161,9 @@ struct Lab {
     journal: Arc<Journal>,
 }
 
-fn soa_at(apex: &str, serial: u32) -> tenko_core::dns::RecordData {
+fn soa_at(apex: &str, serial: u32) -> RecordData {
     let mut data = soa(apex, 60);
-    if let tenko_core::dns::RecordData::Soa { serial: s, .. } = &mut data {
+    if let RecordData::Soa { serial: s, .. } = &mut data {
         *s = serial;
     }
     data
@@ -172,14 +172,25 @@ fn soa_at(apex: &str, serial: u32) -> tenko_core::dns::RecordData {
 /// `example.test` at serial 3 with 200 names, transfers allowed to loopback with the key
 /// (`require_tsig` as given); journal steps 1 to 2 and 2 to 3. And a secondary zone
 /// `secondary.test` whose primary is 192.0.2.53 with the key.
-#[allow(clippy::too_many_lines, reason = "the whole fixture in one place")]
 fn lab(require_tsig: bool, xot: bool, limit: usize) -> Lab {
+    lab_with(require_tsig, xot, limit, key(), &[])
+}
+
+/// [`lab`] with another key, and with the RRsets `extra`, which the step 2 to 3 adds.
+#[allow(clippy::too_many_lines, reason = "the whole fixture in one place")]
+fn lab_with(
+    require_tsig: bool,
+    xot: bool,
+    limit: usize,
+    key: TsigKey,
+    extra: &[(&str, Vec<RecordData>)],
+) -> Lab {
     let acl = Acl {
         id: AclId::generate(),
         name: "transfers".to_owned(),
         entries: vec![
             AclEntry::Key {
-                name: name(KEY),
+                name: key.name().expect("a model name"),
                 deny: false,
             },
             AclEntry::Prefix {
@@ -230,12 +241,15 @@ fn lab(require_tsig: bool, xot: bool, limit: usize) -> Lab {
         put(rrset(&zone, &scope, &owner, &[a(index)]));
         put(rrset(&zone, &scope, &owner, &[txt(&"x".repeat(60))]));
     }
+    for (owner, records) in extra {
+        put(rrset(&zone, &scope, owner, records));
+    }
     data.zones.insert(zone.id, zone.clone());
     data.zones.insert(secondary.id, secondary.clone());
     data.acls.insert(acl.id, acl);
     let handle = CatalogHandle::new(Catalog::build(&data));
-    let directory = Arc::new(Directory::new([zone.clone(), secondary.clone()], [key()]));
-    let record = |owner: &str, data: &tenko_core::dns::RecordData| JournalRecord {
+    let directory = Arc::new(Directory::new([zone.clone(), secondary.clone()], [key]));
+    let record = |owner: &str, data: &RecordData| JournalRecord {
         name: name(owner),
         rtype: data.rtype(),
         ttl: 300,
@@ -262,13 +276,16 @@ fn lab(require_tsig: bool, xot: bool, limit: usize) -> Lab {
         1,
         step(1, 2, vec![], vec![record("new.example.test", &a(77))]),
     );
+    let added = extra
+        .iter()
+        .flat_map(|(owner, records)| records.iter().map(|data| record(owner, data)));
     journal.0.insert(
         2,
         step(
             2,
             3,
             vec![record("new.example.test", &a(77))],
-            vec![record("new.example.test", &a(78))],
+            added.chain([record("new.example.test", &a(78))]).collect(),
         ),
     );
     let journal = Arc::new(journal);
@@ -306,6 +323,14 @@ fn conn(client: [u8; 4], transport: QueryTransport) -> Conn {
 /// A request for the zone, signed with the key when `signed`; returns it with the verifier
 /// of its answers.
 fn request(qtype: u16, serial: Option<u32>, signed: bool) -> (Vec<u8>, Option<Verifier>) {
+    request_by(qtype, serial, signed.then(key))
+}
+
+fn request_by(
+    qtype: u16,
+    serial: Option<u32>,
+    key: Option<TsigKey>,
+) -> (Vec<u8>, Option<Verifier>) {
     let mut out = Vec::new();
     let soa_data = serial.map(|serial| Rdata::from_data(&soa_at("example.test", serial)));
     write_request(
@@ -316,10 +341,9 @@ fn request(qtype: u16, serial: Option<u32>, signed: bool) -> (Vec<u8>, Option<Ve
         qtype,
         soa_data.as_ref().map(|rdata| (60, rdata.as_bytes())),
     );
-    if !signed {
+    let Some(key) = key.map(Arc::new) else {
         return (out, None);
-    }
-    let key = Arc::new(key());
+    };
     let mut request_signer = Signer::request(Arc::clone(&key));
     assert!(request_signer.sign(&mut out, now(), 0, &[], MAX_MESSAGE_LEN));
     let mac = request_signer.last_mac().expect("mac");
@@ -579,6 +603,133 @@ async fn a_notify_from_the_primary_with_its_key_reaches_the_service() {
             Some(9)
         )]
     );
+}
+
+/// A record that no ordinary message holds goes alone in a message of its own, at its place in
+/// the order, signed like the others; the others fill their messages as before.
+#[tokio::test]
+async fn a_record_larger_than_an_ordinary_message_goes_alone_at_its_place() {
+    let large = [
+        ("host1a.example.test", vec![support::txt_of(20_000)]),
+        (
+            "host2a.example.test",
+            vec![support::txt_of(20_001), support::txt_of(60_000)],
+        ),
+    ];
+    let plain = lab_open();
+    let lab = lab_with(false, false, MAX_TRANSFER_MESSAGE, key(), &large);
+    let client = conn([127, 0, 0, 1], QueryTransport::Tcp);
+    let is_large = |record: &Record| record.rdata.as_bytes().len() >= 20_000;
+    for (qtype, serial, preceding) in [
+        (TYPE_AXFR, None, "host199.example.test"),
+        (TYPE_IXFR, Some(1), "example.test"),
+    ] {
+        for signed in [false, true] {
+            let what = format!("type {qtype}, signed: {signed}");
+            let (message, _) = request(qtype, serial, signed);
+            let before = collect(&plain.path, message, client, false).await;
+            let (message, mut verifier) = request(qtype, serial, signed);
+            let messages = collect(&lab.path, message, client, false).await;
+            for message in &messages {
+                if let Some(verifier) = &mut verifier {
+                    verifier.verify(message, now()).expect("the MAC chain");
+                }
+                let held = records(std::slice::from_ref(message));
+                assert_eq!(
+                    message.len() > MAX_TRANSFER_MESSAGE,
+                    held.iter().any(is_large),
+                    "{what}"
+                );
+                assert!(held.len() == 1 || !held.iter().any(is_large), "{what}");
+            }
+            assert!(verifier.is_none_or(|verifier| verifier.complete()));
+            let (found, others): (Vec<_>, Vec<_>) =
+                records(&messages).into_iter().partition(is_large);
+            assert!(others == records(&before), "{what}: another record moved");
+            let found: Vec<_> = found
+                .iter()
+                .map(|record| (record.name.as_str(), record.rdata.as_bytes().len()))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    ("host1a.example.test", 20_000),
+                    ("host2a.example.test", 20_001),
+                    ("host2a.example.test", 60_000)
+                ],
+                "{what}"
+            );
+            // Three messages more, and one more for each place where a large one splits others.
+            assert!(messages.len() <= before.len() + 3 + 2, "{what}");
+            let sent = records(&messages);
+            let place = sent.iter().position(is_large).expect("a large one");
+            assert_eq!(sent[place - 1].name.as_str(), preceding, "{what}");
+        }
+    }
+}
+
+/// The longest key name there is, with the longest signature.
+fn longest_key() -> TsigKey {
+    let label = "k".repeat(63);
+    let text = format!("{label}.{label}.{label}.{}", "k".repeat(61));
+    TsigKey::new(&name(&text), TsigAlgorithm::HmacSha512, SECRET)
+}
+
+/// A record goes out as long as it fits in a DNS message beside the signature that this answer
+/// needs. One octet more, and the transfer ends without its closing SOA, and the audit names
+/// the record and says what to do.
+#[tokio::test]
+async fn the_largest_record_fills_a_message_and_a_larger_one_is_named() {
+    let client = conn([127, 0, 0, 1], QueryTransport::Tcp);
+    // The header, the question, the owner with its pointer, and the fixed part of a record.
+    let beside = 12 + (14 + 4) + (4 + 2) + 10;
+    // The TSIG record: the key name, its fixed part, the algorithm, the data but the MAC.
+    let short: fn() -> TsigKey = key;
+    for (key, signature) in [
+        (None, 0),
+        (Some(short), 23 + 10 + 13 + 16 + 32),
+        (Some(longest_key), 255 + 10 + 13 + 16 + 64),
+    ] {
+        let most = MAX_MESSAGE_LEN - beside - signature;
+        // The SOAs of the current serial: an IXFR has one more, where the additions start.
+        for (qtype, serial, soas) in [(TYPE_AXFR, None, 2), (TYPE_IXFR, Some(1), 3)] {
+            for (len, whole) in [(most, true), (most + 1, false)] {
+                let what = format!("type {qtype}, {len} octets beside a signature of {signature}");
+                let extra = [("big.example.test", vec![support::txt_of(len)])];
+                let known = key.unwrap_or(short)();
+                let lab = lab_with(false, false, MAX_TRANSFER_MESSAGE, known, &extra);
+                let (message, mut verifier) = request_by(qtype, serial, key.map(|key| key()));
+                let messages = collect(&lab.path, message, client, false).await;
+                if let Some(verifier) = &mut verifier {
+                    for message in &messages {
+                        verifier.verify(message, now()).expect("the MAC chain");
+                    }
+                }
+                let sent = records(&messages).into_iter();
+                let current = sent.filter(|record| {
+                    record.rtype == Rtype::SOA && soa_serial(record.rdata.as_bytes()) == Some(3)
+                });
+                assert_eq!(current.count(), soas - usize::from(!whole), "{what}");
+                let largest = messages.iter().map(Vec::len).max();
+                assert_eq!(
+                    largest == Some(MAX_MESSAGE_LEN),
+                    whole,
+                    "{what}: {largest:?}"
+                );
+                let drafts = lab.audit.0.lock().expect("audit");
+                let draft = drafts.last().expect("a record of the transfer");
+                let failed = matches!(draft.outcome, AuditOutcome::Failed { .. });
+                assert_eq!(failed, !whole, "{what}");
+                let reason = draft.details.context.get("reason");
+                assert_eq!(reason.is_some(), !whole, "{what}: {reason:?}");
+                if let Some(reason) = reason {
+                    for part in ["TXT", "big.example.test", &len.to_string(), "delete"] {
+                        assert!(reason.contains(part), "{what}: {reason}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The view lab: `example.test` with an `internal` scope (serial 7, the name
