@@ -40,6 +40,7 @@ Describe 'The page' {
     @{ what = 'when Windows may give T to others again'; x = '\*\*Only when no move is open, and one Tenko lease time has passed since Tenko last served\*\*' }
     @{ what = 'where a card with an unusual name is turned on, when the guide turns on a server'; x = 'paste the lines that stand there [^-]*a card with an unusual name is turned on in the DHCP console, \*Add/Remove Bindings\* of the server' }
     @{ what = 'and when nothing else works'; x = 'after `by hand`\. A card with an unusual name has none: turn it on in the DHCP console, \*Add/Remove Bindings\* of the server' }
+    @{ what = 'that a DNS suffix in a policy stops the move'; x = 'a lease time or DNS settings \(a suffix counts\) of its own' }
     @{ what = 'to begin no clean-up in a zone that had none'; x = 'Steps 1 and 2 are only for a zone, forward or reverse, where `Get-DnsServerZoneAging <zone>` says `AgingEnabled : True`' }
     @{ what = 'to look at the router and the DNS servers before Prepare'; x = 'Look at the router and the DNS servers[^.]*\. Then press \*Prepare\*' }) {
     [regex]::IsMatch(([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\README.md')) -replace '\s+', ' '), $x) | Should -BeTrue }

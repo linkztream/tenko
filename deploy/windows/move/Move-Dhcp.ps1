@@ -152,7 +152,7 @@ function Get-Policy {      # the policies that are on and do something, of every
     $by = @{ ComputerName = $s }; if ($level -eq 'scope') { $by.ScopeId = $Scope; if ((Get-DhcpServerv4Scope @by).ActivatePolicies -eq $false) { continue } }      # all of the scope turned off at once. What the same switch of the server does to a scope is not documented, so that one is not asked
     foreach ($p in @(Get-DhcpServerv4Policy @by | Where-Object { $_.Enabled })) {
       $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
-      $own = @(if ($level -eq 'scope' -and (Get-DhcpServerv4PolicyIPRange @by -Name $p.Name)) { 'an address range' }; if ($codes -contains 51 -or "$($p.LeaseDuration)" -notin '', '00:00:00') { 'a lease time' }; if ($codes -contains 81) { 'DNS settings' }) -join ' and '
+      $own = @(if ($level -eq 'scope' -and (Get-DhcpServerv4PolicyIPRange @by -Name $p.Name)) { 'an address range' }; if ($codes -contains 51 -or "$($p.LeaseDuration)" -notin '', '00:00:00') { 'a lease time' }; if ($codes -contains 81) { 'DNS settings (a suffix counts)' }) -join ' and '
       if ($own -or $codes) { [pscustomobject]@{ Server = $s; Level = $level; Codes = $codes; Own = $own; Text = "the policy `"$(Get-Clear $p.Name)`" on the $level" } }
     } } }
 }
@@ -963,6 +963,7 @@ function Step-Guide {
   Send-File; Show-Running; if (Show-Off) { return }
   if ($plan -and @(Get-Unreserved | Where-Object Half)) { Add-Early }      # cut off between the two servers: Look would refuse it
   $look = Read-Look -Planned:([bool]$plan)
+  $look.Lines | Where-Object { $_ -like "${partner}: the policy *" -and $look.Lines -notcontains "$here$($_.Substring($partner.Length))" } | ForEach-Object { Say "${_}: see the page." }      # a policy of the partner alone: the question of the network has this server's
   if (-not $plan) { $plan = New-Plan $look; if (-not $plan) { Say 'Nothing is changed.'; return } }
   $script:First = $plan.first; $script:Last = $plan.last; Remove-Item -LiteralPath "$dir\tenko-prepare.json" -ErrorAction SilentlyContinue      # an older one says what was
   Assert-NoMain $look $First $Last; if (-not (Test-T)) { Add-T }

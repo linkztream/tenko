@@ -22,7 +22,7 @@ runbook".
 - the servers reach each other with PowerShell remoting and the administrative share `C$`.
 
 It refuses an IPv6 or multicast scope that is on, a filter list that is on, and a DHCP policy that
-is on and has an address range, a lease time or DNS settings of its own.
+is on and has an address range, a lease time or DNS settings (a suffix counts) of its own.
 
 **Words.** *T*: the addresses that Windows keeps out and only Tenko gives, to devices that are
 new. *Host*: a device in Tenko; what Windows calls a reservation is a host with its address.

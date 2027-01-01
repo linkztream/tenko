@@ -57,7 +57,7 @@ Describe 'The wrong place, and what the silence must not hit' {
     @{ what = 'W2 has the policy "Phones" on the scope, with an address range of its own'; make = { $w.W2.policy = Pol 'Phones' 'scope' @() '192.0.2.150' } }
     @{ what = 'W2 has the policy "Phones" on the scope, with an address range and a lease time of its own'; make = { $w.W2.policy = Pol 'Phones' 'scope' @(Opt 66 'boot') '192.0.2.150' '02:00:00' } }
     @{ what = 'W1 has the policy "Phones" on the server, with a lease time of its own'; make = { $w.W1.policy = Pol 'Phones' 'server' @(Opt 51 '7200') } }
-    @{ what = 'W1 has the policy "Phones" on the server, with DNS settings of its own: [^\n]*If nobody needs it, take it away or turn it off in the DHCP console, under Policies\. Else this network cannot move yet'; make = { $w.W1.policy = Pol 'Phones' 'server' @(Opt 81 '52') } }
+    @{ what = 'W1 has the policy "Phones" on the server, with DNS settings \(a suffix counts\) of its own: [^\n]*If nobody needs it, take it away or turn it off in the DHCP console, under Policies\. Else this network cannot move yet'; make = { $w.W1.policy = Pol 'Phones' 'server' @(Opt 81 '52') } }
     @{ what = 'filter list'; make = { $w.W2.filter = $true } }
     @{ what = 'the clock of W2 is 10800 seconds'; make = { $w.W2.skew = 10800 } }) {
     $null = M Fence -Go; & $make; $r = (M Look) + (M Silence -Go); Check ($r -match "STOP, [^\n]*$what" -and $r -match 'THROWN' -and (Serving) -eq 'W1 W2') $r }
