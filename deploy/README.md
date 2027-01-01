@@ -636,7 +636,7 @@ run `systemctl edit tenko` and set both under `[Service]`, for example `MemoryHi
 `MemoryMax=4G`; `infinity` removes the cap. The override sorts after `memory.conf` and wins
 over it, and a rerun of the installer rewrites `memory.conf` (with the roles of that run)
 but never the override. A node that hits the cap shows `oom-kill` in
-`systemctl status tenko` and `journalctl -u tenko`; raise the cap if its load is real. Two
+`journalctl -u tenko`; raise the cap if its load is real. Two
 things to know: the cap is computed from the host's memory when the installer runs, so after
 giving the host or container more memory, run the installer again (or set the cap with
 `systemctl edit tenko`); and an update installed from the web UI checks the new version on a
@@ -925,7 +925,7 @@ the key-encryption key that works there. The cluster transport needs no special
 capability. To check on a given host, from inside the container, in this order:
 
 - **API, store, cluster port.** These are ordinary TCP listeners and file I/O; they work in
-  an unprivileged container. Start the unit, see `systemctl status tenko` report it active
+  an unprivileged container. Start the unit, see `systemctl is-active tenko` report it active
   (the unit is of `Type=notify`, so active means ready), and from another controller or node check
   that 8444/tcp is reachable. The cluster port must be reachable between every pair of
   controllers and from the node networks to each controller. Give the container a bridged
@@ -1265,7 +1265,8 @@ of it: `bash install.sh --binary <file>` or `--version <x.y.z>`):
 ```
 systemctl stop tenko
 install -d -m 0711 /srv/upgrade                                  # only root can write there
-cp -a /var/lib/tenko /srv/upgrade/tenko-20261009                 # and keep the key apart
+copy="/srv/upgrade/tenko-$(date +%Y%m%d-%H%M%S)"                 # a new name at every run
+cp -a /var/lib/tenko "$copy"                                     # and keep the key apart
 d="$(mktemp -d)" && chmod 0711 "$d"                              # root-owned, the account may pass
 install -m 0755 tenko-0.2.0-linux-x86_64 "$d/tenko"
 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- "$d/tenko" upgrade check \

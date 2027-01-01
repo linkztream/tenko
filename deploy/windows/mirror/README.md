@@ -71,8 +71,8 @@ the `DhcpServer` module and nothing else, and download nothing.
 2. **Check the fingerprint.** The mirror's Settings tab shows the controller URL, the
    mirror id and the SHA-256 fingerprint of the controller's certificate authority as text.
    Compare the fingerprint with the one you read on the Tenko node's own console, not only
-   with the page, since the page is served by the node you are about to pin. On the node,
-   `openssl x509 -in <data_dir>/tls/ca-root.pem -noout -fingerprint -sha256` prints it at any
+   with the page, since the page is served by the node you are about to pin. On the node, the
+   `openssl` command in [docs/MIGRATION.md](../../../docs/MIGRATION.md) prints it at any
    time (with colons, which the install accepts), and every start of the node prints it on
    standard output below `internal CA root (install it on admin clients)` as
    `SHA-256 fingerprint: <hex>`. The install pins it; the exporter then accepts only a certificate chain that ends

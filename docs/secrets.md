@@ -390,10 +390,10 @@ What to do, in this order:
    - **Then change the secrets.** What came from outside is changed there and then in Tenko: the secrets on the Secrets page, which connectors use too, and the credentials given for an import. What Tenko made gets a successor in Tenko: second factors (each person removes theirs and sets it up again), TSIG keys, the keys of a Kerberos account (a rotation, or a new keytab) and DNSSEC keys (a rollover). The keys of Tenko's own certificates change at each renewal.
    - **What cannot be replaced** are the key of the internal CA, the key of the integration CA and the cluster key. Whoever has the key of the internal CA can pass as a controller or a node of this installation; only a new installation ends that.
 
-**A file that was refused** (cause `plain_generation`) is needed by no secret while the server runs, since the start opened a secret under every key without it: find out who wrote it, then delete it. When the start fails and names a key that is not loaded or not on this host (`vault.kek.unavailable`), the refused file may hold that key: keep it. That happens where an earlier version restored a backup beside a `kek/` that was left. Two ways lead on:
+**A file that was refused** (cause `plain_generation`) is needed by no secret while the server runs, since the start opened a secret under every key without it: find out who wrote it, then delete it with the command of step 2. When the start fails and names a key that is not loaded or not on this host (`vault.kek.unavailable`), the refused file may hold that key: keep it. That happens where an earlier version restored a backup beside a `kek/` that was left. Two ways lead on:
 
 - Restore the backup again with the old state moved aside ([backup.md](backup.md) section 6). What was written since the backup is lost.
-- When you know that the file is your own, set `allow_plain = true` under `[kek]` in `tenko.toml` and start the server, which then uses the file. Rotate the key, delete the file when the rotation is done, take the line away and restart.
+- When you know that the file is your own, set `allow_plain = true` under `[kek]` in `tenko.toml` and start the server, which then uses the file. Rotate the key, delete the file with the command of step 2 when the rotation is done, take the line away and restart.
 
 The rules apply per controller. A cluster whose members use different providers is legitimate; the status lists the protection of every controller.
 

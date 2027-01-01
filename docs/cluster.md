@@ -692,7 +692,7 @@ A hold of what has expired lasts as long as the clock gained on the time the nod
 
 A step of the clock is written to `<data dir>/clock.json` at the next check, about a second later. A crash before that can lose the hold (limits 1 and 3 below). After a crash that follows a change of the clock, check the host's time yourself.
 
-A node without the controller role raises no finding for its clock. Read its log. A hold that needs a person ends there on Linux when root first sets the host's time right, then stops the service, deletes `<data dir>/clock.json` and starts it (a start without the file trusts the clock as it is); a Windows node without the controller role has no way to end it in this version.
+A node without the controller role raises no finding for its clock. Read its log. A hold that needs a person ends there on Linux when root first sets the host's time right, then stops the service, has the service account delete `<data dir>/clock.json` (`env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- rm /var/lib/tenko/clock.json </dev/null 2>&1 | tr -cd '\n[:print:]'`) and starts it (a start without the file trusts the clock as it is); a Windows node without the controller role has no way to end it in this version.
 
 Where another document says that the guard holds the clock, it means what expires, unless it says issuing.
 
@@ -806,7 +806,7 @@ journalctl --vacuum-size=200M                 # the system journal, if it shares
 ls -l /var/lib/tenko/upgrade-backups/         # copies kept for a switch back to an older version
 ```
 
-Free space outside the store first: the system journal, backups written onto the same disk (move them to another one), copies under `upgrade-backups/` of versions you will not switch back to, and other files of the host. Never delete or move anything under `store/` (the Raft log, the state file and the snapshots): the store needs all three to start. Once the free space is above the margin again (10 percent above, after a refusal), the store takes every write again within a second; a store that stopped on a full disk restarts by itself once the free space is above its reserve.
+Free space outside the store first: the system journal, backups written onto the same disk (have the service account move them to another one), copies under `upgrade-backups/` of versions you will not switch back to (have it delete them, in the form of [backup.md](backup.md) section 3), and other files of the host. Never delete or move anything under `store/` (the Raft log, the state file and the snapshots): the store needs all three to start. Once the free space is above the margin again (10 percent above, after a refusal), the store takes every write again within a second; a store that stopped on a full disk restarts by itself once the free space is above its reserve.
 
 | Code | Status | Meaning |
 |---|---|---|

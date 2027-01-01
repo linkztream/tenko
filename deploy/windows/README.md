@@ -638,23 +638,24 @@ the checksum of the download was compared with the `SHA256SUMS` of the release:
 
 ```
 tenko service stop
-robocopy C:\ProgramData\Tenko D:\Backup\Tenko-20261009 /E /SEC /XJD /R:1 /W:1
+New-Item -ItemType Directory -Force "$env:ProgramFiles\TenkoUpgrade"
+icacls "$env:ProgramFiles\TenkoUpgrade" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
+robocopy C:\ProgramData\Tenko "$env:ProgramFiles\TenkoUpgrade\Tenko-$(Get-Date -Format yyyyMMdd-HHmmss)" /E /SEC /XJD /R:1 /W:1
 Copy-Item .\tenko-0.2.0-windows-x86_64.exe "C:\Program Files\Tenko\tenko.exe"
 tenko service start
-Select-String -Path C:\ProgramData\Tenko\logs\tenko.log -Pattern 'adopted the installer|data format'
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'tenko' } -MaxEvents 10 | Format-List TimeCreated, Message
 ```
 
 - `robocopy` statuses below 8 mean success. The copy of the data directory holds the
   DPAPI-sealed key files, which unseal only under the same account on the same machine.
-  `/XJD` leaves out the junctions `current` and `previous` under `updates`.
+  `docs/upgrades.md`, section 7.4, says why it goes to this folder and to a new name.
 - `tenko service start` waits through the restart and prints `the service runs version
   0.2.0`. When the new version refuses the store, it fails with exit status 11 and `did not
   adopt this binary`; the Application log (source `tenko`) has the check's reason
   (`upgrade.format_newer` and the like), the old version keeps running, and the file in
   Program Files can be put back or left for a later release.
-- The log lines `adopted the installer's file`, then `data format 2` with `(migrated from
-  format 1 in 1 step(s))` after a migration, and `tenko health --live` (which prints the
-  version) show what runs.
+- The event `adopted the installer's file`, whose `migrations` counts the steps of the data
+  format, and `tenko health --live` (which prints the version) show what runs.
 - Do not run `upgrade check` or `upgrade layout` in an elevated prompt against the data
   directory: both write there (`upgrade check` copies the store into
   `<data_dir>\upgrade-check` by default). The service runs the check for you at its start.
