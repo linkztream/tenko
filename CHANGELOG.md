@@ -4,54 +4,38 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+## [0.0.20] - 2027-01-02
+
 ### Security
 
-- In a zone with Kerberos updates, any account of the domain could add records that a server which copies the zone from Tenko does not take, and that server then refuses the whole zone. A dynamic update there now adds only the types and the amounts that `docs/dns.md`, section 13.2, lists, unless a privileged account signs it, so a program that writes HTTPS, SVCB, CAA, SSHFP, DNAME or other types there, or more than 100 addresses at one name, needs a zone of its own, also with a TSIG key, or you write those records in Tenko; what is there already stays, so look for such records in a zone that another server copies.
-- One record of more than about 16,000 octets, such as a long TXT record, ended every transfer that held it, so the secondaries of its zone got no change any more. Such a record now goes out in a message of its own; look for failed records of `dns.zone.transfer_out` in the audit log, which now name a record that fits in no message at all, delete that record, and choose **Transfer now** on a secondary in Tenko that still fails after that.
-- An API token of an administrator could name a secret of the vault in the scan configuration of a probe, and the probe then used it, although a token must never put a secret to use. An SNMP device that is new or changed now needs the right to reveal and to change the secrets that it names, which only the session of an administrator has; a token still saves a configuration whose devices with secrets are as they were.
-- An operator, or an API token, could switch on the writes of a connector that uses a secret of an administrator. That now needs the right to reveal and to change the secret, which only the session of an administrator has; the form of the connector says so, and an operator can still switch the writes off.
-- A password typed in the field **User name** at sign-in stood in the audit log and its exports, for everybody who reads them. A failed sign-in with a name that is no account is now recorded without the text; older records can still hold such text, so change a password that was typed there.
-- Some commands in the documentation that root pastes, and the one that Tenko prints when it refuses to run as root, ran a program of the service account with root's environment, a `TENKO_TOKEN` in it included, and on root's terminal, and others changed files where the service account can write; the service account now does these itself. Use the commands of this version (`docs/backup.md`, section 3), not saved copies. On Windows no step by hand changes the data directory or copies from it any more, and the way back from an upgrade by hand is a backup, which Tenko on Windows cannot restore yet (`docs/upgrades.md`, section 7.6). **Worth a look:** `/etc/tenko` and every file in it should belong to root, and on Windows `icacls "C:\Program Files\Tenko"` should not list `NT SERVICE\tenko`.
-- A read of DHCP leases, the lease history, the Kea export, the DNS query log, the DNS cache or the blocking figures now stores one entry in the audit log, with the client's address, and no job; a read of the resolver's infrastructure cache stores nothing. A filter text of more than 552 octets is refused with `sys.invalid_value`, and the jobs of earlier reads stay in the list of jobs.
-- Each such read, and each act on the DNS or DHCP role of a node (a flush, a priming, a stop or start of the query log, a pause of the block lists or its end, the release of a lease), now has an entry of its own in the audit log. In earlier versions the entry could be missing for a request that a script sent.
-- A read of DHCP leases (also the leases of a takeover), the lease history, the Kea export, the DNS query log, the DNS cache or the blocking figures now stores one entry in the audit log, with the client's address, before it is answered, and no job; a read of the resolver's infrastructure cache stores nothing. A filter text of more than 552 octets is refused with `sys.invalid_value`, and the jobs of earlier reads stay in the list of jobs. In earlier versions the entry of such a read, or of an act on the DNS or DHCP role of a node (a flush, a priming, a stop or start of the query log, a pause of the block lists or its end, the release of a lease), could be missing. An act is recorded after it is carried out: when the store refuses the entry, the act stands and the answer is an error.
-- The entry of a refused reveal of a secret in the audit log holds the reason that the request gave only when it is a valid one (at most 200 characters), and the entry of a refused repeat of a request (`sys.idempotency.replay`) holds at most the first 512 characters of its path.
+The advisories on GitHub say how serious each fault is and what to check.
+
+- Commands in the documentation, pasted as root, could give the whole machine to somebody who had already broken into Tenko's service account. Use the commands of this version.
+- An API token of an administrator could read the passwords stored in the vault through the scan settings of a probe, and an operator could switch on the writes of a connector. Both now need an administrator who is signed in. **Worth a look:** nodes and SNMP devices that you do not know. Delete them first, then change passwords.
+- In a zone with Kerberos updates, any account of the domain could add records that make other servers refuse the whole zone. `docs/dns.md`, section 13.2, says what an update may add now.
+- An account that may only read could fill the disk, and the audit log could miss some reads and acts.
+- A password typed in the field **User name** stood in the audit log. Change such a password.
 
 ### Added
 
-- A guide moves a network from two Windows DHCP servers in failover to Tenko, and home again: `Move-Dhcp.ps1`, a file of the release. You paste one line on one of the servers, answer yes or no, and every known device keeps its address. The way home does not need Tenko. Read `deploy/windows/move/README.md` first; the line stands last in the release notes on GitHub.
-- **Move from Windows** on the scopes page prepares a network that a Windows DHCP server serves today. It reads the file `tenko-prepare.json` that the move script writes there and shows what it says, the router and the DNS servers first. One button makes the network, the pool for new devices and the scope, with the same lease time and the options that Tenko can take over; the page lists the others. The scope is inactive, so Tenko answers nobody yet. The pool, scope and options that Tenko has already are never written over. The network's reverse zones are set to Off, and the page says so when Tenko could be keeping them.
-- **Create prefix** has the setting **Reverse zones** that Edit has, `POST /prefixes` takes `dns_reverse`, and `tenko prefix create` takes `--dns-reverse`. Edit shows the setting also when you make a supernet a network. Choose Off for a network whose reverse zone is on another server: Tenko then never makes an empty one that answers "no such name".
-- In the web UI, a zone's transfer settings, the dialog that adds an SVCB, HTTPS or CAA record, and the preview of a zone file import that brings one, say that a Windows DNS server cannot fetch a zone that holds such a record: it then has none of the zone. **Worth a look:** zones that a Windows server copies from Tenko.
+- A guide moves a network from two Windows DHCP servers to Tenko, and home again. Every known device keeps its address. Read `deploy/windows/move/README.md` first.
+- **Move from Windows**, on the scopes page, prepares Tenko from the guide's file.
+- **Reserve in DHCP** can give an address that is reserved for another host to the host you choose, after a question.
+- **Create prefix** can set **Reverse zones**.
 
 ### Changed
 
-- **Reserve in DHCP** can give an address that is reserved for another host to the host you choose. It asks first, names the old host and says that the DNS name stays with the address. Before, you had to delete the address, and the old device could get it again in between. A script says the same yes in the new optional field `expect.reserved_for`; without it, and in `tenko ipam address reserve`, Tenko refuses as before.
-- The lease list says **Serving** only while a DHCP scope is active, and says why when a new device would get no address. The page of a scope keeps **Save** in view until a change is saved, and says how long ago the last request of the network came.
-- The DHCP pages say where to switch on the DHCP role, where to add a listener, what the server has when **Authoritative** follows it, and what to write between two values of an option.
-- The preview of a spreadsheet import that would change nothing says so and offers nothing to apply. It fits a phone, and the lease list has the DHCPv6 columns only where there is DHCPv6.
-- The findings open from the status bar and the start page when the Discovery module is off too. **Updates** points to the box for a file when only the download is blocked.
-- The page of a zone file import says when Tenko could not read the zone.
-- `tenko dhcp shutdown` says that every active scope serves clients again after `tenko dhcp start`, and where you switch a scope off first. On a server that you updated from the web UI, the command says so after you run the installer of this version (on Windows the MSI). The page of a scope, the lease list, the DHCP settings and the finding in the web UI say the same while the role is stopped that way.
-- Before you take a cluster back to 0.0.19 or older, settle the changes in its queue: `docs/upgrades.md`, section 4.1.
-- The first-run wizard says what a new node needs before clients use it: the clients' network in IPAM before they may ask for names outside your zones, and the gateway among the trusted relay agents when it relays DHCP.
+- The pages say why a new device would get no address, and which records a Windows DNS server cannot copy.
+- Before you take a cluster back to 0.0.19 or older, settle its queue: `docs/upgrades.md`, section 4.1.
+- On Windows, an upgrade by hand has no way back on the same machine: `docs/upgrades.md`, section 7.6.
+- The data format is the one of 0.0.17.
 
 ### Fixed
 
-- The last page of the first-run wizard and the quick start no longer tell you to add a `[dns]` or `[dhcp]` section that `tenko.toml` has already. The second heading stopped Tenko at its next start, and DNS, DHCP and the web UI with it. The page shows only the lines that your choices need, where they go on Linux, on Windows and in a container, and how to check the file before a restart. It also says that DHCP answers only on a node that runs the `dhcp` role, which is off after an installation on Windows, in a container or under Hardened unless you chose it. While setup still saves your choices, the page no longer says that there is no upstream or no scope.
-- The first-run wizard no longer asks for the roles of the node, the networks of the probe and how TLS is done: setup never saved the answers. It says where they are set. With the Home profile you no longer have to clear the probe role to go on. The choice between a new cluster and "Later" is gone too. When you choose fewer modules and `tenko.toml` sets them, the wizard says that your choice was not saved.
-- The first-run wizard says how you restore a backup, and its last page opens **Connectors** for UniFi and Proxmox. It said that both come in a later build.
-- The quick start says that the node needs a fixed address, gives the node's name an address record, and lists port 8445.
-- The built-in recursion asks a name server that sends DNS cookies over TCP alone with one query again. Since 0.0.19 it asked such a server twice for every name, and those names took longer. Its UDP answers are used without a cookie, as before 0.0.19. The metric `tenko_dns_authority_queries_total` counts the answers without a due cookie as `no_cookie`.
-- When `tenko dhcp shutdown` or `tenko dns shutdown` has stopped a role on the server, the page of a scope, the lease list, the DHCP settings and the DNS settings say so, and with which command it starts again. Before, they said that the server did not have the role and told you to add it.
-- The DNS settings of a server without the DNS role point to the page **Nodes**. They told you to change `roles` in `tenko.toml`, which changes nothing after the first start of the server.
-- On Linux, a second `tenko dhcp shutdown` or `tenko dns shutdown` says how to restart a service that started before the stop, which still runs the role. A second `start` says it on Windows too. On a server that you updated from the web UI, that comes with the installer of this version.
-- The address list of a network called the addresses of its DHCP pool free, also those on lease. It now says which range they are in, and offers no **Claim** for the part that is in a DHCP pool. When Tenko could not read the ranges, and in the list of a supernet, it says that a pool can hold the addresses. **Worth a look:** fixed addresses that you took from this list and typed into a device.
-- **DNS records** on the page of a host or an address follow a change of a name some seconds later, also when you remove the name or delete the address. Before, the page showed the old state until you opened it again. It also promised records that never come, for example in a secondary zone, or that are there already, in a network smaller than /24.
-- A move to another network leaves an address alone that was given to another host while the move was open. When that was the new address, the moved host keeps its old one. Before, the move deleted the address when it ended, or left the moved host without one. **Worth a look:** reservations that you gave to another host while the old host was being moved.
-- An address that failed to move can be moved again. Before, when you had chosen the address and not its host, every later move of it rolled back after it was confirmed.
-- When something lies outside what an account has rights to, the web UI says so. Before, it said only **Forbidden**.
-- A flush or a priming that failed on the DNS role of a node stands in the audit log as failed. It stood there as a success. A stop or start of the query log that took effect, but could not be saved for the next start of the node, now has an entry too.
+- The first-run wizard and the quick start told you to add a section that `tenko.toml` has already. That stopped the next start.
+- The address list of a network called the addresses of its DHCP pool free. **Worth a look:** fixed addresses that you took from it.
+- A move to another network deleted the old address also when another host had got it. **Worth a look:** such reservations.
+- Since 0.0.19 the recursion asked some name servers twice for every name.
 
 ## [0.0.19] - 2027-01-01
 
