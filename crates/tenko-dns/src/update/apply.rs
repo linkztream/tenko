@@ -56,10 +56,11 @@
 //!
 //! **A zone copied without a key.** In a zone with Kerberos settings that some client may
 //! transfer without a TSIG key ([`access::copied_without_a_key`]), an update from anybody but a
-//! privileged principal that adds a record of another type than [`COPIED_TYPES`] is REFUSED as a
-//! whole with `dns.update.record_type`, after the prerequisites and before the first operation:
-//! a Windows DNS server, which copies without a key, drops the whole zone over one record of a
-//! type that it does not know. Deletions pass.
+//! privileged principal that adds a record of another type than [`COPIED_TYPES`], or one that
+//! fits in no ordinary message of a transfer ([`ordinary_rdata`]), is REFUSED as a whole with
+//! `dns.update.record_type`, after the prerequisites and before the first operation: a Windows
+//! DNS server, which copies without a key, drops the whole zone over one record of a type that it
+//! does not know, and whether it takes a larger message was not measured. Deletions pass.
 //!
 //! **Ownership** (identity plan section 3.6, DNS-28). In a zone whose ownership rules are on
 //! ([`super::policy::ownership_on`]) the planner decides, before the first operation of an
@@ -115,7 +116,7 @@ use super::{
     policy::{self, Refusal, UpdateProfile},
     prereq::{self, Records, Unmet},
 };
-use crate::xfr::access;
+use crate::xfr::{access, message::ordinary_rdata};
 use crate::zone::{
     JournalLimits, Planned, ZoneError, ZoneResult, ZoneService,
     import::claim::is_address_tree,
@@ -651,17 +652,29 @@ impl Planner<'_> {
         }
     }
 
-    /// The first record that `item` adds of a type that a copy of the zone may not take, where
-    /// that refuses the update. Only such a record costs a read of the access lists.
-    fn unfit_for_a_copy<'m>(&self, item: &Item<'m>) -> ZoneResult<Option<(&'m DnsName, Rtype)>> {
+    /// Why a copy of the zone may not take the first such record that `item` adds, where that
+    /// refuses the update: its type, or its size. Only such a record costs a read of the access
+    /// lists.
+    fn unfit_for_a_copy(&self, item: &Item<'_>) -> ZoneResult<Option<String>> {
         if self.zone.update.kerberos.is_none() || self.is_privileged(&item.signer) {
             return Ok(None);
         }
-        let Some(found) = item.message.updates.iter().find_map(|op| match op {
-            Update::Add { name, rtype, .. } if !COPIED_TYPES.contains(rtype) => {
-                Some((name, *rtype))
+        let Some(reason) = item.message.updates.iter().find_map(|op| {
+            let Update::Add { name, rtype, rdata, .. } = op else {
+                return None;
+            };
+            let (len, most) = (rdata.as_bytes().len(), ordinary_rdata(&self.zone.name, name));
+            if !COPIED_TYPES.contains(rtype) {
+                Some(format!(
+                    "needs a privileged principal: {rtype} at {name}; a client may copy the zone without a TSIG key, and a Windows DNS server drops the whole zone over a record of a type that it does not know; if none copies the zone, require a TSIG key for its transfers"
+                ))
+            } else if len > most {
+                Some(format!(
+                    "needs a privileged principal: {rtype} of {len} octets at {name}; a client may copy the zone without a TSIG key, and it is not known that a Windows DNS server takes a record of more than {most} octets there; make the record shorter, or if none copies the zone, require a TSIG key for its transfers"
+                ))
+            } else {
+                None
             }
-            _ => None,
         }) else {
             return Ok(None);
         };
@@ -670,7 +683,7 @@ impl Planner<'_> {
             lists.extend(self.view.get_typed(&ACLS, id)?.map(|(list, _)| list));
         }
         let lists: Vec<_> = lists.iter().collect();
-        Ok(access::copied_without_a_key(&self.zone, &lists, self.profile).then_some(found))
+        Ok(access::copied_without_a_key(&self.zone, &lists, self.profile).then_some(reason))
     }
 
     /// Whether `signer` may change `name` at all, by the name alone and in every zone. `owned`:
@@ -1089,13 +1102,8 @@ impl Planner<'_> {
                 ),
             ));
         }
-        if let Some((name, rtype)) = self.unfit_for_a_copy(item)? {
-            return Ok(Outcome::Refused(
-                codes::UPDATE_RECORD_TYPE,
-                format!(
-                    "needs a privileged principal: {rtype} at {name}; a client may copy the zone without a TSIG key, and a Windows DNS server drops the whole zone over a record of a type that it does not know; if none copies the zone, require a TSIG key for its transfers"
-                ),
-            ));
+        if let Some(reason) = self.unfit_for_a_copy(item)? {
+            return Ok(Outcome::Refused(codes::UPDATE_RECORD_TYPE, reason));
         }
         let mut undo = BTreeMap::new();
         // WP13.2: the ownership decision of each name, before its first operation.

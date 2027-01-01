@@ -48,7 +48,7 @@ use tenko_dns::{
     xfr::{
         self, Directory, StoreJournal, TransferAudit, TransferSink as _,
         inbound::{self, Fetched, Held, Primary},
-        message::Record,
+        message::{MAX_TRANSFER_MESSAGE, Record, TSIG_ROOM, read_answer},
         out::XfrOut,
     },
     zone::{
@@ -65,7 +65,7 @@ use tokio_util::sync::CancellationToken;
 use support::{
     a, aaaa, dname,
     guarded::{
-        Bench, DHCID, NO_LEASE, Ops, Sender, again, audited_reason, cases, dhcid, lease,
+        Bench, DHCID, NO_LEASE, Ops, Sender, again, as_sent, audited_reason, cases, dhcid, lease,
         registered_ns, registration,
     },
     ns, txt,
@@ -4251,7 +4251,10 @@ async fn a_zone_that_nobody_copies_without_a_key_takes_every_type_as_before() {
         if let Some(entries) = entries {
             open.let_copy(entries, require_tsig).await;
         }
-        let ops = Ops::default().add(&format!("pc01.{ZONE}"), &an_https(1));
+        let at = format!("pc01.{ZONE}");
+        let ops = Ops::default()
+            .add(&at, &an_https(1))
+            .add(&at, &support::txt_of(20_000));
         let got = open.bench().send(&open.account(), &ops).await;
         assert_eq!(got.rcode, 0, "{what}: {got:?}");
     }
@@ -4261,6 +4264,86 @@ async fn a_zone_that_nobody_copies_without_a_key_takes_every_type_as_before() {
         let ops = Ops::default().add(&format!("pc01.{ZONE}"), &an_https(1));
         let got = open.bench().send(&by, &ops).await;
         assert_eq!(got.rcode, 0, "no Kerberos settings, {}: {got:?}", by.what);
+    }
+}
+
+/// Nobody but a privileged principal adds a record that no ordinary message of a transfer holds
+/// either: whether a Windows DNS server takes a larger message was not measured.
+#[tokio::test]
+async fn in_a_zone_copied_without_a_key_an_ordinary_signer_adds_no_record_of_such_a_size() {
+    for ownership in [Ownership::Windows, Ownership::None] {
+        let open = copied(ownership).await;
+        let (bench, at) = (open.bench(), format!("new.{ZONE}"));
+        let large = Ops::default().add(&at, &support::txt_of(20_000));
+        for by in [
+            open.account(),
+            open.proxy(),
+            open.keyed(),
+            Sender::unsigned("192.0.2.10"),
+        ] {
+            let before = (bench.rows().await, open.serials().await);
+            open.refusals();
+            let got = bench.send(&by, &large).await;
+            let drafts = open.refusals();
+            assert!(got.refused(), "{ownership:?}, {}: {got:?}", by.what);
+            let reason = audited_reason(&drafts, &by, TYPE_REFUSED, &at).expect("audited");
+            assert!(reason.starts_with(&got.text), "{reason}");
+            assert!(got.text.contains("TXT of 20000 octets"), "{reason}");
+            assert!(
+                reason.contains("require a TSIG key for its transfers"),
+                "{reason}"
+            );
+            let after = (bench.rows().await, open.serials().await);
+            assert!(after == before, "{ownership:?}, {}: a row moved", by.what);
+        }
+        assert_eq!(bench.send(&open.controller(), &large).await.rcode, 0);
+    }
+}
+
+/// The size is the transfer's own, whoever asks: at the apex and at the longest name a record
+/// of the largest size passes, and every message of the copy is an ordinary one, also for a
+/// client that writes the zone's name in capitals. One octet more is refused.
+#[tokio::test]
+async fn the_largest_record_of_a_copied_zone_fits_in_an_ordinary_message() {
+    let open = copied(Ownership::None).await;
+    let (bench, by) = (open.bench(), open.keyed());
+    let label = "l".repeat(63);
+    let longest = format!("{label}.{label}.{label}.{}.{ZONE}", "l".repeat(43));
+    let ordinary = MAX_TRANSFER_MESSAGE - TSIG_ROOM;
+    let mut largest = Vec::new();
+    for at in [ZONE, longest.as_str()] {
+        let most = ordinary - 12 - (19 + 4) - (name(at).to_wire().len() + 10);
+        let got = bench
+            .send(&by, &Ops::default().add(at, &support::txt_of(most + 1)))
+            .await;
+        assert!(got.refused(), "{} octets at {at}: {got:?}", most + 1);
+        let got = bench
+            .send(&by, &Ops::default().add(at, &support::txt_of(most)))
+            .await;
+        assert_eq!(got.rcode, 0, "{most} octets at {at}: {got:?}");
+        largest.push(most);
+    }
+    let transfers = open.transfers();
+    for zone in [ZONE.to_owned(), ZONE.to_uppercase()] {
+        let mut request = Vec::new();
+        xfr::message::write_request(&mut request, 1, 0, &as_sent(&zone), 252, None);
+        let mut answers = Arc::clone(&transfers).stream(request, conn("192.0.2.9"), false);
+        let (mut lengths, mut records) = (Vec::new(), Vec::new());
+        while let Some(message) = answers.recv().await {
+            lengths.push(message.len());
+            records.extend(read_answer(&message).expect("an answer").answers);
+        }
+        let capitals = zone != ZONE;
+        let most = lengths.iter().max().copied();
+        assert!(most <= Some(ordinary), "{zone}: {lengths:?}");
+        assert!(!capitals || most == Some(ordinary), "{zone}: {lengths:?}");
+        let sizes: Vec<_> = records
+            .iter()
+            .filter(|record| record.rtype == Rtype::TXT)
+            .map(|record| record.rdata.as_bytes().len())
+            .collect();
+        assert_eq!(sizes, largest, "{zone}");
+        assert_eq!(records.last().map(|last| last.rtype), Some(Rtype::SOA));
     }
 }
 
