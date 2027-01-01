@@ -137,7 +137,7 @@ function global:Get-DhcpServerv4OptionValue { param($ComputerName, $ScopeId, $Re
 function global:Get-DhcpServerv4OptionDefinition { param($ComputerName, $OptionId, $VendorClass, [switch]$All) $null = Srv $ComputerName; $global:defs | Where-Object { $All -or -not $_.VendorClass } }
 
 # ---- the network, the services, the clean-up, the rights
-function global:Get-NetIPAddress { param($AddressFamily) [pscustomobject]@{ IPAddress = $global:me[0]; PrefixLength = $global:me[1]; InterfaceAlias = 'Ethernet' } }
+function global:Get-NetIPAddress { param($AddressFamily) $net, $last = $global:me[0] -split '\.(?=\d+$)'; [pscustomobject]@{ IPAddress = "$net.$([int]$last + ($env:COMPUTERNAME -eq 'W2'))"; PrefixLength = $global:me[1]; InterfaceAlias = 'Ethernet' } }
 function global:Get-NetNeighbor { param($AddressFamily) $global:near | ForEach-Object { [pscustomobject]@{ IPAddress = $_; State = 'Reachable' } } }
 function global:Test-Connection { param($ComputerName, $Count, [switch]$AsJob) }
 function global:Wait-Job { param([Parameter(ValueFromPipeline)]$x) }
@@ -165,11 +165,11 @@ function global:Get-Acl { param($LiteralPath) foreach ($s in 'W1', 'W2') {
 function global:Set-Acl { param($LiteralPath, $AclObject) Alive; foreach ($s in 'W1', 'W2') {
   if ((Folder $s) -eq $LiteralPath) { $global:w[$s].acl = $AclObject.GetSecurityDescriptorSddlForm('All'); Changed "rights $s" }
   if ("$(Folder $s)\Move-Dhcp.ps1" -eq $LiteralPath) { if ($AclObject.AreAccessRulesProtected) { throw 'the file inherits no more' }; $global:w[$s].file = $AclObject.GetSecurityDescriptorSddlForm('Access') -replace '^D:[A-Z]*'; Changed "rights of the file on $s" } } }
-# A block for the partner runs here with the partner's name, sees nothing of the script that sent it, and is refused by the machine itself
+# A block for the partner runs here with the partner's name, sees nothing of the script that sent it, and is refused by the machine itself. Windows adds the server's name to each text that comes back
 function global:Invoke-Command { param($ComputerName, $ScriptBlock, $ArgumentList) $n = "$ComputerName".Split('.')[0]; if ($n -eq $env:COMPUTERNAME) { throw 'Access is denied' }
   $x = Srv $n -NoService; $t = "$ScriptBlock"; if ($t -notmatch 'PSModulePath') { $global:naked++ }; if ($t -match 'Stop-Service' -and $t -notmatch "(?s)Stop-Service DHCPServer.*OpenSubKey\('SYSTEM'\).*RegFlushKey.*throw") { $global:naked++ }
   $here = $env:COMPUTERNAME; $modules = $env:PSModulePath
-  try { Use-Server $n; & $global:apart { param($b, $with) & $b @with } ([scriptblock]::Create($t)) @($ArgumentList) | ForEach-Object { if ($_.PSObject.Properties['Utc']) { $_.Utc += $x.skew * 10000000L }; $_ } }
+  try { Use-Server $n; & $global:apart { param($b, $with) & $b @with } ([scriptblock]::Create($t)) @($ArgumentList) | ForEach-Object { if ($_.PSObject.Properties['Utc']) { $_.Utc += $x.skew * 10000000L }; if ($_ -is [string]) { $_ | Add-Member PSComputerName $n -PassThru } else { $_ } } }
   finally { Use-Server $here; $env:PSModulePath = $modules } }
 
 # ---- one step by its parameters

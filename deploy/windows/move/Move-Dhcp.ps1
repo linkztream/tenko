@@ -86,8 +86,14 @@ function Close-Evening($s, $as) {      # the cards are on already, so this never
   try { if (Test-Path -LiteralPath "$(At $s)\evening") { Rename-Item -LiteralPath "$(At $s)\evening" -NewName $as }; "$(Now) ${s}: service and cards on, and it is left alone from now on" }
   catch { "$(Now) $s IS ON, but its folder evening cannot be renamed. Close the files in it, then rename it by hand to $as" }
 }
+function Get-Taken {      # what no row of also.csv may name: the routers and the DNS servers of the options, and every address of the two servers
+  @(foreach ($s in $servers) {
+    foreach ($by in @{}, @{ ScopeId = $Scope }) { Get-DhcpServerv4OptionValue -ComputerName $s -All @by | Where-Object { $_.OptionId -in 3, 6 } | ForEach-Object { $_.Value } }
+    On-Server $s { $env:PSModulePath = "$PSHOME\Modules"; Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object { $_.IPAddress } }
+  }) | ForEach-Object { "$_" } | Select-Object -Unique      # new texts: what Windows adds to one that comes from the partner would stand in the note
+}
 function Get-Also {      # also.csv: the devices that got an address while Tenko served. A bad row stops the step before anything is changed
-  $rows = @{}; $bad = @(); $say = @()
+  $rows = @{}; $bad = @(); $say = @(); $taken = $(if ($open) { $open[0].Note.taken } else { Get-Taken })      # while an evening is open the options cannot be read: the note has them
   foreach ($s in @($all | ForEach-Object { $_.Name })) {
     $f = "$(At $s)\also.csv"; $n = 0; $count = 0; $head = $false
     if (-not (Test-Path -LiteralPath $f)) { $say += "also.csv on ${s}: there is no such file, 0 devices"; continue }
@@ -96,6 +102,7 @@ function Get-Also {      # also.csv: the devices that got an address while Tenko
       $a, $c = @("$line,".Replace('"', '').Split(',') | ForEach-Object { $_.Trim().ToLower().Replace(':', '-') })[0, 1]
       if (-not $head) { $head = $true; if ("$a,$c" -ne 'address,client') { $bad += "$s line ${n}: '$line'. The first line is address,client with a comma" }; continue }
       $why = $(if ($a -notmatch '^\d+(\.\d+){3}$' -or "$($a -as [ipaddress])" -ne $a -or (Net $a) -ne (ToInt $Scope)) { "no address of $Scope/$Prefix" }
+        elseif ($taken -contains $a) { 'it is the address of a router, of a DNS server or of one of the two servers' }
         elseif ($c -notmatch '^([0-9a-f]{2}-)+[0-9a-f]{2}$') { 'the client is not octets such as aa-bb-cc-dd-ee-ff' }
         elseif ($c -match '^(01(-..){6}|ff(-..){4}-00-0[1-4]-.+)$') { 'leave out the first octet of the client: Windows does not use it' })
       if ($why) { $bad += "$s line ${n}: '$line'. $why" } else { $count++; if ($rows["$a $c"] -notcontains $s) { $rows["$a $c"] = [array]$rows["$a $c"] + $s } }
@@ -261,7 +268,7 @@ function Undo-Silence($note) {      # Tenko has not spoken: everything on again,
 }
 function Start-Silence {
   $unfit = @(Get-Unfit); if ($unfit) { throw "STOP, $($unfit -join '; '). Nothing is changed" }
-  $note = [pscustomobject]@{ stamp = Get-Date -Format yyyyMMdd-HHmmss; scope = $Scope; prefix = $Prefix; first = $First; last = $Last; servers = @(foreach ($s in $servers) {
+  $note = [pscustomobject]@{ stamp = Get-Date -Format yyyyMMdd-HHmmss; scope = $Scope; prefix = $Prefix; first = $First; last = $Last; taken = @(Get-Taken); servers = @(foreach ($s in $servers) {
     $x = Get-Service67 $s; $c = @(Get-Card $s); $state = Get-State $s
     if ($x.Status -ne 'Running' -or $x.Start -eq 'Disabled') { throw "STOP, the service on $s is $($x.Status), $($x.Start). Nothing is changed" }
     if ($state -ne 'Normal') { throw "STOP, the pair is $state on $s. Nothing is changed" }
