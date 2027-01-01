@@ -88,7 +88,8 @@ for weeks. More about the points:
   not in a browser on the server. *Discard the upload* ends it. A row at *to update*: Tenko has
   that address already. If you reserved it there yourself, for the same MAC address, leave
   it. Else delete the host that has it (*IPAM*, *Addresses*), with *Also delete what it contains*,
-  and look at the preview again.
+  and look at the preview again. A host that has other addresses too, and is no `pin-`: delete
+  only this address.
 - Turn off an alarm that watches the Windows DHCP servers, until you are home again. Tell your
   colleagues that from now on nobody sets a DHCP server back to a backup.
 
@@ -137,7 +138,8 @@ ten minutes for the rest, and go home when Tenko does not serve after 30.
    - If you reserved it there yourself, for the same MAC address: take the row out of the copy,
      with Notepad (Excel can change the addresses), and import again. The list is then one shorter.
    - Else delete the host that has it (*IPAM*, *Addresses*), with *Also delete what it contains*,
-     and import again. Left as it is, it keeps the address from the device that has it now.
+     and import again. A host that has other addresses too, and is no `pin-`: delete only this
+     address. Left as it is, it keeps the address from the device that has it now.
 
    Then set the options of single reservations, on their hosts.
 2. **Serve clients** on, on the scope's *Settings*.
@@ -220,7 +222,8 @@ minute. Then try two devices.
   before anybody types `tenko dhcp start`, or Tenko and Windows both serve.
 - **No console, or the first two lines never do it:** turn Tenko's machine off. Start it again only
   without its network cable (a virtual machine: with its network card disconnected), type the
-  three lines, and only then connect it.
+  three lines, and only then connect it. The second line fails there too: `sudo systemctl stop tenko`
+  in its place, then the third. Tenko then serves nothing at all, names neither.
 - **The names of devices go out of DNS** when the reservations are made, and come back when
   each device renews: after a minute, or after most of a lease. A second way home takes no
   name away, nor does one with every device reserved beforehand.
@@ -305,8 +308,11 @@ When you are sure: at the earliest a week after the evening, for Windows writes 
 a PC's own name once a week, and at the latest after four weeks or when most of T is in use. Use an
 elevated PowerShell on a server with a DNS service.
 
-1. **Look at what will go.** For the forward and the reverse zone, the names that nobody has
-   renewed since the evening:
+Steps 1 and 2 are only for a zone, forward or reverse, where `Get-DnsServerZoneAging <zone>` says
+`AgingEnabled : True`. In any other zone Windows cleans nothing, no time stamp is renewed, and step 2
+would begin it.
+
+1. **Look at what will go:** the names that nobody has renewed since the evening:
 
    ```powershell
    Get-DnsServerResourceRecord -ZoneName <zone> | Where-Object { $_.Timestamp -and $_.Timestamp -lt '<the day after the evening, as 2027-02-01>' }
@@ -314,10 +320,9 @@ elevated PowerShell on a server with a DNS service.
 
    They go some weeks after step 3, those that Windows' DHCP wrote among them. Each name that shall
    live: delete it, and make it again by hand. A name without a time stamp is never cleaned up.
-2. **Give every name a new period,** only in a zone where `Get-DnsServerZoneAging <zone>` says
-   `AgingEnabled : True`. In any other zone Windows cleans nothing, and these lines would begin it:
-   `Set-DnsServerZoneAging -Name <zone> -Aging $false`, then the same line with `$true`. Windows
-   warns that *aging was not enabled and hence the settings are ineffective*: harmless.
+2. **Give every name a new period:** `Set-DnsServerZoneAging -Name <zone> -Aging $false`, then the
+   same line with `$true`. Windows warns that *aging was not enabled and hence the settings are
+   ineffective*: harmless.
 3. **Last, the clean-up,** on each server that has `scavenging-before.xml`. Windows cleans
    within a minute of it:
 

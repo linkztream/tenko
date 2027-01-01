@@ -38,7 +38,7 @@ Describe 'The page' {
     @{ what = 'how Tenko''s DHCP comes back after that stop, when Windows serves nobody'; x = 'After `tenko dhcp shutdown` type `sudo /usr/local/sbin/tenko dhcp start` on its console, too' }
     @{ what = 'how it comes back before a second evening'; x = 'went home with `tenko dhcp shutdown`[^.]*\. Take \*Serve clients\* away on the page, and then type `sudo /usr/local/sbin/tenko dhcp start`' }
     @{ what = 'when Windows may give T to others again'; x = '\*\*Only when no move is open, and one Tenko lease time has passed since Tenko last served\*\*' }
-    @{ what = 'to begin no clean-up in a zone that had none'; x = 'only in a zone where `Get-DnsServerZoneAging <zone>` says `AgingEnabled : True`' }
+    @{ what = 'to begin no clean-up in a zone that had none'; x = 'Steps 1 and 2 are only for a zone, forward or reverse, where `Get-DnsServerZoneAging <zone>` says `AgingEnabled : True`' }
     @{ what = 'to look at the router and the DNS servers before Prepare'; x = 'Look at the router and the DNS servers[^.]*\. Then press \*Prepare\*' }) {
     [regex]::IsMatch(([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\README.md')) -replace '\s+', ' '), $x) | Should -BeTrue }
   It 'has the three lines that make Tenko silent at its console as the screen has them' {
