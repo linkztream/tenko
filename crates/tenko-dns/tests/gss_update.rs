@@ -7,7 +7,7 @@
 mod support;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
@@ -40,22 +40,24 @@ use tenko_dns::{
     },
     tsig::{self, GSS_TSIG, Mac, MacKey, Signer, TsigError, TsigKey, Verifier},
     update::{
-        UpdatePath, UpdateSettings, UpdateSink as _,
+        UpdatePath, UpdateSettings, UpdateSink,
         message::{CLASS_ANY, CLASS_IN, CLASS_NONE, TYPE_ANY, push_record, rcode, write_request},
         policy::{ProfileCell, UpdateProfile},
     },
     wire::{self, MAX_MESSAGE_LEN, TsigRecord},
     xfr::{
         self, Directory, StoreJournal, TransferAudit, TransferSink as _,
-        inbound::{self, Fetched, Held, Primary},
+        inbound::{self, Fetched, Held, Primary, Step},
         message::{MAX_TRANSFER_MESSAGE, Record, TSIG_ROOM, read_answer},
         out::XfrOut,
     },
     zone::{
         NewZone, ZoneChange, ZoneConfig, ZoneService,
         acl::NewAcl,
+        import::{ClaimRequest, ImportRequest, report_of},
         keys::NewKey,
         records::{Change, Op},
+        zonefile,
     },
 };
 use tenko_store::{MemStore, ReadViewExt as _, Store, WriteBatch};
@@ -68,6 +70,7 @@ use support::{
         Bench, DHCID, NO_LEASE, Ops, Sender, again, as_sent, audited_reason, cases, dhcid, lease,
         registered_ns, registration,
     },
+    lines::Lines,
     ns, txt,
 };
 
@@ -2356,8 +2359,10 @@ async fn a_frozen_name_takes_no_record_and_no_owner() {
 struct Open {
     lab: Lab,
     directory: Arc<Directory>,
-    path: UpdatePath,
+    path: Arc<UpdatePath>,
     audit: Arc<Audit>,
+    /// Where the updates go over a socket: the server that takes them.
+    server: Option<Server>,
 }
 
 /// [`lab_with`] with the zone's own list protecting `proxy`.
@@ -2378,8 +2383,9 @@ async fn open(ownership: Ownership, profile: UpdateProfile) -> Open {
     let open = Open {
         lab,
         directory,
-        path,
+        path: Arc::new(path),
         audit,
+        server: None,
     };
     let proxy = |update: &mut UpdatePolicy| update.protected_labels = vec!["proxy".to_owned()];
     open.bench().set_policy(proxy).await;
@@ -2398,7 +2404,7 @@ impl Open {
         ))
     }
 
-    /// A server of the node on a loopback socket that answers transfers of the zone.
+    /// A server of the node on a loopback socket that answers transfers of the zone and updates.
     async fn serve(&self) -> Server {
         let config = ServerConfig {
             listen: vec!["127.0.0.1:0".parse().expect("address")],
@@ -2406,6 +2412,7 @@ impl Open {
         };
         let hooks = Hooks {
             transfers: Some(self.transfers()),
+            updates: Some(Arc::clone(&self.path) as Arc<dyn UpdateSink>),
             ..Hooks::default()
         };
         Server::start_authoritative(config, self.lab.catalog.clone(), hooks)
@@ -2420,18 +2427,16 @@ impl Open {
             path: &self.path,
             directory: &self.directory,
             catalog: &self.lab.catalog,
+            server: self.server.as_ref().map(|server| server.tcp_addresses()[0]),
         }
     }
 
-    /// Lets every address of 192.0.2.0/24 in, an unsigned client of one too.
+    /// Lets every address of 192.0.2.0/24 and of the loopback network in, an unsigned client of
+    /// one too.
     async fn let_addresses_in(&self) {
-        let prefix = "192.0.2.0/24".parse().expect("prefix");
         let lan = NewAcl {
             name: "lan".to_owned(),
-            entries: vec![AclEntry::Prefix {
-                prefix,
-                deny: false,
-            }],
+            entries: vec![prefix("192.0.2.0/24"), prefix("127.0.0.0/8")],
             description: None,
         };
         let (lan, _) = self.lab.zones.create_acl(&cx(), lan).await.expect("acl");
@@ -2695,6 +2700,14 @@ async fn nobody_becomes_the_owner_of_a_guarded_name_by_an_update_that_changes_no
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// [`cases`] but the additions of a DNAME alone, which a zone with Kerberos settings refuses by
+/// another code ([`in_a_zone_with_kerberos_settings_an_ordinary_signer_adds_no_other_type`]).
+fn by_the_guard() -> Vec<support::guarded::Case> {
+    let mut all = cases(ZONE);
+    all.retain(|case| !case.what.starts_with("a new DNAME"));
+    all
+}
+
 /// Each refusal of an account is audited once with its code, its principal, the name and,
 /// where the type is what is refused, the type.
 #[tokio::test]
@@ -2703,7 +2716,7 @@ async fn each_refusal_of_the_guard_is_audited_once_with_its_code_and_its_princip
     let take = || std::mem::take(&mut *open.audit.0.lock().expect("audit"));
     let mut wrong = Vec::new();
     for by in [open.account(), open.proxy()] {
-        wrong.extend(open.bench().audits(&by, &cases(ZONE), take).await);
+        wrong.extend(open.bench().audits(&by, &by_the_guard(), take).await);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -3178,7 +3191,7 @@ async fn without_owners_a_key_changes_the_names_that_sign_in_uses() {
 #[tokio::test]
 async fn with_owners_each_refusal_of_a_key_is_audited_once() {
     let open = open(Ownership::Windows, UpdateProfile::Standard).await;
-    let mut all = cases(ZONE);
+    let mut all = by_the_guard();
     for case in &mut all {
         case.by_name = case.at == ZONE;
     }
@@ -3946,10 +3959,10 @@ async fn without_owners_a_refused_account_reads_that_a_key_would_do() {
     }
 }
 
-// A zone with Kerberos settings that a client may copy without a key: a Windows DNS server that
-// copies it drops the whole zone over one record of a type that it does not know.
+// What an ordinary signer, everybody but a privileged principal, adds in a zone with Kerberos
+// settings: what every copy of the zone was seen to take, however the zone is copied.
 
-/// The code of a refusal of the record's type.
+/// The code of a refusal by that rule.
 const TYPE_REFUSED: &str = "dns.update.record_type";
 
 /// A record of every kind of type that an ordinary signer does not add to such a zone.
@@ -4014,16 +4027,173 @@ fn an_https(priority: u16) -> RecordData {
     }
 }
 
-fn prefix(text: &str, deny: bool) -> AclEntry {
+/// A record of `rtype` whose data is `len` octets, whatever the type asks for.
+fn raw(rtype: Rtype, len: usize) -> RecordData {
+    let data = vec![1; len];
+    RecordData::from_wire(rtype, &data).unwrap_or(RecordData::Unknown {
+        rtype,
+        data: tenko_core::serde_util::HexBytes(data),
+    })
+}
+
+/// The `n`th record of `rtype`, none like another, with `len` octets of data where the type
+/// leaves the length open.
+fn nth(rtype: Rtype, n: u16, len: usize) -> RecordData {
+    let hex = |len: usize| {
+        let mut data = vec![7; len];
+        data[..2].copy_from_slice(&n.to_be_bytes());
+        tenko_core::serde_util::HexBytes(data)
+    };
+    // A label in the zone, `len` octets with its length, the zone's name and `before`.
+    let target = |before: usize| {
+        let width = len - before - 1 - name(ZONE).wire_len();
+        name(&format!("{n:0>width$}.{ZONE}"))
+    };
+    match rtype {
+        Rtype::A => a(u8::try_from(n).expect("an address")),
+        Rtype::AAAA => aaaa(n),
+        Rtype::DS => support::guarded::ds(n),
+        Rtype::MX => RecordData::Mx {
+            preference: 10,
+            exchange: target(2),
+        },
+        Rtype::NS => RecordData::Ns { host: target(0) },
+        Rtype::PTR => RecordData::Ptr { target: target(0) },
+        Rtype::SRV => RecordData::Srv {
+            priority: 0,
+            weight: 100,
+            port: 443,
+            target: target(6),
+        },
+        Rtype::TLSA => RecordData::Tlsa {
+            usage: 3,
+            selector: 1,
+            matching_type: 1,
+            data: hex(len - 3),
+        },
+        Rtype::TXT => txt(&format!("{n:0>width$}", width = len - 1)),
+        _ => RecordData::Unknown {
+            rtype,
+            data: hex(len),
+        },
+    }
+}
+
+/// Four TXT records of 8,192 octets in all.
+fn in_four() -> Vec<RecordData> {
+    [2_047, 2_049, 2_046, 2_050].map(support::txt_of).to_vec()
+}
+
+/// Sets that break the rule, one or more for each part of it.
+fn beyond() -> Vec<Vec<RecordData>> {
+    let mut sets: Vec<_> = unfit().into_iter().map(|record| vec![record]).collect();
+    sets.extend([
+        (1..=102).map(|n| nth(Rtype::A, n, 4)).collect(),
+        vec![support::txt_of(8_193)],
+        vec![support::txt_of(5_000), support::txt_of(5_001)],
+        vec![raw(DHCID, 0)],
+        vec![raw(Rtype::TLSA, 3)],
+    ]);
+    sets
+}
+
+/// Whether the rules of what answers for other names let `by`, who is not privileged, write a
+/// record of `rtype` at a free name of a zone without owners.
+fn may_write(by: &Sender, rtype: Rtype) -> bool {
+    rtype != Rtype::DNAME || by.key_name.is_some()
+}
+
+/// An update that adds `records` at `at`, in this order.
+fn adds(at: &str, records: &[RecordData]) -> Ops {
+    then_adds(Ops::default(), at, records)
+}
+
+fn then_adds(ops: Ops, at: &str, records: &[RecordData]) -> Ops {
+    records.iter().fold(ops, |ops, record| ops.add(at, record))
+}
+
+fn prefix(text: &str) -> AclEntry {
     AclEntry::Prefix {
         prefix: text.parse().expect("prefix"),
-        deny,
+        deny: false,
     }
 }
 
 impl Open {
+    /// Every kind of signer that is not privileged, each with a name of its own.
+    fn ordinary(&self) -> [(Sender, String); 4] {
+        let at = |label: &str| format!("{label}.{ZONE}");
+        [
+            (self.account(), at("pc01")),
+            (self.proxy(), at("pc02")),
+            (self.keyed(), at("pc03")),
+            (Sender::unsigned("192.0.2.10"), at("pc04")),
+        ]
+    }
+
+    /// Sends `ops` as `by`, which the rule refuses for the set of `rtype` at `at`: REFUSED with
+    /// the type in the answer, no row and no serial moves, and it is audited once, by its code
+    /// and with a reason that starts with the answer. That answer and that reason, or what was
+    /// not.
+    async fn stops(
+        &self,
+        by: &Sender,
+        ops: &Ops,
+        rtype: Rtype,
+        at: &str,
+    ) -> Result<(String, String), String> {
+        let bench = self.bench();
+        let before = (bench.rows().await, self.serials().await);
+        self.refusals();
+        let got = bench.send(by, ops).await;
+        let drafts = self.refusals();
+        let moved = (bench.rows().await, self.serials().await) != before;
+        let named = words(&got.text).any(|word| type_names(rtype).contains(&word));
+        let reason = audited_reason(&drafts, by, TYPE_REFUSED, at)
+            .filter(|reason| reason.starts_with(&got.text));
+        match reason {
+            Some(reason) if got.refused() && named && !moved => {
+                Ok((got.text.clone(), reason.to_owned()))
+            }
+            _ => {
+                let audited: Vec<_> = drafts
+                    .iter()
+                    .map(|draft| (context_of(draft, "code"), context_of(draft, "reason")))
+                    .collect();
+                Err(format!(
+                    "{rtype} at {at} by {}: {got:?}, a row moved {moved}, audited {audited:?}",
+                    by.what
+                ))
+            }
+        }
+    }
+
+    /// `by` adds the records of `full` in one update, and all of them again; `more` is then one
+    /// too many, alone and, at a name where nothing stands, in one update with them. What was
+    /// not is returned.
+    async fn ends_at(
+        &self,
+        by: &Sender,
+        at: &str,
+        full: &[RecordData],
+        more: &RecordData,
+    ) -> Vec<String> {
+        let (bench, rtype) = (self.bench(), more.rtype());
+        let after = [(at, rtype, full.to_vec())];
+        let mut wrong = Vec::new();
+        for what in ["a full set", "the same again"] {
+            wrong.extend(bench.step(by, what, adds(at, full), &after).await);
+        }
+        let alone = Ops::default().add(at, more);
+        wrong.extend(self.stops(by, &alone, rtype, at).await.err());
+        let free = format!("x{at}");
+        let all = adds(&free, full).add(&free, more);
+        wrong.extend(self.stops(by, &all, rtype, &free).await.err());
+        wrong
+    }
+
     /// Makes the zone's transfer access list one of `entries`, with `require_tsig` as given.
-    async fn let_copy(&self, entries: Vec<AclEntry>, require_tsig: bool) -> tenko_core::dns::AclId {
+    async fn let_copy(&self, entries: Vec<AclEntry>, require_tsig: bool) {
         let list = NewAcl {
             name: "copies".to_owned(),
             entries,
@@ -4040,7 +4210,6 @@ impl Open {
             ..ZoneChange::default()
         };
         self.change(change).await;
-        list.id
     }
 
     async fn change(&self, change: ZoneChange) {
@@ -4074,71 +4243,505 @@ impl Open {
     }
 }
 
-/// A zone whose list lets the address of one Windows DNS server copy it without a key, and
-/// whose update lists let an unsigned client in beside the accounts and the key.
-async fn copied(ownership: Ownership) -> Open {
+/// What a text may call `rtype`: a DHCID is TYPE49 in the model and DHCID in a zone file.
+fn type_names(rtype: Rtype) -> [String; 2] {
+    [rtype.to_string(), zonefile::type_name(rtype)]
+}
+
+/// The words and the numbers of `text`, a number with separators as one without.
+fn words(text: &str) -> impl Iterator<Item = String> {
+    let text = text.replace(',', "");
+    let words = text.split(|c: char| !c.is_ascii_alphanumeric());
+    words.map(str::to_owned).collect::<Vec<_>>().into_iter()
+}
+
+/// Who may copy the zone.
+#[derive(Debug, Clone, Copy)]
+enum Copied {
+    ByNobody,
+    WithAKey,
+    /// The loopback addresses without a key, and the key too.
+    WithoutAKey,
+}
+
+/// Every kind of zone with Kerberos settings: with owners and without, and who may copy it.
+const EVERY_ZONE: [(Ownership, Copied); 6] = [
+    (Ownership::Windows, Copied::ByNobody),
+    (Ownership::Windows, Copied::WithAKey),
+    (Ownership::Windows, Copied::WithoutAKey),
+    (Ownership::None, Copied::ByNobody),
+    (Ownership::None, Copied::WithAKey),
+    (Ownership::None, Copied::WithoutAKey),
+];
+
+/// Such a zone, whose update lists let an unsigned client in beside the accounts and the key.
+async fn copied(ownership: Ownership, how: Copied) -> Open {
     let open = open(ownership, UpdateProfile::Standard).await;
     open.let_addresses_in().await;
-    open.let_copy(vec![prefix("192.0.2.9/32", false)], false)
-        .await;
+    let key = AclEntry::Key {
+        name: name(KEY),
+        deny: false,
+    };
+    match how {
+        Copied::ByNobody => {}
+        Copied::WithAKey => open.let_copy(vec![key], true).await,
+        Copied::WithoutAKey => {
+            let entries = vec![key, prefix("127.0.0.0/8")];
+            open.let_copy(entries, false).await;
+        }
+    }
     open.lab.indexed().await;
     open
 }
 
-/// Nobody but a privileged principal adds a record of another type: the answer and the audit
-/// name the type, the audit says what to do, and no row and no serial moves.
+/// [`copied`] behind the node's own server: each update goes to it over a socket.
+async fn served(ownership: Ownership, how: Copied) -> Open {
+    let mut open = copied(ownership, how).await;
+    open.server = Some(open.serve().await);
+    open
+}
+
+/// Row S1. What computers, controllers and DHCP servers register, and a TLSA record, is taken
+/// from every signer as in every other zone.
 #[tokio::test]
-async fn in_a_zone_copied_without_a_key_an_ordinary_signer_adds_no_other_type() {
-    for ownership in [Ownership::Windows, Ownership::None] {
-        let open = copied(ownership).await;
-        let bench = open.bench();
-        let mut wrong = Vec::new();
-        for by in [
-            open.account(),
-            open.proxy(),
-            open.keyed(),
-            Sender::unsigned("192.0.2.10"),
-        ] {
+async fn in_a_zone_with_kerberos_settings_the_listed_types_pass_as_before() {
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        let open = served(ownership, how).await;
+        for (by, at) in open.ordinary() {
+            let records: Vec<_> = fit()
+                .into_iter()
+                .map(|record| (format!("{}.{at}", record.rtype()), record))
+                .collect();
+            let found = open.bench().registers(&by, &records).await;
+            wrong.extend(
+                found
+                    .iter()
+                    .map(|row| format!("{ownership:?}, {how:?}: {row}")),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S2. Nobody but a privileged principal adds a record of another type, whoever may copy the
+/// zone and under every profile. A DNAME is one of them, for a key too that may write one in a
+/// zone without Kerberos settings.
+#[tokio::test]
+async fn in_a_zone_with_kerberos_settings_an_ordinary_signer_adds_no_other_type() {
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        let open = served(ownership, how).await;
+        for (by, at) in open.ordinary() {
             for record in unfit() {
-                let (at, rtype) = (format!("new.{ZONE}"), record.rtype());
-                let before = (bench.rows().await, open.serials().await);
-                open.refusals();
-                let got = bench.send(&by, &Ops::default().add(&at, &record)).await;
-                let reason = format!("needs a privileged principal: {rtype} at {at}");
-                let drafts = open.refusals();
-                // The answer holds the first 64 octets of the audited reason, the type in them.
-                let audited = audited_reason(&drafts, &by, TYPE_REFUSED, &at)
-                    .filter(|audited| audited.starts_with(&reason))
-                    .filter(|audited| audited.contains("require a TSIG key for its transfers"))
-                    .filter(|audited| audited.starts_with(&got.text));
-                if !got.refused() || !got.text.contains(&rtype.to_string()) || audited.is_none() {
-                    wrong.push(format!("{rtype} by {}: {got:?}, {drafts:?}", by.what));
+                let ops = Ops::default().add(&at, &record);
+                let found = open.stops(&by, &ops, record.rtype(), &at).await.err();
+                wrong.extend(found.map(|row| format!("{ownership:?}, {how:?}: {row}")));
+            }
+        }
+    }
+    for profile in [UpdateProfile::Hardened, UpdateProfile::Lab] {
+        let open = open(Ownership::None, profile).await;
+        for (by, at) in [
+            (open.account(), format!("pc01.{ZONE}")),
+            (open.keyed(), format!("pc03.{ZONE}")),
+        ] {
+            let ops = Ops::default().add(&at, &an_https(1));
+            let found = open.stops(&by, &ops, Rtype::HTTPS, &at).await.err();
+            wrong.extend(found.map(|row| format!("{}: {row}", profile.name())));
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S3. A set takes 100 records from an ordinary signer and no 101st: not in one update, not
+/// alone after them, whatever the type.
+#[tokio::test]
+async fn an_ordinary_signer_fills_a_set_to_a_hundred_records_and_no_further() {
+    let set = |rtype: Rtype| -> Vec<_> { (1..=100).map(|n| nth(rtype, n, 60)).collect() };
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        let open = served(ownership, how).await;
+        for (by, at) in open.ordinary() {
+            let more = nth(Rtype::A, 101, 4);
+            let found = open.ends_at(&by, &at, &set(Rtype::A), &more).await;
+            wrong.extend(
+                found
+                    .iter()
+                    .map(|row| format!("{ownership:?}, {how:?}: {row}")),
+            );
+        }
+    }
+    // A key may write every listed type in a zone without owners. A CNAME replaces the one.
+    let open = served(Ownership::None, Copied::WithAKey).await;
+    for rtype in [
+        Rtype::AAAA,
+        DHCID,
+        Rtype::DS,
+        Rtype::MX,
+        Rtype::NS,
+        Rtype::PTR,
+        Rtype::SRV,
+        Rtype::TLSA,
+        Rtype::TXT,
+    ] {
+        let (at, more) = (format!("{rtype}.{ZONE}"), nth(rtype, 101, 60));
+        wrong.extend(open.ends_at(&open.keyed(), &at, &set(rtype), &more).await);
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S4. A set takes 8,192 octets of data from an ordinary signer and not one more, in one
+/// record and in many, whatever the type.
+#[tokio::test]
+async fn an_ordinary_signer_fills_a_set_to_8192_octets_and_no_further() {
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        let open = served(ownership, how).await;
+        for (by, at) in open.ordinary() {
+            let mut found = Vec::new();
+            for (label, full) in [("one", vec![support::txt_of(8_192)]), ("many", in_four())] {
+                let at = format!("{label}.{at}");
+                // An empty string is one octet, the length of the string.
+                found.extend(open.ends_at(&by, &at, &full, &txt("")).await);
+            }
+            for len in [8_193, 20_000, 65_000] {
+                let at = format!("of-{len}.{at}");
+                let ops = Ops::default().add(&at, &support::txt_of(len));
+                found.extend(open.stops(&by, &ops, Rtype::TXT, &at).await.err());
+            }
+            // 99 records of 82 octets are 8,118, and 100 are 8,200.
+            let full: Vec<_> = (1..=99).map(|n| nth(Rtype::SRV, n, 82)).collect();
+            let more = nth(Rtype::SRV, 100, 82);
+            found.extend(open.ends_at(&by, &format!("srv.{at}"), &full, &more).await);
+            wrong.extend(
+                found
+                    .iter()
+                    .map(|row| format!("{ownership:?}, {how:?}: {row}")),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S5. An ordinary signer adds no DHCID of less than 3 octets and no TLSA of less than 4, and
+/// the shortest whole one. A TLSA of less than 3 octets does not parse: the message is at fault,
+/// as before.
+#[tokio::test]
+async fn an_ordinary_signer_adds_no_dhcid_or_tlsa_that_is_cut() {
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        let open = served(ownership, how).await;
+        for (by, at) in open.ordinary() {
+            let (bench, mut found) = (open.bench(), Vec::new());
+            for (rtype, cut, whole) in [(DHCID, 0..3, 3), (Rtype::TLSA, 3..4, 4)] {
+                let at = format!("{rtype}.{at}");
+                for len in cut {
+                    let ops = Ops::default().add(&at, &raw(rtype, len));
+                    let row = open.stops(&by, &ops, rtype, &at).await.err();
+                    found.extend(row.map(|row| format!("{len} octets: {row}")));
                 }
-                if (bench.rows().await, open.serials().await) != before {
-                    wrong.push(format!("{rtype} by {}: a row moved", by.what));
+                let record = raw(rtype, whole);
+                let ops = Ops::default().delete_rrset(&at, rtype).add(&at, &record);
+                let after = [(at.as_str(), rtype, vec![record])];
+                found.extend(bench.step(&by, "the shortest whole one", ops, &after).await);
+            }
+            let before = bench.rows().await;
+            for len in 0..3 {
+                let ops = Ops::default().add(&at, &raw(Rtype::TLSA, len));
+                let got = bench.send(&by, &ops).await;
+                if got.rcode != rcode::FORMERR || bench.rows().await != before {
+                    found.push(format!("a TLSA of {len} octets by {}: {got:?}", by.what));
+                }
+            }
+            wrong.extend(
+                found
+                    .iter()
+                    .map(|row| format!("{ownership:?}, {how:?}: {row}")),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S6. A record that stands is added again, alone and with the rest of its set, also where
+/// the set is one that a person made and the signer may not: nothing is added. Another record
+/// beside it is refused.
+#[tokio::test]
+async fn a_record_that_stands_is_added_again_whatever_its_set_holds() {
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        // With owners a person's set belongs to a privileged principal.
+        if ownership == Ownership::Windows {
+            continue;
+        }
+        let open = served(ownership, how).await;
+        let bench = open.bench();
+        for (by, at) in open.ordinary() {
+            for (i, set) in beyond().into_iter().enumerate() {
+                let (rtype, at) = (set[0].rtype(), format!("set{i}.{at}"));
+                if !may_write(&by, rtype) {
+                    continue;
+                }
+                bench.write(&at, rtype, &set, Origin::Manual).await;
+                open.lab.indexed().await;
+                let after = [(at.as_str(), rtype, set.clone())];
+                for (what, again) in [("one again", &set[..1]), ("all again", &set[..])] {
+                    let found = bench.step(&by, what, adds(&at, again), &after).await;
+                    wrong.extend(found.map(|row| format!("{how:?}: {rtype}, set {i}: {row}")));
+                }
+                let more = match rtype {
+                    Rtype::HTTPS => an_https(2),
+                    Rtype::A => nth(Rtype::A, 200, 4),
+                    Rtype::TXT => txt("more"),
+                    _ => continue,
+                };
+                let ops = Ops::default().add(&at, &more);
+                let found = open.stops(&by, &ops, rtype, &at).await.err();
+                wrong.extend(found.map(|row| format!("{how:?}: another, set {i}: {row}")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S7. What the signer may not add it deletes as before, in every form of a deletion, with
+/// Kerberos settings and without: one record of a set that stays too large, a type, a name.
+#[tokio::test]
+async fn a_set_that_breaks_the_rule_is_deleted_as_before() {
+    let mut wrong = Vec::new();
+    for (how, settings) in [
+        (Copied::ByNobody, true),
+        (Copied::WithAKey, true),
+        (Copied::WithoutAKey, true),
+        (Copied::WithoutAKey, false),
+    ] {
+        let open = served(Ownership::None, how).await;
+        if !settings {
+            open.set_kerberos(None).await;
+        }
+        let bench = open.bench();
+        for (by, at) in open.ordinary() {
+            // A zone without settings takes no update of an account.
+            if !settings && by.principal.is_some() {
+                continue;
+            }
+            for set in beyond() {
+                let rtype = set[0].rtype();
+                if !may_write(&by, rtype) {
+                    continue;
+                }
+                let one = Ops::default().delete_record(&at, &set[0]);
+                for (what, ops, left) in [
+                    ("one record", one, set[1..].to_vec()),
+                    ("the set", Ops::default().delete_rrset(&at, rtype), vec![]),
+                    ("the name", Ops::default().delete_name(&at), vec![]),
+                ] {
+                    bench.write(&at, rtype, &set, Origin::Dynamic).await;
+                    open.lab.indexed().await;
+                    let after = [(at.as_str(), rtype, left)];
+                    let found = bench.step(&by, what, ops, &after).await;
+                    wrong.extend(found.map(|row| format!("{how:?}, {settings}, {rtype}: {row}")));
+                }
+                bench.clear(&at).await;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S8. One update takes a full set away and then adds another full one, with a deletion of
+/// the set or of each record. In the other order the set would hold both, and it is refused.
+#[tokio::test]
+async fn a_full_set_is_replaced_by_an_update_that_deletes_first() {
+    let addresses = |from: u16| -> Vec<_> {
+        let numbers = from..from + 100;
+        numbers.map(|n| nth(Rtype::A, n, 4)).collect()
+    };
+    let gone = |ops: Ops, at: &str, set: &[RecordData]| {
+        set.iter()
+            .fold(ops, |ops, record| ops.delete_record(at, record))
+    };
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        let open = served(ownership, how).await;
+        let bench = open.bench();
+        for (by, at) in open.ordinary() {
+            for (old, new) in [
+                (addresses(1), addresses(101)),
+                (vec![support::txt_of(8_192)], in_four()),
+            ] {
+                let rtype = old[0].rtype();
+                let whole = Ops::default().delete_rrset(&at, rtype);
+                let mut found = Vec::new();
+                for (what, ops, set) in [
+                    ("a full set", adds(&at, &old), &old),
+                    ("another after the set", then_adds(whole, &at, &new), &new),
+                    (
+                        "another after each record",
+                        then_adds(gone(Ops::default(), &at, &new), &at, &old),
+                        &old,
+                    ),
+                ] {
+                    let after = [(at.as_str(), rtype, set.clone())];
+                    found.extend(bench.step(&by, what, ops, &after).await);
+                }
+                let other = gone(adds(&at, &new), &at, &old);
+                found.extend(open.stops(&by, &other, rtype, &at).await.err());
+                wrong.extend(
+                    found
+                        .iter()
+                        .map(|row| format!("{ownership:?}, {how:?}: {row}")),
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S9. One addition that the rule refuses refuses the whole update, before and after good
+/// ones at the same name and at another.
+#[tokio::test]
+async fn one_bad_addition_refuses_the_whole_update_in_either_order() {
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        let open = served(ownership, how).await;
+        for (by, at) in open.ordinary() {
+            for (i, bad) in beyond().iter().enumerate() {
+                for order in ["first", "last"] {
+                    let at = format!("{order}{i}.{at}");
+                    let other = format!("other.{at}");
+                    let good = |ops: Ops| ops.add(&other, &a(21)).add(&at, &aaaa(21));
+                    let ops = if order == "first" {
+                        good(adds(&at, bad))
+                    } else {
+                        then_adds(good(Ops::default()), &at, bad)
+                    };
+                    let found = open.stops(&by, &ops, bad[0].rtype(), &at).await.err();
+                    wrong.extend(found.map(|row| format!("{ownership:?}, {how:?}: {row}")));
                 }
             }
         }
-        assert!(wrong.is_empty(), "{ownership:?}: {wrong:#?}");
     }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
 }
 
-/// What computers, controllers and DHCP servers register is taken as in every other zone, and a
-/// privileged principal adds every type.
+/// Row S10. A privileged principal adds all of it as before, and so do a key and an unsigned
+/// client where the zone has no Kerberos settings, a person and an import where it has them.
 #[tokio::test]
-async fn in_a_zone_copied_without_a_key_the_ordinary_types_and_a_controller_pass() {
-    let open = copied(Ownership::Windows).await;
-    let bench = open.bench();
-    let (account, controller) = (open.account(), open.controller());
-    for (by, records) in [(&account, fit()), (&controller, unfit())] {
-        for record in records {
-            let rtype = record.rtype();
-            let at = format!("of-{}.{ZONE}", rtype.to_string().to_ascii_lowercase());
-            let got = bench.send(by, &Ops::default().add(&at, &record)).await;
-            assert_eq!(got.rcode, 0, "{rtype} by {}: {got:?}", by.what);
-            assert!(bench.set(&at, rtype).await.is_some(), "{rtype}");
+async fn a_controller_a_person_an_import_and_a_zone_without_settings_take_all_of_it() {
+    let mut wrong = Vec::new();
+    for (ownership, how) in EVERY_ZONE {
+        let open = served(ownership, how).await;
+        let (bench, by) = (open.bench(), open.controller());
+        for (i, set) in beyond().into_iter().enumerate() {
+            let (rtype, at) = (set[0].rtype(), format!("set{i}.{ZONE}"));
+            let after = [(at.as_str(), rtype, set.clone())];
+            let found = bench.step(&by, "a set", adds(&at, &set), &after).await;
+            wrong.extend(found.map(|row| format!("{ownership:?}, {how:?}, {rtype}: {row}")));
         }
     }
+
+    let open = served(Ownership::None, Copied::WithoutAKey).await;
+    open.set_kerberos(None).await;
+    let bench = open.bench();
+    for (by, at) in &open.ordinary()[2..] {
+        for (i, set) in beyond().into_iter().enumerate() {
+            let (rtype, at) = (set[0].rtype(), format!("set{i}.{at}"));
+            if may_write(by, rtype) {
+                let after = [(at.as_str(), rtype, set.clone())];
+                let found = bench.step(by, "a set", adds(&at, &set), &after).await;
+                wrong.extend(found.map(|row| format!("no settings, {rtype}: {row}")));
+            }
+        }
+    }
+
+    let open = served(Ownership::Windows, Copied::WithoutAKey).await;
+    let (bench, zones) = (open.bench(), &open.lab.zones);
+    let mut text = zonefile::header(&name(ZONE), 300);
+    for (i, set) in beyond().iter().enumerate() {
+        let person = format!("person{i}.{ZONE}");
+        bench
+            .write(&person, set[0].rtype(), set, Origin::Manual)
+            .await;
+        let file = format!("file{i}.{ZONE}");
+        let set = support::rrset(&open.lab.zone, &ScopeName::DEFAULT, &file, set);
+        zonefile::write_rrset(&mut text, &name(ZONE), &set).expect("its lines");
+    }
+    let file = ImportRequest {
+        zone: open.lab.zone.id,
+        scope: ScopeName::DEFAULT,
+        text,
+        replace: false,
+        dialect: zonefile::Dialect::default(),
+        claim: ClaimRequest::default(),
+    };
+    let (job, _) = zones.start_import(&cx(), file).await.expect("an import");
+    let job = zones.direct_jobs().expect("direct jobs").job(job);
+    let report = report_of(&job.expect("the job")).expect("a report");
+    assert_eq!(report.lost, 0, "{:?}", report.losses);
+    for (i, set) in beyond().iter().enumerate() {
+        for who in ["person", "file"] {
+            let held = bench.set(&format!("{who}{i}.{ZONE}"), set[0].rtype()).await;
+            let held: Option<BTreeSet<_>> = held.map(|held| held.rdata.into_iter().collect());
+            let whole = held == Some(set.iter().map(tenko_core::dns::Rdata::from_data).collect());
+            if !whole {
+                wrong.push(format!("{} by a {who}", set[0].rtype()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+}
+
+/// Row S11. The answer starts with what the signer needs, the type and the name, all within the
+/// 64 octets that it holds. The audit and the log say the whole reason, with the number that the
+/// set would have and the bound. None sends anybody for a key to the zone's transfers, which
+/// changes nothing here.
+#[tokio::test]
+async fn a_refusal_says_first_what_it_needs_and_in_the_log_and_the_audit_why() {
+    let lines = Lines::default();
+    let _guard = tracing::subscriber::set_default(lines.clone());
+    let logged = || std::mem::take(&mut *lines.0.lock().expect("lines"));
+    let open = served(Ownership::Windows, Copied::WithoutAKey).await;
+    let addresses: Vec<_> = (1..=101).map(|n| nth(Rtype::A, n, 4)).collect();
+    let mut wrong = Vec::new();
+    for (by, at) in open.ordinary() {
+        for (set, numbers) in [
+            (vec![an_https(1)], vec![]),
+            (addresses.clone(), vec!["101", "100"]),
+            (vec![support::txt_of(8_193)], vec!["8193", "8192"]),
+            (vec![raw(DHCID, 2)], vec!["2", "3"]),
+            (vec![raw(Rtype::TLSA, 3)], vec!["3", "4"]),
+        ] {
+            let rtype = set[0].rtype();
+            logged();
+            let (text, reason) = match open.stops(&by, &adds(&at, &set), rtype, &at).await {
+                Ok(said) => said,
+                Err(row) => {
+                    wrong.push(row);
+                    continue;
+                }
+            };
+            let rest = text.strip_prefix("needs ").unwrap_or_default();
+            let first = type_names(rtype)
+                .iter()
+                .filter_map(|called| rest.find(&format!("{called} ")))
+                .any(|place| rest.find(&at).is_some_and(|name| place < name));
+            let why = reason.len() > text.len()
+                && numbers
+                    .iter()
+                    .all(|n| words(&reason).any(|word| word == *n))
+                && !reason.contains("require a TSIG key");
+            let logged = logged().iter().any(|line| line.contains(&reason));
+            if !first || !why || !logged {
+                wrong.push(format!(
+                    "{rtype} by {}: {text:?}, {reason:?}, logged {logged}",
+                    by.what
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
 }
 
 /// Windows takes a zone that holds NS, DS and SOA records, so those keep the rules of every
@@ -4146,7 +4749,7 @@ async fn in_a_zone_copied_without_a_key_the_ordinary_types_and_a_controller_pass
 #[tokio::test]
 async fn in_a_zone_copied_without_a_key_a_delegation_and_an_soa_keep_their_own_rules() {
     for ownership in [Ownership::None, Ownership::Windows] {
-        let open = copied(ownership).await;
+        let open = copied(ownership, Copied::WithoutAKey).await;
         let (bench, at) = (open.bench(), format!("branch.{ZONE}"));
         for (by, delegates) in [
             (open.account(), false),
@@ -4177,7 +4780,7 @@ async fn in_a_zone_copied_without_a_key_a_delegation_and_an_soa_keep_their_own_r
 /// zero; deletions and prerequisites that name such a type pass.
 #[tokio::test]
 async fn in_a_zone_copied_without_a_key_only_an_addition_is_refused() {
-    let open = copied(Ownership::None).await;
+    let open = copied(Ownership::None, Copied::WithoutAKey).await;
     let bench = open.bench();
     let (pc, at) = (open.account(), format!("pc01.{ZONE}"));
     let https = Rtype::HTTPS;
@@ -4230,351 +4833,10 @@ async fn in_a_zone_copied_without_a_key_only_an_addition_is_refused() {
     assert!(bench.set(&at, Rtype::A).await.is_some(), "the last one");
 }
 
-/// Every other zone takes the type as before: nobody may copy it without a key, or it has no
-/// Kerberos settings.
-#[tokio::test]
-async fn a_zone_that_nobody_copies_without_a_key_takes_every_type_as_before() {
-    let lan = || vec![prefix("192.0.2.0/24", false)];
-    let key = AclEntry::Key {
-        name: name(KEY),
-        deny: false,
-    };
-    let shut = vec![AclEntry::Any { deny: true }, prefix("192.0.2.0/24", false)];
-    for (what, profile, entries, require_tsig) in [
-        ("no list", UpdateProfile::Standard, None, false),
-        ("a key", UpdateProfile::Standard, Some(lan()), true),
-        ("a key's", UpdateProfile::Standard, Some(vec![key]), false),
-        ("denied", UpdateProfile::Standard, Some(shut), false),
-        ("Hardened", UpdateProfile::Hardened, Some(lan()), false),
-    ] {
-        let open = open(Ownership::Windows, profile).await;
-        if let Some(entries) = entries {
-            open.let_copy(entries, require_tsig).await;
-        }
-        let at = format!("pc01.{ZONE}");
-        let ops = Ops::default()
-            .add(&at, &an_https(1))
-            .add(&at, &support::txt_of(20_000));
-        let got = open.bench().send(&open.account(), &ops).await;
-        assert_eq!(got.rcode, 0, "{what}: {got:?}");
-    }
-    let open = copied(Ownership::None).await;
-    open.set_kerberos(None).await;
-    for by in [open.keyed(), Sender::unsigned("192.0.2.10")] {
-        let ops = Ops::default().add(&format!("pc01.{ZONE}"), &an_https(1));
-        let got = open.bench().send(&by, &ops).await;
-        assert_eq!(got.rcode, 0, "no Kerberos settings, {}: {got:?}", by.what);
-    }
-}
-
-/// Nobody but a privileged principal adds a record that no ordinary message of a transfer holds
-/// either: whether a Windows DNS server takes a larger message was not measured.
-#[tokio::test]
-async fn in_a_zone_copied_without_a_key_an_ordinary_signer_adds_no_record_of_such_a_size() {
-    for ownership in [Ownership::Windows, Ownership::None] {
-        let open = copied(ownership).await;
-        let (bench, at) = (open.bench(), format!("new.{ZONE}"));
-        let large = Ops::default().add(&at, &support::txt_of(20_000));
-        for by in [
-            open.account(),
-            open.proxy(),
-            open.keyed(),
-            Sender::unsigned("192.0.2.10"),
-        ] {
-            let before = (bench.rows().await, open.serials().await);
-            open.refusals();
-            let got = bench.send(&by, &large).await;
-            let drafts = open.refusals();
-            assert!(got.refused(), "{ownership:?}, {}: {got:?}", by.what);
-            let reason = audited_reason(&drafts, &by, TYPE_REFUSED, &at).expect("audited");
-            assert!(reason.starts_with(&got.text), "{reason}");
-            assert!(got.text.contains("TXT of 20000 octets"), "{reason}");
-            assert!(
-                reason.contains("require a TSIG key for its transfers"),
-                "{reason}"
-            );
-            let after = (bench.rows().await, open.serials().await);
-            assert!(after == before, "{ownership:?}, {}: a row moved", by.what);
-        }
-        assert_eq!(bench.send(&open.controller(), &large).await.rcode, 0);
-    }
-}
-
-/// The size is the transfer's own, whoever asks: at the apex and at the longest name a record
-/// of the largest size passes, and every message of the copy is an ordinary one, also for a
-/// client that writes the zone's name in capitals. One octet more is refused.
-#[tokio::test]
-async fn the_largest_record_of_a_copied_zone_fits_in_an_ordinary_message() {
-    let open = copied(Ownership::None).await;
-    let (bench, by) = (open.bench(), open.keyed());
-    let label = "l".repeat(63);
-    let longest = format!("{label}.{label}.{label}.{}.{ZONE}", "l".repeat(43));
-    let ordinary = MAX_TRANSFER_MESSAGE - TSIG_ROOM;
-    let mut largest = Vec::new();
-    for at in [ZONE, longest.as_str()] {
-        let most = ordinary - 12 - (19 + 4) - (name(at).to_wire().len() + 10);
-        let got = bench
-            .send(&by, &Ops::default().add(at, &support::txt_of(most + 1)))
-            .await;
-        assert!(got.refused(), "{} octets at {at}: {got:?}", most + 1);
-        let got = bench
-            .send(&by, &Ops::default().add(at, &support::txt_of(most)))
-            .await;
-        assert_eq!(got.rcode, 0, "{most} octets at {at}: {got:?}");
-        largest.push(most);
-    }
-    let transfers = open.transfers();
-    for zone in [ZONE.to_owned(), ZONE.to_uppercase()] {
-        let mut request = Vec::new();
-        xfr::message::write_request(&mut request, 1, 0, &as_sent(&zone), 252, None);
-        let mut answers = Arc::clone(&transfers).stream(request, conn("192.0.2.9"), false);
-        let (mut lengths, mut records) = (Vec::new(), Vec::new());
-        while let Some(message) = answers.recv().await {
-            lengths.push(message.len());
-            records.extend(read_answer(&message).expect("an answer").answers);
-        }
-        let capitals = zone != ZONE;
-        let most = lengths.iter().max().copied();
-        assert!(most <= Some(ordinary), "{zone}: {lengths:?}");
-        assert!(!capitals || most == Some(ordinary), "{zone}: {lengths:?}");
-        let sizes: Vec<_> = records
-            .iter()
-            .filter(|record| record.rtype == Rtype::TXT)
-            .map(|record| record.rdata.as_bytes().len())
-            .collect();
-        assert_eq!(sizes, largest, "{zone}");
-        assert_eq!(records.last().map(|last| last.rtype), Some(Rtype::SOA));
-    }
-}
-
-/// The records of the zone in the store, each with its name and type.
-async fn stored(open: &Open) -> Vec<(String, Rtype, Vec<u8>)> {
-    let rows = open.lab.zones.view(None).await.expect("view");
-    let sets = rows
-        .scan_typed(
-            &tenko_core::dns::tables::RRSETS,
-            tenko_store::KeyRange::all(),
-            usize::MAX,
-            false,
-        )
-        .expect("RRsets");
-    let mut out: Vec<_> = sets
-        .into_iter()
-        .flat_map(|(_, set, _)| {
-            let (at, rtype) = (set.name.to_string(), set.rtype);
-            set.rdata
-                .into_iter()
-                .map(move |data| (at.clone(), rtype, data.as_bytes().to_vec()))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// What a secondary on `server` copies with `key`: the whole zone, and the step from `held`.
-async fn copies(
-    server: &Server,
-    key: Option<&Arc<TsigKey>>,
-    held: &Held,
-) -> (Vec<(String, Rtype, Vec<u8>)>, Vec<Record>) {
-    let primary = Primary {
-        address: server.tcp_addresses()[0],
-        key: key.cloned(),
-        tls: None,
-    };
-    let limits = inbound::Limits::default();
-    let whole = inbound::fetch(&primary, &name(ZONE), None, limits).await;
-    let Ok(Fetched::Full { records, .. }) = whole else {
-        panic!("not the whole zone: {whole:?}");
-    };
-    let mut zone: Vec<_> = records
-        .iter()
-        .map(|record| {
-            let data = record.rdata.as_bytes().to_vec();
-            (record.name.to_string(), record.rtype, data)
-        })
-        .collect();
-    zone.sort();
-    let step = inbound::fetch(&primary, &name(ZONE), Some(held), limits).await;
-    let Ok(Fetched::Delta { mut steps, .. }) = step else {
-        panic!("not the step alone: {step:?}");
-    };
-    (zone, steps.pop().expect("a step").added)
-}
-
-/// The SOA that a secondary holds now.
-async fn held(open: &Open) -> Held {
-    let set = open.lab.rrset(ZONE, Rtype::SOA).await.expect("the SOA");
-    let rdata = set.rdata[0].as_bytes().to_vec();
-    Held {
-        serial: xfr::message::soa_serial(&rdata).expect("a serial"),
-        ttl: set.ttl,
-        rdata,
-    }
-}
-
-/// A TXT record of 20,000 octets that an update brings reaches a secondary of the node's own
-/// server whole, with the records beside it, in AXFR and in IXFR: from an account where the
-/// copy needs a key, from a controller where it needs none.
-#[tokio::test]
-async fn a_large_record_that_an_update_brings_reaches_every_secondary() {
-    let key = AclEntry::Key {
-        name: name(KEY),
-        deny: false,
-    };
-    for signed in [true, false] {
-        let open = open(Ownership::Windows, UpdateProfile::Standard).await;
-        let (by, list) = if signed {
-            (open.account(), key.clone())
-        } else {
-            (open.controller(), prefix("127.0.0.0/8", false))
-        };
-        open.let_copy(vec![list], signed).await;
-        let server = open.serve().await;
-        let (before, at) = (held(&open).await, format!("pc01.{ZONE}"));
-        let large = support::txt_of(20_000);
-        let ops = Ops::default().add(&at, &a(21)).add(&at, &large);
-        let got = open.bench().send(&by, &ops).await;
-        assert_eq!(got.rcode, 0, "{got:?}");
-        let (zone, added) = copies(&server, signed.then_some(&open.lab.hmac), &before).await;
-        assert!(zone == stored(&open).await, "signed: {signed}");
-        let added: Vec<_> = added.iter().map(|record| record.rtype).collect();
-        assert_eq!(added, [Rtype::SOA, Rtype::A, Rtype::TXT], "{signed}");
-        server.stop().await;
-    }
-}
-
-/// Where a copy needs a key too, an ordinary signer adds no record that a signed message of a
-/// transfer may not hold, whatever its type and what the update adds before it. The largest that
-/// it adds goes out beside the longest signature, also to a client that writes the zone's name in
-/// capitals. A privileged principal, and a zone without Kerberos settings, are as before.
-#[tokio::test]
-async fn no_ordinary_signer_adds_a_record_that_ends_a_signed_transfer() {
-    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
-    open.let_addresses_in().await;
-    let label = "k".repeat(63);
-    let longest = name(&format!("{label}.{label}.{label}.{}", "k".repeat(61)));
-    let new = NewKey {
-        name: longest.clone(),
-        algorithm: TsigAlgorithm::HmacSha512,
-        secret: None,
-        description: None,
-    };
-    let created = open.lab.zones.create_key(&cx(), new).await.expect("key");
-    let secret = tenko_dns::zone::encoding::base64_decode(created.secret.as_str()).expect("b64");
-    let key = TsigKey::new(&longest, TsigAlgorithm::HmacSha512, &secret);
-    let entry = AclEntry::Key {
-        name: longest,
-        deny: false,
-    };
-    open.let_copy(vec![entry], true).await;
-    open.lab.indexed().await;
-
-    let (bench, at) = (open.bench(), format!("pc01.{ZONE}"));
-    // Beside the signature: the header, the question, the owner and the fixed part of a record.
-    let most = MAX_MESSAGE_LEN - TSIG_ROOM - 12 - (19 + 4) - (24 + 10);
-    let (largest, larger) = (support::txt_of(most), support::txt_of(most + 1));
-    let other = RecordData::Unknown {
-        rtype: Rtype(65_280),
-        data: tenko_core::serde_util::HexBytes(vec![7; most + 1]),
-    };
-    for by in [
-        open.account(),
-        open.proxy(),
-        open.keyed(),
-        Sender::unsigned("192.0.2.10"),
-    ] {
-        for ops in [
-            Ops::default().add(&at, &larger),
-            Ops::default().add(&at, &other),
-            Ops::default().add(&at, &an_https(1)).add(&at, &larger),
-        ] {
-            let before = (bench.rows().await, open.serials().await);
-            open.refusals();
-            let got = bench.send(&by, &ops).await;
-            let drafts = open.refusals();
-            assert!(got.refused(), "{}: {got:?}", by.what);
-            let reason = audited_reason(&drafts, &by, TYPE_REFUSED, &at).expect("audited");
-            assert!(reason.starts_with(&got.text), "{reason}");
-            let size = format!("of {} octets", most + 1);
-            assert!(got.text.contains(&size), "{reason}");
-            assert!(
-                reason.contains(&format!("at most {most} octets")),
-                "{reason}"
-            );
-            let after = (bench.rows().await, open.serials().await);
-            assert!(after == before, "{}: a row moved", by.what);
-        }
-    }
-
-    let got = bench
-        .send(&open.account(), &Ops::default().add(&at, &largest))
-        .await;
-    assert_eq!(got.rcode, 0, "{got:?}");
-    let mut request = Vec::new();
-    xfr::message::write_request(
-        &mut request,
-        1,
-        0,
-        &as_sent(&ZONE.to_uppercase()),
-        252,
-        None,
-    );
-    let mut signer = Signer::request(Arc::new(key));
-    assert!(signer.sign(&mut request, now(), 0, &[], MAX_MESSAGE_LEN));
-    let mut answers = open.transfers().stream(request, conn("192.0.2.9"), false);
-    let mut records = Vec::new();
-    while let Some(message) = answers.recv().await {
-        records.extend(read_answer(&message).expect("an answer").answers);
-    }
-    let largest = tenko_core::dns::Rdata::from_data(&largest);
-    assert!(records.iter().any(|record| record.rdata == largest));
-    assert_eq!(records.last().map(|last| last.rtype), Some(Rtype::SOA));
-
-    let ops = Ops::default().add(&format!("dc01.{ZONE}"), &larger);
-    assert_eq!(bench.send(&open.controller(), &ops).await.rcode, 0);
-    open.set_kerberos(None).await;
-    let ops = Ops::default().add(&format!("new.{ZONE}"), &larger);
-    assert_eq!(bench.send(&open.keyed(), &ops).await.rcode, 0);
-}
-
-/// The list as it stands now decides: a record from before it opened stays, its owner no more
-/// refreshes or adds to it, and may delete it.
-#[tokio::test]
-async fn a_zone_that_opens_its_list_later_takes_the_type_no_more() {
-    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
-    let key = AclEntry::Key {
-        name: name(KEY),
-        deny: false,
-    };
-    let list = open.let_copy(vec![key.clone()], false).await;
-    let (bench, pc, at) = (open.bench(), open.account(), format!("pc01.{ZONE}"));
-    let add = Ops::default().add(&at, &an_https(1));
-    assert_eq!(bench.send(&pc, &add).await.rcode, 0);
-
-    let change = tenko_dns::zone::acl::AclChange {
-        entries: Some(vec![key, prefix("2001:db8::9/128", false)]),
-        ..Default::default()
-    };
-    let zones = &open.lab.zones;
-    zones
-        .update_acl(&cx(), list, change, None)
-        .await
-        .expect("the list");
-    for again in [&add, &Ops::default().add(&at, &an_https(2))] {
-        let got = bench.send(&pc, again).await;
-        assert!(got.refused() && got.text.contains("HTTPS"), "{got:?}");
-    }
-    assert!(bench.set(&at, Rtype::HTTPS).await.is_some());
-    let gone = Ops::default().delete_rrset(&at, Rtype::HTTPS);
-    assert_eq!(bench.send(&pc, &gone).await.rcode, 0);
-    assert_eq!(bench.set(&at, Rtype::HTTPS).await, None);
-}
-
 /// The rule is the zone's, whatever scope of it the client's view shows.
 #[tokio::test]
 async fn in_a_zone_copied_without_a_key_every_scope_refuses_the_type() {
-    let open = copied(Ownership::Windows).await;
+    let open = copied(Ownership::Windows, Copied::WithoutAKey).await;
     let inside = support::internal();
     let scopes = [ScopeName::DEFAULT, inside.clone()].map(|name| tenko_core::dns::ZoneScope {
         name,
@@ -4630,6 +4892,255 @@ async fn in_a_zone_copied_without_a_key_every_scope_refuses_the_type() {
         );
     }
     assert_eq!(open.serials().await, before);
+}
+
+/// Row S4, why the bound is where it is: at the apex and at the longest name a record of the
+/// largest size passes, and every message of the copy is an ordinary one with room for the longest
+/// signature, also for a client that writes the zone's name in capitals. One octet more is refused.
+#[tokio::test]
+async fn the_largest_record_of_a_copied_zone_fits_in_an_ordinary_message() {
+    let open = copied(Ownership::None, Copied::WithoutAKey).await;
+    let (bench, by) = (open.bench(), open.keyed());
+    let label = "l".repeat(63);
+    let longest = format!("{label}.{label}.{label}.{}.{ZONE}", "l".repeat(43));
+    let ordinary = MAX_TRANSFER_MESSAGE - TSIG_ROOM;
+    let most = 8_192;
+    for at in [ZONE, longest.as_str()] {
+        let got = bench
+            .send(&by, &Ops::default().add(at, &support::txt_of(most + 1)))
+            .await;
+        assert!(got.refused(), "{} octets at {at}: {got:?}", most + 1);
+        let got = bench
+            .send(&by, &Ops::default().add(at, &support::txt_of(most)))
+            .await;
+        assert_eq!(got.rcode, 0, "{most} octets at {at}: {got:?}");
+    }
+    let transfers = open.transfers();
+    for zone in [ZONE.to_owned(), ZONE.to_uppercase()] {
+        let mut request = Vec::new();
+        xfr::message::write_request(&mut request, 1, 0, &as_sent(&zone), 252, None);
+        let mut answers = Arc::clone(&transfers).stream(request, conn("127.0.0.1"), false);
+        let (mut lengths, mut records) = (Vec::new(), Vec::new());
+        while let Some(message) = answers.recv().await {
+            lengths.push(message.len());
+            records.extend(read_answer(&message).expect("an answer").answers);
+        }
+        let fits = lengths.iter().all(|len| *len <= ordinary);
+        assert!(fits, "{zone}: {lengths:?}");
+        let sizes: Vec<_> = records
+            .iter()
+            .filter(|record| record.rtype == Rtype::TXT)
+            .map(|record| record.rdata.as_bytes().len())
+            .collect();
+        assert_eq!(sizes, [most; 2], "{zone}");
+        assert_eq!(records.last().map(|last| last.rtype), Some(Rtype::SOA));
+    }
+}
+
+/// The largest record that a signed message of a transfer holds goes out beside the longest
+/// signature, also to a client that writes the zone's name in capitals. A controller brings it,
+/// and a larger one too, and so does a key to a zone without Kerberos settings.
+#[tokio::test]
+async fn the_largest_record_that_a_controller_brings_goes_out_beside_the_longest_signature() {
+    let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+    let label = "k".repeat(63);
+    let longest = name(&format!("{label}.{label}.{label}.{}", "k".repeat(61)));
+    let new = NewKey {
+        name: longest.clone(),
+        algorithm: TsigAlgorithm::HmacSha512,
+        secret: None,
+        description: None,
+    };
+    let created = open.lab.zones.create_key(&cx(), new).await.expect("key");
+    let secret = tenko_dns::zone::encoding::base64_decode(created.secret.as_str()).expect("b64");
+    let key = TsigKey::new(&longest, TsigAlgorithm::HmacSha512, &secret);
+    let entry = AclEntry::Key {
+        name: longest,
+        deny: false,
+    };
+    open.let_copy(vec![entry], true).await;
+    open.lab.indexed().await;
+
+    let (bench, at) = (open.bench(), format!("pc01.{ZONE}"));
+    // Beside the signature: the header, the question, the owner and the fixed part of a record.
+    let most = MAX_MESSAGE_LEN - TSIG_ROOM - 12 - (19 + 4) - (24 + 10);
+    let (largest, larger) = (support::txt_of(most), support::txt_of(most + 1));
+    let got = bench
+        .send(&open.controller(), &Ops::default().add(&at, &largest))
+        .await;
+    assert_eq!(got.rcode, 0, "{got:?}");
+    let mut request = Vec::new();
+    xfr::message::write_request(
+        &mut request,
+        1,
+        0,
+        &as_sent(&ZONE.to_uppercase()),
+        252,
+        None,
+    );
+    let mut signer = Signer::request(Arc::new(key));
+    assert!(signer.sign(&mut request, now(), 0, &[], MAX_MESSAGE_LEN));
+    let mut answers = open.transfers().stream(request, conn("192.0.2.9"), false);
+    let mut records = Vec::new();
+    while let Some(message) = answers.recv().await {
+        records.extend(read_answer(&message).expect("an answer").answers);
+    }
+    let largest = tenko_core::dns::Rdata::from_data(&largest);
+    assert!(records.iter().any(|record| record.rdata == largest));
+    assert_eq!(records.last().map(|last| last.rtype), Some(Rtype::SOA));
+
+    let ops = Ops::default().add(&format!("dc01.{ZONE}"), &larger);
+    assert_eq!(bench.send(&open.controller(), &ops).await.rcode, 0);
+    open.set_kerberos(None).await;
+    let ops = Ops::default().add(&format!("new.{ZONE}"), &larger);
+    assert_eq!(bench.send(&open.keyed(), &ops).await.rcode, 0);
+}
+
+/// The records of the zone in the store, each with its name and type.
+async fn stored(open: &Open) -> Vec<(String, Rtype, Vec<u8>)> {
+    let rows = open.lab.zones.view(None).await.expect("view");
+    let sets = rows
+        .scan_typed(
+            &tenko_core::dns::tables::RRSETS,
+            tenko_store::KeyRange::all(),
+            usize::MAX,
+            false,
+        )
+        .expect("RRsets");
+    let mut out: Vec<_> = sets
+        .into_iter()
+        .flat_map(|(_, set, _)| {
+            let (at, rtype) = (set.name.to_string(), set.rtype);
+            set.rdata
+                .into_iter()
+                .map(move |data| (at.clone(), rtype, data.as_bytes().to_vec()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A record that a transfer brought, as [`stored`] has it.
+fn row(record: &Record) -> (String, Rtype, Vec<u8>) {
+    let data = record.rdata.as_bytes().to_vec();
+    (record.name.to_string(), record.rtype, data)
+}
+
+/// What a secondary on `server` copies with `key`: the whole zone, and the steps from `held`.
+async fn copies(
+    server: &Server,
+    key: Option<&Arc<TsigKey>>,
+    held: &Held,
+) -> (Vec<(String, Rtype, Vec<u8>)>, Vec<Step>) {
+    let primary = Primary {
+        address: server.tcp_addresses()[0],
+        key: key.cloned(),
+        tls: None,
+    };
+    let limits = inbound::Limits::default();
+    let whole = inbound::fetch(&primary, &name(ZONE), None, limits).await;
+    let Ok(Fetched::Full { records, .. }) = whole else {
+        panic!("not the whole zone: {whole:?}");
+    };
+    let mut zone: Vec<_> = records.iter().map(row).collect();
+    zone.sort();
+    let step = inbound::fetch(&primary, &name(ZONE), Some(held), limits).await;
+    let Ok(Fetched::Delta { steps, .. }) = step else {
+        panic!("not the steps alone: {step:?}");
+    };
+    (zone, steps)
+}
+
+/// The SOA that a secondary holds now.
+async fn held(open: &Open) -> Held {
+    let set = open.lab.rrset(ZONE, Rtype::SOA).await.expect("the SOA");
+    let rdata = set.rdata[0].as_bytes().to_vec();
+    Held {
+        serial: xfr::message::soa_serial(&rdata).expect("a serial"),
+        ttl: set.ttl,
+        rdata,
+    }
+}
+
+/// A TXT record of 20,000 octets that a controller's update brings reaches a secondary of the
+/// node's own server whole, with the records beside it, in AXFR and in IXFR, where the copy needs
+/// a key and where it needs none.
+#[tokio::test]
+async fn a_large_record_that_an_update_brings_reaches_every_secondary() {
+    let key = AclEntry::Key {
+        name: name(KEY),
+        deny: false,
+    };
+    for signed in [true, false] {
+        let open = open(Ownership::Windows, UpdateProfile::Standard).await;
+        let list = if signed {
+            key.clone()
+        } else {
+            prefix("127.0.0.0/8")
+        };
+        open.let_copy(vec![list], signed).await;
+        let server = open.serve().await;
+        let (before, at) = (held(&open).await, format!("pc01.{ZONE}"));
+        let large = support::txt_of(20_000);
+        let ops = Ops::default().add(&at, &a(21)).add(&at, &large);
+        let got = open.bench().send(&open.controller(), &ops).await;
+        assert_eq!(got.rcode, 0, "{got:?}");
+        let (zone, steps) = copies(&server, signed.then_some(&open.lab.hmac), &before).await;
+        assert!(zone == stored(&open).await, "signed: {signed}");
+        let [step] = steps.as_slice() else {
+            panic!("one step: {steps:?}");
+        };
+        let added: Vec<_> = step.added.iter().map(|record| record.rtype).collect();
+        assert_eq!(added, [Rtype::SOA, Rtype::A, Rtype::TXT], "{signed}");
+        server.stop().await;
+    }
+}
+
+/// Row S12. Six full sets at one name, each near the bound of its size where the type allows it,
+/// and one record of the largest size at another reach a secondary whole by AXFR and IXFR, with a
+/// key and without: what it holds after either is what the store holds.
+#[tokio::test]
+async fn the_largest_sets_reach_a_secondary_whole_with_a_key_and_without() {
+    let open = served(Ownership::Windows, Copied::WithoutAKey).await;
+    let (bench, by) = (open.bench(), open.account());
+    let (before, old) = (held(&open).await, stored(&open).await);
+    let at = format!("pc01.{ZONE}");
+    for rtype in [
+        Rtype::A,
+        Rtype::AAAA,
+        Rtype::MX,
+        Rtype::PTR,
+        Rtype::SRV,
+        Rtype::TXT,
+    ] {
+        let set: Vec<_> = (1..=100).map(|n| nth(rtype, n, 81)).collect();
+        let after = [(at.as_str(), rtype, set.clone())];
+        let step = bench.step(&by, "a full set", adds(&at, &set), &after);
+        assert_eq!(step.await, None, "{rtype}");
+    }
+    let (at, largest) = (format!("large.{ZONE}"), support::txt_of(8_192));
+    let after = [(at.as_str(), Rtype::TXT, vec![largest.clone()])];
+    let add = Ops::default().add(&at, &largest);
+    assert_eq!(bench.step(&by, "the largest", add, &after).await, None);
+
+    let now = stored(&open).await;
+    assert_eq!(now.len(), old.len() + 601);
+    let server = open.server.as_ref().expect("the server");
+    for key in [None, Some(&open.lab.hmac)] {
+        let signed = key.is_some();
+        let (whole, steps) = copies(server, key, &before).await;
+        assert!(whole == now, "AXFR, signed: {signed}");
+        let mut stepped = old.clone();
+        for step in &steps {
+            for gone in step.removed.iter().map(row) {
+                let place = stepped.iter().position(|held| *held == gone);
+                stepped.remove(place.expect("a record that it holds"));
+            }
+            stepped.extend(step.added.iter().map(row));
+        }
+        stepped.sort();
+        assert!(stepped == now, "IXFR, signed: {signed}");
+    }
 }
 
 // The answer to an update signed on a context that the node does not hold.
@@ -4845,7 +5356,7 @@ async fn a_long_update_an_opt_record_and_a_node_without_keys_keep_the_plain_refu
     let opt = signed(&opt, |_| {});
     for (transport, limit) in [(Udp, 512), (Tcp, 1_232), (Dot, 1_232), (Doh, 1_232)] {
         for (what, path, request) in [
-            ("over the limit", &open.path, &of_length(limit + 1)),
+            ("over the limit", &*open.path, &of_length(limit + 1)),
             ("an OPT record", &open.path, &opt),
             ("without GSS", &open.process(), &update),
             ("before its keys", &not_installed, &update),

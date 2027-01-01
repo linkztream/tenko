@@ -35,6 +35,10 @@ use tenko_dns::{
     },
 };
 use tenko_store::{KeyRange, ReadViewExt as _};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+};
 
 use super::{a, aaaa, cname, dname, name, ns, txt};
 
@@ -379,6 +383,20 @@ pub struct Bench<'a> {
     pub path: &'a UpdatePath,
     pub directory: &'a Directory,
     pub catalog: &'a CatalogHandle,
+    /// The TCP address of a server over `path`, which an update is then sent to.
+    pub server: Option<SocketAddr>,
+}
+
+/// What the server at `to` answers `request` over a TCP connection of its own.
+async fn over_tcp(to: SocketAddr, request: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(to).await.expect("a connection");
+    let length = u16::try_from(request.len()).expect("a message");
+    stream.write_u16(length).await.expect("the length");
+    stream.write_all(request).await.expect("the update");
+    let length = stream.read_u16().await.expect("an answer");
+    let mut answer = vec![0; usize::from(length)];
+    stream.read_exact(&mut answer).await.expect("the answer");
+    answer
 }
 
 impl Bench<'_> {
@@ -427,7 +445,10 @@ impl Bench<'_> {
             local: "192.0.2.53:53".parse().expect("local"),
             transport: QueryTransport::Tcp,
         };
-        let answer = self.path.answer(&message, &conn).await.expect("an answer");
+        let answer = match self.server {
+            Some(server) => over_tcp(server, &message).await,
+            None => self.path.answer(&message, &conn).await.expect("an answer"),
+        };
         let header = wire::parse_header(&answer).expect("header");
         let mut reply = Reply {
             rcode: u16::from(header.rcode),

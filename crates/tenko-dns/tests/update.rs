@@ -1663,6 +1663,7 @@ impl Lab {
             path: &self.path,
             directory: &self.directory,
             catalog: &self.catalog,
+            server: None,
         }
     }
 

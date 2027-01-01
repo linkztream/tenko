@@ -5,6 +5,7 @@
 
 pub mod answer;
 pub mod guarded;
+pub mod lines;
 pub mod ports;
 
 use std::net::{Ipv4Addr, Ipv6Addr};

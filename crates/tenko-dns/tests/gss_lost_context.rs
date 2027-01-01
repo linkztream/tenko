@@ -3,9 +3,11 @@
 //! to the process, and so does what `tracing` remembers of who wants a log line. Plain
 //! `cargo test` runs the tests of a file in one process, so this file holds one test.
 
+mod support;
+
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -37,6 +39,8 @@ use tenko_dns::{
 use tenko_store::{MemStore, Store};
 use tokio_util::sync::CancellationToken;
 
+use support::lines::Lines;
+
 fn now() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     since.expect("clock").as_secs()
@@ -52,33 +56,6 @@ fn counted() -> Vec<String> {
     let rows = text.lines().filter(|row| !row.starts_with('#'));
     let rows = rows.filter(|row| !row.ends_with(" 0"));
     rows.map(str::to_owned).collect()
-}
-
-/// The lines at info and above of the thread that installs it.
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<String>>>);
-
-impl tracing::field::Visit for Lines {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        let line = format!("{}={value:?}", field.name());
-        self.0.lock().expect("lines").push(line);
-    }
-}
-
-impl tracing::Subscriber for Lines {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() <= tracing::Level::INFO
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut self.clone());
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 /// T4 (C6): an update on a lost context counts as `notauth` and as an unknown context,
