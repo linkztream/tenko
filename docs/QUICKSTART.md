@@ -135,13 +135,16 @@ tenko login -u admin --url https://192.0.2.10:8443 --ca-file ~/tenko-ca.pem
    last in the file, only when the file has none (on Windows, and under Hardened without the
    dhcp role). The line does nothing on a node without the `dhcp` role, which is off on
    Windows, in a container and under Hardened unless you chose it at the installation:
-   switch it on on the Nodes page (section 2) before you switch another DHCP server off.
+   switch it on on the Nodes page (section 2), or in `--roles` where the node's command line
+   sets the roles, before you switch another DHCP server off.
    Check the file, and restart only when it is valid. The account `tenko` can replace this
-   program, so the command keeps root's terminal from it and filters what it prints:
+   program, so the command keeps root's terminal and environment from it and filters what it
+   prints:
 
    ```bash
-   (set -o pipefail; setsid -w runuser -u tenko -- /opt/tenko/cli/tenko config check \
-     --config /etc/tenko/tenko.toml </dev/null 2>&1 | tr -cd '\n[:print:]') && systemctl restart tenko
+   (set -o pipefail; env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- \
+     /opt/tenko/cli/tenko config check --config /etc/tenko/tenko.toml </dev/null 2>&1 |
+     tr -cd '\n[:print:]') && systemctl restart tenko
    ```
 
    Outside Hardened the installer has put the drop-in that direct mode needs in place

@@ -21,9 +21,10 @@ import { generateDhcpConfig } from "../dhcp";
 
 // How a person checks the file: from the folder of the MSI on Windows, and on Linux as the account of
 // the service, where root has no `tenko`. That account can replace the program, so the program gets a
-// session without root's terminal and its output goes through a filter (deploy/README.md, "First-run
-// setup"); without pipefail the restart would follow the filter's status, on an invalid file too.
-const CHECK_LINUX = String.raw`(set -o pipefail; setsid -w runuser -u tenko -- /opt/tenko/cli/tenko config check --config /etc/tenko/tenko.toml </dev/null 2>&1 | tr -cd '\n[:print:]') && systemctl restart tenko`;
+// session without root's terminal and environment, and its output goes through a filter
+// (deploy/README.md, "First-run setup"); a TENKO_ variable of root would also hide what the file says.
+// Without pipefail the restart would follow the filter's status, on an invalid file too.
+const CHECK_LINUX = String.raw`(set -o pipefail; env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- /opt/tenko/cli/tenko config check --config /etc/tenko/tenko.toml </dev/null 2>&1 | tr -cd '\n[:print:]') && systemctl restart tenko`;
 const CHECK_WINDOWS = String.raw`"C:\Program Files\Tenko\tenko.exe" config check --config C:\ProgramData\Tenko\tenko.toml`;
 
 /**
@@ -201,10 +202,10 @@ export function Result() {
               </Notice>
             )}
           </Show>
-          <Show when={w.after.dns.status === "none"}>
-            {/* WP10.4: recursion needs no rule. */}
+          {/* WP10.4: recursion needs no rule. */}
+          <Show when={w.state.dns.resolve === "recurse"}>
             <p class="wz-help ink" data-testid="setup-dns-none" data-resolve={w.state.dns.resolve}>
-              {w.state.dns.resolve === "recurse" ? t("setup.result.dns.recurse") : t("setup.result.dns.none")}
+              {t("setup.result.dns.recurse")}
             </p>
           </Show>
           <Show when={dnsConfig() !== ""}>
@@ -252,7 +253,7 @@ export function Result() {
               </Notice>
             )}
           </Show>
-          <Show when={w.after.dhcp.status === "none"}>
+          <Show when={!w.dhcpPlan()}>
             <p class="wz-help ink">{t("setup.result.dhcp.none")}</p>
           </Show>
           <Show when={w.dhcpPlan()}>

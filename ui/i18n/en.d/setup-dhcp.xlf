@@ -268,7 +268,7 @@
       </unit>
       <unit id="setup.result.dhcp.config_help">
         <notes><note category="description">Help above the generated listen line for tenko.toml, and the role that the node needs. [dhcp] is a heading in that file, dhcp the name of a role.</note></notes>
-        <segment><source>Write this line in tenko.toml, under the heading [dhcp]. After a restart, Tenko answers DHCP if this node runs the dhcp role. On Windows, in a container and under Hardened the role is off, unless you chose it at the installation. The Nodes page shows the node's roles and switches them on.</source></segment>
+        <segment><source>Write this line in tenko.toml, under the heading [dhcp]. After a restart, Tenko answers DHCP if this node runs the dhcp role. On Windows, in a container and under Hardened the role is off, unless you chose it at the installation. The Nodes page shows the node's roles and switches them on, unless the node's command line sets them.</source></segment>
       </unit>
       <unit id="setup.result.dhcp.copy">
         <notes><note category="description">Button that copies the generated listen line.</note></notes>

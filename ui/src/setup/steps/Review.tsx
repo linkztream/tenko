@@ -84,7 +84,7 @@ export function Review() {
                 {/* WP10.4: a node that resolves names itself has no upstream to show. */}
                 <Show
                   when={dnsChoice(w.state.dns, w.state.profile).upstreams.length > 0}
-                  fallback={<span class="muted">{w.state.dns.resolve === "recurse" ? t("setup.done.dns_recurse") : t("setup.done.dns_none")}</span>}
+                  fallback={<span class="muted">{t("setup.done.dns_recurse")}</span>}
                 >
                   <span class="mono">{dnsChoice(w.state.dns, w.state.profile).upstreams.map(upstreamText).join(", ")}</span>
                 </Show>

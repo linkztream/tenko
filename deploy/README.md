@@ -485,13 +485,13 @@ SYSTEM). The token changes at every start, and the file is removed when setup co
 `tenko setup token` accepts the file only in the token's own shape (four groups of five
 characters of `A`-`Z` and `2`-`7`) and prints the token alone. Print it on the node, as the
 account that runs the server. On a systemd node the account's process runs in a session of
-its own, detached from root's terminal (`setsid`), with `/dev/null` as its standard input,
-and what it printed passes through a filter before it reaches the terminal; the installer
-does exactly that with `--setup-token`:
+its own, detached from root's terminal (`setsid`), without root's environment (`env -i`) and
+with `/dev/null` as its standard input, and what it printed passes through a filter before it
+reaches the terminal; the installer does the same with `--setup-token`:
 
 ```
 bash install.sh --setup-token                                # systemd, as root: the installer's way
-setsid -w runuser -u tenko -- /var/lib/tenko/updates/current/tenko setup token --config /etc/tenko/tenko.toml </dev/null 2>&1 | tr -cd '\n[:print:]'
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- /var/lib/tenko/updates/current/tenko setup token --config /etc/tenko/tenko.toml </dev/null 2>&1 | tr -cd '\n[:print:]'
 docker exec tenko tenko setup token                          # container; docker compose exec tenko tenko setup token
 tenko setup token --data-dir C:\ProgramData\Tenko             # Windows, in an administrator shell
 ```

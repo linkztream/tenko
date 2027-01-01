@@ -68,7 +68,6 @@ export const MAX_CACHE_ENTRIES = 10_000_000;
 /**
  * What keeps the DNS step from being left: an upstream that is no address (with an optional
  * port, and a path for DoH), DoT or DoH without a valid TLS name, or a cache bound out of range.
- * No upstream at all is allowed: names outside the zones are then refused until a rule exists.
  */
 export function dnsStepProblem(input: DnsStepInput): DnsStepProblem | null {
   // WP10.4: forwarding everything needs a resolver to forward to; recursion ignores the list.

@@ -355,8 +355,15 @@ describe("the DNS step of the wizard", () => {
     fireEvent.click(switchFor("dot"));
     next();
     await passDhcpLater();
+    let save!: () => void;
+    const held = new Promise<void>((resolve) => (save = resolve));
+    server.use(http.post("*/api/v1/dns/forwarders", async () => void (await held)));
     next();
     await heading("Setup complete");
+    // Until the rule is there, the page does not say that no upstream was entered.
+    await screen.findByTestId("setup-result-dns");
+    expect(screen.queryByTestId("setup-dns-none")).toBeNull();
+    save();
     await waitFor(() => expect(screen.getByTestId("setup-result-dns").dataset.state).toBe("saved"));
 
     const rules = dnsResolverState().forwarders;
@@ -393,7 +400,6 @@ describe("the DNS step of the wizard", () => {
     expect(none.textContent).toContain("Tenko resolves names itself, unless tenko.toml sends them to other resolvers.");
     expect(dnsResolverState().forwarders).toHaveLength(before);
     expect(screen.queryByTestId("setup-dns-config")).toBeNull();
-    expect(result.textContent).not.toContain("needs no line");
     expect(screen.queryByTestId("setup-result-file")).toBeNull();
     expect(screen.queryByTestId("setup-dns-saved")).toBeNull();
   });
@@ -419,7 +425,6 @@ describe("the DNS step of the wizard", () => {
     expect(failed.textContent).toContain("Add them on the forwarders page.");
     // What was typed stays on the page, to type it there.
     for (const typed of ["9.9.9.9, 149.112.112.112", "DNS over TLS", "dns.quad9.net"]) expect(failed.textContent).toContain(typed);
-    expect(screen.getByTestId("setup-result-dns").textContent).not.toContain("what the profile does by itself");
     expect(screen.getByTestId("setup-result-dns").dataset.state).toBe("failed");
     expect(screen.queryByTestId("setup-dns-saved")).toBeNull();
     expect(dnsResolverState().forwarders).toHaveLength(before);

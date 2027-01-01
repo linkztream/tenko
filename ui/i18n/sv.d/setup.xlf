@@ -126,9 +126,6 @@
       <unit id="setup.done.dns">
         <segment><source>DNS upstreams</source><target>DNS-uppströmsservrar</target></segment>
       </unit>
-      <unit id="setup.done.dns_none">
-        <segment><source>None yet: names outside the zones are refused</source><target>Inga än: namn utanför zonerna nekas</target></segment>
-      </unit>
       <unit id="setup.gate.dns_upstreams">
         <segment><source>Fix the upstreams: each is an IP address with an optional port.</source><target>Rätta uppströmsservrarna: var och en är en IP-adress med valfri port.</target></segment>
       </unit>
@@ -146,9 +143,6 @@
       </unit>
       <unit id="setup.result.dns.failed">
         <segment><source>The upstreams were not stored as the default forwarder ({reason}). Add them on the forwarders page.</source><target>Uppströmsservrarna sparades inte som standardvidarebefordrare ({reason}). Lägg till dem på sidan för vidarebefordrare.</target></segment>
-      </unit>
-      <unit id="setup.result.dns.none">
-        <segment><source>No upstream was entered: names outside the zones are refused until a forwarder exists.</source><target>Ingen uppströmsserver angavs: namn utanför zonerna nekas tills det finns en vidarebefordrare.</target></segment>
       </unit>
       <unit id="setup.result.dns.config_help">
         <segment><source>Write these lines in tenko.toml. They are the choices that differ from the profile's own values, and Tenko reads them when it starts.</source><target>Skriv de här raderna i tenko.toml. De är de val som skiljer sig från profilens egna värden, och Tenko läser dem när den startar.</target></segment>

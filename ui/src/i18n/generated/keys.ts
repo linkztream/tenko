@@ -8209,7 +8209,6 @@ export type MessageKey =
   | "setup.done.disk_override"
   | "setup.done.disk_unknown"
   | "setup.done.dns"
-  | "setup.done.dns_none"
   | "setup.done.dns_recurse"
   | "setup.done.host"
   | "setup.done.lab_note"
@@ -8332,7 +8331,6 @@ export type MessageKey =
   | "setup.result.dns.copy"
   | "setup.result.dns.copy_failed"
   | "setup.result.dns.failed"
-  | "setup.result.dns.none"
   | "setup.result.dns.recurse"
   | "setup.result.dns.saved"
   | "setup.result.dns.title"
@@ -19035,7 +19033,6 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.done.disk_override",
   "setup.done.disk_unknown",
   "setup.done.dns",
-  "setup.done.dns_none",
   "setup.done.dns_recurse",
   "setup.done.host",
   "setup.done.lab_note",
@@ -19158,7 +19155,6 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.result.dns.copy",
   "setup.result.dns.copy_failed",
   "setup.result.dns.failed",
-  "setup.result.dns.none",
   "setup.result.dns.recurse",
   "setup.result.dns.saved",
   "setup.result.dns.title",

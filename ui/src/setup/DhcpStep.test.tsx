@@ -214,19 +214,25 @@ describe("the DHCP step of the wizard", () => {
     const review = screen.getByTestId("setup-review-dhcp");
     expect(review.dataset.state).toBe("now");
     expect(review.textContent).toContain("192.0.2.0/24");
+    let save!: () => void;
+    const held = new Promise<void>((resolve) => (save = resolve));
+    server.use(http.post("*/api/v1/dhcp/scopes", async () => void (await held)));
     next();
     await heading("Setup complete");
+    // Until the scope is there, the page does not say that none was made.
+    expect((await screen.findByTestId("setup-result-dhcp")).textContent).not.toContain("No scope was created");
+    save();
     await waitFor(() => expect(screen.getByTestId("setup-result-dhcp").dataset.state).toBe("saved"));
     expect(screen.getByTestId("setup-dhcp-saved").textContent).toContain("The scope for 192.0.2.0/24 was created");
     expect(screen.getByTestId("setup-dhcp-config").textContent).toBe('listen = [{ address = "192.0.2.13", mode = "relay" }]\n');
     // A node without the dhcp role answers nobody, and the MSI, the image and Hardened start without it.
     const role = screen.getByTestId("setup-dhcp-role").textContent ?? "";
-    for (const part of ["if this node runs the dhcp role", "Nodes page", "Windows", "container", "Hardened"]) expect(role).toContain(part);
+    for (const part of ["if this node runs the dhcp role", "Nodes page", "unless the node's command line sets them", "Windows", "container", "Hardened"]) expect(role).toContain(part);
     // Where it goes, in words: under the heading that is there, and checked before the restart.
     const file = screen.getByTestId("setup-result-file").textContent ?? "";
     for (const part of ["only once", "/etc/tenko/tenko.toml", "C:\\ProgramData\\Tenko\\tenko.toml", "TENKO_DHCP__LISTEN", "config check"]) expect(file).toContain(part);
-    // The account of the service can replace this program: it gets neither root's terminal nor its input.
-    for (const part of ["pipefail", "setsid -w runuser -u tenko", "</dev/null", "| tr -cd"]) expect(file).toContain(part);
+    // The account of the service can replace this program: it gets neither root's terminal, nor its input, nor its environment.
+    for (const part of ["pipefail", "env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko", "</dev/null", "| tr -cd"]) expect(file).toContain(part);
     // A relay agent that nobody listed is refused outside Lab.
     const relay = screen.getByTestId("setup-dhcp-relay");
     expect(relay.textContent).toContain("Trusted relay agents");
