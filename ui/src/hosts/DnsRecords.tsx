@@ -1,11 +1,12 @@
 // The read-only "DNS records" block of the host and address pages (WP4.5): for each address, the
 // A (IPv4) or AAAA (IPv6) records of its DNS name in the zone with the longest matching suffix,
 // and the PTR of its reverse name in the reverse zone that holds it; "no zone in Tenko" where
-// none matches.
+// none matches. In a network smaller than /24 the reverse name is an alias, which IPAM writes for
+// every address (RFC 2317): the block shows that.
 // IPAM writes and removes its records some seconds after an address changes (WP4.4): until it has,
 // the block reads again for a minute, and says "not yet" no longer than that, since something can
-// keep IPAM from writing. It does not follow the `dns` events, which name no zone and come with
-// every dynamic update. Nothing shows while the DNS module is off,
+// keep IPAM from writing. A read that fails does not count. It does not follow the `dns` events,
+// which name no zone and come with every dynamic update. Nothing shows while the DNS module is off,
 // or when the server does not answer the DNS routes (501 until WP4.2, 403 without `dns.read`).
 import { A } from "@solidjs/router";
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show } from "solid-js";
@@ -48,10 +49,11 @@ const published = (a: DnsAddress) => !!a.dns_name && !a.meta?.deleted && a.statu
 async function lookup(owner: string | undefined, zones: readonly Zone[], type: string, wanted: boolean, own: (r: RecordData) => boolean): Promise<Lookup> {
   const zone = owner ? zoneFor(owner, zones) : undefined;
   if (!zone || !owner) return { zone, owner, sets: [], waits: false };
-  const sets = (await listRecords(zone.id, { name: relativeName(owner, zone.name) })).filter((s) => s.name === owner && s.type === type);
+  const sets = (await listRecords(zone.id, { name: relativeName(owner, zone.name) })).filter((s) => s.name === owner && (s.type === type || s.type === "CNAME"));
+  const alias = sets.some((s) => s.type === "CNAME");
   const there = sets.some((s) => (wanted || s.origin === "ipam") && s.records.some(own));
-  // IPAM writes in primary zones only.
-  return { zone, owner, sets, waits: zone.kind === "primary" && there !== wanted };
+  // IPAM writes in primary zones only, and nothing beside an alias.
+  return { zone, owner, sets, waits: zone.kind === "primary" && !alias && there !== wanted };
 }
 
 async function load(addresses: readonly DnsAddress[]): Promise<Row[]> {
@@ -115,18 +117,20 @@ function Records(props: { lookup: Lookup; reading: boolean; kind: "forward" | "r
 /** The block: shown only when the zones could be read. */
 export function DnsRecords(props: { addresses: readonly DnsAddress[] }) {
   const source = createMemo(() => moduleRunning("dns") && props.addresses.length > 0 && props.addresses.map((a) => `${a.ip} ${a.dns_name ?? ""} ${published(a)}`).join(","));
+  /** The reads that may still come. */
+  const [left, setLeft] = createSignal(AGAIN_MAX);
   const [rows, { refetch }] = createResource<Row[], string>(source, async (_, { value, refetching }) => {
     if (!refetching || !value) return load(props.addresses);
     // A read again that fails or says the same leaves the block as it is: a row drawn anew loses its focus.
-    const again = await load(props.addresses).catch(() => value);
+    const again = await load(props.addresses).catch(() => undefined);
+    if (!again) return value;
+    setLeft(left() - 1);
     return JSON.stringify(again) === JSON.stringify(value) ? value : again;
   });
-  const [left, setLeft] = createSignal(AGAIN_MAX);
   createEffect(on(source, () => setLeft(AGAIN_MAX)));
   const timer = setInterval(() => {
     if (left() === 0 || document.hidden || rows.loading || rows.error) return;
     if (!rows.latest?.some((row) => row.forward.waits || row.reverse.waits)) return;
-    setLeft(left() - 1);
     void refetch();
   }, AGAIN_MS);
   onCleanup(() => clearInterval(timer));

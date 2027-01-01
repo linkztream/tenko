@@ -249,6 +249,44 @@ describe("the DNS records of a host", () => {
       await waitFor(() => expect(records("192.0.2.77", "forward")).toEqual(["A 192.0.2.77"]));
     });
 
+    it("goes on after an outage that is longer than the wait", async () => {
+      const count = reads();
+      show([{ ip: "192.0.2.77", dns_name: NAME }]);
+      await screen.findByTestId("host-dns");
+      const zones = failing("/api/v1/dns/zones");
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(zones.asked()).toBeGreaterThan(20);
+      // No answer says that the records will not come.
+      expect(empties()).toEqual(["forward: Not in example.test yet", "reverse: Not in 2.0.192.in-addr.arpa yet"]);
+      zones.over();
+      written(DNS_IDS.zone.example, "A", "192.0.2.77");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await waitFor(() => expect(records("192.0.2.77", "forward")).toEqual(["A 192.0.2.77"]));
+      // The reverse record never comes: the answered reads have their bound still.
+      await vi.advanceTimersByTimeAsync(600_000);
+      const end = count();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(count()).toBe(end);
+    });
+
+    it.each([
+      ["with", NAME],
+      ["without", undefined],
+    ])("shows the alias at the reverse name in a network smaller than /24 for an address %s a DNS name, and waits for nothing there", async (_, name) => {
+      const sets = dnsState().rrsets.get(DNS_IDS.zone.reverse)!;
+      const like = sets.find((s) => s.type === "PTR")!;
+      // What IPAM writes for every address of 192.0.2.64/26 (RFC 2317); the PTR stands in the zone of the network.
+      const alias = { ...like, type: "CNAME", name: "77.2.0.192.in-addr.arpa", origin: "ipam" as const, records: [{ type: "CNAME" as const, target: "77.64/26.2.0.192.in-addr.arpa" }] };
+      dnsState().rrsets.set(DNS_IDS.zone.reverse, [...sets, alias]);
+      written(DNS_IDS.zone.example, "A", "192.0.2.77");
+      const count = reads();
+      show([{ ip: "192.0.2.77", dns_name: name }]);
+      await screen.findByTestId("host-dns");
+      expect(records("192.0.2.77", "reverse")).toEqual(["CNAME 77.64/26.2.0.192.in-addr.arpa"]);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(count()).toBe(1);
+    });
+
     it("waits for nothing for an address without a DNS name", async () => {
       const count = reads();
       show([{ ip: "192.0.2.77" }]);
