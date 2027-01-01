@@ -65,7 +65,7 @@ Up to 0.0.11 these names were spelled with one l: the paths `/api/v1/nodes/enrol
 
 ### 1.2 Enrolling the node
 
-On the node, run the command that the token answer printed, or give the token alone, which carries the CA fingerprint. Run it as the account that owns the data directory: on a node installed by `deploy/install.sh` that is `runuser -u tenko -- /var/lib/tenko/updates/current/tenko node enroll …` (the account has no `tenko` on its `PATH`). Run as root over that account's files, `node enroll`, `node status`, `node renew`, `node scan` and `cluster join` exit with status 2 and `exec.unsafe_owner` ([backup.md](backup.md) section 3).
+On the node, run the command that the token answer printed, or give the token alone, which carries the CA fingerprint. Run it as the account that owns the data directory: on a node installed by `deploy/install.sh` that is, as root, `env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- /var/lib/tenko/updates/current/tenko node enroll … </dev/null 2>&1 | tr -cd '\n[:print:]'` (the account has no `tenko` on its `PATH`). Run as root over that account's files, `node enroll`, `node status`, `node renew`, `node scan` and `cluster join` exit with status 2 and `exec.unsafe_owner` ([backup.md](backup.md) section 3).
 
 ```
 tenko node enroll --controller https://ddi.example.net:8443 --token tnk2.… \
@@ -555,7 +555,7 @@ The first controller is an ordinary installation. Each further controller joins 
      -E TENKO_KEK__PROVIDER=systemd_credential -E TENKO_KEK__CREDENTIAL=tenko_kek \
      /var/lib/tenko/updates/current/tenko cluster join --controller https://ddi.example.test:8443 \
      --token-file /etc/tenko/join-token --address controller-2.example.test:8444 \
-     --config /etc/tenko/tenko.toml
+     --config /etc/tenko/tenko.toml | stdbuf -o0 tr -cd '\n[:print:]'
    ```
 
    The account cannot write `/etc/tenko/tenko.toml`. The join therefore ends with status 1 after the copy is complete and prints the lines for `[node]` and `[cluster]`: add them to the file as root, delete `/etc/tenko/join-token`, and start the service (`systemctl enable --now tenko`) instead of step 3.

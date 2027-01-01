@@ -179,7 +179,7 @@ The labels below are the ones of the ACME client plugin (**Services → ACME Cli
    - Remote path: `/certs` (inside the chroot).
    - Fullchain file name: `fullchain.pem`. Key file name: `privkey.pem`. Leave the certificate and CA file names empty, so that only these two files are written.
 3. In the certificate, set this automation as the one that runs after every issue and renewal, and press **Issue/Renew** once to upload the first pair.
-4. On the node: `ls -l /srv/tenko-certs/certs` shows both files owned by `tenko-cert`, group `tenko-certs`, mode `0640`, and `sudo -u tenko cat /srv/tenko-certs/certs/fullchain.pem > /dev/null` works.
+4. On the node: `ls -l /srv/tenko-certs/certs` shows both files owned by `tenko-cert`, group `tenko-certs`, mode `0640`, and `env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- cat /srv/tenko-certs/certs/fullchain.pem </dev/null 2>&1 | tr -cd '\n[:print:]'`, as root, shows the certificate ([backup.md](backup.md) section 3 explains the form).
 
 One automation per node. A cluster has one upload account and one automation per controller, each with its own key.
 

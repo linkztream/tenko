@@ -10,8 +10,8 @@
 //! another directory the command uses belongs to an account other than the privileged ones,
 //! or lets another account write it (an access list, or a group or other write bit). When both
 //! hold, the command does not run: the process exits with status 2 (`exit::USAGE`) and
-//! prints one line that names the code, the file and its owner, and the same command in
-//! the form that runs it as that account (`runuser -u <account> -- tenko …` on Linux).
+//! prints one line that names the code, the file and its owner, and on Linux the same command
+//! in the form that runs it as that account ([`Refusal::as_owner`]).
 //! There is no override, no profile setting and no exception for Lab (ADR 0023 item 3).
 //!
 //! What the check needs to know about the process and the files comes through [`Facts`],
@@ -159,6 +159,8 @@ pub struct Refusal {
     pub object: Object,
     /// Its owner, or why it could not be read.
     pub owner: Result<Owner, String>,
+    /// This binary's own file, as the account has no `tenko` on its `PATH`.
+    pub exe: PathBuf,
     /// The arguments of the command line after the program name.
     pub arguments: Vec<String>,
     /// Why the process counts as privileged.
@@ -170,15 +172,36 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    /// The same command run as the owner: `runuser -u <account> -- tenko …`.
+    /// Whether the command asks for a passphrase or a confirmation at the terminal.
+    fn asks(&self) -> bool {
+        self.command.starts_with("backup ") || self.command == "cluster recover"
+    }
+
+    /// The same command for root to paste, run as the owner without root's environment and
+    /// terminal: the two forms of `docs/backup.md`, section 3.
     pub fn as_owner(&self) -> String {
-        let account = self.owner.as_ref().map_or("<owner>", Owner::account);
-        let mut line = format!("runuser -u {} -- tenko", shell_word(account));
+        let account = shell_word(self.owner.as_ref().map_or("<owner>", Owner::account));
+        let (mut line, end) = if self.asks() {
+            (
+                format!("systemd-run -tqG -p User={account} "),
+                " | stdbuf -o0 tr -cd '\\n[:print:]'",
+            )
+        } else {
+            (
+                format!(
+                    "env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u {account} -- "
+                ),
+                " </dev/null 2>&1 | tr -cd '\\n[:print:]'",
+            )
+        };
+        line.push_str(&shell_word(&self.exe.to_string_lossy()));
         for argument in &self.arguments {
             line.push(' ');
-            line.push_str(&shell_word(argument));
+            // The service manager replaces `$NAME` in an argument, and `$$` with `$`.
+            let dollar = if self.asks() { "$$" } else { "$" };
+            line.push_str(&shell_word(&argument.replace('$', dollar)));
         }
-        line
+        line + end
     }
 
     /// Whether `path` is this binary's own file or the directory that holds it.
@@ -331,12 +354,7 @@ impl fmt::Display for Refusal {
                  prompt instead; the service account's own files are changed by the service",
             )
         } else if self.command == "serve" {
-            write!(
-                f,
-                "start the server as its service instead (`systemctl start tenko`), or run it \
-                 as that account: {}",
-                self.as_owner()
-            )
+            f.write_str("start the server as its service instead (`systemctl start tenko`)")
         } else {
             // Root's own command for the local stop of a role (ADR 0040).
             let hint = self.binary().then_some(
@@ -344,7 +362,15 @@ impl fmt::Display for Refusal {
                  /usr/local/sbin/tenko dns shutdown",
             );
             let (owner, hint) = (self.as_owner(), hint.unwrap_or_default());
-            write!(f, "run it as that account: {owner}{hint}")
+            let paths = if self.asks() {
+                " and with absolute paths"
+            } else {
+                ""
+            };
+            write!(
+                f,
+                "run it as that account, without your environment{paths}: {owner}{hint}"
+            )
         }
     }
 }
@@ -595,6 +621,7 @@ fn check_with(
         path,
         object,
         owner,
+        exe: facts.exe().unwrap_or_else(|| PathBuf::from("tenko")),
         arguments: arguments.to_vec(),
         why: why.clone(),
         unread,
@@ -1376,10 +1403,10 @@ mod tests {
     }
 
     #[test]
-    fn root_over_the_accounts_data_directory_is_refused_with_the_runuser_line() {
+    fn root_over_the_accounts_data_directory_is_refused_with_the_command_for_the_account() {
         let (_dir, data) = data_dir();
         let data_arg = data.to_str().expect("UTF-8");
-        let args = ["backup", "restore", "a backup.tkbk", "--data-dir", data_arg];
+        let args = ["backup", "restore", "a $1 b.tkbk", "--data-dir", data_arg];
         let cli = parse(&args);
         let refusal = check(
             &cli,
@@ -1391,10 +1418,13 @@ mod tests {
         assert_eq!(refusal.path, data);
         assert!(!refusal.binary());
         assert_eq!(refusal.owner, Ok(account()));
+        // It asks for a passphrase, so it gets a terminal of its own; the service manager
+        // reads `$$` as `$`.
         assert_eq!(
             refusal.as_owner(),
             format!(
-                "runuser -u tenko -- tenko backup restore 'a backup.tkbk' --data-dir {}",
+                "systemd-run -tqG -p User=tenko /var/lib/tenko/updates/0.0.12/tenko backup \
+                 restore 'a $$1 b.tkbk' --data-dir {} | stdbuf -o0 tr -cd '\\n[:print:]'",
                 shell_word(data_arg)
             )
         );
@@ -1426,7 +1456,9 @@ mod tests {
         assert_eq!(
             refusal.as_owner(),
             format!(
-                "runuser -u tenko -- tenko user unlock admin --data-dir {}",
+                "env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- \
+                 /var/lib/tenko/updates/0.0.12/tenko user unlock admin --data-dir {} </dev/null \
+                 2>&1 | tr -cd '\\n[:print:]'",
                 shell_word(data_arg)
             )
         );
@@ -1439,6 +1471,22 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// The forced step asks for the node id of the controller.
+    #[test]
+    fn a_cluster_recovery_as_the_account_has_a_terminal_to_confirm_on() {
+        let (_dir, data) = data_dir();
+        let data_arg = data.to_str().expect("UTF-8");
+        let args = ["cluster", "recover", "--force", "--data-dir", data_arg];
+        let refusal = check(
+            &parse(&args),
+            &facts(Some(true), root(), &data, account()),
+            &arguments(&args),
+        )
+        .expect("refused");
+        let line = refusal.as_owner();
+        assert!(line.starts_with("systemd-run -tqG "), "{line}");
     }
 
     #[test]
@@ -1679,11 +1727,7 @@ mod tests {
         let line = refusal.to_string();
         #[cfg(unix)]
         assert!(
-            line.contains("`systemctl start tenko`")
-                && line.contains(&format!(
-                    "runuser -u tenko -- tenko serve --data-dir {}",
-                    shell_word(data_arg)
-                )),
+            line.ends_with("start the server as its service instead (`systemctl start tenko`)"),
             "{line}"
         );
         #[cfg(windows)]

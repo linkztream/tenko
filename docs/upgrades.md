@@ -1375,7 +1375,7 @@ the same on every platform:
   when you start it through `/opt/tenko/cli/tenko` (section 9.2). Root does not run `tenko`
   on a node: the commands of this chapter run the copy of the release that root stages and
   owns, run it as the service account, or run the node's command line as a member of the
-  group `tenko-cli` (`runuser -u alice -- /opt/tenko/cli/tenko …`).
+  group `tenko-cli` (section 9.2 has the command).
 - A binary migrates from any older format as long as every step exists. When one is
   missing the check says `upgrade.migration_missing`; upgrade through the intermediate
   release it names. The actions of the skipped releases still apply.
@@ -1715,15 +1715,14 @@ format, giving it the store as it was before. First find out which case this is.
 the marker with the format the previous binary writes:
 
 ```
-setsid -w runuser -u tenko -- head -n 1 /var/lib/tenko/store/format </dev/null
-env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- /var/lib/tenko/updates/0.1.0/tenko upgrade format </dev/null
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- head -n 1 /var/lib/tenko/store/format </dev/null 2>&1 | tr -cd '\n[:print:]'
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- /var/lib/tenko/updates/0.1.0/tenko upgrade format </dev/null 2>&1 | tr -cd '\n[:print:]'
 ```
 
-Both run as the service account: the first reads the marker in its directory, the second
-runs the previous version, which belongs to that account and so gets nothing of root's
-environment (`env -i`). Root does not run a binary of the layout, and the binary refuses
-it. On Windows, ask the format with the previous release file you kept, which belongs to
-Administrators.
+Both run as the service account, in the form of section 7.3: the first reads the marker in
+its directory, the second runs the previous version, which belongs to that account. Root does
+not run a binary of the layout, and the binary refuses it. On Windows, ask the format with the
+previous release file you kept, which belongs to Administrators.
 
 The marker line is `tenko-data-format N`. The log of the new version has the line
 `migrated from format` and the directory `upgrade-backups` holds a copy named
@@ -1760,11 +1759,11 @@ store for diagnosis.
 
 ```
 systemctl stop tenko
-setsid -w runuser -u tenko -- ln -sfn 0.1.0 /var/lib/tenko/updates/current.new </dev/null
-setsid -w runuser -u tenko -- mv -T /var/lib/tenko/updates/current.new /var/lib/tenko/updates/current </dev/null
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- ln -sfn 0.1.0 /var/lib/tenko/updates/current.new </dev/null 2>&1 | tr -cd '\n[:print:]'
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- mv -T /var/lib/tenko/updates/current.new /var/lib/tenko/updates/current </dev/null 2>&1 | tr -cd '\n[:print:]'
 
-setsid -w runuser -u tenko -- mv /var/lib/tenko/store /var/lib/tenko/store.failed-20261009 </dev/null
-setsid -w runuser -u tenko -- cp -a /var/lib/tenko/upgrade-backups/20261009T201502Z-format-1-to-2/store /var/lib/tenko/store </dev/null
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- mv /var/lib/tenko/store /var/lib/tenko/store.failed-20261009 </dev/null 2>&1 | tr -cd '\n[:print:]'
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- cp -a /var/lib/tenko/upgrade-backups/20261009T201502Z-format-1-to-2/store /var/lib/tenko/store </dev/null 2>&1 | tr -cd '\n[:print:]'
 
 systemctl start tenko
 ```
@@ -2541,10 +2540,15 @@ design works (ADR 0023, item 3), not a defect.
 Root never runs `tenko` on the node. `/opt/tenko/cli` is on no `PATH` of root's, and the
 binary in the layout refuses root: `tenko health` run as root through the link exits with
 status 2 and `exec.unsafe_owner` before it does anything (`tenko --version` alone is
-answered first). An administrator who works as root runs the command as an account of the
-group, `runuser -u alice -- /opt/tenko/cli/tenko health --url https://localhost:8443`
-(`runuser` keeps root's `PATH`, so name the link; the member gives the CA root of its own
-copy, deploy/README.md "Configure and check", with `--ca-file`), or from a workstation. The
+answered first). An administrator who works as root runs the command from a workstation, or
+as an account of the group:
+
+```
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u alice -- /opt/tenko/cli/tenko health --url https://localhost:8443 </dev/null 2>&1 | tr -cd '\n[:print:]'
+```
+
+That `PATH` does not hold the link, so name it; the member gives the CA root of its own copy
+(deploy/README.md, "Configure and check") with `--ca-file`. The
 `profile.d` entry puts `/opt/tenko/cli` on the `PATH` of members only, so an administrator
 outside the group carries no such `PATH` into `su`, plain or not, and `su -` and `sudo -i`
 start root's own login environment. The refusal of the binary protects against a slip with
@@ -2732,16 +2736,16 @@ The previous version is named by the link `previous` and by `from` in the attemp
 
 On Linux, as root. Root reads the link with `readlink` (which follows nothing) and changes
 nothing inside the data directory itself: the link and the attempt record are the service
-account's, so the account moves the one and removes the other, in a session of its own
-with `/dev/null` as standard input ([ADR 0023](adr/0023-no-root-after-installation.md),
+account's, so the account moves the one and removes the other, in a session of its own,
+without root's environment and terminal ([ADR 0023](adr/0023-no-root-after-installation.md),
 I2; the pattern of section 7.3).
 
 ```
 systemctl stop tenko                                    # if it is still restarting
-readlink /var/lib/tenko/updates/previous                # the version to go back to, 0.1.0
+readlink /var/lib/tenko/updates/previous | tr -cd '\n[:print:]'  # the version to go back to, 0.1.0
 systemctl reset-failed tenko                            # clears the start limit
-setsid -w runuser -u tenko -- ln -sfn 0.1.0 /var/lib/tenko/updates/current </dev/null
-setsid -w runuser -u tenko -- rm -f /var/lib/tenko/updates/attempt.json </dev/null
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- ln -sfn 0.1.0 /var/lib/tenko/updates/current </dev/null 2>&1 | tr -cd '\n[:print:]'
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- rm -f /var/lib/tenko/updates/attempt.json </dev/null 2>&1 | tr -cd '\n[:print:]'
 systemctl start tenko
 ```
 
@@ -2757,7 +2761,7 @@ On Linux, two details decide whether this is enough.
 
 - **The attempt record.** An attempt in state `restarting` blocks further installs
   (`in_progress`) for good. Delete the file, as above, or edit `"state"` to `"rolled_back"`
-  to keep the record, as the account (`setsid -w runuser -u tenko -- sed -i …`). The previous version ignores a record about another version.
+  to keep the record, as the account (`sed -i …` in the form above). The previous version ignores a record about another version.
 - **The data format.** If the new version had already migrated the store, the previous
   version refuses the directory (`upgrade.format_newer`, exit status 3) and the store must
   be restored as in section 7.6. The record names the copy in its field `backup`. When it does,

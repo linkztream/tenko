@@ -70,7 +70,7 @@ bash "$MEDIA/install.sh" --yes --binary "$MEDIA/tenko" --roles controller,dns --
 
 say "root's copy of the CA root"
 # As the installer does it: the service account reads its own file, root keeps the PEM.
-setsid -w runuser -u tenko -- cat /var/lib/tenko/tls/ca-root.pem </dev/null 2>/dev/null |
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- cat /var/lib/tenko/tls/ca-root.pem </dev/null 2>/dev/null |
   tr -cd '\n[:print:]' >"$CA"
 grep -qx -- '-----BEGIN CERTIFICATE-----' "$CA" || fail "the node's CA root could not be read"
 cp "$CA" "$STEP_DIR/ca-root.pem"

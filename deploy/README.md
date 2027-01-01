@@ -269,11 +269,10 @@ shred -u /etc/tenko/kek.key          # once the offline copy of the key is safe
 The group `tenko-cli` is the gate: `<data_dir>/updates` is `tenko:tenko-cli` 0750, and the
 group has no members until you add one: `usermod -aG tenko-cli alice` (effective at the next
 login). Root never runs `tenko` on the node; the binary refuses root with exit status 2
-(`exec.unsafe_owner`). As root, run it as a member, `runuser -u alice -- /opt/tenko/cli/tenko health ...` (`runuser`
-keeps root's `PATH`, so name the link),
-or from a workstation. Add only accounts that operate Tenko and have no administrative
-rights: a member runs a program that the service account can replace
-([../docs/upgrades.md](../docs/upgrades.md) section 9.2).
+(`exec.unsafe_owner`). As root, run it as a member, with the command in
+[../docs/upgrades.md](../docs/upgrades.md) section 9.2, or from a workstation. Add only
+accounts that operate Tenko and have no administrative rights: a member runs a program that
+the service account can replace.
 
 **Run again: the upgrade.** With a newer binary (or `--version`, or a newer `latest`) the
 script stops the service, copies the release into its own root-owned temporary directory and
@@ -414,7 +413,8 @@ tenko config check --config /etc/tenko/tenko.toml
 The command validates the file and prints the effective configuration without secrets.
 Exit status 3 means the configuration is invalid; the message names the key. On a Linux node
 there is no `tenko` for root: check with the release file you hold (`./tenko config check
-...`) or as the account (`runuser -u tenko -- ...`, with a copy the account may run).
+...`) or as the account, with a copy the account may run
+([../docs/backup.md](../docs/backup.md) section 3 has the form).
 
 The order of precedence is the built-in defaults, the file, the `TENKO_*` environment
 variables, then the flags `--data-dir` and `--roles`. A variable is `TENKO_` plus the key
@@ -549,7 +549,8 @@ tenko prefix list
 and `STOPPING=1` at shutdown), with the state in `/var/lib/tenko` (`StateDirectory=`,
 mode 0711), no capabilities, and system call and address-family filters. Configuration and
 start refusals (exit 2, 3, 4) are not restarted. It needs systemd 250 or later. The header
-of the unit lists the install steps; in short, as root:
+of the unit lists the install steps; in short, as root (where the account `tenko` exists
+already, start its four commands in the form of [../docs/backup.md](../docs/backup.md) section 3):
 
 ```
 useradd --system --home-dir /var/lib/tenko --no-create-home --shell /usr/sbin/nologin tenko
@@ -1284,9 +1285,9 @@ rm -rf "$d"
 root owns and the account may only pass. The account runs that copy for every step, with
 the CA root of its own directory, and its output reaches the terminal only through `tr`.
 `env -i` in front of `setsid` keeps root's environment, a `TENKO_TOKEN` included, from
-every process of the account; root runs neither that copy nor the layout's (ADR 0041). To roll back, stop the unit and move the link back as the account:
-`runuser -u tenko -- ln -sfn 0.1.0 /var/lib/tenko/updates/current.new` and
-`runuser -u tenko -- mv -T /var/lib/tenko/updates/current.new /var/lib/tenko/updates/current`. When the new
+every process of the account; root runs neither that copy nor the layout's (ADR 0041). To
+roll back, stop the unit and move the link back as the account, with the commands of
+[../docs/upgrades.md](../docs/upgrades.md) section 7.6. When the new
 version migrated the data (`store/format` names a newer format than the old binary
 writes), the old binary refuses the directory: restore the store from
 `upgrade-backups/<name>/store` or from the backup first. Containers and the Windows

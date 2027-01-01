@@ -2345,7 +2345,8 @@ unit_text() {
 #        install -m 0640 -o root -g tenko deploy/tenko.example.toml /etc/tenko/tenko.toml
 #   3. Lay out the version the service starts, as the account, from a copy of the release
 #      file in a directory that root owns and the account may only pass (never a file the
-#      account can write, and never root running anything in the data directory):
+#      account can write, and never root running anything in the data directory). Where the
+#      account exists already, start its four commands in the form of docs/backup.md section 3:
 #        install -d -m 0711 -o tenko -g tenko /var/lib/tenko
 #        d="$(mktemp -d)" && chmod 0711 "$d"
 #        install -m 0755 tenko-<version>-linux-x86_64 "$d/tenko"
@@ -3252,13 +3253,13 @@ data_dir_from_dropin() {
 }
 
 # token_command: how an operator prints the setup token again, at root's prompt: this script,
-# or the same pattern by hand (the account in a session of its own, no terminal, the output
-# filtered).
+# or the same pattern by hand (the account in a session of its own, without root's environment
+# and terminal, the output filtered).
 token_command() {
   printf 'bash install.sh --setup-token'
 }
 token_command_by_hand() {
-  printf "setsid -w runuser -u tenko -- cat %s/setup-token </dev/null 2>&1 | tr -cd '\\\\n[:print:]'" "$DATA_DIR"
+  printf "env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- cat %s/setup-token </dev/null 2>&1 | tr -cd '\\\\n[:print:]'" "$DATA_DIR"
 }
 
 summary() {

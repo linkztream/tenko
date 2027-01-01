@@ -88,7 +88,7 @@ Offline, with the server stopped, as the account that owns the data directory an
 systemd-run --pty --quiet --collect -p User=tenko -p Group=tenko \
   -p "LoadCredentialEncrypted=$(systemctl cat tenko | sed -n 's/^LoadCredentialEncrypted=//p')" \
   -E TENKO_KEK__PROVIDER=systemd_credential -E TENKO_KEK__CREDENTIAL=tenko_kek \
-  /var/lib/tenko/updates/current/tenko backup create --config /etc/tenko/tenko.toml --out /srv/backup/
+  /var/lib/tenko/updates/current/tenko backup create --config /etc/tenko/tenko.toml --out /srv/backup/ | stdbuf -o0 tr -cd '\n[:print:]'
 ```
 
 A backup is written only when the keys that go into it open every secret in it and include the installation's active key; else the error is `backup.check_failed`, and no file is left, since it would not bring the installation back.
@@ -98,7 +98,20 @@ A backup is written only when the keys that go into it open every secret in it a
 
 The command refuses a store that a running server holds open (`backup.in_use`), and prints the archive id and the SHA-256 of the file it wrote, which identify the file beyond its name (section 5). The UI offers no download of a backup in Phase 1 (owner decision S3-Q11): copy the files off the controller with the tools of the host.
 
-**Who runs the offline commands.** `backup create` of a stopped node, `backup verify`, `backup restore`, `kek rotate`, `user unlock`, `upgrade check` and `upgrade layout` open the store or write under the data directory, and so do `tenko serve`, the node's own commands (`node enroll`, `node status`, `node renew`, `node scan`, `node inject`), `cluster join`, `setup token` and `plugin list`; `plugin test` executes the plugin it is given. They run as the account that owns these files ([ADR 0023](adr/0023-no-root-after-installation.md), I2): on a node installed by `deploy/install.sh` that is `tenko`, through `runuser -u tenko -- /var/lib/tenko/updates/current/tenko …`, and through the service manager for the commands that need the sealed key of the service (section 6), on Windows the service's virtual account through the service itself, whose token keeps `SeChangeNotifyPrivilege` alone and is therefore not privileged although the Service Control Manager gives it a high or system integrity label. Run as root (on Linux also as a process that holds a capability reaching other accounts' files, such as `CAP_DAC_OVERRIDE`, or whose `/proc/self/status` cannot be read; on Windows: as `SYSTEM`, from an elevated prompt of an administrator, or with a token that holds a privilege reaching beyond its account, such as `SeImpersonatePrivilege` or `SeBackupPrivilege`; a token that cannot be read, also when `whoami.exe` does not answer within 30 seconds, counts as privileged and the line says so) while this binary's file, the directory that holds it, the data directory, the directory the command writes into, the plugin it executes or the backup it verifies belongs to another account, has an owner that cannot be read, or lets another account write it (a path that does not exist yet is judged by the nearest one that does), the command does not start: it exits with status 2 and prints one line with the code `exec.unsafe_owner`, the file and its owner, and the same command in the form that runs it as that account. Who else may write it is read from the access list on Windows, where every entry but a denying one counts and a list that cannot be read in full refuses, and from the mode on Linux, where a group or other write bit counts, also on a sticky directory and for the group root. A directory that Administrators own but whose list lets another account write it, as `service install` sets up the data directory for the service account, refuses every one of these commands but `setup token`, which only reads the token; the binary and its directory get no such exception. An installed Windows node therefore has no way yet to run `backup restore`, `backup create` of a stopped node, `kek rotate`, `user unlock`, `upgrade check`, `upgrade layout`, the node commands or `cluster join` by hand over its data directory. There is no override and no profile setting; every other command (the API clients, `config`, `service`, `backup keygen`, an online `backup create`, `upgrade format`) writes and executes nothing of the account's, and for it only this binary's own file and the directory that holds it are checked, on Linux only ([ADR 0023](adr/0023-no-root-after-installation.md), implementation state); and `service run` is started by the Service Control Manager as the service's own account only. The `--out` directory of an offline backup and the `--work-dir` of a check are checked the same way. A data directory that root owns itself, as in a container that runs as root, passes.
+**Who runs the offline commands.** `backup create` of a stopped node, `backup verify`, `backup restore`, `kek rotate`, `user unlock`, `upgrade check` and `upgrade layout` open the store or write under the data directory, and so do `tenko serve`, the node's own commands (`node enroll`, `node status`, `node renew`, `node scan`, `node inject`), `cluster join`, `setup token` and `plugin list`; `plugin test` executes the plugin it is given. They run as the account that owns these files ([ADR 0023](adr/0023-no-root-after-installation.md), I2): on a node installed by `deploy/install.sh` that is `tenko`, in one of the two forms below, and with the sealed key of the service as section 6 says, on Windows the service's virtual account through the service itself, whose token keeps `SeChangeNotifyPrivilege` alone and is therefore not privileged although the Service Control Manager gives it a high or system integrity label. Run as root (on Linux also as a process that holds a capability reaching other accounts' files, such as `CAP_DAC_OVERRIDE`, or whose `/proc/self/status` cannot be read; on Windows: as `SYSTEM`, from an elevated prompt of an administrator, or with a token that holds a privilege reaching beyond its account, such as `SeImpersonatePrivilege` or `SeBackupPrivilege`; a token that cannot be read, also when `whoami.exe` does not answer within 30 seconds, counts as privileged and the line says so) while this binary's file, the directory that holds it, the data directory, the directory the command writes into, the plugin it executes or the backup it verifies belongs to another account, has an owner that cannot be read, or lets another account write it (a path that does not exist yet is judged by the nearest one that does), the command does not start: it exits with status 2 and prints one line with the code `exec.unsafe_owner`, the file and its owner, and the same command in the form that runs it as that account. Who else may write it is read from the access list on Windows, where every entry but a denying one counts and a list that cannot be read in full refuses, and from the mode on Linux, where a group or other write bit counts, also on a sticky directory and for the group root. A directory that Administrators own but whose list lets another account write it, as `service install` sets up the data directory for the service account, refuses every one of these commands but `setup token`, which only reads the token; the binary and its directory get no such exception. An installed Windows node therefore has no way yet to run `backup restore`, `backup create` of a stopped node, `kek rotate`, `user unlock`, `upgrade check`, `upgrade layout`, the node commands or `cluster join` by hand over its data directory. There is no override and no profile setting; every other command (the API clients, `config`, `service`, `backup keygen`, an online `backup create`, `upgrade format`) writes and executes nothing of the account's, and for it only this binary's own file and the directory that holds it are checked, on Linux only ([ADR 0023](adr/0023-no-root-after-installation.md), implementation state); and `service run` is started by the Service Control Manager as the service's own account only. The `--out` directory of an offline backup and the `--work-dir` of a check are checked the same way. A data directory that root owns itself, as in a container that runs as root, passes.
+
+**How root starts a command as the account.** The account can replace the program and the files in the data directory, so a command that root runs as `tenko` gets neither root's environment nor root's terminal, and its output passes a filter. That holds for a program of the system too, such as `mv`. Which form depends on whether the command asks for something:
+
+```sh
+# it asks for nothing
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- /var/lib/tenko/updates/current/tenko … </dev/null 2>&1 | tr -cd '\n[:print:]'
+# it asks, as the `backup` commands do for a passphrase
+systemd-run -tqG -p User=tenko /var/lib/tenko/updates/current/tenko … | stdbuf -o0 tr -cd '\n[:print:]'
+```
+
+- Where the exit status decides what you do next, put the line in `(set -o pipefail; …)`; else the status is the one of the filter.
+- A variable that the command needs, such as `TENKO_CONFIG`, goes before `setsid` in the first form and into `-E NAME=value` in the second.
+- In the second form, paths are absolute, a `$` in an argument is written `$$`, and the journal keeps the command line, so no token goes into it. Paste nothing after it until it has ended: the command takes the next line as its answer.
 
 A **backup before an update** is the restore point of that update (ADR 0023). It is an ordinary online backup with the reason `before_update` and the version the update is about to install, listed as "Before update 0.2.0" on the Backup page and in `GET /api/v1/system/backups` (`reason: before_update`, `before_update: "0.2.0"`); the archive's origin says `before_update`. The record is stored as a manual backup with the version beside it, so a previous release still reads it after a switch back. It does not count as a scheduled backup for the schedule. The step of an install job can take one only with a recipient, since a job never carries a passphrase; the install dialog asks for a passphrase when there is no recipient and writes the backup itself.
 
@@ -144,7 +157,7 @@ Prepare the host as for a new installation: install Tenko, write the `tenko.toml
 | The host | How the command starts |
 |---|---|
 | `/etc/tenko/kek.cred` exists: the installer's sealed key, which only the service manager opens | Through the service manager, with `systemd-run` as below |
-| `/etc/tenko/kek.key` exists: a key file, which `tenko.toml` names | `runuser -u tenko -- /var/lib/tenko/updates/current/tenko …` |
+| `/etc/tenko/kek.key` exists: a key file, which `tenko.toml` names | In the forms of section 3: the second for `backup restore` and `backup create`, the first for the others |
 | A container with a key file ([deploy/README.md](../deploy/README.md), "Containers") | In a container of the same image with the same key file, volume and variables, and the entrypoint `/usr/local/bin/tenko` |
 | None of these | "A host without a key of its own" below |
 
@@ -154,14 +167,14 @@ Where `kek.cred` lies beside the configuration file and the command was started 
 
 ```sh
 systemctl stop tenko
-runuser -u tenko -- sh -c 'cd /var/lib/tenko && old="before-restore-$(date +%Y%m%d-%H%M%S)" && mkdir -m 0700 "$old" || exit 1
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- sh -c 'cd /var/lib/tenko && old="before-restore-$(date +%Y%m%d-%H%M%S)" && mkdir -m 0700 "$old" || exit 1
 echo "the old state goes to /var/lib/tenko/$old"
 for name in store kek node restored restored.json recover.notice.json; do
   if [ -e "$name" ]; then mv "$name" "$old/" || exit 1; fi
-done'
+done' </dev/null 2>&1 | tr -cd '\n[:print:]'
 ```
 
-Each run of the block makes a directory of its own, also a run that stopped half way. Once the restored node works, delete every one: list them with `ls -d /var/lib/tenko/before-restore-*`, then `runuser -u tenko -- rm -r /var/lib/tenko/before-restore-20261011-081500` for each. Do not leave one there: it may hold a key file in clear, and no finding looks into it.
+Each run of the block makes a directory of its own, also a run that stopped half way. Once the restored node works, delete every one: list them with `ls -d /var/lib/tenko/before-restore-*`, then, for each, `env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- rm -r /var/lib/tenko/before-restore-20261011-081500 </dev/null 2>&1 | tr -cd '\n[:print:]'`. Do not leave one there: it may hold a key file in clear, and no finding looks into it.
 
 **The restore with a sealed key**, as root. Run one block at a time and wait for it: the command has the terminal, so it takes the next line that you paste as its answer, for example as the passphrase. Paths are absolute, because the command does not start in your directory.
 
@@ -173,7 +186,7 @@ systemctl stop tenko
 systemd-run --pty --quiet --collect -p User=tenko -p Group=tenko \
   -p "LoadCredentialEncrypted=$(systemctl cat tenko | sed -n 's/^LoadCredentialEncrypted=//p')" \
   -E TENKO_KEK__PROVIDER=systemd_credential -E TENKO_KEK__CREDENTIAL=tenko_kek \
-  /var/lib/tenko/updates/current/tenko backup restore /srv/backup/tenko-backup-20261011T080000Z-n1.tkbk --config /etc/tenko/tenko.toml --dry-run
+  /var/lib/tenko/updates/current/tenko backup restore /srv/backup/tenko-backup-20261011T080000Z-n1.tkbk --config /etc/tenko/tenko.toml --dry-run | stdbuf -o0 tr -cd '\n[:print:]'
 ```
 
 ```sh
@@ -181,10 +194,10 @@ systemd-run --pty --quiet --collect -p User=tenko -p Group=tenko \
 systemd-run --pty --quiet --collect -p User=tenko -p Group=tenko \
   -p "LoadCredentialEncrypted=$(systemctl cat tenko | sed -n 's/^LoadCredentialEncrypted=//p')" \
   -E TENKO_KEK__PROVIDER=systemd_credential -E TENKO_KEK__CREDENTIAL=tenko_kek \
-  /var/lib/tenko/updates/current/tenko backup restore /srv/backup/tenko-backup-20261011T080000Z-n1.tkbk --config /etc/tenko/tenko.toml
+  /var/lib/tenko/updates/current/tenko backup restore /srv/backup/tenko-backup-20261011T080000Z-n1.tkbk --config /etc/tenko/tenko.toml | stdbuf -o0 tr -cd '\n[:print:]'
 ```
 
-The first `-p LoadCredentialEncrypted=` line takes the key from the unit itself. When `systemctl cat tenko` shows more than one such line, or other `TENKO_KEK__…` variables, give each of them in a `-p` or `-E` of its own. The command ends with the exit status of `tenko`; 243 means that the service manager could not open the key ("A sealed key that does not open here" below).
+The first `-p LoadCredentialEncrypted=` line takes the key from the unit itself. When `systemctl cat tenko` shows more than one such line, or other `TENKO_KEK__…` variables, give each of them in a `-p` or `-E` of its own. In `(set -o pipefail; …)` the line ends with the exit status of `tenko`; 243 means that the service manager could not open the key ("A sealed key that does not open here" below).
 
 **A sealed key that does not open here.** `kek.cred` opens only on the machine that sealed it. On another machine, or after the host key or the TPM is lost, the service and the commands above fail with status 243, and the commands print nothing: the reason stands in the journal (`journalctl -b -n 20`). Make a new key; the backup carries the keys that its secrets need, so the old one is not needed:
 
@@ -205,7 +218,7 @@ docker run --rm -it -v tenko-restored:/var/lib/tenko -v /srv/backup:/backup:ro \
   tenko backup restore /backup/tenko-backup-20261011T080000Z-n1.tkbk --data-dir /var/lib/tenko
 ```
 
-Run as root while the data directory belongs to `tenko`, the command exits with status 2 (`exec.unsafe_owner`) and prints a `runuser` form, which is the right one only on a node with a key file; nothing is written. Compare the archive id and the SHA-256 the dry run prints with the `sys.backup.create` record of the node that wrote the backup first (section 5).
+Run as root while the data directory belongs to `tenko`, the command exits with status 2 (`exec.unsafe_owner`) and prints the command in a form of section 3, which is the right one only on a node with a key file; nothing is written. Compare the archive id and the SHA-256 the dry run prints with the `sys.backup.create` record of the node that wrote the backup first (section 5).
 
 `--dry-run` checks everything and writes nothing. The restore:
 

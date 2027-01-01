@@ -374,7 +374,7 @@ What to do, in this order:
 2. **Then delete the file**, on every controller that has the finding, once `GET /system/kek` shows the rotation as `done` and names no member as `unreachable`. Never before: until then secrets may need it. Whoever deleted it too early rotates the key before the service stops: the running server still has the key in memory, and the next start would not. The offline rotation deletes the file itself, except a copy of a root key; it names the files that it leaves and says which hold a root key.
 
    ```sh
-   runuser -u tenko -- rm /var/lib/tenko/kek/kek-000001.plain
+   env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- rm /var/lib/tenko/kek/kek-000001.plain </dev/null 2>&1 | tr -cd '\n[:print:]'
    ```
 
    The image of a container has no shell; there another image deletes the file from the volume:
@@ -429,7 +429,7 @@ systemctl stop tenko
 systemd-run --pty --quiet --collect -p User=tenko -p Group=tenko \
   -p "LoadCredentialEncrypted=$(systemctl cat tenko | sed -n 's/^LoadCredentialEncrypted=//p')" \
   -E TENKO_KEK__PROVIDER=systemd_credential -E TENKO_KEK__CREDENTIAL=tenko_kek \
-  /var/lib/tenko/updates/current/tenko kek rotate --config /etc/tenko/tenko.toml
+  /var/lib/tenko/updates/current/tenko kek rotate --config /etc/tenko/tenko.toml | stdbuf -o0 tr -cd '\n[:print:]'
 ```
 
 ```sh
@@ -452,7 +452,7 @@ systemd-run --pty --quiet --collect -p User=tenko -p Group=tenko \
   -p LoadCredentialEncrypted=tenko_kek_old:/etc/tenko/kek-old.cred \
   -E TENKO_KEK__PROVIDER=systemd_credential -E TENKO_KEK__CREDENTIAL=tenko_kek \
   -E TENKO_KEK__RETIRED=tenko_kek_old \
-  /var/lib/tenko/updates/current/tenko kek rotate --config /etc/tenko/tenko.toml
+  /var/lib/tenko/updates/current/tenko kek rotate --config /etc/tenko/tenko.toml | stdbuf -o0 tr -cd '\n[:print:]'
 ```
 
 Only when it says "rotated to":
@@ -465,7 +465,7 @@ systemctl start tenko
 
 If you listed `tenko_kek_old` under `retired` in `tenko.toml` instead, that line goes together with the old credential: with one of them alone the server does not start (exit status 4). A host with a key file does the same with files: a new key file in `[kek] path`, the old one under `retired`, `kek rotate`, then without the old one. On a member of a cluster `kek rotate` is refused; remove the member and join it again with a new `kek.cred` ([cluster.md](cluster.md) section 12.3).
 
-Run as root (on Windows: as `SYSTEM` or from an elevated prompt) while this binary's file or the data directory belongs to another account, it does not start: it exits with status 2 and prints one line with the code `exec.unsafe_owner`, the owner and the `runuser` form of the command. There is no override. The same rule covers the offline backup commands and the upgrade checks ([backup.md](backup.md) section 3). On an installed Windows node the data directory's access list lets the service account write it, so an elevated `kek rotate` is refused there too, and there is no way yet to run it by hand.
+Run as root (on Windows: as `SYSTEM` or from an elevated prompt) while this binary's file or the data directory belongs to another account, it does not start: it exits with status 2 and prints one line with the code `exec.unsafe_owner`, the owner and the command that runs it as that account. There is no override. The same rule covers the offline backup commands and the upgrade checks ([backup.md](backup.md) section 3). On an installed Windows node the data directory's access list lets the service account write it, so an elevated `kek rotate` is refused there too, and there is no way yet to run it by hand.
 
 ### Status
 
