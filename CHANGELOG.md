@@ -47,6 +47,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 ### Fixed
 
 - A move to another network leaves an address alone that was given to another host while the move was open. Before, the move deleted that address when it ended. **Worth a look:** reservations that you gave to another host while the old host was being moved.
+- When something lies outside what your account has rights to, the web UI says so. Before, it said only **Forbidden**.
 
 ## [0.0.19] - 2027-01-01
 

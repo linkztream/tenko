@@ -4718,6 +4718,7 @@ export type MessageKey =
   | "errors.auth.oidc.flow_invalid"
   | "errors.auth.oidc.provider_error"
   | "errors.auth.oidc.token_invalid"
+  | "errors.auth.out_of_scope"
   | "errors.auth.password.breached"
   | "errors.auth.password.context_specific"
   | "errors.auth.password.digits_only"
@@ -15550,6 +15551,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.auth.oidc.flow_invalid",
   "errors.auth.oidc.provider_error",
   "errors.auth.oidc.token_invalid",
+  "errors.auth.out_of_scope",
   "errors.auth.password.breached",
   "errors.auth.password.context_specific",
   "errors.auth.password.digits_only",

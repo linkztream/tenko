@@ -910,6 +910,9 @@
       <unit id="errors.auth.forbidden">
         <segment><source>Your account is not allowed to do this.</source><target>Ditt konto får inte göra detta.</target></segment>
       </unit>
+      <unit id="errors.auth.out_of_scope">
+        <segment><source>This is outside what your account has rights to.</source><target>Detta ligger utanför det som ditt konto har rätt till.</target></segment>
+      </unit>
       <unit id="errors.auth.invalid_credentials">
         <segment><source>The user name or password is wrong.</source><target>Användarnamnet eller lösenordet är fel.</target></segment>
       </unit>

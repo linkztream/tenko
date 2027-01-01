@@ -22,4 +22,9 @@ describe("the arguments of a server message", () => {
   it("leaves an until that is no time as it is", () => {
     expect(messageArgs({ until: "unlock", count: "3" })).toMatchObject({ until: "unlock", count: 3 });
   });
+
+  it("says that the limit is the account's own rights, not the word of the HTTP status", () => {
+    const outside = { status: 403, code: "auth.out_of_scope", title: "Forbidden", detail: "", params: {} };
+    expect(errorMessage(new ApiError(outside))).toBe("This is outside what your account has rights to.");
+  });
 });
