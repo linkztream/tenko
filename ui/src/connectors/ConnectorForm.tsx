@@ -124,6 +124,12 @@ export function ConnectorForm(props: {
 
   // Secret references need the rights to reveal and update the secrets: administrators only.
   const mayReference = () => isAdmin();
+  // So does switching writes on for an instance that uses a secret; switching them off does not.
+  const writesNeedAdmin = () => !mayReference() && !props.connector?.writes_enabled && Object.keys(props.connector?.secrets ?? {}).length > 0;
+  const writesHelp = () => {
+    if (!writable()) return t("connectors.form.writes_read_only");
+    return writesNeedAdmin() ? t("connectors.form.writes_admin") : t("connectors.form.writes_help");
+  };
 
   const change = (): ConnectorChange => {
     const c = props.connector as ConnectorView;
@@ -332,13 +338,13 @@ export function ConnectorForm(props: {
               type="checkbox"
               class="cb"
               checked={writes()}
-              disabled={!writable() || busy()}
+              disabled={!writable() || writesNeedAdmin() || busy()}
               data-testid="field-writes_enabled"
               onChange={(e) => setWrites(e.currentTarget.checked)}
             />
             <span>
               {t("connectors.form.writes")}
-              <small class="help">{writable() ? t("connectors.form.writes_help") : t("connectors.form.writes_read_only")}</small>
+              <small class="help">{writesHelp()}</small>
             </span>
           </label>
           <Show when={writes()}>

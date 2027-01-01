@@ -29,9 +29,10 @@
 //!
 //! A secret reference lets a plugin use the secret against a target the settings name, so
 //! setting references requires [`Action::Reveal`] and [`Action::Update`] on every
-//! referenced secret (operators may reveal secrets but not manage them), and so does
-//! changing the settings of an instance that holds references. An operator can therefore
-//! manage connectors without secrets; secret-bearing ones need an administrator.
+//! referenced secret (operators may reveal secrets but not manage them), and so do
+//! changing the settings of an instance that holds references and switching its writes on.
+//! An operator can therefore manage connectors without secrets; secret-bearing ones need an
+//! administrator. Switching writes off needs [`Action::Update`] on the instance alone.
 
 use std::sync::Arc;
 
@@ -358,8 +359,9 @@ async fn get_connector(
 
 /// Changes a connector instance: its name, settings (the whole object, validated against
 /// the schema), secret references (the whole map), poll interval, call timeout or whether
-/// writes are allowed. Absent members stay as they are. Settings and secrets travel with
-/// every call, so the plugin is not restarted.
+/// writes are allowed. Absent members stay as they are. New settings, and writes switched
+/// on, need the right to reveal and to update every secret that the instance references.
+/// Settings and secrets travel with every call, so the plugin is not restarted.
 #[utoipa::path(
     patch,
     path = "/connectors/{id}",
@@ -375,7 +377,7 @@ async fn get_connector(
         (status = 200, description = "The changed instance, with `ETag`", body = ConnectorView),
         (status = 400, description = "The identifier, `If-Match` or the body is malformed (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "Not allowed to change the instance, or to reveal a referenced secret (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Not allowed to change the instance, or to reveal and update a referenced secret (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such instance (`connect.instance.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The name is taken (`connect.instance.name_taken`) or the instance changed since `If-Match` (`connect.instance.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "Invalid settings, secret references or values, as for create", body = ProblemDetails, content_type = "application/problem+json")
@@ -391,16 +393,22 @@ async fn update_connector(
 ) -> Result<Response, ApiError> {
     let host = host_or_stub(host, "PATCH", "/connectors/{id}")?;
     let id = parse_id(&id)?;
-    let expect = if_match(&headers)?;
+    let mut expect = if_match(&headers)?;
     authorize(&app, &cx.principal, Action::Update, &ObjectRef::from(id))?;
     let patch: ConnectorPatch = parse_body(body)?;
     if let Some(secrets) = &patch.secrets {
         authorize_secrets(&app, &cx.principal, secrets.values())?;
     }
-    if patch.settings.is_some() || patch.secrets.is_some() {
-        // New settings redirect the secrets the instance already holds.
+    let redirects = patch.settings.is_some() || patch.secrets.is_some();
+    if redirects || patch.writes_enabled == Some(true) {
         let current = host.get(id, None).await.map_err(failed)?;
-        authorize_secrets(&app, &cx.principal, current.instance.secrets.values())?;
+        // New settings redirect the secrets the instance already holds, and with its writes
+        // switched on the plugin changes the remote system with them.
+        if redirects || !current.instance.writes_enabled {
+            authorize_secrets(&app, &cx.principal, current.instance.secrets.values())?;
+        }
+        // The change rests on the instance that was checked.
+        expect = expect.or(Some(current.revision));
     }
     let view = host.update(&cx, id, patch, expect).await.map_err(failed)?;
     Ok(with_etag(StatusCode::OK, view))

@@ -7333,7 +7333,7 @@
             }
           },
           "403": {
-            "description": "Not allowed to change the instance, or to reveal a referenced secret (`auth.forbidden`)",
+            "description": "Not allowed to change the instance, or to reveal and update a referenced secret (`auth.forbidden`)",
             "content": {
               "application/problem+json": {
                 "schema": {

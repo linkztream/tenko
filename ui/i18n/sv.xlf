@@ -9434,6 +9434,9 @@
       <unit id="connectors.form.writes_help">
         <segment><source>Off: the connector only reads. On: Tenko may change VLANs, port profiles or records, always with a preview and a job.</source><target>Av: kopplingen läser bara. På: Tenko får ändra VLAN, portprofiler eller poster, alltid med förhandsvisning och jobb.</target></segment>
       </unit>
+      <unit id="connectors.form.writes_admin">
+        <segment><source>This connector uses a secret, so only an administrator switches writes on.</source><target>Den här kopplingen använder en hemlighet, så bara en administratör slår på skrivning.</target></segment>
+      </unit>
       <unit id="connectors.form.writes_read_only">
         <segment><source>This plugin only reads.</source><target>Den här insticksmodulen läser bara.</target></segment>
       </unit>

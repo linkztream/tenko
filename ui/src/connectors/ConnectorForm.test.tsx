@@ -757,6 +757,32 @@ describe("changing an instance", () => {
     expect(stored(HOME).call_timeout_secs ?? null).toBeNull();
   });
 
+  it("leaves switching writes on to an administrator when the instance uses a secret", async () => {
+    const reason = "This connector uses a secret, so only an administrator switches writes on.";
+    await signInWithRole("operator");
+    await mountEdit(HOME);
+    expect(input("field-writes_enabled").disabled).toBe(true);
+    expect(screen.getByTestId("connector-guardrails").textContent).toContain(reason);
+    // The server refuses it too.
+    await expect(updateConnector(HOME, { writes_enabled: true }, stored(HOME).revision)).rejects.toMatchObject({ code: "auth.forbidden" });
+    expect(stored(HOME).writes_enabled).toBe(false);
+
+    await signInAlex();
+    await mountEdit(HOME);
+    expect(input("field-writes_enabled").disabled).toBe(false);
+    expect(screen.getByTestId("connector-guardrails").textContent).not.toContain(reason);
+
+    // Switching them off is free (a sign-in starts the mock anew, so they are on again here).
+    await signInWithRole("operator");
+    stored(HOME).writes_enabled = true;
+    const { form, onDone } = await mountEdit(HOME);
+    expect(input("field-writes_enabled").disabled).toBe(false);
+    fireEvent.click(input("field-writes_enabled"));
+    submit(form);
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+    expect(stored(HOME).writes_enabled).toBe(false);
+  });
+
   it("sends the references when another secret is chosen, and not when they stayed", async () => {
     const seen = recordWrites();
     const { form, onDone } = await mountEdit(HOME);

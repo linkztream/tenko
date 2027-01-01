@@ -459,8 +459,9 @@ const updateConnector = route("patch", "/api/v1/connectors/{id}", async (ctx) =>
   const settingsGiven = body.settings !== undefined && body.settings !== null;
   if (secrets && Object.keys(secrets).length > 0) requireSecretManager(principal);
   const current = getInstance(id);
-  // New settings or references redirect the references the instance holds already.
-  if ((settingsGiven || secrets) && Object.keys(current.secrets ?? {}).length > 0) requireSecretManager(principal);
+  // New settings or references redirect the references the instance holds already, and with its
+  // writes switched on the plugin changes the remote system with them.
+  if ((settingsGiven || secrets || (writes && !current.writes_enabled)) && Object.keys(current.secrets ?? {}).length > 0) requireSecretManager(principal);
   if (typeof expect === "number" && expect !== current.revision) {
     throw coded("connect.instance.conflict", 409, "the connector instance changed since it was read; read it again and retry");
   }

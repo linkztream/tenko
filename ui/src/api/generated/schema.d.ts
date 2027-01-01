@@ -33298,7 +33298,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not allowed to change the instance, or to reveal a referenced secret (`auth.forbidden`) */
+            /** @description Not allowed to change the instance, or to reveal and update a referenced secret (`auth.forbidden`) */
             403: {
                 headers: {
                     [name: string]: unknown;

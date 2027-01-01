@@ -1521,6 +1521,7 @@ export type MessageKey =
   | "connectors.form.title_edit"
   | "connectors.form.unsupported"
   | "connectors.form.writes"
+  | "connectors.form.writes_admin"
   | "connectors.form.writes_help"
   | "connectors.form.writes_read_only"
   | "connectors.form.writes_warning"
@@ -12348,6 +12349,7 @@ export const messageKeys: readonly MessageKey[] = [
   "connectors.form.title_edit",
   "connectors.form.unsupported",
   "connectors.form.writes",
+  "connectors.form.writes_admin",
   "connectors.form.writes_help",
   "connectors.form.writes_read_only",
   "connectors.form.writes_warning",

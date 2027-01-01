@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode, header},
 };
 use serde_json::{Value, json};
+use tenko_auth::settings::Profile;
 use tenko_connect::{
     host::{
         ConnectorHost, HostConfig,
@@ -20,15 +21,25 @@ use tenko_connect::{
     sample,
 };
 use tenko_core::{
-    Action, Authorizer, Denied, DenyReason, ObjectKind, ObjectRef, Principal, ScopeFilter, SecretId,
+    Action, Authenticator, Authorizer, Denied, DenyReason, ObjectKind, ObjectRef, Principal,
+    ScopeFilter, SecretId,
 };
 use tenko_jobs::{EngineConfig, JobEngine};
 use tenko_store::{MemStore, Store};
+use tenko_vault::Vault;
 use tower::ServiceExt;
 use utoipa_axum::router::OpenApiRouter;
 
 use super::routes;
-use crate::{API_BASE, problem::PROBLEM_JSON, state::AppState};
+use crate::{
+    API_BASE,
+    problem::PROBLEM_JSON,
+    routes::{
+        auth::testkit::{self, Credential},
+        secrets::tests::{Harness, USER_PIN},
+    },
+    state::AppState,
+};
 
 /// Allows everything but revealing secrets.
 struct NoReveal;
@@ -68,8 +79,15 @@ struct Fixture {
     host: Arc<ConnectorHost>,
 }
 
-fn fixture(authorizer: Option<Arc<dyn Authorizer>>) -> Fixture {
-    let store: Arc<dyn Store> = Arc::new(MemStore::default());
+fn checked_by(authorizer: Option<Arc<dyn Authorizer>>) -> Fixture {
+    let mut state = AppState::new(Arc::new(MemStore::default()));
+    state.authorizer = authorizer;
+    fixture(state, None)
+}
+
+/// A connector host over the store of `state` and `vault`, behind the checks of `state`.
+fn fixture(state: AppState, vault: Option<Arc<dyn Vault>>) -> Fixture {
+    let store: Arc<dyn Store> = Arc::clone(&state.store);
     let manifest = sample::manifest();
     let registry = PluginRegistry::new(
         vec![Bundled {
@@ -86,7 +104,7 @@ fn fixture(authorizer: Option<Arc<dyn Authorizer>>) -> Fixture {
     );
     let host = ConnectorHost::new(
         Arc::clone(&store),
-        None,
+        vault,
         registry,
         HostConfig {
             supervisor: SupervisorConfig::default(),
@@ -96,13 +114,11 @@ fn fixture(authorizer: Option<Arc<dyn Authorizer>>) -> Fixture {
         },
         Arc::new(DiscardSink) as Arc<dyn ObservationSink>,
     );
-    let engine = JobEngine::new(Arc::clone(&store), EngineConfig::default());
+    let engine = JobEngine::new(store, EngineConfig::default());
     host.register_steps(&engine);
     let (router, _) = OpenApiRouter::<AppState>::new()
         .nest(API_BASE, routes())
         .split_for_parts();
-    let mut state = AppState::new(store);
-    state.authorizer = authorizer;
     let router = router.with_state(state).layer(Extension(Arc::clone(&host)));
     Fixture { router, host }
 }
@@ -180,7 +196,7 @@ fn new_sample(name: &str) -> Value {
     reason = "one scenario from creation to deletion"
 )]
 async fn instances_are_created_read_changed_and_deleted() {
-    let fx = fixture(None);
+    let fx = checked_by(None);
     let plugins = send(&fx.router, "GET", "/connectors/plugins", None, None).await;
     assert_eq!(plugins.status, StatusCode::OK, "{}", plugins.body);
     assert_eq!(plugins.body["items"][0]["name"], "sample");
@@ -325,7 +341,7 @@ async fn instances_are_created_read_changed_and_deleted() {
 
 #[tokio::test]
 async fn invalid_requests_are_precise_problems() {
-    let fx = fixture(None);
+    let fx = checked_by(None);
     let bad = send(
         &fx.router,
         "POST",
@@ -390,7 +406,7 @@ async fn invalid_requests_are_precise_problems() {
 
 #[tokio::test]
 async fn secret_references_need_permission_to_reveal_them() {
-    let fx = fixture(Some(Arc::new(NoReveal)));
+    let fx = checked_by(Some(Arc::new(NoReveal)));
     let secret = SecretId::generate();
     let body = json!({
         "plugin": "sample",
@@ -434,7 +450,7 @@ async fn secret_references_need_permission_to_reveal_them() {
 
 #[tokio::test]
 async fn a_failing_plugin_never_affects_the_api() {
-    let fx = fixture(None);
+    let fx = checked_by(None);
     let created = send(
         &fx.router,
         "POST",
@@ -471,9 +487,77 @@ async fn a_failing_plugin_never_affects_the_api() {
 
 #[tokio::test]
 async fn readers_without_permission_see_empty_lists() {
-    let fx = fixture(Some(Arc::new(Blind)));
+    let fx = checked_by(Some(Arc::new(Blind)));
     let plugins = send(&fx.router, "GET", "/connectors/plugins", None, None).await;
     assert_eq!(plugins.body["items"], json!([]));
     let list = send(&fx.router, "GET", "/connectors", None, None).await;
     assert_eq!(list.body["items"], json!([]));
+}
+
+/// Writes go from off to on by who may reveal and manage the secrets that the instance holds
+/// (`docs/secrets.md`, section 6): an administrator's session, no operator and no token. Off,
+/// no change, and an instance without a secret stay with who may change connectors.
+#[tokio::test]
+async fn writes_are_switched_on_by_who_may_manage_the_secrets_of_the_instance() {
+    let h = Harness::new(Profile::Home).await;
+    let mut state = AppState::new(h.env.store.clone());
+    state.auth = Some(h.env.service.clone() as Arc<dyn Authenticator>);
+    state.authorizer = Some(h.env.service.authorizer());
+    let fx = fixture(state, Some(h.env.vault.clone() as Arc<dyn Vault>));
+    h.create_user("olga", &["operator"]).await;
+    let olga = h
+        .passkey_session(&h.login("olga", USER_PIN).await, "olga")
+        .await;
+    let key = h
+        .create_secret("controller", "tenko", "example-value")
+        .await;
+    let token = h.personal_token().await;
+    let (admin, operator) = (Credential::Cookie(&h.admin), Credential::Cookie(&olga));
+    let token = Credential::Bearer(&token);
+    let call = async |by: Credential<'_>, method: &str, path: &str, body: Value| {
+        let request = testkit::request(method, path, by, Some(&body), &[]);
+        testkit::send_to(fx.router.clone(), request).await
+    };
+    let mut secret_bearing = new_sample("Core");
+    secret_bearing["secrets"] = json!({ "api_key": { "secret": key } });
+    let created = call(admin, "POST", "/connectors", secret_bearing).await;
+    created.assert_status(201);
+    assert_eq!(created.body["writes_enabled"], false);
+    let path = format!("/connectors/{}", created.body["id"].as_str().expect("id"));
+
+    let on = || json!({ "writes_enabled": true });
+    let off = || json!({ "writes_enabled": false });
+    for by in [operator, token] {
+        for body in [on(), json!({ "name": "Core A", "writes_enabled": true })] {
+            let refused = call(by, "PATCH", &path, body).await;
+            refused.assert_problem(403, "auth.forbidden");
+            assert_eq!(refused.body["params"]["kind"], "secret", "{}", refused.body);
+        }
+        // Off while off, and the other members, as before.
+        for body in [off(), json!({ "name": "Core B" })] {
+            let changed = call(by, "PATCH", &path, body).await;
+            changed.assert_status(200);
+            assert_eq!(changed.body["writes_enabled"], false);
+        }
+    }
+    call(admin, "PATCH", &path, on()).await.assert_status(200);
+    for by in [operator, token] {
+        // On while on is no change; then off, and on again is refused.
+        call(by, "PATCH", &path, on()).await.assert_status(200);
+        let stopped = call(by, "PATCH", &path, off()).await;
+        stopped.assert_status(200);
+        assert_eq!(stopped.body["writes_enabled"], false);
+        call(by, "PATCH", &path, on())
+            .await
+            .assert_problem(403, "auth.forbidden");
+        call(admin, "PATCH", &path, on()).await.assert_status(200);
+    }
+
+    let plain = call(operator, "POST", "/connectors", new_sample("Plain")).await;
+    plain.assert_status(201);
+    let path = format!("/connectors/{}", plain.body["id"].as_str().expect("id"));
+    let changed = call(operator, "PATCH", &path, on()).await;
+    changed.assert_status(200);
+    assert_eq!(changed.body["writes_enabled"], true);
+    fx.host.shutdown().await;
 }
