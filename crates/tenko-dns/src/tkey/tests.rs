@@ -164,6 +164,8 @@ fn dns_28_a_raw_kerberos_negotiation_establishes_a_signed_context() {
     let tsig = crate::tsig::find(&answer).expect("parses").expect("signed");
     assert_eq!(tsig.algorithm, GSS_TSIG);
     assert_eq!(tsig.mac.len(), tenko_krb::mic::TOKEN_LEN);
+    let signer = Signer::request(MacKey::Gss(Arc::clone(&client)));
+    assert_eq!(signer.record_len(), answer.len() - tsig.record_start);
     let mut verifier = Verifier::without_request_mac(MacKey::Gss(Arc::clone(&client)));
     verifier
         .verify(&answer, u64::try_from(NOW).expect("now"))

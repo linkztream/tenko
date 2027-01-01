@@ -33,8 +33,8 @@ use tenko_dns::{
     xfr::{
         Directory, JournalSource, NotifyHandler, TransferAudit, TransferSink,
         message::{
-            MAX_TRANSFER_MESSAGE, OPCODE_NOTIFY, OPCODE_QUERY, Record, TYPE_AXFR, TYPE_IXFR,
-            TYPE_SOA, read_answer, soa_serial, write_request,
+            MAX_TRANSFER_MESSAGE, OPCODE_NOTIFY, OPCODE_QUERY, Record, TSIG_ROOM, TYPE_AXFR,
+            TYPE_IXFR, TYPE_SOA, read_answer, soa_serial, write_request,
         },
         out::XfrOut,
     },
@@ -710,6 +710,11 @@ async fn the_largest_record_fills_a_message_and_a_larger_one_is_named() {
                     record.rtype == Rtype::SOA && soa_serial(record.rdata.as_bytes()) == Some(3)
                 });
                 assert_eq!(current.count(), soas - usize::from(!whole), "{what}");
+                let room = messages.iter().map(Vec::capacity).max();
+                assert!(
+                    room <= Some(MAX_MESSAGE_LEN + TSIG_ROOM),
+                    "{what}: {room:?}"
+                );
                 let largest = messages.iter().map(Vec::len).max();
                 assert_eq!(
                     largest == Some(MAX_MESSAGE_LEN),

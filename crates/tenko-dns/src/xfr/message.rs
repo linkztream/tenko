@@ -203,6 +203,8 @@ impl MessageWriter {
             self.buf.truncate(mark);
             return false;
         };
+        // With the room that every buffer has for its signature, so that none is doubled for it.
+        self.buf.reserve_exact(10 + rdata.len() + TSIG_ROOM);
         self.buf.extend_from_slice(&rtype.to_be_bytes());
         self.buf.extend_from_slice(&CLASS_IN.to_be_bytes());
         self.buf.extend_from_slice(&ttl.to_be_bytes());
@@ -235,7 +237,8 @@ impl MessageWriter {
 
     /// Takes the current message and starts the next.
     pub fn take(&mut self) -> Vec<u8> {
-        let message = std::mem::replace(&mut self.buf, Vec::with_capacity(self.limit));
+        let next = Vec::with_capacity(self.limit + TSIG_ROOM);
+        let message = std::mem::replace(&mut self.buf, next);
         self.start();
         message
     }
