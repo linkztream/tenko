@@ -302,22 +302,32 @@ fn live_address(view: &dyn ReadView, id: AddressId) -> Result<Option<Address>, S
         .filter(|address| !address.meta.is_deleted()))
 }
 
-/// Sets or clears the failure tag of the requested object, if it is live.
+/// The live address `id` of the move, while it is on the interface that moves: one that a person
+/// put on another interface since the submit is no longer the move's, and a step leaves it alone.
+fn moving_address(
+    view: &dyn ReadView,
+    id: AddressId,
+    params: &MoveStepParams,
+) -> Result<Option<Address>, StepError> {
+    Ok(live_address(view, id)?.filter(|address| address.interface == params.interface))
+}
+
+/// Sets or clears the failure tag of the requested object, if it is live and still the move's.
 fn tag_command(
     view: &dyn ReadView,
-    object: ObjectRef,
+    params: &MoveStepParams,
     failed: bool,
 ) -> Result<Option<IpamCommand>, StepError> {
+    let object = params.requested;
     let tag = move_failed_tag().map_err(|error| step_error(&error))?;
     let current = match object.kind {
         ObjectKind::Host => view
             .get_typed(&HOSTS, &object.id.into())?
             .map(|(host, _): (Host, _)| host.meta)
             .filter(|meta| !meta.is_deleted()),
-        ObjectKind::Address => view
-            .get_typed(&ADDRESSES, &object.id.into())?
-            .map(|(address, _): (Address, _)| address.meta)
-            .filter(|meta| !meta.is_deleted()),
+        ObjectKind::Address => {
+            moving_address(view, object.id.into(), params)?.map(|address| address.meta)
+        }
         _ => None,
     };
     let Some(meta) = current else {
@@ -404,12 +414,15 @@ impl StepHandler for MoveIntentStep {
         if live_address(view.as_ref(), params.new_address)?.is_some() {
             return Ok(StepOutcome::Done { output: None });
         }
-        let Some(old) = live_address(view.as_ref(), params.address)? else {
+        let Some(old) = moving_address(view.as_ref(), params.address, &params)? else {
             return Err(StepError::Coded(Box::new(
                 CodedError::new(
                     crate::codes::REFERENCE_MISSING,
                     409,
-                    format!("the address {} to move is gone", params.old_ip),
+                    format!(
+                        "the address {} to move is gone or on another interface",
+                        params.old_ip
+                    ),
                 )
                 .with_param("ip", params.old_ip.to_string()),
             )));
@@ -446,7 +459,7 @@ impl StepHandler for MoveIntentStep {
         super::lease::clear(cx, None).await?;
         let view = view_of(cx).await?;
         let mut commands = Vec::new();
-        if live_address(view.as_ref(), params.new_address)?.is_some() {
+        if moving_address(view.as_ref(), params.new_address, &params)?.is_some() {
             commands.push(IpamCommand::Delete {
                 object: params.new_address.into(),
                 expected: None,
@@ -456,7 +469,7 @@ impl StepHandler for MoveIntentStep {
         // The old address is removed only by the cleanup, the last step, which nothing
         // undoes: when it is gone now, someone else removed it, and the rollback leaves it
         // so.
-        if let Some(tag) = tag_command(view.as_ref(), params.requested, true)? {
+        if let Some(tag) = tag_command(view.as_ref(), &params, true)? {
             commands.push(tag);
         }
         write(cx, view.as_ref(), &commands, WriteAs::Rollback).await
@@ -565,14 +578,14 @@ impl StepHandler for MoveCleanupStep {
         let params = MoveStepParams::decode(params)?;
         let view = view_of(cx).await?;
         let mut commands = Vec::new();
-        if live_address(view.as_ref(), params.address)?.is_some() {
+        if moving_address(view.as_ref(), params.address, &params)?.is_some() {
             commands.push(IpamCommand::Delete {
                 object: params.address.into(),
                 expected: None,
                 cascade: false,
             });
         }
-        if let Some(new) = live_address(view.as_ref(), params.new_address)?
+        if let Some(new) = moving_address(view.as_ref(), params.new_address, &params)?
             && new.status == Status::Planned
         {
             commands.push(IpamCommand::UpdateAddress(UpdateAddress {
@@ -584,7 +597,7 @@ impl StepHandler for MoveCleanupStep {
                 },
             }));
         }
-        if let Some(tag) = tag_command(view.as_ref(), params.requested, false)? {
+        if let Some(tag) = tag_command(view.as_ref(), &params, false)? {
             commands.push(tag);
         }
         // The requester's rights are checked on the whole plan before anything happens, the

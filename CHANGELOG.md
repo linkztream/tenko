@@ -44,6 +44,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The address list of a network called the addresses of its DHCP pool free, also those on lease. It now says which range they are in, and offers no **Claim** for the part that is in a DHCP pool. When Tenko could not read the ranges, and in the list of a supernet, it says that a pool can hold the addresses. **Worth a look:** fixed addresses that you took from this list and typed into a device.
 - **DNS records** on the page of a host or an address follow a change of a name some seconds later, also when you remove the name or delete the address. Before, the page showed the old state until you opened it again. It also promised records that never come, for example in a secondary zone, or that are there already, in a network smaller than /24.
 
+### Fixed
+
+- A move to another network leaves an address alone that was given to another host while the move was open. Before, the move deleted that address when it ended. **Worth a look:** reservations that you gave to another host while the old host was being moved.
+
 ## [0.0.19] - 2027-01-01
 
 ### Security

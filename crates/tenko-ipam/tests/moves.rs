@@ -13,7 +13,7 @@ use tenko_core::{
 };
 use tenko_ipam::{
     IpamCommand, IpamConfig, IpamService, PlanOptions, codes,
-    command::{HostPatch, RangeInput, UpdateHost},
+    command::{AddressPatch, HostPatch, RangeInput, UpdateAddress, UpdateHost},
     jobs::register_steps,
     moves::{self, MoveRequest, MoveSubmitted},
     query,
@@ -149,6 +149,36 @@ impl World {
         .items
         .into_iter()
         .find(|a| a.ip.to_string() == ip)
+    }
+
+    /// Gives the address at `ip` to a new host, as *Reserve in DHCP* does: the row keeps its
+    /// identifier. The row afterwards.
+    async fn give_over(&self, ip: &str) -> Address {
+        let id = self.address_at(ip).await.expect("the address").id;
+        let (input, interface) = host(
+            "successor",
+            AssignmentMode::Reserved,
+            Some("00-00-5E-00-53-77"),
+        );
+        let patch = AddressPatch {
+            interface: Some(Some(interface)),
+            ..AddressPatch::default()
+        };
+        run(
+            &self.service,
+            vec![
+                IpamCommand::CreateHost(input),
+                IpamCommand::UpdateAddress(UpdateAddress {
+                    id,
+                    expected: None,
+                    patch,
+                }),
+            ],
+        )
+        .await;
+        let given = self.address_at(ip).await.expect("the address");
+        assert_eq!(given.interface, Some(interface));
+        given
     }
 
     async fn host_of(&self, id: HostId) -> Host {
@@ -542,6 +572,88 @@ async fn the_observation_timeout_rolls_the_move_back() {
             .iter()
             .all(|t| t.as_str() != moves::MOVE_FAILED_TAG)
     );
+}
+
+/// A move whose old address is the one the request names, up to its observation: the world, the
+/// job and the request.
+async fn address_move_at_its_observation() -> (World, tenko_core::JobId, RequestCtx) {
+    let world = World::new().await;
+    world
+        .host(
+            "printer",
+            AssignmentMode::Reserved,
+            Some("00-00-5E-00-53-02"),
+            "192.0.2.15",
+            true,
+        )
+        .await;
+    let named = world.address_at("192.0.2.15").await.expect("old").id;
+    let cx = person();
+    let request = MoveRequest {
+        timeout_secs: Some(300),
+        ..world.request(vec![ObjectRef::from(named)])
+    };
+    let job = world.submit(&request, &cx).await.jobs[0].job_id;
+    world.drive(job).await;
+    // DHCP, DNS and L2.
+    for step in 1..=3u16 {
+        world
+            .engine
+            .complete_manual(job, step, None, &cx)
+            .await
+            .expect("complete");
+        assert_eq!(world.drive(job).await.state, JobState::Waiting);
+    }
+    (world, job, cx)
+}
+
+#[tokio::test]
+async fn a_confirmed_move_leaves_the_addresses_that_another_host_got() {
+    for ip in ["192.0.2.15", "198.51.100.15"] {
+        let (world, job, cx) = address_move_at_its_observation().await;
+        let given = world.give_over(ip).await;
+        world
+            .engine
+            .complete_manual(job, 4, None, &cx)
+            .await
+            .expect("complete");
+        assert_eq!(world.drive(job).await.state, JobState::Succeeded);
+        assert_eq!(world.address_at(ip).await, Some(given), "{ip}");
+    }
+}
+
+#[tokio::test]
+async fn a_rolled_back_move_leaves_the_addresses_that_another_host_got() {
+    for ip in ["192.0.2.15", "198.51.100.15"] {
+        let (world, job, _) = address_move_at_its_observation().await;
+        let given = world.give_over(ip).await;
+        world.clock.advance(Duration::from_secs(301));
+        assert_eq!(world.drive(job).await.state, JobState::RolledBack);
+        assert_eq!(world.address_at(ip).await, Some(given), "{ip}");
+    }
+}
+
+#[tokio::test]
+async fn a_queued_move_does_not_start_when_another_host_got_the_address() {
+    let world = World::new().await;
+    let printer = world
+        .host(
+            "printer",
+            AssignmentMode::Reserved,
+            Some("00-00-5E-00-53-02"),
+            "192.0.2.15",
+            false,
+        )
+        .await;
+    let request = world.request(vec![printer.into()]);
+    let job = world.submit(&request, &person()).await.jobs[0].job_id;
+    let given = world.give_over("192.0.2.15").await;
+    let ended = world.drive(job).await;
+    assert_eq!(ended.state, JobState::RolledBack);
+    let error = ended.error.expect("the reason is on the job");
+    assert_eq!(error.code, codes::REFERENCE_MISSING);
+    assert!(world.address_at("198.51.100.15").await.is_none());
+    assert_eq!(world.address_at("192.0.2.15").await, Some(given));
 }
 
 #[tokio::test]
