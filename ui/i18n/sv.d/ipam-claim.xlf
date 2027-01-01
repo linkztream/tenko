@@ -31,8 +31,8 @@
         <segment><source>Set the host to Reserved first.</source><target>Sätt värden till Reserverad först.</target></segment>
       </unit>
       <unit id="ipam.addresses.held">
-        <notes><note category="description">Follows the size of a gap in a network's address list, for example 100 held by the DHCP pool: a range holds the addresses, and none of them has a record. {role} is the role of the range.</note></notes>
-        <segment><source>{role, select, dhcp_pool {held by the DHCP pool} dhcp_pd_pool {held by the delegation pool} reserved {held by the reserved range} other {held by the infrastructure range}}</source><target>{role, select, dhcp_pool {hålls av DHCP-poolen} dhcp_pd_pool {hålls av delegeringspoolen} reserved {hålls av det reserverade intervallet} other {hålls av infrastrukturintervallet}}</target></segment>
+        <notes><note category="description">Follows the size of a gap in a network's address list, for example 100 in the DHCP pool: the addresses are in a range, and none of them has a record. The pool can have exclusions, which the page does not know. {role} is the role of the range.</note></notes>
+        <segment><source>{role, select, dhcp_pool {in the DHCP pool} dhcp_pd_pool {in the delegation pool} reserved {in the reserved range} other {in the infrastructure range}}</source><target>{role, select, dhcp_pool {i DHCP-poolen} dhcp_pd_pool {i delegeringspoolen} reserved {i det reserverade intervallet} other {i infrastrukturintervallet}}</target></segment>
       </unit>
       <unit id="ipam.addresses.unrecorded">
         <notes><note category="description">Follows the size of a gap in an address list in place of "free", for example 245 not recorded: the page does not know the ranges, because it could not read them or because the prefix is a supernet.</note></notes>

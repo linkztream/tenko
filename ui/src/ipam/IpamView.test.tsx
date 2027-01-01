@@ -529,14 +529,14 @@ describe("the prefix pane", () => {
     await openNetwork("192.0.2.0/24");
     // Nothing is recorded from .61 to .249: the DHCP pool from .100 to .199 lies in the middle of that.
     expect(gapWords()).toEqual({
-      "192.0.2.6": "4 held by the infrastructure range",
-      "192.0.2.16": "4 held by the infrastructure range",
+      "192.0.2.6": "4 in the infrastructure range",
+      "192.0.2.16": "4 in the infrastructure range",
       "192.0.2.21": "9 free",
       "192.0.2.31": "10 free",
       "192.0.2.45": "12 free",
       "192.0.2.58": "2 free",
       "192.0.2.61": "39 free",
-      "192.0.2.100": "100 held by the DHCP pool",
+      "192.0.2.100": "100 in the DHCP pool",
       "192.0.2.200": "50 free",
       "192.0.2.251": "4 free",
     });
@@ -557,10 +557,26 @@ describe("the prefix pane", () => {
     expect(within(pane).queryByTestId("address-map")).toBeNull();
     ranges.over();
     fireEvent.click(within(pane).getByTestId("ranges-retry"));
-    await waitFor(() => expect(gapWords()["192.0.2.100"]).toBe("100 held by the DHCP pool"));
+    await waitFor(() => expect(gapWords()["192.0.2.100"]).toBe("100 in the DHCP pool"));
     expect(gapWords()["192.0.2.61"]).toBe("39 free");
     expect(within(pane).queryByTestId("error-notice")).toBeNull();
     expect(await within(pane).findByTestId("address-map")).toBeTruthy();
+  });
+
+  it("calls nothing free any more when a later read of the ranges fails", async () => {
+    const stop = bridgeMockEvents();
+    try {
+      await openNetwork("192.0.2.0/24");
+      expect(gapWords()["192.0.2.200"]).toBe("50 free");
+      failing("/api/v1/prefixes/:id/ranges");
+      await api.post("/api/v1/prefixes/{id}/ranges", { path: { id: IPAM_IDS.prefix.lan }, body: { first: "192.0.2.200", last: "192.0.2.209", role: "dhcp_pool" } });
+      await waitFor(() => expect(gapWords()["192.0.2.200"]).toBe("50 not recorded; a DHCP pool can hold them"));
+      expect(Object.values(gapWords()).filter((words) => words?.includes("free"))).toEqual([]);
+      // What the last good read said of the pool stays.
+      expect(gapWords()["192.0.2.100"]).toBe("100 in the DHCP pool");
+    } finally {
+      stop();
+    }
   });
 
   it("calls nothing free in the list of a supernet, which does not read the ranges of its networks", async () => {
@@ -577,7 +593,7 @@ describe("the prefix pane", () => {
       await openNetwork("192.0.2.0/24");
       expect(gapWords()["192.0.2.200"]).toBe("50 free");
       await api.post("/api/v1/prefixes/{id}/ranges", { path: { id: IPAM_IDS.prefix.lan }, body: { first: "192.0.2.200", last: "192.0.2.209", role: "dhcp_pool" } });
-      await waitFor(() => expect(gapWords()["192.0.2.200"]).toBe("10 held by the DHCP pool"));
+      await waitFor(() => expect(gapWords()["192.0.2.200"]).toBe("10 in the DHCP pool"));
       expect(gapWords()["192.0.2.210"]).toBe("40 free");
     } finally {
       stop();
