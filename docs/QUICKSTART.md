@@ -5,8 +5,10 @@ one link away (section 5). The node below is 192.0.2.10 in 192.0.2.0/24, the rou
 
 ## 1. Install
 
-Before step 1, make sure that the machine's clock is synchronized
-([how](../deploy/README.md#synchronize-the-hosts-clock-first)).
+Before step 1, give the machine a fixed address, set on the machine itself and outside every
+DHCP pool. Once you switch the router's DHCP server off, an address that it leased to the
+machine ends with the lease, and DNS and DHCP with it. Make sure too that the machine's clock
+is synchronized ([how](../deploy/README.md#synchronize-the-hosts-clock-first)).
 
 1. Download the installer of the latest release on the box, as root.
 
@@ -36,8 +38,8 @@ Before step 1, make sure that the machine's clock is synchronized
    [certificates.md](certificates.md).
 4. Finish the first-run wizard: the profile, the administrator (a password of at least 12
    characters; an administrator never signs in with a PIN), the host name, the data
-   directory, the roles with their modules, and the DNS and DHCP steps (both can be skipped
-   and done in section 3).
+   directory, the modules, and the DNS and DHCP steps (both can be skipped and done in
+   section 3).
 5. Done: sign in as the administrator.
 
 Windows: install `tenko-<version>-windows-x86_64.msi` from the release and continue at step 3
@@ -69,25 +71,28 @@ the node: on the node use an account of the group `tenko-cli` (`usermod -aG tenk
 then sign in again; `deploy/README.md`, "The command line on the node"), or work from another
 machine. Name the node with `--url` and `--ca-file`: fetch the CA root once, checked against
 the fingerprint the installer printed (the configuration file and the data directory are not
-readable by those accounts):
+readable by those accounts). Use the node's address: its name has no record before step 2.
 
 ```bash
-tenko ca-root --url https://tenko.home.arpa:8443 --fingerprint <the fingerprint> --output ~/tenko-ca.pem
-tenko login -u admin --url https://tenko.home.arpa:8443 --ca-file ~/tenko-ca.pem
+tenko ca-root --url https://192.0.2.10:8443 --fingerprint <the fingerprint> --output ~/tenko-ca.pem
+tenko login -u admin --url https://192.0.2.10:8443 --ca-file ~/tenko-ca.pem
 ```
 
 1. Create the network in IPAM, and note the `id` the command prints: IPAM, Add prefix,
-   network `192.0.2.0/24`.
+   network `192.0.2.0/24`. Outside the Lab profile Tenko refuses names outside your zones to
+   a client whose network is not in IPAM.
 
    ```bash
    tenko prefix create 192.0.2.0/24 --role network --description "Home LAN"
    ```
 
 2. Create the forward zone: DNS, new zone, primary, name `home.arpa`, name server
-   `tenko.home.arpa`.
+   `tenko.home.arpa`. Then give the node's name its address: in the zone, a record `tenko` of
+   type A with `192.0.2.10`.
 
    ```bash
    tenko dns zone create home.arpa --ns tenko.home.arpa --mname tenko.home.arpa --rname hostmaster@home.arpa
+   tenko dns record add home.arpa tenko A 192.0.2.10
    ```
 
 3. Let IPAM keep the reverse zone `2.0.192.in-addr.arpa` for the prefix: the prefix's form,
@@ -117,20 +122,27 @@ tenko login -u admin --url https://tenko.home.arpa:8443 --ca-file ~/tenko-ca.pem
 
 7. Switch DDNS on so every lease gets its name (no command): the scope's DDNS tab,
    enabled, forward zone `home.arpa`.
-8. If the wizard's DHCP step did not do it, add the section below to `/etc/tenko/tenko.toml`
-   (direct mode on the LAN interface; relay mode without `interface` when the router relays
-   to the node) and restart. Outside Hardened the installer has put the drop-in that direct
-   mode needs in place already; under Hardened `install.sh --prepare` does it once the
-   listener is set.
+8. Tell the node where to listen; the wizard shows this line but does not write it. Open
+   `/etc/tenko/tenko.toml` as root, find the line `[dhcp]` that the installer wrote, and put
+   this line under it, in place of a `listen` line that is not a comment (direct mode on the
+   LAN interface; relay mode without `interface` when the router relays to the node):
 
    ```toml
-   [dhcp]
    listen = [{ address = "192.0.2.10", mode = "direct", interface = "eth0" }]
    ```
 
+   Do not write a second `[dhcp]`: a heading that is there twice stops the node. Write it,
+   last in the file, only when the file has none (on Windows, and under Hardened without the
+   dhcp role). Check the file, and restart only when it is valid:
+
    ```bash
-   systemctl restart tenko
+   runuser -u tenko -- /opt/tenko/cli/tenko config check --config /etc/tenko/tenko.toml && systemctl restart tenko
    ```
+
+   Outside Hardened the installer has put the drop-in that direct mode needs in place
+   already; under Hardened `install.sh --prepare` does it once the listener is set. On
+   Windows the file is `C:\ProgramData\Tenko\tenko.toml`. A container without the file takes
+   the line as the variable `TENKO_DHCP__LISTEN`, whose value is what follows `listen =`.
 
    In relay mode, also trust the router as a relay agent for the network it relays;
    outside the Lab profile a relayed request from a sender that is not listed is dropped
@@ -163,15 +175,16 @@ tenko ipam reconcile --prefix 192.0.2.0/24
 | 547 | UDP | in | clients on the link, the router's relay | dhcp role | DHCPv6 requests |
 | 68 | UDP | out | dhcp role | clients | DHCP replies to clients on the link |
 | 8444 | TCP | in | probes and other controllers | controller | the cluster port (mutual TLS) |
+| 8445 | TCP | in | integrations with a client certificate | controller | the integration listener (mutual TLS); open only while a certificate is in use or an enrollment code waits |
 | ICMP echo | ICMP | out and back | probe | the scanned prefixes | the `icmp` method, and the conflict probe of relayed scopes |
 | ARP | link layer | on the segment | probe | the scanned prefixes | the `arp` and `arp_sweep` methods, and the conflict probe on the link |
 | 53 | UDP and TCP | out | dns role | the internet | the recursive resolver's queries to authority servers |
 | 443 | TCP | out | controller | github.com | `releases.json` for the update check, and the installer's download |
 
 The ports are those of `deploy/tenko.example.toml`. On Linux the installer opens the inbound
-ones of the roles the box is prepared for (8443, 8444, 53, 67 and 547; every role outside
-Hardened) on firewalld or ufw when one is active, and names them in its closing lines when
-neither is; the Windows MSI adds rules for 8443, 53, 67 and 547 the same way.
+ones of the roles the box is prepared for (8443, 8444, 8445, 53, 67 and 547; every role
+outside Hardened) on firewalld or ufw when one is active, and names them in its closing
+lines when neither is; the Windows MSI adds rules for 8443, 53, 67 and 547 the same way.
 
 ## 5. Where to go next
 

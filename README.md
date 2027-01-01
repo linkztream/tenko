@@ -44,8 +44,11 @@ What does not exist yet (each is planned in the roadmap):
 - Updates of a cluster from the web UI, one member at a time.
 - Sign-in through OpenID Connect, LDAP or Kerberos: the API routes and commands exist and
   answer that they are not built yet.
-- The takeover of Windows DHCP scopes and the flip of an Active Directory zone: the
-  export script that mirrors a Windows DHCP server exists, the server side does not.
+- The takeover of a whole Active Directory domain by one script: Tenko takes over a Windows
+  DHCP scope and flips an Active Directory zone, and gives both back, but the script stops
+  before the DHCP window, and no run against a real domain has proven the whole. For one
+  network on two Windows DHCP servers there is a guide,
+  [`deploy/windows/move/README.md`](deploy/windows/move/README.md).
 - Migration from BIND, Kea, dnsmasq and other sources; notifications; releases signed
   with a key that a node checks.
 
