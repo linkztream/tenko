@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use common::person;
 use serde_json::{Value, json};
 use tenko_core::{
-    AddressId, InterfaceId, PrefixId, Revision, Timestamp,
+    AddressId, HostId, InterfaceId, PrefixId, Revision, Timestamp,
     dhcp::{
         DdnsPolicy, Lease, Lease6,
         tables::{LEASES, LEASES6, SCOPES},
@@ -75,9 +75,21 @@ struct World {
     store: Arc<Meanwhile>,
     service: Arc<IpamService>,
     prefix: Prefix,
+    hosts: [HostId; 2],
     ports: [InterfaceId; 2],
     address: AddressId,
 }
+
+/// When the other writer commits: before the request is read, before its plan, or between its plan
+/// and its commit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum When {
+    Read,
+    Plan,
+    Commit,
+}
+
+const MOMENTS: [When; 3] = [When::Read, When::Plan, When::Commit];
 
 fn ip(six: bool, last: u8) -> String {
     format!("{}{last}", if six { "2001:db8:1::" } else { "192.0.2." })
@@ -96,8 +108,9 @@ impl World {
         let service = IpamService::with_direct_jobs(Arc::clone(&store) as Arc<dyn Store>);
         let service = service.expect("service");
         let (prefix, address) = (PrefixId::generate(), AddressId::generate());
+        let hosts = [(); 2].map(|()| HostId::generate());
         let ports = [(); 2].map(|()| InterfaceId::generate());
-        let [one, two] = ports;
+        let ([nas01, nas02], [one, two]) = (hosts, ports);
         let net = if six {
             "2001:db8:1::/64"
         } else {
@@ -105,8 +118,8 @@ impl World {
         };
         let setup = commands(json!([
             { "op": "create_prefix", "args": { "id": prefix, "cidr": net } },
-            { "op": "create_host", "args": { "name": "nas01", "mode": "dynamic", "interfaces": [{ "id": one, "name": "eth0" }] } },
-            { "op": "create_host", "args": { "name": "nas02", "mode": "dynamic", "interfaces": [{ "id": two, "name": "eth0" }] } },
+            { "op": "create_host", "args": { "id": nas01, "name": "nas01", "mode": "dynamic", "interfaces": [{ "id": one, "name": "eth0" }] } },
+            { "op": "create_host", "args": { "id": nas02, "name": "nas02", "mode": "dynamic", "interfaces": [{ "id": two, "name": "eth0" }] } },
             { "op": "create_address", "args": { "id": address, "ip": ip(six, 20), "interface": one } }
         ]));
         common::run(&service, setup).await;
@@ -125,12 +138,45 @@ impl World {
             store,
             service,
             prefix,
+            hosts,
             ports,
             address,
         };
         let lease = world.lease(20, Some("00005e005398"));
         world.store.inner.propose(lease).await.expect("the lease");
         world
+    }
+
+    /// The same with `.20` as the reservation of its host, for the client that has it on lease.
+    async fn reserved(six: bool) -> Self {
+        let world = Self::new(six).await;
+        let theirs = world.write(world.becomes_reserved(0)).await;
+        world.store.inner.propose(theirs).await.expect("reserved");
+        world
+    }
+
+    /// The commands that make a host a reserved one: `nas01` for the client `…98`, `nas02` for `…99`.
+    fn becomes_reserved(&self, host: usize) -> Value {
+        let mac = json!({ "mac": format!("00:00:5e:00:53:{}", 98 + host) });
+        json!([
+            { "op": "update_interface", "args": { "id": self.ports[host], "patch": mac } },
+            { "op": "set_mode", "args": { "host": self.hosts[host], "mode": "reserved" } }
+        ])
+    }
+
+    /// What the caller saw of the address `last`: who has it reserved, alone or beside the rest.
+    fn saw(&self, last: u8, reserved_for: Option<HostId>, alone: bool) -> Value {
+        let held = last == 20;
+        let mut saw = json!({
+            "address": held.then(|| ip(self.six, last)),
+            "interface": held.then_some(self.ports[0]),
+            "leased_to": held.then(|| self.client("00005e005398"))
+        });
+        if alone {
+            saw = json!({});
+        }
+        saw["reserved_for"] = json!(reserved_for);
+        saw
     }
 
     /// The lease of the address by the client, renewed now; none: its row is gone.
@@ -191,19 +237,37 @@ impl World {
         change: WriteBatch,
         late: bool,
     ) -> Result<Applied, IpamError> {
-        let mut input = json!({
-            "new_host": "dev", "mac": "00:00:5e:00:53:01", "expect": expect
-        });
+        let dev = json!({ "new_host": "dev", "mac": "00:00:5e:00:53:01" });
+        let when = if late { When::Commit } else { When::Plan };
+        self.reserve_for(dev, (last, id), expect, change, when)
+            .await
+    }
+
+    /// The same for the host and the client of `input`.
+    async fn reserve_for(
+        &self,
+        mut input: Value,
+        (last, id): (u8, Option<AddressId>),
+        expect: Option<Value>,
+        change: WriteBatch,
+        when: When,
+    ) -> Result<Applied, IpamError> {
+        input["expect"] = json!(expect);
         if id.is_none() {
             input["ip"] = json!(ip(self.six, last));
         }
         let input: ReserveInput = serde_json::from_value(input).expect("a request");
-        let view = self.service.view(None).await.expect("view");
         let target = id.map_or(ReserveTarget::ByValue, ReserveTarget::Address);
+        let mut change = Some(change);
+        if when == When::Read {
+            let change = change.take().expect("a change");
+            self.store.inner.propose(change).await.expect("the change");
+        }
+        let view = self.service.view(None).await.expect("view");
         let made = reserve::commands(view.as_ref(), target, &input)?;
-        if late {
-            *self.store.change.lock().expect("the change") = Some(change);
-        } else {
+        if when == When::Commit {
+            *self.store.change.lock().expect("the change") = change;
+        } else if let Some(change) = change {
             self.store.inner.propose(change).await.expect("the change");
         }
         let options = PlanOptions {
@@ -233,6 +297,14 @@ enum Meddle {
     Create,
     Lease(Option<&'static str>),
     Describe,
+    Delete,
+    /// The host that has the address is `dynamic` again.
+    Free,
+    /// The host that has the address becomes a reserved one.
+    Keep,
+    /// The address goes to the other host, which becomes a reserved one; it is made when IPAM does
+    /// not hold it.
+    Give,
 }
 
 impl Meddle {
@@ -254,6 +326,29 @@ impl Meddle {
                 world.write(row).await
             }
             Self::Lease(client) => world.lease(last, client),
+            Self::Delete => {
+                let row = json!({ "kind": "address", "id": id });
+                let row = json!([{ "op": "delete", "args": { "object": row } }]);
+                world.write(row).await
+            }
+            Self::Free => {
+                let mode = json!({ "host": world.hosts[0], "mode": "dynamic" });
+                let mode = json!([{ "op": "set_mode", "args": mode }]);
+                world.write(mode).await
+            }
+            Self::Keep => world.write(world.becomes_reserved(0)).await,
+            Self::Give => {
+                let (mut theirs, port) = (world.becomes_reserved(1), world.ports[1]);
+                let bound = if last == 20 {
+                    patch(json!({ "interface": port }))
+                } else {
+                    let row = json!({ "ip": ip(world.six, last), "interface": port });
+                    json!([{ "op": "create_address", "args": row }])
+                };
+                let all = theirs.as_array_mut().expect("commands");
+                all.extend(bound.as_array().expect("a command").iter().cloned());
+                world.write(theirs).await
+            }
         }
     }
 }
@@ -321,6 +416,123 @@ async fn an_address_that_became_a_reservation_before_the_commit_stays_one() {
         let refused = refused.expect_err("another host's reservation");
         assert_eq!(refused.code_str(), "ipam.plan.stale", "{late}: {refused:?}");
         assert!(!world.written().await);
+    }
+}
+
+/// The refusal of a yes that no longer holds: it names no host, and nothing is written.
+async fn assert_stale(world: &World, refused: Result<Applied, IpamError>, case: &str) {
+    let refused = refused.expect_err(case);
+    assert_eq!(refused.code_str(), "ipam.plan.stale", "{case}: {refused:?}");
+    let said = format!("{:?}", refused.coded());
+    let [nas01, nas02] = world.hosts.map(|host| host.to_string());
+    for name in ["nas0", nas01.as_str(), nas02.as_str()] {
+        assert!(!said.contains(name), "{case}: {said}");
+    }
+    let change = world.store.change.lock().expect("the change").is_none();
+    assert!(change, "{case}: refused before the other writer");
+    assert!(!world.written().await, "{case}");
+}
+
+/// A yes to take the address from the reserved host `nas01` holds as long as that host has it
+/// reserved. At each moment, by the value and by the identifier, for the member alone and beside
+/// the others: the address moves, or another host gets the reservation, as from a second
+/// administrator.
+#[tokio::test]
+async fn a_yes_to_take_a_reservation_is_for_that_host_and_while_it_has_it() {
+    for meddle in [
+        Meddle::Move,
+        Meddle::Unbind,
+        Meddle::Renumber,
+        Meddle::Delete,
+        Meddle::Free,
+        Meddle::Give,
+    ] {
+        for when in MOMENTS {
+            for n in 0..8 {
+                let [six, alone, by_id] = [1, 2, 4].map(|bit| n & bit != 0);
+                // The row by its identifier is still the reservation of the host, and a request that
+                // leaves the address out does not say that it was another one.
+                if matches!(meddle, Meddle::Renumber) && when == When::Read && alone && by_id {
+                    continue;
+                }
+                let world = World::reserved(six).await;
+                let expect = world.saw(20, Some(world.hosts[0]), alone);
+                let change = meddle.batch(&world, 20).await;
+                let case = format!("{meddle:?} {when:?} v6 {six} alone {alone} by id {by_id}");
+                let dev = json!({ "new_host": "dev", "mac": "00:00:5e:00:53:01" });
+                let target = (20, by_id.then_some(world.address));
+                let refused = (world.reserve_for(dev, target, Some(expect), change, when)).await;
+                if matches!(meddle, Meddle::Delete) && when == When::Read && by_id {
+                    let refused = refused.expect_err(&case);
+                    assert_eq!(refused.code_str(), "ipam.object_deleted", "{case}");
+                    assert!(!world.written().await, "{case}");
+                    continue;
+                }
+                assert_stale(&world, refused, &case).await;
+            }
+        }
+    }
+}
+
+/// A yes that saw no reservation takes none that came since, at each moment: the host of the address
+/// became a reserved one, the address went to one, or IPAM got it on one. The host that became
+/// reserved can be the one that the request itself names.
+#[tokio::test]
+async fn a_yes_that_saw_no_reservation_takes_none_that_came_since() {
+    for (last, meddle, heir) in [
+        (20, Meddle::Keep, 0),
+        (20, Meddle::Give, 1),
+        (30, Meddle::Give, 1),
+    ] {
+        for when in MOMENTS {
+            for n in 0..16 {
+                let [six, alone, by_id, own] = [1, 2, 4, 8].map(|bit| n & bit != 0);
+                if by_id && last == 30 {
+                    continue;
+                }
+                let world = World::new(six).await;
+                let expect = world.saw(last, None, alone);
+                let change = meddle.batch(&world, last).await;
+                let case = format!(
+                    "{last} {meddle:?} {when:?} v6 {six} alone {alone} by id {by_id} own {own}"
+                );
+                let mut input = json!({ "mac": "00:00:5e:00:53:01" });
+                if own {
+                    input["host"] = json!(world.hosts[heir]);
+                } else {
+                    input["new_host"] = json!("dev");
+                }
+                let target = (last, by_id.then_some(world.address));
+                let refused = (world.reserve_for(input, target, Some(expect), change, when)).await;
+                assert_stale(&world, refused, &case).await;
+            }
+        }
+    }
+}
+
+/// The yes still holds when the client renews between the plan and the commit: Tenko plans again and
+/// the address goes to the new host. So it does when no reserved host had the address.
+#[tokio::test]
+async fn a_yes_that_still_holds_gives_the_address_over_after_a_renewal() {
+    for n in 0..8 {
+        let [six, alone, reserved] = [1, 2, 4].map(|bit| n & bit != 0);
+        let world = if reserved {
+            World::reserved(six).await
+        } else {
+            World::new(six).await
+        };
+        let case = format!("v6 {six} alone {alone} reserved {reserved}");
+        let expect = world.saw(20, reserved.then_some(world.hosts[0]), alone);
+        let renewed = world.lease(20, Some("00005e005398"));
+        let applied = world.reserve((20, None), Some(expect), renewed, true).await;
+        let applied = applied.expect(&case);
+        assert_eq!(applied.retries, 1, "{case}");
+        let codes: Vec<_> = applied.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert!(
+            codes.contains(&"dhcp.reservation.other_host"),
+            "{case}: {codes:?}"
+        );
+        assert!(world.written().await, "{case}");
     }
 }
 

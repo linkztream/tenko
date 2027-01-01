@@ -19,11 +19,14 @@ use axum::{
 use serde_json::{Value, json};
 use tenko_core::{
     Action, AuthFailure, AuthFlags, AuthStrength, Authenticated, Authenticator, Authorizer,
-    Credentials, Denied, ObjectKind, ObjectRef, Principal, ScopeFilter, SessionId, Timestamp,
-    UserId, auth::AuthFuture,
+    Credentials, Denied, ObjectKind, ObjectRef, Principal, ScopeFilter, SessionId, SystemComponent,
+    Timestamp, UserId,
+    auth::AuthFuture,
+    dhcp::{Scope, tables::SCOPES},
+    ipam::Stamp,
 };
 use tenko_ipam::IpamService;
-use tenko_store::{MemStore, Store};
+use tenko_store::{MemStore, Store, WriteBatch};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -98,6 +101,7 @@ impl Authorizer for Journaled {
 
 struct App {
     router: Router,
+    store: Arc<dyn Store>,
     auth: Arc<OneSession>,
 }
 
@@ -111,11 +115,15 @@ fn app(http: &HttpConfig) -> App {
         authorizer: Some(Arc::new(Journaled)),
         ..AppState::new(Arc::clone(&store))
     };
-    let service = IpamService::with_direct_jobs(store).expect("IPAM service");
+    let service = IpamService::with_direct_jobs(Arc::clone(&store)).expect("IPAM service");
     let router = server::app(state, http, &UiSource::Embedded)
         .expect("application")
         .layer(Extension(service));
-    App { router, auth }
+    App {
+        router,
+        store,
+        auth,
+    }
 }
 
 /// An HTTP configuration whose per-principal limit lets one request through.
@@ -287,5 +295,49 @@ async fn a_stored_answer_is_replayed_to_the_cookie_of_its_scheme_only() {
         assert_eq!(replay.status, 201, "{scheme}: {}", replay.body);
         assert!(replay.replayed(), "{scheme}: replayed");
         assert_eq!(replay.body, first.body);
+    }
+}
+
+/// A reservation that took its address from another reserved host does not hold a second time: sent
+/// again after a lost answer, it gets the first answer by its key, and without a key the refusal.
+#[tokio::test]
+async fn a_reservation_sent_again_gets_its_first_answer_by_its_key_alone() {
+    let app = app(&HttpConfig::default());
+    let (valid, _) = names("https");
+    let post = async |path: &str, key: Option<&str>, body: Value| {
+        app.send("https", "POST", path, valid, key, Some(&body))
+            .await
+    };
+    let prefix = post("/prefixes", None, json!({ "cidr": "192.0.2.0/24" })).await;
+    let prefix = &prefix.body["item"]["id"];
+    let now = Timestamp::now();
+    let system = Principal::system(SystemComponent::Dhcp);
+    let stamp = Stamp::new(now, system.clone());
+    let scope = json!({ "prefix": prefix, "enabled": false, "created": stamp, "updated": stamp });
+    let scope: Scope = serde_json::from_value(scope).expect("a scope");
+    let mut batch = WriteBatch::new(system, now);
+    batch
+        .put_typed(&SCOPES, &scope.prefix, &scope)
+        .expect("a row");
+    app.store.propose(batch).await.expect("the scope");
+
+    let reserve = "/addresses/reserve";
+    let old = json!({ "ip": "192.0.2.20", "new_host": "nas01", "mac": "00:00:5e:00:53:01" });
+    let old = post(reserve, None, old).await;
+    let yes = json!({
+        "ip": "192.0.2.20", "new_host": "nas02", "mac": "00:00:5e:00:53:02",
+        "expect": { "reserved_for": old.body["host"]["id"] }
+    });
+    let first = post(reserve, Some("r1"), yes.clone()).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert!(!first.replayed());
+    let again = post(reserve, Some("r1"), yes.clone()).await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert!(again.replayed());
+    assert_eq!(again.body, first.body);
+    for key in [Some("r2"), None] {
+        let refused = post(reserve, key, yes.clone()).await;
+        assert_eq!(refused.status, 409, "{key:?}: {}", refused.body);
+        assert_eq!(refused.body["code"], "ipam.plan.stale", "{key:?}");
     }
 }

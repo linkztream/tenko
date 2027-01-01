@@ -401,8 +401,13 @@ impl Lab {
         .await;
     }
 
-    /// A person without global roles, signed in, with `role` over `scope`.
+    /// A person without global roles, signed in, an operator over `scope`.
     async fn person(&self, name: &str, scope: Value) -> String {
+        self.person_as(name, "operator", scope).await
+    }
+
+    /// A person without global roles, signed in, with `role` over `scope`.
+    async fn person_as(&self, name: &str, role: &str, scope: Value) -> String {
         let user = self.harness.create_user(&self.admin, name, PIN, &[]).await;
         let id = user["id"].as_str().expect("an id").to_owned();
         let reply = self
@@ -410,7 +415,7 @@ impl Lab {
                 "POST",
                 "/access/grants",
                 Cookie(&self.admin),
-                Some(&json!({ "subject": id, "role": "operator", "scope": scope, "delegable": false })),
+                Some(&json!({ "subject": id, "role": role, "scope": scope, "delegable": false })),
             )
             .await;
         reply.assert_status(201);
@@ -2129,6 +2134,86 @@ async fn a_reservation_that_expects_another_state_is_told_no_name_of_it() {
                 }
                 assert!(reply.text.contains(told), "{path}: {}", reply.text);
             }
+        }
+    }
+}
+
+/// [`guest_host`] with the host at site B as a reserved one: its address is its reservation.
+async fn guest_reservation() -> (Lab, [(String, Value); 2]) {
+    let (lab, _, cases) = guest_host().await;
+    let host = format!("/hosts/{}", lab.id("host_guest"));
+    let mode = json!({ "mode": "reserved" });
+    let mode = (lab.call("PATCH", &host, Cookie(&lab.admin), Some(&mode))).await;
+    mode.assert_status(200);
+    (lab, cases)
+}
+
+/// Issue 270: who names a host in `expect.reserved_for` that it may not change is refused before
+/// anything is read. The answer is the same for the host that has the address reserved, for another
+/// one and for one that does not exist, and of the host it holds the identifier that was sent.
+#[tokio::test]
+async fn a_yes_that_names_a_host_outside_the_scope_learns_nothing_of_it() {
+    let (lab, cases) = guest_reservation().await;
+    let site = json!({ "kind": "site", "value": { "id": lab.id("site_a"), "subtree": true } });
+    let reader = lab.person_as("site-reader", "viewer", site).await;
+    let missing = Uuid::now_v7().to_string();
+    for (who, code) in [
+        (&lab.site_op, "auth.out_of_scope"),
+        (&reader, "auth.forbidden"),
+    ] {
+        for (path, body) in &cases {
+            for query in ["?dry_run=true", ""] {
+                let path = format!("{path}{query}");
+                let mut answers = BTreeSet::new();
+                for host in [&lab.id("host_guest"), &lab.id("host_out"), &missing] {
+                    let mut body = body.clone();
+                    body["expect"] = json!({ "reserved_for": host });
+                    let reply = lab.call("POST", &path, Cookie(who), Some(&body)).await;
+                    reply.assert_problem(403, code);
+                    for mark in ["guest-host", "foreign-host", "00:5e", "5e0053"] {
+                        assert!(!reply.text.contains(mark), "{path}: {}", reply.text);
+                    }
+                    answers.insert(normalized(&reply, std::slice::from_ref(host)));
+                }
+                assert_eq!(answers.len(), 1, "{path}: {answers:#?}");
+            }
+        }
+    }
+}
+
+/// Issue 270: the operator of a network may take a reserved address from a host that keeps another
+/// one there. The last one it may not, as without the yes: the host would leave the network. That
+/// answer does not name the host.
+#[tokio::test]
+async fn a_yes_takes_no_last_address_of_a_host_from_the_network_of_the_operator() {
+    let (lab, cases) = guest_reservation().await;
+    let yes = |body: &Value| {
+        let mut body = body.clone();
+        body["expect"] = json!({ "reserved_for": lab.id("host_guest") });
+        body
+    };
+    for (path, body) in &cases {
+        let path = format!("{path}?dry_run=true");
+        let reply = lab
+            .call("POST", &path, Cookie(&lab.prefix_op), Some(&yes(body)))
+            .await;
+        reply.assert_status(200);
+        let warning = &reply.body["warnings"][0];
+        assert_eq!(warning["code"], "dhcp.reservation.other_host");
+        assert_eq!(warning["params"]["host"], "guest-host");
+    }
+    let kept = format!("/addresses/{}", lab.id("address_kept"));
+    lab.call("DELETE", &kept, Cookie(&lab.admin), None)
+        .await
+        .assert_status(200);
+    for (path, body) in &cases {
+        for query in ["?dry_run=true", ""] {
+            let path = format!("{path}{query}");
+            let reply = lab
+                .call("POST", &path, Cookie(&lab.prefix_op), Some(&yes(body)))
+                .await;
+            reply.assert_problem(403, "auth.out_of_scope");
+            assert!(!reply.text.contains("guest-host"), "{path}: {}", reply.text);
         }
     }
 }

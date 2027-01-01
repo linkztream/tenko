@@ -66,6 +66,32 @@ describe("reserving an address", () => {
     expect(err.params.address).toBe("192.0.2.41");
   });
 
+  it("gives a reserved address to another host when the request names the one that has it, on both routes", async () => {
+    const id = ADDRESS_IDS["192.0.2.41"] as string;
+    const old = HOST_IDS["thermostat-1"] as string;
+    const body = { new_host: "thermostat-2", mac: "02:00:5e:10:00:41" };
+    const before = audit.records.length;
+    const send = [
+      (expect: object, dryRun: boolean) => reserve(id, { ...body, expect }, dryRun),
+      (expect: object, dryRun: boolean) => api.post("/api/v1/addresses/reserve", { query: dryRun ? { dry_run: true } : undefined, body: { ...body, ip: "192.0.2.41", expect } as never }),
+    ];
+    for (const post of send) {
+      for (const dryRun of [true, false]) {
+        expect((await refusal(() => post({ address: "192.0.2.41" }, dryRun))).code).toBe("dhcp.reservation.conflict");
+        for (const wrong of [null, HOST_IDS["printer-1"]]) expect((await refusal(() => post({ reserved_for: wrong }, dryRun))).code).toBe("ipam.plan.stale");
+      }
+      const { warnings } = await post({ reserved_for: old }, true);
+      expect(warnings.map((w) => [w.code, w.params, w.requires_ack])).toEqual([["dhcp.reservation.other_host", { ip: "192.0.2.41", host: "thermostat-1" }, false]]);
+    }
+    expect(audit.records).toHaveLength(before);
+    const row = ipamState().data.address.get(id)!;
+    const given = await reserve(id, { ...body, expect: { reserved_for: old } });
+    expect(given.address).toMatchObject({ id, interface: given.interface?.id, dns_name: row.dns_name });
+    expect(ipamState().data.host.get(old)?.mode).toBe("reserved");
+    // The same yes a second time: the address is the new host's.
+    expect((await refusal(() => reserve(id, { ...body, expect: { reserved_for: old } }))).code).toBe("ipam.plan.stale");
+  });
+
   it("warns that it takes the address from another host, and of none when no other host has it", async () => {
     const id = ADDRESS_IDS["192.0.2.30"] as string;
     const body = { new_host: "scanner-1", mac: "02:00:5e:10:00:30" };
@@ -83,7 +109,7 @@ describe("reserving an address", () => {
     const id = ADDRESS_IDS["192.0.2.30"] as string;
     grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
     const on = ipamState().data.address.get(id)?.interface ?? null;
-    const now = { address: "192.0.2.30", interface: on, leased_to: "0100005e005377" };
+    const now = { address: "192.0.2.30", interface: on, leased_to: "0100005e005377", reserved_for: null };
     const body = { new_host: "scanner-1", mac: "02:00:5e:10:00:30" };
     const send = [
       (expect: object, dryRun: boolean) => reserve(id, { ...body, expect }, dryRun),
@@ -91,7 +117,7 @@ describe("reserving an address", () => {
     ];
     for (const post of send) {
       for (const dryRun of [true, false]) {
-        for (const wrong of [{ address: null }, { address: "192.0.2.50" }, { interface: null }, { leased_to: null }, { leased_to: "" }, { leased_to: "0100005e005378" }]) {
+        for (const wrong of [{ address: null }, { address: "192.0.2.50" }, { interface: null }, { leased_to: null }, { leased_to: "" }, { leased_to: "0100005e005378" }, { reserved_for: HOST_IDS["printer-1"] }]) {
           const err = await refusal(() => post({ ...now, ...wrong }, dryRun));
           expect([err.status, err.code], JSON.stringify(wrong)).toEqual([409, "ipam.plan.stale"]);
         }

@@ -1059,3 +1059,308 @@ async fn what_the_caller_does_not_say_is_not_compared() {
         assert_stale(&api.post(&path, &body).await, &body.to_string());
     }
 }
+
+// ----- a reserved address is given to another host after a yes (issue 270) ---------------------
+
+/// Both families: the network, and what its addresses begin with.
+const NETS: [(&str, &str); 2] = [
+    ("192.0.2.0/24", "192.0.2."),
+    ("2001:db8:1::/64", "2001:db8:1::"),
+];
+
+/// A network with a scope and `nas90`, which has the address `20` reserved for the device `…90`.
+/// With them the host, its interface and the address, whose row has everything a person writes.
+async fn reserved_at_20(net: &str, base: &str) -> (Api, PrefixId, [String; 3]) {
+    let api = Api::new();
+    let prefix = api.make_prefix(None, net).await;
+    add_scope(&api, prefix).await;
+    let owner = json!({ "key": "owner", "kind": { "type": "text" }, "applies_to": ["address"] });
+    let owner = json!([{ "op": "create_custom_field", "args": owner }]);
+    api.run(serde_json::from_value(owner).expect("a command"))
+        .await;
+    let port = json!({ "name": "lan", "mac": "00:00:5e:00:53:90" });
+    let (old, on) = host(&api, "nas90", "reserved", &port).await;
+    let row = json!({
+        "ip": format!("{base}20"), "interface": on, "dns_name": "files.example.test",
+        "description": "the file server", "tags": ["infra"],
+        "custom": { "owner": { "type": "text", "value": "ops" } }
+    });
+    let id = address(&api, &row).await;
+    (api, prefix, [old, on, id])
+}
+
+/// Sends `body` by the identifier and by the value, as a dry run and as a write: `check` judges each
+/// answer, and nothing is written.
+async fn refused(api: &Api, ip: &str, id: &str, body: &Value, check: impl Fn(&Reply, &str)) {
+    let before = audit_count(api).await;
+    for id in [Some(id), None] {
+        let (path, body) = request(ip, id, body);
+        for query in ["?dry_run=true", ""] {
+            let path = format!("{path}{query}");
+            check(
+                &api.post(&path, &body).await,
+                &format!("{path} {}", body["expect"]),
+            );
+        }
+    }
+    assert_eq!(audit_count(api).await, before, "{body}");
+}
+
+/// What the last audit record says that the caller expected, as it was written.
+async fn recorded(api: &Api) -> String {
+    let record = audit(api).await.pop().expect("a record");
+    assert_eq!(record.draft.action.as_str(), "ipam.address.reserve");
+    let said = record.draft.details.context.get("expect");
+    said.expect("what the caller expected").clone()
+}
+
+/// The row of the address moves as it is to the new host, in one batch with one record that holds
+/// the yes. The old host keeps its mode, its interface and its other address. The plan warns of the
+/// old host and of the lease of its device, and asks for no acknowledgment of the host.
+#[tokio::test]
+async fn a_yes_that_names_the_reserved_host_gives_its_address_to_another_one() {
+    for (net, base) in NETS {
+        for (by_value, new) in [(false, true), (true, false)] {
+            let (api, prefix, [old, on, id]) = reserved_at_20(net, base).await;
+            let ip = format!("{base}20");
+            let kept = json!({ "ip": format!("{base}21"), "interface": on });
+            let kept = address(&api, &kept).await;
+            lease_at(&api, prefix, &ip, "00005e005390", "active").await;
+            let mut body = json!({
+                "mac": "00:00:5e:00:53:91", "expect": { "reserved_for": old }
+            });
+            if new {
+                body["new_host"] = json!("nas91");
+            } else {
+                let there = json!({ "name": "lan" });
+                body["host"] = json!(host(&api, "nas91", "static", &there).await.0);
+                let tag = if base.contains(':') { "00030001" } else { "" };
+                let client = format!("{tag}00005e005390");
+                body["expect"] = json!({
+                    "address": ip, "interface": on, "leased_to": client, "reserved_for": old
+                });
+            }
+            let (path, body) = request(&ip, (!by_value).then_some(&id), &body);
+            let row = format!("/addresses/{id}");
+            let was = api.get(&row).await.body;
+            let others = [
+                format!("/hosts/{old}"),
+                format!("/interfaces/{on}"),
+                format!("/addresses/{kept}"),
+            ];
+            let mut before = Vec::new();
+            for path in &others {
+                before.push(api.get(path).await.body);
+            }
+            let records = audit_count(&api).await;
+
+            let check = |reply: &Reply, case: &str| {
+                let told = other_host(reply);
+                assert_eq!(told.len(), 1, "{case}: {}", reply.body);
+                let params = json!({ "ip": ip, "host": "nas90" });
+                assert_eq!(told[0]["params"], params, "{case}");
+                assert_eq!(told[0]["requires_ack"], false, "{case}");
+                let warnings = reply.body["warnings"].as_array().expect("warnings");
+                // IPAM warns beside them of every reserved host that has no DUID for IPv6.
+                let missing = Some("ipam.host.reservation_identifier");
+                let mut codes: Vec<_> = warnings.iter().map(|w| w["code"].as_str()).collect();
+                codes.retain(|code| *code != missing);
+                codes.sort_unstable();
+                let both = ["dhcp.reservation.leased", "dhcp.reservation.other_host"];
+                assert_eq!(codes, both.map(Some), "{case}");
+                assert_eq!(reply.body["host"]["name"], "nas91", "{case}");
+                assert_eq!(reply.body["host"]["mode"], "reserved", "{case}");
+            };
+            let dry = api.post(&format!("{path}?dry_run=true"), &body).await;
+            check(&dry, &format!("dry run {body}"));
+            assert_eq!(audit_count(&api).await, records);
+            assert_eq!(api.get(&row).await.body, was);
+
+            let reply = api.post(&path, &body).await;
+            check(&reply, &format!("write {body}"));
+            let revision = &reply.body["revision"];
+            for object in ["host", "interface", "address"] {
+                let meta = &reply.body[object]["meta"];
+                assert_eq!(meta["revision"], *revision, "{object}");
+            }
+            assert_eq!(audit_count(&api).await, records + 1);
+            let said: Value = serde_json::from_str(&recorded(&api).await).expect("JSON");
+            assert_eq!(said, body["expect"]);
+
+            // The row is the same one on another interface.
+            let mut now = api.get(&row).await.body;
+            assert_eq!(now["interface"], reply.body["interface"]["id"]);
+            assert_ne!(now["interface"], was["interface"]);
+            now["interface"] = was["interface"].clone();
+            for stamp in ["revision", "updated"] {
+                now["meta"][stamp] = was["meta"][stamp].clone();
+            }
+            assert_eq!(now, was);
+            for (path, before) in others.iter().zip(&before) {
+                assert_eq!(api.get(path).await.body, *before, "{path}");
+            }
+        }
+    }
+}
+
+/// Of two administrators the second is refused, and so is the first one's request when it comes
+/// again. So is a yes to take the address from a host that is not a reserved one any longer, or that
+/// does not have the address. An address that was deleted answers by its identifier as before.
+#[tokio::test]
+async fn a_yes_to_take_an_address_from_a_host_that_has_it_no_longer_is_stale() {
+    for (net, base) in NETS {
+        let ip = format!("{base}20");
+        let yes = |name: &str, old: &str| {
+            json!({
+                "new_host": name, "mac": "00:00:5e:00:53:91", "expect": { "reserved_for": old }
+            })
+        };
+        let (api, _, [old, _, id]) = reserved_at_20(net, base).await;
+        let first = yes("nas91", &old);
+        let (path, sent) = request(&ip, Some(&id), &first);
+        api.post(&path, &sent).await.assert_json(200);
+        for again in [first, yes("nas92", &old)] {
+            refused(&api, &ip, &id, &again, assert_stale).await;
+        }
+
+        let (api, _, [old, _, id]) = reserved_at_20(net, base).await;
+        let mode = json!({ "mode": "static" });
+        let mode = api.patch(&format!("/hosts/{old}"), None, &mode).await;
+        mode.assert_json(200);
+        refused(&api, &ip, &id, &yes("nas91", &old), assert_stale).await;
+
+        let (api, _, [old, _, id]) = reserved_at_20(net, base).await;
+        let row = format!("/addresses/{id}");
+        let off = api.patch(&row, None, &json!({ "interface": null })).await;
+        off.assert_json(200);
+        refused(&api, &ip, &id, &yes("nas91", &old), assert_stale).await;
+        // Without a host the request means the one of the address, which has none now.
+        let mut own = yes("nas91", &old);
+        own.as_object_mut().expect("a body").remove("new_host");
+        refused(&api, &ip, &id, &own, assert_stale).await;
+
+        api.delete(&row, None).await.assert_json(200);
+        let gone = |reply: &Reply, case: &str| {
+            if case.contains(&id) {
+                reply.assert_problem(409, "ipam.object_deleted");
+            } else {
+                assert_stale(reply, case);
+            }
+        };
+        refused(&api, &ip, &id, &yes("nas91", &old), gone).await;
+    }
+}
+
+/// A caller who saw no reservation is told that the address changed, and not whose reservation it is:
+/// for a new host, and also when the reserved host is the one that the request names.
+#[tokio::test]
+async fn a_yes_that_saw_no_reserved_host_is_stale_where_one_has_the_address() {
+    for (net, base) in NETS {
+        let (api, _, [old, _, id]) = reserved_at_20(net, base).await;
+        for who in [json!({ "new_host": "nas91" }), json!({ "host": old })] {
+            let mut body = who;
+            body["mac"] = json!("00:00:5e:00:53:91");
+            body["expect"] = json!({ "reserved_for": null });
+            refused(&api, &format!("{base}20"), &id, &body, assert_stale).await;
+        }
+    }
+}
+
+/// Where no reserved host has the address, a caller who says so is answered as one who says nothing:
+/// for an address that IPAM does not hold, one on no interface and one of a host of another mode.
+/// The record holds what was said, and nothing of what was not.
+#[tokio::test]
+async fn a_yes_that_saw_no_reserved_host_holds_where_none_has_the_address() {
+    for (net, base) in NETS {
+        let api = Api::new();
+        let prefix = api.make_prefix(None, net).await;
+        add_scope(&api, prefix).await;
+        let port = json!({ "name": "lan" });
+        let (_, on) = host(&api, "nas90", "static", &port).await;
+        let mut n = 20;
+        for (held, on) in [(false, None), (true, None), (true, Some(&on))] {
+            for by_value in [true, false] {
+                for (expect, said) in [
+                    (json!({ "reserved_for": null }), r#"{"reserved_for":null}"#),
+                    (json!({ "leased_to": null }), r#"{"leased_to":null}"#),
+                ] {
+                    if !held && !by_value {
+                        continue;
+                    }
+                    n += 1;
+                    let (ip, mut id) = (format!("{base}{n}"), None);
+                    if held {
+                        id = Some(address(&api, &json!({ "ip": ip, "interface": on })).await);
+                    }
+                    let new = json!({
+                        "new_host": format!("dev{n}"), "mac": format!("00:00:5e:00:53:{n}")
+                    });
+                    let (path, mut body) = request(&ip, id.as_deref().filter(|_| !by_value), &new);
+                    let dry = format!("{path}?dry_run=true");
+                    let plain = api.post(&dry, &body).await;
+                    body["expect"] = expect;
+                    for path in [&dry, &path] {
+                        let reply = api.post(path, &body).await;
+                        assert_eq!(told(&reply), told(&plain), "{path} {body}");
+                    }
+                    assert_eq!(recorded(&api).await, said, "{path} {body}");
+                }
+            }
+        }
+    }
+}
+
+/// A host's own reservation, named by the caller, is no other host's: the request is answered as one
+/// that does not name it, when it changes the device and when the reservation is in place.
+#[tokio::test]
+async fn a_host_that_has_the_address_reserved_itself_is_answered_as_before() {
+    for (net, base) in NETS {
+        for by_value in [false, true] {
+            let (api, _, [own, _, id]) = reserved_at_20(net, base).await;
+            let ip = format!("{base}20");
+            for (mac, unchanged) in [("00:00:5e:00:53:90", true), ("00:00:5e:00:53:91", false)] {
+                let plain = json!({ "host": own, "mac": mac });
+                let (path, mut body) = request(&ip, (!by_value).then_some(&id), &plain);
+                let dry = format!("{path}?dry_run=true");
+                let plain = api.post(&dry, &body).await;
+                body["expect"] = json!({ "reserved_for": own });
+                for path in [&dry, &path] {
+                    let reply = api.post(path, &body).await;
+                    assert_eq!(told(&reply), told(&plain), "{path} {body}");
+                    assert_eq!(other_host(&reply), [&Value::Null; 0], "{path} {body}");
+                    assert_eq!(reply.body["unchanged"], unchanged, "{path} {body}");
+                }
+            }
+        }
+    }
+}
+
+/// The yes covers the address and not the device: when another reserved host presents the same client
+/// identity in the network, a third one or the old host at its other address, the request is refused
+/// for that client.
+#[tokio::test]
+async fn a_yes_gives_no_address_to_a_device_that_is_reserved_on_another_host() {
+    for (net, base) in NETS {
+        for third in [true, false] {
+            let (api, _, [old, on, id]) = reserved_at_20(net, base).await;
+            let (mut holder, mut at, mut mac) = (old.clone(), on, "00:00:5e:00:53:90");
+            if third {
+                mac = "00:00:5e:00:53:91";
+                let port = json!({ "name": "lan", "mac": mac });
+                (holder, at) = host(&api, "nas92", "reserved", &port).await;
+            }
+            address(&api, &json!({ "ip": format!("{base}21"), "interface": at })).await;
+            let body = json!({
+                "new_host": "nas91", "mac": mac, "expect": { "reserved_for": old }
+            });
+            let conflict = |reply: &Reply, case: &str| {
+                reply.assert_problem(409, "dhcp.reservation.conflict");
+                let params = &reply.body["params"];
+                let hosts = params["hosts"].as_str().expect("the hosts");
+                assert!(params["client"].is_string(), "{case}: {params}");
+                assert!(hosts.contains(&holder), "{case}: {params}");
+            };
+            refused(&api, &format!("{base}20"), &id, &body, conflict).await;
+        }
+    }
+}

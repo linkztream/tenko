@@ -184,14 +184,15 @@ function commandsOf(addressId: string | null, body: Json): Planned {
   const vrf = address?.vrf ?? text(body, "vrf") ?? defaultVrf();
   const lease = dhcpLeaseState().leases.find((l) => l.vrf === vrf && holds(l) && sameAddr(l.addr, ip));
   const client = lease?.state === "abandoned" ? "" : (lease?.client?.client_id ?? lease?.client?.chaddr ?? lease?.duid ?? null);
-  const now: Json = { address: address?.ip ?? null, interface: address?.interface ?? null, leased_to: client };
+  const bound = address?.interface ? live(data.interface.get(address.interface)) : undefined;
+  const boundHost = bound ? live(data.host.get(bound.host)) : undefined;
+  const reservedFor = boundHost?.mode === "reserved" ? boundHost.id : null;
+  const now: Json = { address: address?.ip ?? null, interface: address?.interface ?? null, leased_to: client, reserved_for: reservedFor };
   for (const [name, seen] of Object.entries((body.expect ?? {}) as Json)) {
     if (!(name in now)) throw new Problem("sys.invalid_request", { status: 400, detail: `unknown field \`${name}\``, params: { part: "body" } });
     if (now[name] !== seen) throw new Problem("ipam.plan.stale", { status: 409, detail: `${ip} or its lease changed since the plan was made; preview again` });
   }
 
-  const bound = address?.interface ? live(data.interface.get(address.interface)) : undefined;
-  const boundHost = bound ? live(data.host.get(bound.host)) : undefined;
   let host: Host | undefined;
   if (hostId) {
     host = live(data.host.get(hostId));
@@ -200,7 +201,8 @@ function commandsOf(addressId: string | null, body: Json): Planned {
     host = boundHost;
     if (!host) throw invalid("host", "the address belongs to no host; name a host or a new one");
   }
-  if (boundHost && boundHost.mode === "reserved" && boundHost.id !== host?.id) {
+  const named = isJson(body.expect) && "reserved_for" in body.expect;
+  if (boundHost && reservedFor && !named && boundHost.id !== host?.id) {
     throw new Problem("dhcp.reservation.conflict", { status: 409, detail: `${ip} is already the reservation of host ${boundHost.name}`, params: { address: ip, hosts: boundHost.id } });
   }
   let iface: Interface | undefined;
