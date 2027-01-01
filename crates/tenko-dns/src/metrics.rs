@@ -168,7 +168,7 @@ pub const RECURSION_SUBQUERIES: Desc = Desc {
 };
 
 /// Exchanges with authorities, by transport (`udp`, `tcp`) and outcome (`ok`,
-/// `referral`, `lame`, `timeout`, `unreachable`, `malformed`, `tc`, `badcookie`).
+/// `referral`, `lame`, `timeout`, `unreachable`, `malformed`, `tc`, `badcookie`, `no_cookie`).
 pub const AUTHORITY_QUERIES: Desc = Desc::counter(
     "tenko_dns_authority_queries",
     "DNS queries sent to authoritative servers",
@@ -176,7 +176,7 @@ pub const AUTHORITY_QUERIES: Desc = Desc::counter(
 .labels(&["transport", "outcome"]);
 
 /// The `outcome` values of [`AUTHORITY_QUERIES`].
-pub const AUTHORITY_OUTCOMES: [&str; 8] = [
+pub const AUTHORITY_OUTCOMES: [&str; 9] = [
     "ok",
     "referral",
     "lame",
@@ -185,6 +185,7 @@ pub const AUTHORITY_OUTCOMES: [&str; 8] = [
     "malformed",
     "tc",
     "badcookie",
+    "no_cookie",
 ];
 
 /// Round-trip time of answered exchanges with authorities: one histogram, the figures
@@ -294,8 +295,8 @@ pub static RECURSION_LATENCY: Histogram = Histogram::new(RECURSION_DURATION);
 /// [`RECURSION_SUBQUERIES`].
 pub static RECURSION_SUBQUERY_HISTOGRAM: Histogram = Histogram::new(RECURSION_SUBQUERIES);
 
-/// [`AUTHORITY_QUERIES`] by transport and outcome: the transport's index times eight plus
-/// the outcome's index in [`AUTHORITY_OUTCOMES`] ([`authority_index`]).
+/// [`AUTHORITY_QUERIES`] by transport and outcome: the transport's index times the
+/// number of outcomes plus the outcome's index in [`AUTHORITY_OUTCOMES`] ([`authority_index`]).
 pub static AUTHORITY_QUERY_COUNTER: CounterVec = CounterVec::fixed(
     AUTHORITY_QUERIES,
     &[
@@ -307,6 +308,7 @@ pub static AUTHORITY_QUERY_COUNTER: CounterVec = CounterVec::fixed(
         &["udp", "malformed"],
         &["udp", "tc"],
         &["udp", "badcookie"],
+        &["udp", "no_cookie"],
         &["tcp", "ok"],
         &["tcp", "referral"],
         &["tcp", "lame"],
@@ -315,6 +317,7 @@ pub static AUTHORITY_QUERY_COUNTER: CounterVec = CounterVec::fixed(
         &["tcp", "malformed"],
         &["tcp", "tc"],
         &["tcp", "badcookie"],
+        &["tcp", "no_cookie"],
     ],
 );
 
@@ -323,7 +326,7 @@ pub fn authority_index(tcp: bool, outcome: &str) -> Option<u16> {
     let at = AUTHORITY_OUTCOMES
         .iter()
         .position(|known| *known == outcome)?;
-    u16::try_from(at + if tcp { 8 } else { 0 }).ok()
+    u16::try_from(at + if tcp { AUTHORITY_OUTCOMES.len() } else { 0 }).ok()
 }
 
 /// [`AUTHORITY_RTT`], in microseconds.

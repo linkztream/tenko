@@ -949,7 +949,7 @@ impl<A: Authority> Engine<A> {
                 mix_case: false,
                 client_cookie: Some(self.client_cookie(address)),
                 server_cookie: state.cookie,
-                sends_cookies: state.sends_cookies,
+                sends_cookies: state.sends_cookies_over_udp(),
                 fresh_port: self.settings.fresh_port,
                 deadline: now + timeout,
                 clock: now + 2 * timeout,
@@ -2021,7 +2021,7 @@ impl<A: Authority> Engine<A> {
             sends_cookies: if work.cookie_optional.contains(&address) {
                 Some(false)
             } else {
-                state.sends_cookies
+                state.sends_cookies_over_udp()
             },
             fresh_port: self.settings.fresh_port,
             deadline,
@@ -2095,6 +2095,9 @@ impl<A: Authority> Engine<A> {
             if exchange.cookie_refused {
                 self.count_authority(query.tcp, "badcookie");
             }
+            if exchange.cookie_missing {
+                self.count_authority(false, "no_cookie");
+            }
         }
         let cookie = exchange.server_cookie;
         let (edns, edns_retried) = (exchange.edns, exchange.edns_retried);
@@ -2119,6 +2122,7 @@ impl<A: Authority> Engine<A> {
             if cookie.is_some() || none_over_tcp {
                 state.sends_cookies = Some(cookie.is_some());
             }
+            state.cookie_over_udp |= exchange.cookie_over_udp;
             if tcp_only {
                 state.tcp_only = true;
             }
@@ -2141,6 +2145,7 @@ impl<A: Authority> Engine<A> {
         let now = Instant::now();
         self.count_authority(tcp, error.outcome());
         if *error == AuthorityError::Malformed("no cookie") {
+            self.count_authority(false, "no_cookie");
             // The server answered: no failure, but it counts as one that sends no cookies.
             self.infra.update_server(address, now, &mut |state| {
                 state.sends_cookies = Some(false);

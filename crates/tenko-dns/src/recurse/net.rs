@@ -22,11 +22,23 @@
 //!   one the resolution's clock ends it, after a missing one half of what that has left.
 //! - **Cookies**: an answer to a query with a client cookie whose cookie option carries
 //!   another client cookie is not ours (RFC 7873 section 5.3): ignored on UDP, malformed on
-//!   TCP. From a server that is known to send cookies, or to a query that carried a server
-//!   cookie, a UDP answer without one is not used (the same section): the question goes
+//!   TCP. From a server that is known to send cookies over UDP, or after a BADCOOKIE that
+//!   brought one, a UDP answer without one is not used (the same section): the question goes
 //!   over TCP, whose NOERROR or NXDOMAIN is the answer. Any other end is
 //!   [`AuthorityError::Malformed`] `"no cookie"`, and the engine asks once more with
 //!   [`AuthorityQuery::sends_cookies`] `Some(false)`.
+//!
+//! What the engine knows about the cookies of a server, and what an answer makes of it. Some
+//! servers send cookies over TCP alone, so a cookie over TCP never makes one due over UDP:
+//!
+//! | Known | One is due over UDP | A cookie over UDP | A cookie over TCP | TCP without one, or `"no cookie"` |
+//! |---|---|---|---|---|
+//! | nothing | after a BADCOOKIE with one | over UDP | over TCP alone | none |
+//! | over TCP alone | after a BADCOOKIE with one | over UDP | no change | none |
+//! | over UDP | yes | no change | no change | none |
+//! | none | no | over UDP | over UDP if it ever sent one there, else over TCP alone | no change |
+//!
+//! A UDP answer without a cookie changes nothing: that one can be forged.
 
 use std::{sync::Arc, time::Instant};
 
@@ -326,6 +338,7 @@ impl NetAuthority {
         let mut tcp = query.tcp;
         let mut truncated = false;
         let mut server_cookie = query.server_cookie;
+        let mut cookie_over_udp = false;
         let mut refusals = 0u8;
         let mut edns_retried = false;
         let mut held = None;
@@ -360,10 +373,11 @@ impl NetAuthority {
             } else {
                 let got = self.udp(query, &sent, answer, &mut held).await?;
                 truncated = matches!(got, Got::Truncated);
-                *missing = !truncated
-                    && edns
-                    && query.sends_cookies.unwrap_or(server_cookie.is_some())
-                    && answer_cookie(answer, query.client_cookie) == Ok(None);
+                let carried =
+                    edns && matches!(answer_cookie(answer, query.client_cookie), Ok(Some(_)));
+                cookie_over_udp |= carried;
+                *missing =
+                    !truncated && edns && query.sends_cookies.unwrap_or(refusals > 0) && !carried;
                 if truncated || *missing {
                     if last {
                         return Err(AuthorityError::Malformed("truncated to the last query"));
@@ -407,6 +421,8 @@ impl NetAuthority {
                 rtt,
                 server_cookie: cookie,
                 cookie_refused: refusals > 0 && query.server_cookie.is_some(),
+                cookie_over_udp,
+                cookie_missing: *missing,
             });
         }
     }

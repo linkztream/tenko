@@ -274,9 +274,10 @@ pub struct ServerState {
     /// The server cookie it last sent.
     pub cookie: Option<ServerCookie>,
     /// Whether it sends cookies, once an answer with one, or TCP without one, has shown it:
-    /// outlives a `cookie` that a failed exchange drops. From one that does, a UDP answer
-    /// without a cookie is not used; from one that does not it is, also after a BADCOOKIE.
+    /// outlives a `cookie` that a failed exchange drops.
     pub sends_cookies: Option<bool>,
+    /// A UDP answer from it has carried a cookie. Some servers send them over TCP alone.
+    pub cookie_over_udp: bool,
     /// The zones it is lame for, each until a time.
     pub lame: LameZones,
     /// Unwanted answers in the current hour (recursion plan section 2.1).
@@ -288,6 +289,13 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// What its cookies make of a UDP answer without one, for
+    /// [`super::AuthorityQuery::sends_cookies`].
+    pub fn sends_cookies_over_udp(&self) -> Option<bool> {
+        self.sends_cookies
+            .filter(|sends| !sends || self.cookie_over_udp)
+    }
+
     /// A server nothing is known about.
     pub fn unknown(address: IpAddr) -> Self {
         Self {
@@ -296,6 +304,7 @@ impl ServerState {
             tcp_only: false,
             cookie: None,
             sends_cookies: None,
+            cookie_over_udp: false,
             lame: LameZones::default(),
             unwanted: 0,
             unreachable_until: None,

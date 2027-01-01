@@ -193,7 +193,7 @@ The recursive resolver ([dns-resolver.md](dns-resolver.md) and [dnssec.md](dnsse
 | `tenko_dns_recursion_duration_seconds` | histogram | | Time from the hand-off to the answer of a recursed query |
 | `tenko_dns_recursion_subqueries` | histogram | | Queries sent to authorities per recursed query (buckets 1 to 32, the work budget) |
 | `tenko_dns_recursion_unwanted_total` | counter | | Answers on the socket of a query to an authority that matched no outstanding query |
-| `tenko_dns_authority_queries_total` | counter | `transport`, `outcome` | Exchanges with authoritative servers, by transport (`udp`, `tcp`) and outcome (`ok`, `referral`, `lame`, `timeout`, `unreachable`, `malformed`, `tc`, `badcookie`) |
+| `tenko_dns_authority_queries_total` | counter | `transport`, `outcome` | Exchanges with authoritative servers, by transport (`udp`, `tcp`) and outcome (`ok`, `referral`, `lame`, `timeout`, `unreachable`, `malformed`, `tc`, `badcookie`, `no_cookie`); `tc` and `no_cookie` are UDP answers that were followed over TCP, counted beside the outcome of the exchange |
 | `tenko_dns_authority_rtt_seconds` | histogram | | Round-trip time of answered exchanges with authorities |
 | `tenko_dns_validation_total` | counter | `state`, `reason` | DNSSEC validation outcomes, by state (`secure`, `insecure`, `bogus`, `indeterminate`) and, for `bogus`, the reason (`signature`, `expired`, `not_yet_valid`, `missing_key`, `missing_rrsig`, `nsec`, `cap`, `algorithm`, and the limits of a client query `fetch_cap`, `quota`, `wall_clock`, `unparsed`; empty otherwise) |
 | `tenko_dns_validation_verifications_total` | counter | | Signature verifications the validator ran |

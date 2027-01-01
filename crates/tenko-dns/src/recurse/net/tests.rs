@@ -25,7 +25,7 @@ use crate::{
     metrics,
     recurse::{Engine, EngineSettings, Question, Resolved, hints},
     recursion::{
-        AddressOrigin, Minimization, Outbound, RecursionSettings, WorkBudget,
+        AddressOrigin, Minimization, Outbound, RecursionSettings, ServerState, WorkBudget,
         failure::{FAILURE_BOUND, FAILURE_MAX},
     },
 };
@@ -1561,7 +1561,7 @@ async fn a_badcookie_without_a_cookie_plants_nothing() {
     })
     .await;
     let engine = engine(&lab, 1, PATIENT);
-    plant_dead_cookies(&engine, 1);
+    know_cookies(&engine, 1);
     let resolved = ask(&engine, 0).await;
     assert_eq!(resolved.rcode, 2);
     // The cookie is due and missing on both transports; then one query without the demand.
@@ -1787,9 +1787,15 @@ fn know_cookies(engine: &Engine<NetAuthority>, count: u8) {
         engine.infra().update_server(
             IpAddr::from([127, 0, 0, last]),
             Instant::now(),
-            &mut |state| state.sends_cookies = Some(true),
+            &mut |state| sends_over_udp(state),
         );
     }
+}
+
+/// What a UDP answer with a cookie taught.
+fn sends_over_udp(state: &mut ServerState) {
+    state.sends_cookies = Some(true);
+    state.cookie_over_udp = true;
 }
 
 fn failures(engine: &Engine<NetAuthority>, server: IpAddr) -> u32 {
@@ -1813,8 +1819,7 @@ async fn a_udp_answer_without_the_cookie_that_is_due_is_not_used() {
         let (net, _) = authority();
         let qname = wire_name("www.example.test");
         let kept = Some(server_cookie(&OLD_COOKIE));
-        for (sends_cookies, server_cookie) in [(Some(true), None), (None, kept), (Some(true), kept)]
-        {
+        for (sends_cookies, server_cookie) in [(Some(true), None), (Some(true), kept)] {
             let what = format!("{what}, known {sends_cookies:?}, kept {server_cookie:?}");
             let query = AuthorityQuery {
                 server_cookie,
@@ -2058,6 +2063,105 @@ async fn the_demand_ends_for_one_server_alone() {
     );
 }
 
+/// A truncated answer over UDP, with a cookie or without one.
+fn truncated(seen: &Seen, cookie: bool) -> Vec<Vec<u8>> {
+    let sent = query_cookie(&seen.query).expect("a cookie in the query");
+    let server: &[u8] = if cookie { &NEW_COOKIE } else { &[] };
+    vec![
+        Reply {
+            tc: true,
+            answer: false,
+            ..Reply::with_cookie(&sent[..8], server)
+        }
+        .to(&seen.query),
+    ]
+}
+
+/// A server, and one question for each letter of `questions`: what it says over UDP is a
+/// cookie (`c`), none (`p`), a truncated answer with a cookie (`T`) or without one (`t`, `n`),
+/// or BADCOOKIE to the client cookie alone and then none (`b`). TCP always gives a cookie, but
+/// for `n`. Returns the queries of each question; an answer that is used without the cookie
+/// has the address [`FORGED`].
+async fn costs_of(questions: &str) -> (Lab, Vec<usize>) {
+    let asked = Arc::new(Mutex::new('c'));
+    let current = Arc::clone(&asked);
+    let lab = lab(move |seen| {
+        let question = *current.lock().unwrap_or_else(PoisonError::into_inner);
+        match (seen.via, question) {
+            (Via::Tcp, 'n') => plain(seen),
+            (Via::Tcp, _) | (Via::Udp, 'c') => answer_with_a_cookie(seen),
+            (Via::Udp, 'T') => truncated(seen, true),
+            (Via::Udp, 't' | 'n') => truncated(seen, false),
+            (Via::Udp, 'b') if query_cookie(&seen.query).is_some_and(|sent| sent.len() == 8) => {
+                refused(seen)
+            }
+            _ => forged(seen),
+        }
+    })
+    .await;
+    let engine = engine(&lab, 1, PATIENT);
+    let mut costs = Vec::new();
+    for (n, question) in questions.chars().enumerate() {
+        *asked.lock().unwrap_or_else(PoisonError::into_inner) = question;
+        let before = lab.seen().len();
+        let resolved = ask(&engine, n).await;
+        assert_eq!(resolved.rcode, 0, "{questions}, question {n}");
+        let cost = lab.seen().len() - before;
+        let unchecked = question == 'p' && cost == 1;
+        assert_eq!(
+            address_in(&resolved.message),
+            Some(if unchecked { FORGED } else { RIGHT }.to_vec()),
+            "{questions}, question {n}"
+        );
+        costs.push(cost);
+    }
+    (lab, costs)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_over_tcp_alone_makes_none_due_over_udp() {
+    // The TCP answer with a cookie comes again and again and changes nothing.
+    for (questions, costs) in [("tpp", vec![2, 1, 1]), ("tptpp", vec![2, 1, 2, 1, 1])] {
+        let (lab, cost) = costs_of(questions).await;
+        assert_eq!(cost, costs, "{questions}");
+        let sent = query_cookie(&lab.seen()[2].query).expect("a cookie");
+        assert_eq!(
+            sent[8..],
+            NEW_COOKIE,
+            "{questions}: it is sent all the same"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_over_udp_is_due_from_then_on_in_any_order() {
+    for (questions, costs) in [
+        ("cpp", vec![1, 2, 2]),
+        ("ctpp", vec![1, 2, 2, 2]),
+        ("tcpp", vec![2, 1, 2, 2]),
+        ("cptp", vec![1, 2, 2, 2]),
+        // TCP without a cookie ends it until the next answer with one, on either transport.
+        ("cnptp", vec![1, 2, 1, 2, 2]),
+        ("cncp", vec![1, 2, 1, 2]),
+        // The cookie of a UDP answer that is not the final one.
+        ("Tp", vec![2, 2]),
+        ("bp", vec![3, 2]),
+    ] {
+        assert_eq!(costs_of(questions).await.1, costs, "{questions}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_udp_answer_without_the_cookie_that_is_due_is_counted() {
+    costs_of("cpp").await;
+    assert_eq!(counted("no_cookie"), (2, 0), "TCP answered");
+    let lab = lab(by_transport(plain, not_ours)).await;
+    let engine = engine(&lab, 1, PATIENT);
+    know_cookies(&engine, 1);
+    assert_eq!(ask(&engine, 0).await.rcode, 0);
+    assert_eq!(counted("no_cookie"), (3, 0), "TCP did not settle it");
+}
+
 /// A server that `says` and its engine, which learns from another exchange, while each query
 /// waits, that the server sends cookies.
 async fn learning_elsewhere(
@@ -2187,7 +2291,7 @@ async fn a_lookup_cut_to_one_attempt_has_room_for_the_query_without_the_demand()
     let host = name("ns.other.test");
     infra.put_addresses(&host, &[(third, 3_600)], AddressOrigin::Glue, now);
     infra.put_cut(&name("other.test"), vec![host], 3_600, now);
-    infra.update_server(third, now, &mut |state| state.sends_cookies = Some(true));
+    infra.update_server(third, now, &mut |state| sends_over_udp(state));
     // An attempt at it has the longest time, four seconds: all of the lookup's.
     let far = Duration::from_secs(1);
     engine.servers().answered(third, far, now);
@@ -2393,6 +2497,7 @@ async fn what_resolves_without_the_demand_resolves_with_it() {
                 .infra()
                 .update_server(lab.ip(), Instant::now(), &mut |state| {
                     state.sends_cookies = known;
+                    state.cookie_over_udp = known == Some(true);
                     state.cookie = cookie;
                 });
             checked += 1;

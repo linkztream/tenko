@@ -117,10 +117,10 @@ pub struct AuthorityQuery<'a> {
     pub client_cookie: Option<[u8; 8]>,
     /// The server cookie the infrastructure cache holds for it.
     pub server_cookie: Option<ServerCookie>,
-    /// Whether the server sends cookies. `Some(true)`: a UDP answer without one is not used.
-    /// `Some(false)`: it is, also after a BADCOOKIE; the server is known to send none, or TCP
-    /// did not settle the missing cookie of the exchange before. `None`, not known: it is not
-    /// used once the query carried a server cookie.
+    /// Whether the server sends cookies over UDP. `Some(true)`: a UDP answer without one is not
+    /// used. `Some(false)`: it is, also after a BADCOOKIE; the server is known to send none, or
+    /// TCP did not settle the missing cookie of the exchange before. `None`, not known: it is
+    /// used until a BADCOOKIE of the same exchange brought a cookie.
     pub sends_cookies: Option<bool>,
     /// Bind a fresh source port for this exchange (`[dns.recursion] fresh_port_per_query`).
     pub fresh_port: bool,
@@ -163,6 +163,11 @@ pub struct Exchange {
     pub server_cookie: Option<ServerCookie>,
     /// The server refused the server cookie of the query (BADCOOKIE).
     pub cookie_refused: bool,
+    /// A UDP answer of the exchange carried a server cookie, whether or not it was the final
+    /// one.
+    pub cookie_over_udp: bool,
+    /// A UDP answer came without the server cookie that was due and TCP followed.
+    pub cookie_missing: bool,
 }
 
 /// Why an exchange gave no answer.
@@ -456,6 +461,8 @@ impl MemAuthority {
                 rtt: quirks.rtt,
                 server_cookie: None,
                 cookie_refused: false,
+                cookie_over_udp: false,
+                cookie_missing: false,
             });
         }
         let mut truncated = false;
@@ -485,14 +492,17 @@ impl MemAuthority {
             transport = AuthorityTransport::Tcp;
             self.note(query, &qname, transport, edns);
         }
+        let server_cookie = quirks.cookie.filter(|_| edns);
         Ok(Exchange {
             transport,
             edns,
             edns_retried,
             truncated,
             rtt: quirks.rtt,
-            server_cookie: quirks.cookie.filter(|_| edns),
+            server_cookie,
             cookie_refused: false,
+            cookie_over_udp: server_cookie.is_some() && !query.tcp,
+            cookie_missing: false,
         })
     }
 }

@@ -20,6 +20,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The page of a zone file import says when Tenko could not read the zone.
 - Before you take a cluster back to 0.0.19 or older, settle the changes in its queue: `docs/upgrades.md`, section 4.1.
 
+### Fixed
+
+- The built-in recursion asks a name server that sends DNS cookies over TCP alone with one query again. Since 0.0.19 it asked such a server twice for every name, and those names took longer. The metric `tenko_dns_authority_queries_total` counts the answers without a due cookie as `no_cookie`.
+
 ## [0.0.19] - 2027-01-01
 
 ### Security
