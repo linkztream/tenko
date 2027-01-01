@@ -1047,7 +1047,7 @@ Four routes and three node commands (`dns.recursion.prime`, `dns.infra.list`, `d
 
 **The query log page** shows the columns **Validation** and **Extended error** (the RFC 8914 code with its registry name) beside **Resolution** and **Sub-queries**, and narrows the page shown to one validation state. **The start page** shows, while the resolver runs, the tiles **Sub-queries** (queries sent to authorities per second, the validator's included) and **Validation** (secure, insecure and bogus answers per second, indeterminate in the hint) beside the upstream tile, from the `recursion` part of the `metrics` samples (`tenko_dns_authority_queries_total` and `tenko_dns_validation_total`).
 
-**The first-run wizard**'s DNS step asks first how names are resolved: **Resolve names yourself** (the default) or **Forward to a resolver of your choice**, with the privacy sentence of the forwarders page. Only the second asks for the upstreams (one at least), their transport and TLS name, and writes them as the root forwarding rule after setup; the first writes no rule and the generated `[dns]` section has `forwarders = []`.
+**The first-run wizard**'s DNS step asks first how names are resolved: **Resolve names yourself** (the default) or **Forward to a resolver of your choice**, with the privacy sentence of the forwarders page. Only the second asks for the upstreams (one at least), their transport and TLS name, and writes them as the root forwarding rule after setup; the first writes no rule.
 
 **The command line:**
 

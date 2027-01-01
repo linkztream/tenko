@@ -133,10 +133,15 @@ tenko login -u admin --url https://192.0.2.10:8443 --ca-file ~/tenko-ca.pem
 
    Do not write a second `[dhcp]`: a heading that is there twice stops the node. Write it,
    last in the file, only when the file has none (on Windows, and under Hardened without the
-   dhcp role). Check the file, and restart only when it is valid:
+   dhcp role). The line does nothing on a node without the `dhcp` role, which is off on
+   Windows, in a container and under Hardened unless you chose it at the installation:
+   switch it on on the Nodes page (section 2) before you switch another DHCP server off.
+   Check the file, and restart only when it is valid. The account `tenko` can replace this
+   program, so the command keeps root's terminal from it and filters what it prints:
 
    ```bash
-   runuser -u tenko -- /opt/tenko/cli/tenko config check --config /etc/tenko/tenko.toml && systemctl restart tenko
+   (set -o pipefail; setsid -w runuser -u tenko -- /opt/tenko/cli/tenko config check \
+     --config /etc/tenko/tenko.toml </dev/null 2>&1 | tr -cd '\n[:print:]') && systemctl restart tenko
    ```
 
    Outside Hardened the installer has put the drop-in that direct mode needs in place
