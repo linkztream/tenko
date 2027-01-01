@@ -38,7 +38,8 @@
 //! | over UDP | yes | no change | no change | none |
 //! | none | no | over UDP | over UDP if it ever sent one there, else over TCP alone | no change |
 //!
-//! A UDP answer without a cookie changes nothing: that one can be forged.
+//! A UDP answer without a cookie changes nothing: that one can be forged. A cookie of an
+//! exchange that fails is not learned.
 
 use std::{sync::Arc, time::Instant};
 

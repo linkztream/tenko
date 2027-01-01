@@ -23,7 +23,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Fixed
 
-- The built-in recursion asks a name server that sends DNS cookies over TCP alone with one query again. Since 0.0.19 it asked such a server twice for every name, and those names took longer. The metric `tenko_dns_authority_queries_total` counts the answers without a due cookie as `no_cookie`.
+- The built-in recursion asks a name server that sends DNS cookies over TCP alone with one query again. Since 0.0.19 it asked such a server twice for every name, and those names took longer. Its UDP answers are used without a cookie, as before 0.0.19. The metric `tenko_dns_authority_queries_total` counts the answers without a due cookie as `no_cookie`.
 - When `tenko dhcp shutdown` has stopped DHCP on the server, the DHCP pages say so, and who can start it again. Before, they said that the server did not have the DHCP role and told you to switch it on.
 
 ## [0.0.19] - 2027-01-01

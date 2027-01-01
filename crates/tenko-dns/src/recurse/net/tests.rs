@@ -2418,6 +2418,21 @@ async fn priming_follows_the_rules_of_a_missing_cookie() {
         assert_eq!(vias(&lab), expected);
     }
 
+    // A root server that sent its cookie over TCP alone: none is due over UDP.
+    let lab = self::lab(by_transport(answers, |seen| {
+        root_set(seen, "tcp.root.test")
+    }))
+    .await;
+    let over_tcp = engine(&lab, 1, PATIENT);
+    over_tcp
+        .infra()
+        .update_server(lab.ip(), Instant::now(), &mut |state| {
+            state.sends_cookies = Some(true);
+        });
+    over_tcp.prime().await.expect("the root answers over UDP");
+    assert_eq!(root(&over_tcp), [name("udp.root.test")]);
+    assert_eq!(vias(&lab), [Via::Udp]);
+
     // Nothing is known about the root server: its BADCOOKIE alone makes a cookie due.
     let lab = self::lab(by_transport(refuses_first, |seen| {
         root_set(seen, "tcp.root.test")
@@ -2483,11 +2498,12 @@ async fn what_resolves_without_the_demand_resolves_with_it() {
             *resolves = net.exchange(&query, &mut answer).await.is_ok()
                 && full_rcode(&answer) == Some(NOERROR);
         }
-        for (known, cookie) in [
-            (None, None),
-            (Some(false), None),
-            (Some(true), None),
-            (Some(true), kept),
+        for (known, over_udp, cookie) in [
+            (None, false, None),
+            (Some(false), false, None),
+            (Some(true), false, kept),
+            (Some(true), true, None),
+            (Some(true), true, kept),
         ] {
             if !resolves[0] || (cookie.is_some() && !resolves[1]) {
                 continue;
@@ -2497,13 +2513,15 @@ async fn what_resolves_without_the_demand_resolves_with_it() {
                 .infra()
                 .update_server(lab.ip(), Instant::now(), &mut |state| {
                     state.sends_cookies = known;
-                    state.cookie_over_udp = known == Some(true);
+                    state.cookie_over_udp = over_udp;
                     state.cookie = cookie;
                 });
             checked += 1;
             if ask(&engine, 0).await.rcode != 0 {
                 let these = these.map(|(what, _)| what);
-                lost.push(format!("{these:?}, known {known:?}, kept {cookie:?}"));
+                lost.push(format!(
+                    "{these:?}, known {known:?}, over UDP {over_udp}, kept {cookie:?}"
+                ));
             }
         }
     }
