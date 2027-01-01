@@ -529,7 +529,7 @@ In Phase 2 only the controller that runs the role answers; another node answers 
 
 ### Commands
 
-The cache flush and the query log read are node commands (`docs/node-sync.md` section 5) of the kinds `dns.cache.flush`, `dns.log.read` and `dns.stats` (`tenko_dns::status`). On the single node the role executes them in place and the API records each as a row of `cluster.node_commands` in the state it reached (`done`, `failed` or `rejected`, with the detail), through an inline job; Phase 5 sends the same kinds over the command stream to a remote `dns` node without changing the routes. The leader's housekeeping removes finished commands after 7 days.
+The cache flush and the query log read are node commands (`docs/node-sync.md` section 5) of the kinds `dns.cache.flush`, `dns.log.read` and `dns.stats` (`tenko_dns::status`). On the single node the role executes them in place. The API records an act, such as the flush, as a row of `cluster.node_commands` in the state it reached (`done`, `failed` or `rejected`, with the detail), through an inline job; a read leaves only its audit record. Phase 5 sends the same kinds over the command stream to a remote `dns` node without changing the routes. The leader's housekeeping removes finished commands after 7 days.
 
 | Route | Kind | What it does |
 |---|---|---|

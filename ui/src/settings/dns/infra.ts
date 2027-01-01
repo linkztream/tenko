@@ -3,7 +3,7 @@
 // (`GET /nodes/{id}/dns/infra`) in the canonical order of the names, the cursor of the next
 // page, and the flush through the node command `dns.infra.flush`, of the cuts at or below a
 // suffix or of all of them. The cache holds the authority servers of zones and no client data,
-// so a read is recorded but not audited; the flush is audited (`dns.infra.flush`).
+// so a read is not audited; the flush is audited (`dns.infra.flush`).
 import { api } from "../../api/client";
 import type { components } from "../../api/generated/schema";
 

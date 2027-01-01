@@ -19,7 +19,7 @@ const BEHIND_MAX_MS = 5_000;
 /**
  * The reads again for one change, at most: about 16 seconds of pauses. A table that does not
  * reach the change by then (a role whose feed failed and reads its rows again) is read again at
- * the next change, not every few seconds while the page is open; each read is a recorded command.
+ * the next change, not every few seconds while the page is open; each read leaves an audit record.
  */
 const BEHIND_READS = 8;
 

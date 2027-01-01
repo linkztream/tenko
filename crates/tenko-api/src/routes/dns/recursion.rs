@@ -10,11 +10,11 @@
 //! document, the typed client of the UI and the mock server have them. The node routes run
 //! in the node's `dns` role like the cache routes do (`nodes.rs`): the status is the role's
 //! report, the priming and the infrastructure cache are node commands (`dns.recursion.prime`,
-//! `dns.infra.list`, `dns.infra.flush`) recorded in the node's commands. The trust anchor
-//! operations check the caller's scope (and the interactive session where the table says
-//! so, which the authorizer enforces by refusing a token) and then act on the store's rows
-//! (`tenko_dns::anchors::rows`). A path segment that does not parse answers 400 before any
-//! authorization.
+//! `dns.infra.list`, `dns.infra.flush`), of which the priming and the flush are recorded in
+//! the node's commands. The trust anchor operations check the caller's scope (and the
+//! interactive session where the table says so, which the authorizer enforces by refusing a
+//! token) and then act on the store's rows (`tenko_dns::anchors::rows`). A path segment that
+//! does not parse answers 400 before any authorization.
 //!
 //! | Endpoint | Scope | Purpose |
 //! |---|---|---|
@@ -33,8 +33,8 @@
 //!
 //! The status of a node whose resolver is off is not an error: it answers 200 with
 //! `enabled: false`. The infrastructure cache holds the authority servers of zones and no
-//! client data, so listing it is recorded as a node command and not audited; the priming and
-//! the flush are audited (`dns.recursion.prime`, `dns.infra.flush`).
+//! client data, so listing it is neither recorded nor audited; the priming and the flush are
+//! audited (`dns.recursion.prime`, `dns.infra.flush`).
 //!
 //! # Error codes of the built operations
 //!
@@ -764,7 +764,7 @@ async fn prime_node_dns_recursion(
     tag = "dns",
     operation_id = "list_node_dns_infra",
     summary = "List what a node's infrastructure cache holds",
-    description = "Scope: `dns.read`. Issues the node command `dns.infra.list`: a page of the zone cuts the node's resolver knows, in the canonical order of their names, each with its authority servers, their addresses (origin, remaining time, smoothed round-trip time and its median and 99th percentile of the last minute, failures, back-off, EDNS capability, TCP-only, lame and lower-case flags, unwanted answers) and the DS state. `suffix` keeps the cuts at or below it; `cursor` is the `next_cursor` of the previous page. The infrastructure cache holds the authority servers of zones and no client data, so the read is recorded in the node's commands and not audited.",
+    description = "Scope: `dns.read`. Issues the node command `dns.infra.list`: a page of the zone cuts the node's resolver knows, in the canonical order of their names, each with its authority servers, their addresses (origin, remaining time, smoothed round-trip time and its median and 99th percentile of the last minute, failures, back-off, EDNS capability, TCP-only, lame and lower-case flags, unwanted answers) and the DS state. `suffix` keeps the cuts at or below it; `cursor` is the `next_cursor` of the previous page. The infrastructure cache holds the authority servers of zones and no client data, so the read is not audited.",
     params(("id" = u64, Path, description = "Node id"), InfraParams),
     responses(
         (status = 200, description = "A page of zone cuts in canonical name order", body = Page<InfraCutItem>),
@@ -803,8 +803,8 @@ async fn list_node_dns_infra(
         limit,
     })?
     .to_vec();
-    let result = execute(role, status::INFRA_LIST, args.clone()).await;
-    record(zones, &cx, node, status::INFRA_LIST, args, &result, None).await?;
+    let result = execute(role, status::INFRA_LIST, args).await;
+    zones.get()?;
     let Output::Infra(page) = result.output else {
         return Err(failed(node, status::INFRA_LIST, &result));
     };

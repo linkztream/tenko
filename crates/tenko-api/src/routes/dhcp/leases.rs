@@ -7,10 +7,10 @@
 //! route answers through that one node: the status is the role's report `dhcp.status`, and
 //! the lease list, the release and the history read are node commands
 //! (`dhcp.leases.list`, `dhcp.lease.release`, `dhcp.history.read`) that the role executes
-//! in place. Each is recorded as a row of `cluster.node_commands` in the state it reached,
-//! through an inline job, so that Phase 5 adds the remote path without changing the
-//! routes; the `/dhcp/...` routes are the node routes of the one node. A server without
-//! the role answers 409 `dhcp.node.not_dhcp`.
+//! in place, so that Phase 5 adds the remote path without changing the routes. A release is
+//! recorded as a row of `cluster.node_commands` in the state it reached, through an inline
+//! job; a read leaves its audit record alone. The `/dhcp/...` routes are the node routes of
+//! the one node. A server without the role answers 409 `dhcp.node.not_dhcp`.
 //!
 //! Both families are read (WP9.4): a list answers the DHCPv4 leases of `dhcp.leases` in
 //! address order and then the DHCPv6 leases of `dhcp.leases6`, each with its `family`, and
@@ -20,9 +20,9 @@
 //! by the node command `dhcp.lease6.release`.
 //!
 //! Leases and their history are personal data (plan section 2.1): every page read is
-//! audited as `dhcp.lease.read` with the filters and the count, and every release as
-//! `dhcp.lease.release` with the reason, in the same write as the command row. A list
-//! shows only the leases of the scopes the caller may read.
+//! audited as `dhcp.lease.read` with the filters and the count before it is answered, and
+//! every release as `dhcp.lease.release` with the reason, in the same write as the command
+//! row. A list shows only the leases of the scopes the caller may read.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -65,7 +65,7 @@ use crate::{
     extract::Ctx,
     list::{CursorScope, decode_cursor, encode_cursor},
     problem::{ApiError, ProblemDetails},
-    routes::auth::OptionalJson,
+    routes::{auth::OptionalJson, common::record_read},
     state::AppState,
 };
 
@@ -148,8 +148,8 @@ fn this_role(app: &AppState, slot: Slot) -> Result<Arc<dyn DhcpNode>, ApiError> 
         .ok_or_else(|| not_dhcp(app.platform.node.id.unwrap_or(NodeId(1))))
 }
 
-/// Records a command executed in place as a row of `cluster.node_commands` in its final
-/// state, with `audit` in the same write, through an inline job.
+/// Records an act executed in place as a row of `cluster.node_commands` in its final state,
+/// with `audit` in the same write, through an inline job.
 async fn record(
     configs: Configs,
     cx: &RequestCtx,
@@ -157,9 +157,14 @@ async fn record(
     kind: &str,
     args: Vec<u8>,
     result: &CommandResult,
-    audit: Option<AuditDraft>,
+    audit: AuditDraft,
 ) -> Result<CommandRecord, ApiError> {
     let service = configs.get()?;
+    // The act is done: it is on record whatever its key was used for before.
+    let cx = &RequestCtx {
+        idempotency: None,
+        ..cx.clone()
+    };
     let mut record = CommandRecord::new(node, kind, args, cx.now);
     record.issued_by = cx.principal.user();
     record.state = match result.outcome {
@@ -174,9 +179,7 @@ async fn record(
     record.reported_at = Some(cx.now);
     let mut batch = WriteBatch::for_request(cx);
     commands::stage_issue(&mut batch, &record)?;
-    if let Some(audit) = audit {
-        batch.audit(audit);
-    }
+    batch.audit(audit);
     service
         .commit_record(
             cx,
@@ -636,8 +639,8 @@ fn event6_item(event: Lease6Event) -> DhcpHistoryItem {
     }
 }
 
-/// Lists the leases through the role, records and audits the read, and keeps the leases
-/// of the scopes `principal` may read.
+/// Lists the leases through the role, audits the read, and keeps the leases of the scopes
+/// `principal` may read.
 async fn list(
     app: &AppState,
     cx: &RequestCtx,
@@ -649,30 +652,14 @@ async fn list(
         app.authorize(&cx.principal, Action::Read, &scope_object(scope))?;
     }
     let node = role.node();
-    let encoded = to_cbor(&args)?.to_vec();
-    let result = role.execute(role::LEASES_LIST, &encoded).await;
-    let audit = match &result.output {
-        Output::Leases(page) => Some(read_audit(
-            node,
-            "leases",
-            page.items.len(),
-            &lease_filters(&args),
-        )),
-        _ => None,
-    };
-    record(
-        configs,
-        cx,
-        node,
-        role::LEASES_LIST,
-        encoded,
-        &result,
-        audit,
-    )
-    .await?;
+    let result = role.execute(role::LEASES_LIST, &to_cbor(&args)?).await;
+    configs.get()?;
     let Output::Leases(page) = result.output else {
         return Err(command_failed(role::LEASES_LIST, &result));
     };
+    let rows = page.items.len() + page.items6.len();
+    let draft = read_audit(node, "leases", rows, &lease_filters(&args));
+    record_read(app, cx, draft).await?;
     let next = match (page.next, page.next6) {
         (Some(next), _) => Some(LeaseCursor::V4(next)),
         (None, Some(next6)) => Some(LeaseCursor::V6(next6)),
@@ -726,7 +713,7 @@ fn visible(
         .collect()
 }
 
-/// Reads the history through the role, records and audits the read.
+/// Reads the history through the role and audits the read.
 async fn history(
     app: &AppState,
     cx: &RequestCtx,
@@ -738,43 +725,31 @@ async fn history(
         app.authorize(&cx.principal, Action::Read, &scope_object(scope))?;
     }
     let node = role.node();
-    let encoded = to_cbor(&args)?.to_vec();
-    let result = role.execute(role::HISTORY_READ, &encoded).await;
-    let audit = match &result.output {
-        Output::History(page) => Some(read_audit(
-            node,
-            "history",
-            page.items.len(),
-            &[
-                ("addr", args.addr.map(|addr| addr.to_string())),
-                ("mac", args.mac.map(|mac| mac.to_string())),
-                ("scope", args.scope.map(|scope| scope.to_string())),
-                ("from", args.from.map(Timestamp::to_rfc3339)),
-                ("to", args.to.map(Timestamp::to_rfc3339)),
-                // WP9.4: the DHCPv6 filters.
-                (
-                    "family",
-                    args.family.map(|family| family_name(family).to_owned()),
-                ),
-                ("addr6", args.addr6.map(|addr| addr.to_string())),
-                ("duid", args.duid.as_ref().map(ToString::to_string)),
-            ],
-        )),
-        _ => None,
-    };
-    record(
-        configs,
-        cx,
-        node,
-        role::HISTORY_READ,
-        encoded,
-        &result,
-        audit,
-    )
-    .await?;
+    let result = role.execute(role::HISTORY_READ, &to_cbor(&args)?).await;
+    configs.get()?;
     let Output::History(page) = result.output else {
         return Err(command_failed(role::HISTORY_READ, &result));
     };
+    let draft = read_audit(
+        node,
+        "history",
+        page.items.len() + page.items6.len(),
+        &[
+            ("addr", args.addr.map(|addr| addr.to_string())),
+            ("mac", args.mac.map(|mac| mac.to_string())),
+            ("scope", args.scope.map(|scope| scope.to_string())),
+            ("from", args.from.map(Timestamp::to_rfc3339)),
+            ("to", args.to.map(Timestamp::to_rfc3339)),
+            // WP9.4: the DHCPv6 filters.
+            (
+                "family",
+                args.family.map(|family| family_name(family).to_owned()),
+            ),
+            ("addr6", args.addr6.map(|addr| addr.to_string())),
+            ("duid", args.duid.as_ref().map(ToString::to_string)),
+        ],
+    );
+    record_read(app, cx, draft).await?;
     let next = (page.resume.is_some() || page.resume6.is_some()).then_some(HistoryCursor {
         v4: page.resume,
         v6: page.resume6,
@@ -924,7 +899,7 @@ async fn release(
     if let Some(reason) = reason {
         draft = draft.with_context("reason", reason);
     }
-    let record = record(configs, cx, node, kind, encoded, &result, Some(draft)).await?;
+    let record = record(configs, cx, node, kind, encoded, &result, draft).await?;
     let item = match result.output {
         Output::Lease(row) => item(*row),
         Output::Lease6(row) => item6(*row),

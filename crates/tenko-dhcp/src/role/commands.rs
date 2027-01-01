@@ -14,8 +14,9 @@
 //! `family` argument reads one of them. Each family keeps its own cursor.
 //!
 //! In Phase 3 the role runs in the controller's process, so the API executes a command in
-//! place and records it as a row of `cluster.node_commands`; Phase 5 sends the same kinds
-//! to a remote `dhcp` node over the command stream.
+//! place. It records a release as a row of `cluster.node_commands`, and a read of the leases
+//! or the history as an audit record alone; Phase 5 sends the same kinds to a remote `dhcp`
+//! node over the command stream.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

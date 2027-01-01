@@ -6,14 +6,15 @@
 //! In Phase 2 the role runs in the controller's own process (plan section 2.10), so the
 //! routes answer for that one node: the status is the role's report `dns.status`, and the
 //! cache flush and the log read are node commands (`dns.cache.flush`, `dns.log.read`) that
-//! the role executes in place. Each command is recorded as a row of `cluster.node_commands`
-//! in the state it reached, through an inline job, so that Phase 5 adds the remote path
-//! (the command stream to a `dns` node) without changing the routes. Any other node, and
-//! this node without the role, answers 409 `dns.node.not_dns`.
+//! the role executes in place, so that Phase 5 adds the remote path (the command stream to a
+//! `dns` node) without changing the routes. An act (the flush, the stop and the start of the
+//! log) is recorded as a row of `cluster.node_commands` in the state it reached, through an
+//! inline job; a read leaves its audit record alone. Any other node, and this node without
+//! the role, answers 409 `dns.node.not_dns`.
 //!
 //! The query log holds personal data (P2-Q7, TGL-15). Every page read through the API is
-//! audited as `dns.log.read` with the principal, the cursor range and the filters, in the
-//! same write as the command row. A client address leaves the node only for a principal
+//! audited as `dns.log.read` with the principal, the cursor range and the filters, before it
+//! is answered. A client address leaves the node only for a principal
 //! that may update the node: for any other principal the lines that carry an address (a
 //! log with `pseudonymize = false`) come without a client, and a filter by address is
 //! refused with 403; pseudonyms are shown to every reader of the log.
@@ -65,6 +66,7 @@ use crate::{
     dto::Page,
     extract::Ctx,
     problem::{ApiError, ProblemDetails},
+    routes::common::record_read,
     state::AppState,
 };
 
@@ -158,8 +160,8 @@ pub(super) async fn execute(
         })
 }
 
-/// Records a command executed in place as a row of `cluster.node_commands` in its final
-/// state, with `audit` in the same write, through an inline job.
+/// Records an act executed in place as a row of `cluster.node_commands` in its final state,
+/// with `audit` in the same write, through an inline job.
 pub(super) async fn record(
     zones: Zones,
     cx: &RequestCtx,
@@ -170,6 +172,11 @@ pub(super) async fn record(
     audit: Option<AuditDraft>,
 ) -> Result<CommandRecord, ApiError> {
     let service = zones.get()?;
+    // The act is done: it is on record whatever its key was used for before.
+    let cx = &RequestCtx {
+        idempotency: None,
+        ..cx.clone()
+    };
     let mut record = CommandRecord::new(node, kind, args, cx.now);
     record.issued_by = cx.principal.user();
     record.state = match result.outcome {
@@ -505,10 +512,10 @@ fn invalid(field: &str, detail: impl Into<String>) -> ApiError {
                    by name (the name and the names under it), client (a pseudonym, or an \
                    address, which needs the right to update the node), RCODE and time. A read \
                    looks at 64 MiB of log files at most, so a narrow filter may answer a short \
-                   page with a cursor to go on from. The read is recorded in the node's \
-                   commands and audited as `dns.log.read` with the cursor range and the \
-                   filters. Addresses are returned only to principals that may update the \
-                   node. 409 when the node's query log is off.",
+                   page with a cursor to go on from. The read is audited as `dns.log.read` \
+                   with the cursor range and the filters; a filter or a cursor over 552 \
+                   octets is refused. Addresses are returned only to principals that may \
+                   update the node. 409 when the node's query log is off.",
     params(("id" = u64, Path, description = "Node id"), QueryLogParams),
     responses(
         (status = 200, description = "A page of log lines, newest first", body = Page<QueryLogLine>),
@@ -564,21 +571,13 @@ pub(super) async fn read_node_dns_log(
         app.authorize(&cx.principal, Action::Update, &ObjectRef::node(node))?;
     }
     let role = local_role(&app, slot, registry, node).await?;
-    let encoded = to_cbor(&args)?.to_vec();
-    let result = execute(role, status::LOG_READ, encoded.clone()).await;
-    let audit = match &result.output {
-        Output::Log(page) => Some(log_read_audit(
-            node,
-            &args,
-            page.lines.len(),
-            page.next.as_deref(),
-        )),
-        _ => None,
-    };
-    record(zones, &cx, node, status::LOG_READ, encoded, &result, audit).await?;
+    let result = execute(role, status::LOG_READ, to_cbor(&args)?.to_vec()).await;
+    zones.get()?;
     let Output::Log(page) = result.output else {
         return Err(command_failed(status::LOG_READ, &result));
     };
+    let draft = log_read_audit(node, &args, page.lines.len(), page.next.as_deref());
+    record_read(&app, &cx, draft).await?;
     let revision = app.store.status().revision;
     Ok(Json(Page::new(
         page.lines
@@ -624,7 +623,7 @@ fn log_read_audit(
     tag = "dns",
     operation_id = "list_node_dns_cache",
     summary = "List what a node's DNS cache holds",
-    description = "Scope: `dns.read`. Issues the node command `dns.cache.list`: a page of the entries of the node's cache in the canonical order of their names, then by type and view, with the cursor of the next page; each entry has its name, type, view, RCODE, the seconds it stays fresh, the stale flag, its hits and the records of a positive answer. `suffix` keeps the names at or below it, `view` one view (`default` for the entries asked outside any view). The entries reveal the names the clients asked, so the read is recorded in the node's commands and audited as `dns.cache.read` with the filters and the cursor range. A node without a cache answers an empty page.",
+    description = "Scope: `dns.read`. Issues the node command `dns.cache.list`: a page of the entries of the node's cache in the canonical order of their names, then by type and view, with the cursor of the next page; each entry has its name, type, view, RCODE, the seconds it stays fresh, the stale flag, its hits and the records of a positive answer. `suffix` keeps the names at or below it, `view` one view (`default` for the entries asked outside any view). The entries reveal the names the clients asked, so the read is audited as `dns.cache.read` with the filters and the cursor range; a filter over 552 octets is refused. A node without a cache answers an empty page.",
     params(("id" = u64, Path, description = "Node id"), DnsCacheParams),
     responses(
         (status = 200, description = "A page of cache entries in canonical name order", body = Page<DnsCacheEntry>),
@@ -687,34 +686,18 @@ pub(super) async fn list_node_dns_cache(
         limit,
         cursor: params.cursor,
     };
-    let encoded = to_cbor(&args)?.to_vec();
-    let result = execute(role, status::CACHE_LIST, encoded.clone()).await;
-    let audit = match &result.output {
-        Output::Cache(page) => Some(cache_read_audit(
-            node,
-            &args,
-            page.entries.len(),
-            page.next.as_ref().map(ListCursor::encode).as_deref(),
-        )),
-        _ => None,
-    };
-    record(
-        zones,
-        &cx,
-        node,
-        status::CACHE_LIST,
-        encoded,
-        &result,
-        audit,
-    )
-    .await?;
+    let result = execute(role, status::CACHE_LIST, to_cbor(&args)?.to_vec()).await;
+    zones.get()?;
     let Output::Cache(page) = result.output else {
         return Err(command_failed(status::CACHE_LIST, &result));
     };
+    let next = page.next.as_ref().map(ListCursor::encode);
+    let draft = cache_read_audit(node, &args, page.entries.len(), next.as_deref());
+    record_read(&app, &cx, draft).await?;
     let revision = app.store.status().revision;
     Ok(Json(Page::new(
         page.entries.into_iter().map(cache_entry_dto).collect(),
-        page.next.as_ref().map(ListCursor::encode),
+        next,
         revision,
     ))
     .into_response())

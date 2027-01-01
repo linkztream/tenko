@@ -19,8 +19,9 @@
 //! | `dns.status` (report) | | [`DnsStatus`]: serving, the revision held and the lag, zones, RRsets, listeners, the cache's entries and hits, the queries blocked per list and RPZ zone, the problems of stub zones and recursion lists, the start, the upstreams with their times and states, the pause of the block lists |
 //!
 //! In Phase 2 the role runs in the controller's own process, so [`LocalNode`] executes a
-//! command in place and the API records it as a row of `cluster.node_commands` in the state
-//! it reached, through an inline job ([`commit_command`]). Phase 5 sends the same kinds to a
+//! command in place. The API records an act as a row of `cluster.node_commands` in the state
+//! it reached, through an inline job ([`commit_command`]); a read leaves an audit record
+//! alone, and a page of the infrastructure cache nothing. Phase 5 sends the same kinds to a
 //! remote `dns` node over the command stream, and the routes do not change.
 
 use std::{

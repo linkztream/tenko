@@ -50,6 +50,8 @@ use tenko_auth::authz::{anywhere, is_context_kind};
 use tenko_core::{
     Action, AnchorMode, Anchors, Authorizer, CodedError, Denied, DenyReason, InterfaceId, JobId,
     ObjectKind, ObjectRef, PrefixId, RequestCtx, Revision, ScopeFilter, SiteId, TenantId, VrfId,
+    audit::AuditDraft,
+    error::codes::INVALID_VALUE,
     ipam::{
         Address, AssignmentMode, CustomFieldDef, FieldKey, Host, Interface, Prefix, PrefixRole,
         Range, RangeRole, Site, Status, Tag, Tenant, Vlan, Vrf,
@@ -65,7 +67,7 @@ use tenko_ipam::{
     },
     scope::{ScopeIndex, ScopedWriteError},
 };
-use tenko_store::ReadView;
+use tenko_store::{ReadView, WriteBatch};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -902,6 +904,41 @@ pub(crate) fn may_read_kind(app: &AppState, cx: &RequestCtx, kind: ObjectKind) -
             ScopeFilter::Nothing
         )
     })
+}
+
+/// The octets a text in the record of a read has at most: the longest cursor of the DNS cache,
+/// its longest key in hexadecimal. No name, address or view that matches something is longer.
+const MAX_READ_TEXT: usize = 2 * tenko_dns::cache::KEY_MAX;
+
+/// Stores the audit record of a read, with the client's address, and nothing else: no job and
+/// no command row. Await it before the page is answered: a page whose read is not on record is
+/// not given.
+///
+/// # Errors
+///
+/// 400 `sys.invalid_value` for a filter or a cursor over [`MAX_READ_TEXT`], or the store's error.
+pub(crate) async fn record_read(
+    app: &AppState,
+    cx: &RequestCtx,
+    draft: AuditDraft,
+) -> Result<(), ApiError> {
+    let mut texts = draft.details.context.iter();
+    if let Some((key, _)) = texts.find(|(_, text)| text.len() > MAX_READ_TEXT) {
+        let field = match key.as_str() {
+            "from_cursor" => "cursor",
+            key => key.strip_prefix("filter.").unwrap_or(key),
+        };
+        let detail = format!("{field} must be at most {MAX_READ_TEXT} octets");
+        return Err(ApiError::from_coded_error(
+            CodedError::new(INVALID_VALUE, 400, detail).with_param("field", field),
+        ));
+    }
+    let mut batch = WriteBatch::for_request(cx);
+    // Every read has its record, and none uses a key up.
+    batch.idempotency = None;
+    batch.audit(draft.with_source_ip(cx.source_ip));
+    app.store.propose(batch).await?;
+    Ok(())
 }
 
 /// The `expand` parameter of the address lists, removed from the other parameters so that

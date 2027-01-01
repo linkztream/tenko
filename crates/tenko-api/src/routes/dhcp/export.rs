@@ -30,13 +30,13 @@ use tenko_dhcp::{
     ddns::names_of,
     export::kea::{self, KeaInput},
 };
-use tenko_store::WriteBatch;
 use utoipa::ToSchema;
 
 use super::{Configs, DhcpExportParams, DhcpNodeSlot, settings};
 use crate::{
     extract::Ctx,
     problem::{ApiError, ProblemDetails},
+    routes::common::record_read,
     state::AppState,
 };
 
@@ -157,23 +157,13 @@ pub(super) async fn export_dhcp(
     let subnets = data.scopes.len();
     let rows = |csv: Option<&String>| csv.map_or(0, |csv| csv.lines().count().saturating_sub(1));
     let lease_rows = rows(export.leases4_csv.as_ref()) + rows(export.leases6_csv.as_ref());
-    let mut batch = WriteBatch::for_request(&cx);
-    batch.audit(
-        AuditDraft::success(audit::EXPORT, vec![server_object()])
-            .with_context("format", "kea")
-            .with_context("leases", leases.to_string())
-            .with_context("scopes", subnets.to_string())
-            .with_context("lease_rows", lease_rows.to_string())
-            .with_context("losses", export.report.entries.len().to_string()),
-    );
-    service
-        .commit_record(
-            &cx,
-            "dhcp.export in the format kea".to_owned(),
-            vec![server_object()],
-            batch,
-        )
-        .await?;
+    let draft = AuditDraft::success(audit::EXPORT, vec![server_object()])
+        .with_context("format", "kea")
+        .with_context("leases", leases.to_string())
+        .with_context("scopes", subnets.to_string())
+        .with_context("lease_rows", lease_rows.to_string())
+        .with_context("losses", export.report.entries.len().to_string());
+    record_read(&app, &cx, draft).await?;
     Ok(Json(DhcpExport {
         dhcp4: export.dhcp4,
         dhcp6: export.dhcp6,

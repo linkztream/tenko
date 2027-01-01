@@ -4,13 +4,13 @@
 //! The routes act on the DNS role of the node that answers (in Phase 2 the controller's own
 //! process), through the node commands the query log page uses: the figures are counted
 //! from the node's query log by `dns.blocking.stats`, and the pause is
-//! `dns.blocking.pause` and `dns.blocking.resume`. Each command is recorded as a row of
+//! `dns.blocking.pause` and `dns.blocking.resume`, each recorded as a row of
 //! `cluster.node_commands` with its audit record in the same write. Allow from the log adds
 //! a name to an uploaded allow list and starts the compile of its next version.
 //!
 //! The figures name the clients and the names they asked, personal data like the log
-//! (P2-Q7): the read is audited as `dns.blocking.stats`, and a client address leaves the
-//! node only for a principal that may update the node (pseudonyms are shown to every
+//! (P2-Q7): the read is audited as `dns.blocking.stats`, with no command row, and a client
+//! address leaves the node only for a principal that may update the node (pseudonyms are shown to every
 //! reader). With an address shown, the DNS name IPAM records for it comes along for a
 //! principal that may read addresses.
 
@@ -50,7 +50,7 @@ use crate::{
     API_BASE,
     extract::Ctx,
     problem::{ApiError, ProblemDetails},
-    routes::auth::ApiJson,
+    routes::{auth::ApiJson, common::record_read},
     state::AppState,
 };
 
@@ -145,8 +145,8 @@ async fn ipam_names(
                    asked most often and the newest blocked queries, with the pause of the \
                    block lists. A client is shown as the log keeps it; an address only to a \
                    principal that may update the node, with the DNS name IPAM records for it. \
-                   Recorded in the node's commands and audited as `dns.blocking.stats`. 409 \
-                   `dns.blocking.log_off` while the node's query log is off.",
+                   Audited as `dns.blocking.stats`. 409 `dns.blocking.log_off` while the \
+                   node's query log is off.",
     params(BlockingStatsParams),
     responses(
         (status = 200, description = "The figures of the window", body = BlockingStats),
@@ -191,38 +191,23 @@ pub(super) async fn get_dns_blocking_stats(
         bucket_secs: 3_600,
         top,
     };
-    let encoded = to_cbor(&args)?.to_vec();
-    let result = execute(Arc::clone(&role), status::BLOCKING_STATS, encoded.clone()).await;
-    let audit = match &result.output {
-        Output::Blocking(stats) => Some(
-            AuditDraft::success(audit::BLOCKING_STATS, vec![ObjectRef::node(node)])
-                .with_context(
-                    "window",
-                    match window {
-                        BlockingWindow::Day => "24h",
-                        BlockingWindow::Week => "7d",
-                    },
-                )
-                .with_context("queries", stats.queries.to_string()),
-        ),
-        _ => None,
-    };
-    record(
-        Zones(Some(Arc::clone(&service))),
-        &cx,
-        node,
-        status::BLOCKING_STATS,
-        encoded,
-        &result,
-        audit,
-    )
-    .await?;
+    let result = execute(role, status::BLOCKING_STATS, to_cbor(&args)?.to_vec()).await;
     let Output::Blocking(stats) = result.output else {
         if result.outcome == Outcome::Rejected && result.detail.contains("query log is off") {
             return Err(log_off(node));
         }
         return Err(command_failed(status::BLOCKING_STATS, &result));
     };
+    let draft = AuditDraft::success(audit::BLOCKING_STATS, vec![ObjectRef::node(node)])
+        .with_context(
+            "window",
+            match window {
+                BlockingWindow::Day => "24h",
+                BlockingWindow::Week => "7d",
+            },
+        )
+        .with_context("queries", stats.queries.to_string());
+    record_read(&app, &cx, draft).await?;
     let lookups = lookups(&app, &cx, &service, node, &stats).await?;
     #[allow(clippy::cast_precision_loss, reason = "a share for people")]
     let blocked_share = (stats.queries > 0).then(|| stats.blocked as f64 / stats.queries as f64);

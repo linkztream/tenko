@@ -13939,7 +13939,7 @@
           "dns"
         ],
         "summary": "Get the figures of the blocking view",
-        "description": "Scope: `dns.read`. Issues the node command `dns.blocking.stats` on the node that answers: the queries of the last 24 hours or 7 days counted from its query log, in total, blocked by a block list and from the cache, per hour, per block list, the names blocked and asked most often, the clients that asked most often and the newest blocked queries, with the pause of the block lists. A client is shown as the log keeps it; an address only to a principal that may update the node, with the DNS name IPAM records for it. Recorded in the node's commands and audited as `dns.blocking.stats`. 409 `dns.blocking.log_off` while the node's query log is off.",
+        "description": "Scope: `dns.read`. Issues the node command `dns.blocking.stats` on the node that answers: the queries of the last 24 hours or 7 days counted from its query log, in total, blocked by a block list and from the cache, per hour, per block list, the names blocked and asked most often, the clients that asked most often and the newest blocked queries, with the pause of the block lists. A client is shown as the log keeps it; an address only to a principal that may update the node, with the DNS name IPAM records for it. Audited as `dns.blocking.stats`. 409 `dns.blocking.log_off` while the node's query log is off.",
         "operationId": "get_dns_blocking_stats",
         "parameters": [
           {
@@ -28649,7 +28649,7 @@
           "dns"
         ],
         "summary": "List what a node's DNS cache holds",
-        "description": "Scope: `dns.read`. Issues the node command `dns.cache.list`: a page of the entries of the node's cache in the canonical order of their names, then by type and view, with the cursor of the next page; each entry has its name, type, view, RCODE, the seconds it stays fresh, the stale flag, its hits and the records of a positive answer. `suffix` keeps the names at or below it, `view` one view (`default` for the entries asked outside any view). The entries reveal the names the clients asked, so the read is recorded in the node's commands and audited as `dns.cache.read` with the filters and the cursor range. A node without a cache answers an empty page.",
+        "description": "Scope: `dns.read`. Issues the node command `dns.cache.list`: a page of the entries of the node's cache in the canonical order of their names, then by type and view, with the cursor of the next page; each entry has its name, type, view, RCODE, the seconds it stays fresh, the stale flag, its hits and the records of a positive answer. `suffix` keeps the names at or below it, `view` one view (`default` for the entries asked outside any view). The entries reveal the names the clients asked, so the read is audited as `dns.cache.read` with the filters and the cursor range; a filter over 552 octets is refused. A node without a cache answers an empty page.",
         "operationId": "list_node_dns_cache",
         "parameters": [
           {
@@ -28866,7 +28866,7 @@
           "dns"
         ],
         "summary": "List what a node's infrastructure cache holds",
-        "description": "Scope: `dns.read`. Issues the node command `dns.infra.list`: a page of the zone cuts the node's resolver knows, in the canonical order of their names, each with its authority servers, their addresses (origin, remaining time, smoothed round-trip time and its median and 99th percentile of the last minute, failures, back-off, EDNS capability, TCP-only, lame and lower-case flags, unwanted answers) and the DS state. `suffix` keeps the cuts at or below it; `cursor` is the `next_cursor` of the previous page. The infrastructure cache holds the authority servers of zones and no client data, so the read is recorded in the node's commands and not audited.",
+        "description": "Scope: `dns.read`. Issues the node command `dns.infra.list`: a page of the zone cuts the node's resolver knows, in the canonical order of their names, each with its authority servers, their addresses (origin, remaining time, smoothed round-trip time and its median and 99th percentile of the last minute, failures, back-off, EDNS capability, TCP-only, lame and lower-case flags, unwanted answers) and the DS state. `suffix` keeps the cuts at or below it; `cursor` is the `next_cursor` of the previous page. The infrastructure cache holds the authority servers of zones and no client data, so the read is not audited.",
         "operationId": "list_node_dns_infra",
         "parameters": [
           {
@@ -29074,7 +29074,7 @@
           "dns"
         ],
         "summary": "Read a node's DNS query log",
-        "description": "Scope: `dns.read`. Issues the node command `dns.log.read`: a page of the node's query log, newest first, with the cursor of the next page, filtered by name (the name and the names under it), client (a pseudonym, or an address, which needs the right to update the node), RCODE and time. A read looks at 64 MiB of log files at most, so a narrow filter may answer a short page with a cursor to go on from. The read is recorded in the node's commands and audited as `dns.log.read` with the cursor range and the filters. Addresses are returned only to principals that may update the node. 409 when the node's query log is off.",
+        "description": "Scope: `dns.read`. Issues the node command `dns.log.read`: a page of the node's query log, newest first, with the cursor of the next page, filtered by name (the name and the names under it), client (a pseudonym, or an address, which needs the right to update the node), RCODE and time. A read looks at 64 MiB of log files at most, so a narrow filter may answer a short page with a cursor to go on from. The read is audited as `dns.log.read` with the cursor range and the filters; a filter or a cursor over 552 octets is refused. Addresses are returned only to principals that may update the node. 409 when the node's query log is off.",
         "operationId": "read_node_dns_log",
         "parameters": [
           {

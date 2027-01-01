@@ -105,11 +105,16 @@ use tenko_migrate::takeover::{
     silence::Silence,
     start::{Adoption, Entry, Skipped, Started, adoptions, plan_start, run_view},
 };
-use tenko_store::{KeyRange, ReadConsistency, ReadViewExt as _, WriteBatch};
+use tenko_store::{KeyRange, ReadConsistency, ReadViewExt as _};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::{common::Ipam, dhcp::Configs, not_implemented, system::CaRootSource};
+use super::{
+    common::{Ipam, record_read},
+    dhcp::Configs,
+    not_implemented,
+    system::CaRootSource,
+};
 use crate::{
     dto::Page,
     extract::Ctx,
@@ -1460,10 +1465,7 @@ async fn list_takeover_leases(
     ] {
         draft = draft.with_context(format!("filter.{key}"), value);
     }
-    let mut batch = WriteBatch::for_request(&cx);
-    batch.audit(draft);
-    // Stored before the answer: a page whose read is not on record is not given.
-    app.store.propose(batch).await?;
+    record_read(&app, &cx, draft).await?;
     let leases = TakeoverLeases {
         items,
         next_cursor: next,
