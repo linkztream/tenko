@@ -636,7 +636,7 @@ impl Stream {
             if !self.writer.push_within(largest, owner, rtype, ttl, rdata) {
                 let name = DnsName::from_wire(owner).map(|(name, _)| name.to_string());
                 self.unsendable = Some(format!(
-                    "{} of {} octets at {} does not fit in a DNS message of this transfer: delete the record or make it shorter",
+                    "{} of {} octets at {} does not fit in a DNS message of this transfer: delete the record or make it shorter, then let a secondary that still fails fetch the zone whole",
                     Rtype(rtype),
                     rdata.len(),
                     name.unwrap_or_default()

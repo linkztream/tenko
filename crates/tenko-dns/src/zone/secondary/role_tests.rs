@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use super::*;
-use crate::xfr::message::{MessageWriter, TYPE_SOA, read_request};
+use crate::xfr::message::{MessageWriter, TYPE_IXFR, TYPE_SOA, read_request};
 
 fn name(text: &str) -> DnsName {
     DnsName::new(text).expect("name")
@@ -47,6 +47,8 @@ enum Answer {
     Current(u32),
     /// Nothing: the connection is closed at once.
     Closed,
+    /// The whole zone at this serial to AXFR; to IXFR nothing, as where a step cannot be sent.
+    NoSteps(u32),
     /// The whole zone at this serial, once [`Primary::release`] lets it go; the request
     /// is signaled through [`Primary::asked`].
     Stalled(u32),
@@ -93,7 +95,9 @@ impl Primary {
                 };
                 let answer = *shared.lock().expect("answer");
                 let serial = match answer {
-                    Answer::Zone(serial) | Answer::Current(serial) => serial,
+                    Answer::Zone(serial) | Answer::NoSteps(serial) | Answer::Current(serial) => {
+                        serial
+                    }
                     Answer::Stalled(serial) | Answer::StalledCurrent(serial) => {
                         on_ask.notify_one();
                         on_release.notified().await;
@@ -109,11 +113,14 @@ impl Primary {
                     continue;
                 }
                 let request = read_request(&message).expect("a request");
+                if matches!(answer, Answer::NoSteps(_)) && request.question.qtype == TYPE_IXFR {
+                    continue;
+                }
                 let mut writer = MessageWriter::new(&message, &request, 16 * 1024);
                 let apex = name("example.test").to_wire();
                 let soa = Rdata::from_data(&soa(serial));
                 writer.push(&apex, TYPE_SOA, 60, soa.as_bytes());
-                if let Answer::Zone(_) | Answer::Stalled(_) = answer {
+                if let Answer::Zone(_) | Answer::NoSteps(_) | Answer::Stalled(_) = answer {
                     let www = name("www.example.test").to_wire();
                     writer.push(&www, 1, 300, a(1).as_bytes());
                     writer.push(&apex, TYPE_SOA, 60, soa.as_bytes());
@@ -322,6 +329,25 @@ async fn a_current_copy_outlives_a_restart_with_its_primary_unreachable() {
         "the refresh after the restart failed"
     );
     assert_eq!(state.expires, Some(after(confirmed.refreshed, 3600)));
+}
+
+/// The steps from the copy may hold a record that no message holds, also after its deletion: a
+/// refresh on the timer fails, and "Transfer now" then fetches the zone whole.
+#[tokio::test]
+async fn transfer_now_fetches_the_zone_whole_where_its_steps_fail() {
+    let primary = Primary::start(Answer::Zone(7)).await;
+    let lab = Lab::new(&primary).await;
+    let node = lab.node();
+    term(&node).await;
+    assert_eq!(lab.served().await, Some(7));
+    primary.answer(Answer::NoSteps(8));
+    let due = |ask: fn(&mut ZoneState)| ask(node.lock().get_mut(&lab.zone.id).expect("state"));
+    due(|zone| zone.request(None, Timestamp::now()));
+    look(&node).await;
+    assert_eq!(lab.served().await, Some(7), "on the timer");
+    due(|zone| zone.force(Timestamp::now()));
+    look(&node).await;
+    assert_eq!(lab.served().await, Some(8), "by \"Transfer now\"");
 }
 
 /// The same copy on a node that led before: what it remembers of its earlier term is

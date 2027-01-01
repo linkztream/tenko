@@ -1404,9 +1404,9 @@ impl Inner {
         Some(Refreshed::Failed)
     }
 
-    /// One transfer from `primary` within `deadline`. "Transfer now" (`forced`) takes a
-    /// primary whose serial went back: its IXFR answer is the older SOA alone, so the zone
-    /// is then asked for whole.
+    /// One transfer from `primary` within `deadline`. "Transfer now" (`forced`) asks for the
+    /// zone whole where the IXFR fails: at a primary whose serial went back, which answers with
+    /// the older SOA alone, and at one that cannot send a step that its journal holds.
     async fn fetch(
         &self,
         primary: &Primary,
@@ -1417,7 +1417,10 @@ impl Inner {
     ) -> Result<Fetched, FetchError> {
         let limits = self.settings.limits;
         let result = inbound::fetch_until(primary, apex, held, limits, deadline).await;
-        if forced && matches!(&result, Err(error) if error.code == inbound::OLDER_SERIAL) {
+        let steps_fail = |error: &FetchError| {
+            [inbound::OLDER_SERIAL, codes::TRANSFER_FAILED].contains(&error.code)
+        };
+        if forced && held.is_some() && result.as_ref().is_err_and(steps_fail) {
             return inbound::fetch_until(primary, apex, None, limits, deadline).await;
         }
         result
