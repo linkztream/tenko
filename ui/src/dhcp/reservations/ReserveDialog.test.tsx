@@ -1071,9 +1071,11 @@ describe("from the lease list", () => {
     ["is refused", "ipam.name_taken"],
     ["cannot read the address", "sys.store.storage"],
   ])("says nothing more of the reservation when the new preview %s", async (_what, code) => {
+    grantMockLease({ mac: "00:00:5e:00:53:29", hostname: "thermostat-1", addr: "192.0.2.41" });
     await giveOver("192.0.2.41");
     const box = await screen.findByTestId("dialog-plan");
     await within(box).findByTestId("plan-preview");
+    expect(text(box, "reserve-holder")).toBe("The other device: thermostat-1 00:00:5e:00:53:29.");
     expect(box.textContent).toContain(isReserved("192.0.2.41", "thermostat-1"));
     const { address, host } = ipamState().data;
     // Another administrator gives the address to a new host of the same name.
@@ -1087,6 +1089,7 @@ describe("from the lease list", () => {
     expect((await within(box).findByTestId("error-notice")).dataset.code).toBe(code);
     expect(box.textContent).not.toContain("is reserved for");
     expect(box.textContent).not.toContain("The DNS name");
+    expect(text(box, "reserve-holder")).toBeUndefined();
   });
 
   describe("tells the server which reserved host the row showed", () => {
