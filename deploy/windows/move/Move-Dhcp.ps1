@@ -136,11 +136,11 @@ function Wait-Pair($names) {      # on is not serving: a server that starts whil
     if (-not $end) { "$(Now) $s MAY ANSWER NOBODY: its pair is still $is. The runbook, 'One server is dead'" }
   }
 }
-function Get-Policy {      # the policies that are on and do something, of every server. Windows leaves one that does nothing behind when its option is taken away. What it gives is asked for by its name: -All does not show it (measured)
+function Get-Policy {      # the policies that are on and do something, of every server. Windows leaves one that does nothing behind when its option is taken away. What it gives is asked for by its name, which each of its rows then has: -All alone does not show it (measured)
   foreach ($s in $servers) { foreach ($level in 'server', 'scope') {
     $by = @{ ComputerName = $s }; if ($level -eq 'scope') { $by.ScopeId = $Scope }
     foreach ($p in @(Get-DhcpServerv4Policy @by | Where-Object { $_.Enabled })) {
-      $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
+      $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | Where-Object { $_.PolicyName } | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
       $own = @(if ($level -eq 'scope' -and (Get-DhcpServerv4PolicyIPRange @by -Name $p.Name)) { 'an address range' }; if ($codes -contains 51 -or "$($p.LeaseDuration)" -notin '', '00:00:00') { 'a lease time' }; if ($codes -contains 81) { 'DNS settings' }) -join ' and '
       if ($own -or $codes) { [pscustomobject]@{ Server = $s; Level = $level; Codes = $codes; Own = $own; Text = "the policy `"$($p.Name -replace '[\p{C}\p{Zl}\p{Zp}]', ' ')`" on the $level" } }
     } } }
@@ -504,7 +504,7 @@ function Invoke-Step($step, $alone) {
 
 # ---- the guide, what is so now
 function Get-Why($e) {      # Windows' reason in one line, and the whole of it in log.txt: a server that cannot be read gives seven lines
-  $all = "$e" -replace '\s+', ' '; $one = ($all -replace '^.* error message : ' -split '(?<=\.) ')[0]; if ($one.Length -gt 70) { $one = "$($one.Substring(0, 70))..." }
+  $all = ("$e" -replace '\s+', ' ').Trim(); $one = ($all -replace '^.* error message : ' -split '(?<=\.) ')[0]; if ($one.Length -gt 70) { $one = "$($one.Substring(0, 70))..." }
   if ($one -eq $all) { return $all }; Write-Log $all; "$one More in log.txt"
 }
 function Read-Server($s) {      # Read: Windows on that server answered. Open: its port 67. Shut: it answers nobody, whatever its service and its pair say

@@ -128,7 +128,7 @@
       </unit>
       <unit id="dhcp.windows.reason.binary">
         <notes><note category="description">Why an option is not carried over.</note></notes>
-        <segment><source>its value is raw data</source></segment>
+        <segment><source>its value is raw data that the script could not read</source></segment>
       </unit>
       <unit id="dhcp.windows.reason.unknown">
         <notes><note category="description">Why an option is not carried over.</note></notes>

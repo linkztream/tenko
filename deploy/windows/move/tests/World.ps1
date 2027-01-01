@@ -133,7 +133,7 @@ function global:Get-DhcpServerv4PolicyIPRange { param($ComputerName, [Parameter(
 function global:Get-DhcpServerv4FilterList { param($ComputerName) [pscustomobject]@{ Allow = (Srv $ComputerName).filter; Deny = $false } }
 function global:Get-DhcpServerv4OptionValue { param($ComputerName, $ScopeId, $ReservedIP, $PolicyName, [switch]$All) $at = $(if ($ReservedIP) { "$ReservedIP" } elseif ($ScopeId) { 'scope' } else { 'server' }); $x = Srv $ComputerName; $rows = @($x.opt | Where-Object { $_.At -eq $at })
   if ($PolicyName) { $p = @(Get-Pol $x $at | Where-Object { $_.Name -eq $PolicyName }); if (-not $p) { throw "Failed to get the policy $PolicyName" }; $rows = @($p[0].Opt) + @($rows | Where-Object { $_.UserClass -eq $PolicyName }) }
-  foreach ($o in $rows) { if ($o) { $o = $o.PSObject.Copy(); if ($o.Type -eq 'none') { $o.Type = '' } elseif (-not $o.Type) { $o.Type = @($global:defs | Where-Object { $_.OptionId -eq $o.OptionId -and -not $_.VendorClass })[0].Type }; $o } } }
+  foreach ($o in $rows) { if ($o) { $o = $o.PSObject.Copy(); $o | Add-Member PolicyName "$PolicyName"; if ($PolicyName) { $o.UserClass = '' }; if ($o.Type -eq 'none') { $o.Type = '' } elseif (-not $o.Type) { $o.Type = @($global:defs | Where-Object { $_.OptionId -eq $o.OptionId -and -not $_.VendorClass })[0].Type }; $o } } }
 function global:Get-DhcpServerv4OptionDefinition { param($ComputerName, $OptionId, $VendorClass, [switch]$All) $null = Srv $ComputerName; $global:defs | Where-Object { $All -or -not $_.VendorClass } }
 
 # ---- the network, the services, the clean-up, the rights
