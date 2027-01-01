@@ -267,8 +267,8 @@ function global:Pins($s) { $d = @(Get-ChildItem (Folder $s) -Directory -Filter e
 function global:Also($text, $on = @('W1', 'W2')) { foreach ($s in $on) { [IO.File]::WriteAllText("$(Folder $s)\also.csv", $text) } }
 function global:Leases([scriptblock]$rows) { foreach ($s in 'W1', 'W2') { $global:w[$s].lease = @(& $rows) } }
 # A card's name: every character that may stand in a line to paste, and others that may not. The last ones are letters that a code page can write as a sign
-$global:usual = @('AZ', 'az', '09', 'a b', 'a-b', 'a_b', 'a.b', 'a(1)', 'a #2', "N$([char]0xE4)t", "$([char]0xD6)st", ('a' * 50))
-$global:unusual = @(@(0, 7, 9, 10, 13) + (33..126 | Where-Object { [char]$_ -notmatch '[A-Za-z0-9_.()#-]' }) + 127, 0xA0, 0x85, 0xAD, 0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x2028, 0x2029, 0x202E, 0x1C0, 0x2B9, 0x2BA, 0x2BC | ForEach-Object { "a$([char]$_)b" }) + "az`n" + '' + 'a' * 51
+$global:usual = @('AZ', 'az', '09', 'a b', 'a-b', 'a_b', 'a.b', 'a(1)', 'a #2', "N$([char]0xE4)t", "$([char]0xD6)st", 'vEthernet (Intel(R) Ethernet Connection (17) I219-LM - Virtual Switch)', ('a' * 79))
+$global:unusual = @(@(0, 7, 9, 10, 13) + (33..126 | Where-Object { [char]$_ -notmatch '[A-Za-z0-9_.()#-]' }) + 127, 0xA0, 0x85, 0xAD, 0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x2028, 0x2029, 0x202E, 0x1C0, 0x2B9, 0x2BA, 0x2BC | ForEach-Object { "a$([char]$_)b" }) + "az`n" + '' + 'a' * 80
 $global:a = 'aa-aa-aa-aa-aa-01'; $global:b = 'bb-bb-bb-bb-bb-02'; $global:c = 'cc-cc-cc-cc-cc-03'; $global:d = 'dd-dd-dd-dd-dd-04'; $global:duid = '11-22-33-44-00-02-00-00-ab-11-01-02'
 function global:Evening { Reset-World; Leases { Row 192.0.2.101 $global:a 20; Row 192.0.2.102 $global:b 25 }; $null = M Fence -Go; $r = M Silence -Go; if ($r -notmatch 'silent since') { throw "NO EVENING: $r" } }
 function global:Get-Windows { foreach ($s in 'W1', 'W2') { $x = $global:w[$s]; "$s $($x.run) $($x.start) $($x.on) | $(@($x.res.Keys | Sort-Object | ForEach-Object { "$_ $($x.res[$_])" }) -join ',') | $(@($x.out | ForEach-Object { "$($_.StartRange)-$($_.EndRange)" }) -join ',') | $($x.scav.ScavengingState) $($x.scav.ScavengingInterval)" } }
@@ -287,7 +287,7 @@ function global:Measure-Line($lines, $i, $x) {
   }
 }
 # The rows of the screen that the window itself would fold: over 100 cells, two for a sign outside ASCII. A line to paste is whole
-function global:Get-Wide($r) { $r.Lines | Where-Object { $_.Length + ($_ -replace '[ -~]').Length -gt 100 -and $_ -notmatch '^ (powershell|icacls|rmdir) |^    by hand, ' } }
+function global:Get-Wide($r) { $r.Lines | Where-Object { $_.Length + ($_ -replace '[ -~]').Length -gt 100 -and $_ -notmatch '^ (powershell|icacls|rmdir) |^  by hand, ' } }
 # The block stands on the screen, line after line, with its values. A value that is not given may be anything
 function global:Assert-Words($r, $name, $values = @{}) {
   $v = @{ W1 = 'W1'; W2 = 'W2'; net = '192.0.2.0/24'; name = 'Office'; N = 2; short = Get-Short } + @{}; foreach ($k in $values.Keys) { $v[$k] = $values[$k] }

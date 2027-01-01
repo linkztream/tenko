@@ -38,6 +38,12 @@ Describe 'D1 to D5: home' {
     foreach ($s in 'W1', 'W2') { $w[$s].refuse = @('192.0.2.101') }; $save = ${function:global:Add-DhcpServerv4ExclusionRange}; function global:Add-DhcpServerv4ExclusionRange { throw 'no' }
     try { $r = Guide @{ Net = 'y'; Home = 'H', 'Q'; Off = 'TENKO IS OFF'; Alone = '' } } finally { Set-Item function:global:Add-DhcpServerv4ExclusionRange $save }
     Get-Went $r | Should -Be 'Start', 'Reserve'; Serving | Should -BeNullOrEmpty; Assert-Words $r 'P3'; (Get-Claim $r.Text).says | Should -Match 'NOT KNOWN THAT ANYBODY SERVES' }
+  It 'D5 a card whose name goes on as the words about the folder evening: only the line of Cards about a server counts, and the folder of W2 stays' {
+    New-Office; $w.W1.card = 'W2 IS ON, but its folder evening x to evening-x'; $null = M Fence -Go; $null = M Silence -Go; $w.W2.broken = 'the service cannot be started'
+    $r = Guide ($goHome + @{ Alone = 'y' }); Serving | Should -Be 'W1' -Because $r.Text; $r.Text | Should -Match 'cards on: W2 IS ON, but'; $r.Text | Should -Not -Match 'W2 serves'; $r.Asked | Should -Not -Contain 'Enter'; Evenings W2 | Should -Be 1; Assert-Words $r 'D7 one' }
+  It 'D5 a card that cannot be turned off, with a name as the words about a card: it is not said to be off again, and Start is not run once more' {
+    New-Office; $w.W1.card = 'W2 had a card on'; $null = M Fence -Go; $null = M Silence -Go; $w.W1.on = $true; $global:hook = { param($s, $on) if ($s -eq 'W1') { $w.W1.on = $true } }
+    $r = Guide @{ Net = 'y'; Home = 'H', 'Q'; Off = 'TENKO IS OFF'; Alone = '' }; Get-Went $r | Should -Be 'Start' -Because $r.Text; $r.Text | Should -Match 'cards that did not turn off: W2 had a card on'; $r.Text | Should -Not -Match 'It is off again' }
 }
 
 Describe 'D6: one server' {

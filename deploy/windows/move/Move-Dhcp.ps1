@@ -37,8 +37,8 @@ function Group-On($rows, $key) { $h = [ordered]@{}; foreach ($r in $rows) { $k =
 
 # ---- what a server says
 function Get-Clear($text) { "$text" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' ' }      # a text of Windows as it is shown: on one line
-function Get-CardLine($s, $names, $line) {      # $line for each card, its name at <card>. Somebody pastes it, so only a usual name stands there. Letters with a capital and a small form alone: a code page can write another one as a sign (measured). At most 50: the line is not folded, and no row of the window holds the name alone
-  $names | ForEach-Object { if ($_ -cmatch '^[\p{Lu}\p{Ll}0-9 _.()#-]{1,50}\z') { $line.Replace('<card>', $_) } else { "Turn on each card with an unusual name in the DHCP console: $s, Add/Remove Bindings." } } | Select-Object -Unique
+function Get-CardLine($s, $names, $line) {      # $line for each card, its name at <card>. Somebody pastes it, so only a usual name stands there. Letters with a capital and a small form alone: a code page can write another one as a sign (measured). At most 79: the line is not folded, and no row of a window of 80 cells or more holds a name alone
+  $names | ForEach-Object { if ($_ -cmatch '^[\p{Lu}\p{Ll}0-9 _.()#-]{1,79}\z') { $line.Replace('<card>', $_) } else { "Turn on each card with an unusual name in the DHCP console: $s, Add/Remove Bindings." } } | Select-Object -Unique
 }
 function Get-Card($s) { @(Get-DhcpServerv4Binding -ComputerName $s | Where-Object { $_.BindingState } | ForEach-Object { "$($_.InterfaceAlias)" } | Select-Object -Unique) }
 function Set-Card($s, $names, [bool]$on) {
@@ -210,7 +210,7 @@ function Show-Look {
     $x = Get-Service67 $s; $c = @(Get-Card $s)
     "$(Now) ${s}: service $($x.Status), $($x.Start); clock $($x.Off) s from this machine's; pair $(Get-State $s); lease $((Get-Pool $s).Lease); conflict detection $((Get-DhcpServerSetting -ComputerName $s).ConflictDetectionAttempts)"
     "  cards on: $($c -join ', ')"
-    "  by hand, only while Tenko has never served: $(@(Get-CardLine $s $c "Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '<card>' -BindingState `$true") -join '; ')"
+    "by hand, only while Tenko has never served: $(@(Get-CardLine $s $c "Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '<card>' -BindingState `$true") -join '; ')"
     $d = Get-DhcpServerv4DnsSetting -ComputerName $s -ScopeId $Scope; "  names: updates $($d.DynamicUpdates), protection $($d.NameProtection), delete at the end $($d.DeleteDnsRROnLeaseExpiry)"
     "  kept out: $(@(Get-Fence $s | ForEach-Object { "$(ToIp $_.From) to $(ToIp $_.To)" }) -join ', ')"
   }
@@ -418,7 +418,7 @@ $anew = 'everything is read anew'      # thrown to begin again from what Windows
 $here = $env:COMPUTERNAME; $partner = $agreed = $warn = ''; $evening = $homeward = $mute = $shown = $false; $left = @{}      # evening: one is open. warn: what stands before a reason when a step has named a switch of this file. shown: the short line stands last already, or must not stand there. left: home, but the folder evening keeps its name
 function Say($text) {      # folded at 100 cells, and what goes on stands four blanks further in than its line, but never a command: somebody pastes it. The window itself folds without a blank
   foreach ($line in "$text" -split '\r?\n') {
-    $whole = $line -match '^ (powershell|icacls|rmdir) |^ +by hand, '; $in = "$([regex]::Match($line, '^(  )*'))    "
+    $whole = $line -match '^ (powershell|icacls|rmdir) |^ +by hand, '; $in = "$([regex]::Match($line, '^(  ){0,9}'))    "
     while (-not $whole -and $line.Length -gt ($to = [math]::Max(50, 100 - ($line.Substring(0, [math]::Min(100, $line.Length)) -replace '[ -~]').Length))) {      # a sign outside ASCII can take two cells (measured)
       $at = $line.LastIndexOf(' ', $to); if ($at -le $in.Length) { $at = $to }; Write-Host $line.Substring(0, $at); $line = "$in$($line.Substring($at + ($line[$at] -eq ' ')))"
     }
@@ -512,7 +512,7 @@ function Invoke-Step($step, $alone) {
   if ($stop) { Say "  $stop" }; if (@($lines) + $stop -match ' -(Go|Step|W1|W2|First|Last|TenkoIsSilent|Without)\b') { $script:warn = 'Never type the switches named above. ' }
   $r = [pscustomobject]@{ Step = $step; Done = $p.ExitCode -eq 0 -and (Test-Done $step $lines); Lines = $lines; Stop = $stop }
   Write-Log "$step, exit $($p.ExitCode), done: $($r.Done)`r`n$($lines -join "`r`n")`r`n$stop"
-  if ($stop -match 'a step runs already') { Show-Running; throw $anew }      # the step's own look at the two locks is the only one here
+  if ($stop -match '^STOP, a step runs already') { Show-Running; throw $anew }      # the step's own look at the two locks is the only one here
   if (-not $r.Done -and -not $stop) { $r.Stop = "STOP, the step $step ended before its last line" }
   $r
 }
@@ -563,7 +563,7 @@ function Read-Network {      # from this server alone. Gives the network's name 
   catch { throw "STOP, the DHCP service on $here does not answer: $_. Is a move open? Then start this on the other server" }
   if ($on.Count -ne 1) { throw "STOP, $here has $($on.Count) active networks$(if ($on) { ": $(@($on | ForEach-Object { "$($_.ScopeId)" }) -join ', ')" }). This moves exactly one" }
   $script:Scope = "$($on[0].ScopeId)"; $script:Prefix = [Convert]::ToString((ToInt $on[0].SubnetMask), 2).Replace('0', '').Length; $script:servers = @($here)
-  $with = @($pairs | Where-Object { @($_.ScopeId | ForEach-Object { "$_" }) -contains $Scope } | ForEach-Object { "$($_.PartnerServer)" })
+  $with = @($pairs | Where-Object { @($_.ScopeId | ForEach-Object { "$_" }) -contains $Scope } | ForEach-Object { Get-Clear $_.PartnerServer })
   if ($with.Count -ne 1) { throw "STOP, $here shares $Scope in failover with $(if ($with) { $with -join ' and ' } else { 'no other server' }). It must be one" }
   if ($with[0] -as [ipaddress]) { throw "STOP, the partner of $Scope is $($with[0]). Windows knows the partner by an address. Make the pair with its name" }      # the steps refuse such a pair, too: there is no way by hand
   if ($with[0] -notmatch '^([a-z0-9-]{1,15})(\.[a-z0-9-]+)*\.?\z') { throw "STOP, the partner of $Scope is written '$($with[0])' in the failover pair. It must be a plain computer name" }
@@ -749,7 +749,7 @@ function Write-Prepare($look, $name) {      # the file for Tenko's page "Move fr
 }
 function Show-TenkoSide($look, $name) {
   $no = Write-Prepare $look $name; $begin = $(if ($no) { "tenko-prepare.json is not written: $no. Do points 1 and 2 by hand." } else { 'Tenko 0.0.20 or later: DHCP, Scopes, Move from Windows, choose tenko-prepare.json. It does points 1 and 2.' })
-  $n = $(if ("$($look.Lines)" -match '(\d+) devices, in pins-preview') { $Matches[1] }); $f = "$dir\tenko-side.txt"
+  $n = "$($look.Lines -match '^\d+ devices, in pins-preview')".Split(' ')[0]; $f = "$dir\tenko-side.txt"
   $options = @($look.Lines | Where-Object { $_ -match '^  (server|scope|reservation \S+): (\d+) ' -and $Matches[2] -notin '51', '81' } | ForEach-Object { $_.Trim() } | Select-Object -Unique); if (-not $options) { $options = 'none' }
   $text = @"
 IN TENKO, BEFORE THE EVENING (also in $f)
@@ -779,7 +779,7 @@ function Start-Evening {
   if (-not (Test-T)) { throw "STOP, $here and $partner do not both keep $First to $Last out" }
   $two = @($look.Lines -like 'STOP, two devices for one address*')
   if ($two) { Say "`n$($two -replace '^STOP, ' -replace ' Mend it in Windows first$' -join "`n")`nBoth devices of such an address get a new one, once."; if ((Ask 'Go on? [y/N]') -ne 'y') { Say 'Nothing is changed.'; return } }
-  $n = $(if ("$($look.Lines)" -match '(\d+) devices, in pins-preview') { $Matches[1] }); Say ''; $null = Show-CleanUp; $new = @((Resolve-Row @(Get-Row)).Keep | Where-Object { $_.kind -ne 'reserved' }).Count      # only a new reservation takes a name
+  $n = "$($look.Lines -match '^\d+ devices, in pins-preview')".Split(' ')[0]; Say ''; $null = Show-CleanUp; $new = @((Resolve-Row @(Get-Row)).Keep | Where-Object { $_.kind -ne 'reserved' }).Count      # only a new reservation takes a name
   Say @"
 
 FIRST LOOK IN TENKO. Sign in there now.
@@ -916,9 +916,9 @@ Then this takes about one minute.$names
   $todo = @(if ($whole) { 'Start', 'Reserve' }) + 'Cards'; $i = 0; $had = @()
   while ($i -lt $todo.Count) {
     $r = Invoke-Step $todo[$i] $alone
-    $r.Lines | ForEach-Object { if ($_ -match '(\S+) IS ON, but its folder evening .* to (evening-\S+)$') { Rename-Evening $Matches[1] $Matches[2] } }
+    $r.Lines | ForEach-Object { if ($_ -match '^\S+ (\S+) IS ON, but its folder evening .* to (evening-\S+)$') { Rename-Evening $Matches[1] $Matches[2] } }
     if ($r.Done) { $i++; continue }
-    if ($r.Stop -match '(\S+) had a card on' -and $had -notcontains $Matches[1]) { $had += $Matches[1]; Say "$($Matches[1]) had a card on. It is off again, and Start is run once more."; continue }
+    if ($r.Stop -match '^STOP, (\S+) had a card on' -and $had -notcontains $Matches[1]) { $had += $Matches[1]; Say "$($Matches[1]) had a card on. It is off again, and Start is run once more."; continue }
     $on = Get-FailedServer $r
     if ($on -eq $partner -and -not $alone -and (Test-Open $here)) { $alone = Confirm-Alone "failed at $($r.Step)"; if ($alone) { continue } }
     throw "$($r.Stop)$(if ($on -eq $here -and -not $alone) { "`nStart the short line on $partner." })"
