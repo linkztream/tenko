@@ -620,8 +620,10 @@ impl AuthService {
     }
 
     /// Records a failed attempt: in memory first, then one audit record, the stored lock
-    /// when one is reached, and the alarms. Answers [`AuthError::InvalidCredentials`], or the
-    /// store's refusal for room (`record_failure`).
+    /// when one is reached, and the alarms. The record holds the name of an account only: what
+    /// else was typed can be a password in the field of the name, and the log is kept for
+    /// others to read. Answers [`AuthError::InvalidCredentials`], or the store's refusal for
+    /// room (`record_failure`).
     #[allow(
         clippy::disallowed_methods,
         reason = "it writes a sign-in's marked batch"
@@ -666,9 +668,13 @@ impl AuthService {
         let objects = user
             .map(|(user, _)| vec![ObjectRef::from(user.id)])
             .unwrap_or_default();
-        let mut draft = AuditDraft::failed(action, objects.clone(), &AuthError::InvalidCredentials)
-            .with_source_ip(ctx.source_ip)
-            .with_context("user_name", attempt.name.clone());
+        let draft = AuditDraft::failed(action, objects.clone(), &AuthError::InvalidCredentials)
+            .with_source_ip(ctx.source_ip);
+        let mut draft = if attempt.account.is_some() {
+            draft.with_context("user_name", attempt.name.clone())
+        } else {
+            draft.with_context("unknown_user_name", "true")
+        };
         // A failure with the mark of a known device counts on the mark; at its budget the
         // mark is spent.
         if attempt.mode != LockoutMode::Off

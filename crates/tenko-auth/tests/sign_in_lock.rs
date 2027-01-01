@@ -236,6 +236,81 @@ async fn a_locked_name_answers_alike_whether_the_account_exists_or_not() {
         .expect("the lock ended");
 }
 
+/// The failed password sign-ins on record, as they are stored.
+async fn failed_sign_ins(env: &TestEnv) -> Vec<tenko_core::audit::AuditDraft> {
+    let view = env.store.read(ReadConsistency::Local).await.expect("view");
+    view.scan_typed(&tables::AUDIT, KeyRange::all(), 10_000, false)
+        .expect("audit")
+        .into_iter()
+        .map(|(_, record, _)| record.draft)
+        .filter(|draft| draft.action.as_str() == "auth.login.password")
+        .filter(|draft| draft.outcome != tenko_core::audit::AuditOutcome::Success)
+        .collect()
+}
+
+/// People type their password in the field of the name. A name that is no account leaves only
+/// the word that it was unknown: neither the failures nor the lock put the text in the audit
+/// log. The answers and the lock are those of an account (the test above).
+#[tokio::test]
+async fn a_name_that_is_no_account_is_recorded_without_its_text() {
+    const TYPED: &str = "Lantern-Harbor-Quartz";
+    let (env, _) = TestEnv::installed(Profile::Hardened).await;
+    for _ in 0..8 {
+        fail_waiting(&env, ATTACKER, TYPED).await;
+    }
+    assert_eq!(locks_of(&env, &TYPED.to_lowercase()).await, 1);
+    let failures = failed_sign_ins(&env).await;
+    assert_eq!(failures.len(), 8);
+    for draft in &failures {
+        let context = &draft.details.context;
+        assert_eq!(
+            context.get("unknown_user_name").map(String::as_str),
+            Some("true"),
+            "{context:?}"
+        );
+        assert!(!context.contains_key("user_name"), "{context:?}");
+        assert_eq!(draft.source_ip, Some(ip(ATTACKER)));
+    }
+    let view = env.store.read(ReadConsistency::Local).await.expect("view");
+    let log = view
+        .scan_typed(&tables::AUDIT, KeyRange::all(), 10_000, false)
+        .expect("audit");
+    let log = serde_json::to_string(&log.iter().map(|(_, record, _)| record).collect::<Vec<_>>())
+        .expect("json")
+        .to_lowercase();
+    assert!(!log.contains(&TYPED.to_lowercase()), "{log}");
+}
+
+/// A name that is an account is recorded as it was typed, also of an account that does not
+/// sign in with a password (a disabled one here), whose failure names no object as before.
+#[tokio::test]
+async fn a_name_that_is_an_account_is_recorded_as_typed() {
+    let (env, admin) = TestEnv::installed(Profile::Standard).await;
+    second_admin(&env, &admin).await;
+    let mut user = user_named(&env, SECOND).await;
+    user.disabled = true;
+    write(&env, |batch| {
+        batch.put_typed(&USERS, &user.id, &user).expect("encode");
+    })
+    .await;
+    for name in [" Boris ", ADMIN] {
+        fail_waiting(&env, ATTACKER, name).await;
+    }
+    let recorded: Vec<_> = failed_sign_ins(&env)
+        .await
+        .into_iter()
+        .map(|draft| {
+            let context = draft.details.context;
+            assert!(!context.contains_key("unknown_user_name"), "{context:?}");
+            (context.get("user_name").cloned(), draft.objects.len())
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [(Some("Boris".to_owned()), 0), (Some(ADMIN.to_owned()), 1)]
+    );
+}
+
 /// A lock reached from one network does not keep the account out from another.
 #[tokio::test]
 async fn one_network_cannot_lock_the_account_for_another() {
