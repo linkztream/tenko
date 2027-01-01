@@ -17,9 +17,11 @@
 //! interface and address, `create` on a new host, interface or address; a request that
 //! changes nothing is checked as an update of the address. No DHCP permission is asked for:
 //! the rows are IPAM's. `?dry_run=true` answers the plan without writing, and
-//! `?acknowledge=` acknowledges warnings as on every IPAM write. The routes take no
-//! `Idempotency-Key`: a repeated request with an existing host finds the reservation in
-//! place and changes nothing.
+//! `?acknowledge=` acknowledges warnings as on every IPAM write. A request sent again with its
+//! `Idempotency-Key` gets the first answer ([`crate::middleware::idempotency`]); the store keeps
+//! no receipt of the key. Without the key it is a new request: one with an existing host finds
+//! the reservation in place and changes nothing, and one whose `expect` no longer holds is
+//! `ipam.plan.stale`.
 
 use axum::{
     Json,
@@ -95,7 +97,7 @@ pub(crate) struct ReserveResponse {
     tag = "addresses",
     operation_id = "reserve_address",
     summary = "Reserve an address in DHCP",
-    description = "Writes the IPAM rows a DHCP reservation is derived from (docs/dhcp.md section 2) in one batch: the host (`host`, or `new_host` for a new one, else the host of the address's interface) becomes `reserved`; the interface (`interface`, or `new_interface`, else the address's interface on that host, else the host's only interface, else a new `eth0`) gets `mac` and `client_id`; the address is bound to it with `status` `active` or `planned`. The address must lie in a prefix with a DHCP scope; the scope need not be enabled. An address of another live host whose mode is not `reserved` is taken from it, with the warning `dhcp.reservation.other_host`. Checked like the IPAM writes it makes; one audit record `ipam.address.reserve`.",
+    description = "Writes the IPAM rows a DHCP reservation is derived from (docs/dhcp.md section 2) in one batch: the host (`host`, or `new_host` for a new one, else the host of the address's interface) becomes `reserved`; the interface (`interface`, or `new_interface`, else the address's interface on that host, else the host's only interface, else a new `eth0`) gets `mac` and `client_id`; the address is bound to it with `status` `active` or `planned`. The address must lie in a prefix with a DHCP scope; the scope need not be enabled. An address of another live host is taken from it, with the warning `dhcp.reservation.other_host`; when that host is `reserved`, only if `expect.reserved_for` names it. Checked like the IPAM writes it makes; one audit record `ipam.address.reserve`.",
     params(("id" = String, Path, description = "Address identifier"), WriteParams),
     request_body = ReserveInput,
     responses(
@@ -103,7 +105,7 @@ pub(crate) struct ReserveResponse {
         (status = 400, description = "Invalid body or parameter (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`, `auth.out_of_scope`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such address (`ipam.not_found`), or its prefix has no DHCP scope (`dhcp.scope.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), the address or its lease is no longer as `expect` says, or its host became `reserved` meanwhile (`ipam.plan.stale`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "Another reserved host holds the address, and `expect.reserved_for` is left out, or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), the address or its lease is no longer as `expect` says, or its host became `reserved` meanwhile (`ipam.plan.stale`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "An object changed between the read and the write (`ipam.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 415, description = "The body is not JSON (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 423, description = "The host is locked against automation (`ipam.host.locked`)", body = ProblemDetails, content_type = "application/problem+json"),
@@ -183,7 +185,8 @@ async fn reserve(
             }
         }
     }
-    if let Some(host) = input.host {
+    let named = (input.expect.as_ref()).and_then(|seen| seen.reserved_for.flatten());
+    for host in [input.host, named].into_iter().flatten() {
         authorize(app, &cx, Action::Update, host.into())?;
     }
     if let Some(interface) = input.interface {

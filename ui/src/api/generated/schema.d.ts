@@ -322,7 +322,7 @@ export interface paths {
         put?: never;
         /**
          * Reserve an address in DHCP
-         * @description Writes the IPAM rows a DHCP reservation is derived from (docs/dhcp.md section 2) in one batch: the host (`host`, or `new_host` for a new one, else the host of the address's interface) becomes `reserved`; the interface (`interface`, or `new_interface`, else the address's interface on that host, else the host's only interface, else a new `eth0`) gets `mac` and `client_id`; the address is bound to it with `status` `active` or `planned`. The address must lie in a prefix with a DHCP scope; the scope need not be enabled. An address of another live host whose mode is not `reserved` is taken from it, with the warning `dhcp.reservation.other_host`. Checked like the IPAM writes it makes; one audit record `ipam.address.reserve`.
+         * @description Writes the IPAM rows a DHCP reservation is derived from (docs/dhcp.md section 2) in one batch: the host (`host`, or `new_host` for a new one, else the host of the address's interface) becomes `reserved`; the interface (`interface`, or `new_interface`, else the address's interface on that host, else the host's only interface, else a new `eth0`) gets `mac` and `client_id`; the address is bound to it with `status` `active` or `planned`. The address must lie in a prefix with a DHCP scope; the scope need not be enabled. An address of another live host is taken from it, with the warning `dhcp.reservation.other_host`; when that host is `reserved`, only if `expect.reserved_for` names it. Checked like the IPAM writes it makes; one audit record `ipam.address.reserve`.
          */
         post: operations["reserve_address"];
         delete?: never;
@@ -22048,6 +22048,13 @@ export interface components {
              * @example 00005e005301
              */
             leased_to?: string | null;
+            /**
+             * @description The host of mode `reserved` whose interface has the address, by its identifier, whatever
+             *     the status of the address; `null`: no such host. Naming it is the yes to take the address
+             *     from that host, and needs the right to change it. Left out, the address of another
+             *     `reserved` host is refused with `dhcp.reservation.conflict`.
+             */
+            reserved_for?: string | null;
         };
         /** @description What a reservation request asks for. */
         ReserveInput: {
@@ -29451,7 +29458,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), the address or its lease is no longer as `expect` says, or its host became `reserved` meanwhile (`ipam.plan.stale`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`) */
+            /** @description Another reserved host holds the address, and `expect.reserved_for` is left out, or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), the address or its lease is no longer as `expect` says, or its host became `reserved` meanwhile (`ipam.plan.stale`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`) */
             409: {
                 headers: {
                     [name: string]: unknown;

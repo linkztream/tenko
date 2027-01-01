@@ -91,7 +91,12 @@ impl Planner<'_> {
     pub(super) fn check_expected(&mut self, (vrf, ip, seen): &Expected) -> IpamResult<()> {
         let id = self.ws.get_typed(&ADDRESS_IPS, &(*vrf, *ip), true)?;
         let address = id.map(|(id, _)| self.load::<Address>(id)).transpose()?;
-        seen.check_address(*ip, address.as_ref().map(|(address, _)| address))?;
+        let address = address.as_ref().map(|(address, _)| address);
+        let host = match address.filter(|_| seen.reserved_for.is_some()) {
+            Some(address) => self.host_of_address(address)?,
+            None => None,
+        };
+        seen.check_address(*ip, address, host.as_ref())?;
         let row = match ip {
             IpAddr::V4(ip) => (self.ws.get_typed(&LEASES, &(*vrf, *ip), true)?)
                 .map(|(row, _)| (row.state, row.client.client_id.unwrap_or(row.client.chaddr))),
@@ -196,7 +201,8 @@ impl Planner<'_> {
 
     /// Warns when the address was on another live host before the plan: a device that has the address
     /// typed in, and not from DHCP, is told nothing and goes on using it. An address that became that
-    /// host's reservation after [`commands`](crate::reserve::commands) looked stays one (IPAM-23).
+    /// host's reservation after [`commands`](crate::reserve::commands) looked stays one (IPAM-23),
+    /// unless the caller named that host.
     fn check_other_host(&mut self, address: &Address, host: HostId) -> IpamResult<()> {
         let mut old = Planner::new(self.ws.view(), self.cx, self.options);
         let was = match old.try_load::<Address>(address.id)? {
@@ -204,7 +210,9 @@ impl Planner<'_> {
             None => None,
         };
         if let Some(was) = was.filter(|was| was.id != host && !was.meta.is_deleted()) {
-            if was.mode == AssignmentMode::Reserved {
+            let expect = self.options.expect.as_ref();
+            let named = expect.and_then(|(.., seen)| seen.reserved_for.flatten());
+            if was.mode == AssignmentMode::Reserved && named != Some(was.id) {
                 return Err(IpamError::changed(format!("the address {}", address.ip)));
             }
             let (ip, name) = (address.ip, was.name);

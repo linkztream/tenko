@@ -14,15 +14,15 @@
 //! to the revision it read (`expected`), so that the plan fails with
 //! `ipam.revision_mismatch` rather than overwrite a change made in between. It refuses an
 //! address that another `reserved` host already holds (`dhcp.reservation.conflict`,
-//! IPAM-23). The rest is checked by the planner over the state after the commands
-//! ([`ReservationCheck`], carried in [`PlanOptions::reservation`](crate::PlanOptions)): the
-//! address lies in a prefix with a scope (`dhcp.scope.not_found`), the interface has a
-//! client identity (`dhcp.reservation.no_identity`, IPAM-18) and no other `reserved` host
-//! presents the same identity in the scope (`dhcp.reservation.conflict`, IPAM-23). It warns when
-//! the address was on another live host (`dhcp.reservation.other_host`), and refuses when that
-//! host became `reserved` in between (`ipam.plan.stale`). What the check reads is a
-//! precondition of the write, so two requests that concern each other never commit from the
-//! same view.
+//! IPAM-23), unless [`ReserveExpect::reserved_for`] names that host. The rest is checked by the
+//! planner over the state after the commands ([`ReservationCheck`], carried in
+//! [`PlanOptions::reservation`](crate::PlanOptions)): the address lies in a prefix with a scope
+//! (`dhcp.scope.not_found`), the interface has a client identity
+//! (`dhcp.reservation.no_identity`, IPAM-18) and no other `reserved` host presents the same
+//! identity in the scope (`dhcp.reservation.conflict`, IPAM-23). It warns when the address was
+//! on another live host (`dhcp.reservation.other_host`), and refuses when that host became
+//! `reserved` in between (`ipam.plan.stale`). What the check reads is a precondition of the
+//! write, so two requests that concern each other never commit from the same view.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -146,14 +146,32 @@ pub struct ReserveExpect {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, nullable, example = "00005e005301")]
     pub leased_to: Option<Option<HexBytes>>,
+    /// The host of mode `reserved` whose interface has the address, by its identifier, whatever
+    /// the status of the address; `null`: no such host. Naming it is the yes to take the address
+    /// from that host, and needs the right to change it. Left out, the address of another
+    /// `reserved` host is refused with `dhcp.reservation.conflict`.
+    #[serde(default, deserialize_with = "nullable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, nullable)]
+    pub reserved_for: Option<Option<HostId>>,
 }
 
 impl ReserveExpect {
-    /// Refuses with `ipam.plan.stale` when `address`, the live row at `ip`, is not the one seen.
-    pub(crate) fn check_address(&self, ip: IpAddr, address: Option<&Address>) -> IpamResult<()> {
+    /// Refuses with `ipam.plan.stale` when `address`, the live row at `ip`, or `host`, the one that
+    /// has it, is not as seen.
+    pub(crate) fn check_address(
+        &self,
+        ip: IpAddr,
+        address: Option<&Address>,
+        host: Option<&Host>,
+    ) -> IpamResult<()> {
         let (at, on) = (address.map(|at| at.ip), address.and_then(|at| at.interface));
+        let reserved = host
+            .filter(|host| host.mode == AssignmentMode::Reserved && !host.meta.is_deleted())
+            .map(|host| host.id);
         let same = self.address.is_none_or(|seen| seen == at)
-            && self.interface.is_none_or(|seen| seen == on);
+            && self.interface.is_none_or(|seen| seen == on)
+            && self.reserved_for.is_none_or(|seen| seen == reserved);
         same.then_some(())
             .ok_or_else(|| IpamError::changed(format!("the address {ip}")))
     }
@@ -440,8 +458,8 @@ fn choose_interface(
 /// value route, or an unbound address without a host; `ipam.not_found` for an unknown
 /// address; `ipam.object_deleted` for a deleted one; `ipam.reference_missing` for an unknown
 /// host or interface; `ipam.plan.stale` when the address is not as the caller saw it;
-/// `dhcp.reservation.conflict` (409) when another `reserved` host holds the address; store
-/// errors.
+/// `dhcp.reservation.conflict` (409) when another `reserved` host holds the address and the
+/// caller does not say which one it saw; store errors.
 pub fn commands(
     view: &dyn ReadView,
     target: ReserveTarget,
@@ -449,10 +467,6 @@ pub fn commands(
 ) -> IpamResult<Reservation> {
     let (address, vrf, ip) = find_address(view, target, input)?;
     validate(input, Family::of(ip))?;
-    // First: an address that moved can be another host's reservation, or have no host.
-    if let Some(seen) = &input.expect {
-        seen.check_address(ip, address.as_ref())?;
-    }
     let bound: Option<Interface> = match address.as_ref().and_then(|a| a.interface) {
         Some(id) => read_live::<Interface>(view, id)?,
         None => None,
@@ -461,9 +475,16 @@ pub fn commands(
         Some(interface) => read_live::<Host>(view, interface.host)?,
         None => None,
     };
+    // First: an address that moved can be another host's reservation, or have no host.
+    if let Some(seen) = &input.expect {
+        seen.check_address(ip, address.as_ref(), bound_host.as_ref())?;
+    }
     let host = choose_host(view, input, bound_host.as_ref())?;
-    // IPAM-23: an address another reserved host holds stays that host's reservation.
+    // IPAM-23: an address another reserved host holds stays that host's reservation, unless the
+    // caller named that host, which the check above compared.
+    let named = (input.expect.as_ref()).is_some_and(|seen| seen.reserved_for.is_some());
     if let Some(other) = &bound_host
+        && !named
         && other.mode == AssignmentMode::Reserved
         && !matches!(&host, HostChoice::Existing(host) if host.id == other.id)
     {
