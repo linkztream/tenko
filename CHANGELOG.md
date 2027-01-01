@@ -28,14 +28,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The first-run wizard no longer asks for the roles of the node, the networks of the probe and how TLS is done: setup never saved the answers. It says where they are set. With the Home profile you no longer have to clear the probe role to go on. The choice between a new cluster and "Later" is gone too, and the wizard says so when `tenko.toml` sets the modules and your choice was not saved.
 - The first-run wizard says how you restore a backup, and its last page opens **Connectors** for UniFi and Proxmox. It said that both come in a later build.
 - The quick start says that the node needs a fixed address, gives the node's name an address record, and lists port 8445.
-
-### Fixed
-
 - The built-in recursion asks a name server that sends DNS cookies over TCP alone with one query again. Since 0.0.19 it asked such a server twice for every name, and those names took longer. Its UDP answers are used without a cookie, as before 0.0.19. The metric `tenko_dns_authority_queries_total` counts the answers without a due cookie as `no_cookie`.
 - When `tenko dhcp shutdown` or `tenko dns shutdown` has stopped a role on the server, the page of a scope, the lease list, the DHCP settings and the DNS settings say so, and with which command it starts again. Before, they said that the server did not have the role and told you to add it.
-
-### Fixed
-
 - The address list of a network called the addresses of its DHCP pool free, also those on lease. It now says which range they are in, and offers no **Claim** for the part that is in a DHCP pool. When Tenko could not read the ranges, and in the list of a supernet, it says that a pool can hold the addresses. **Worth a look:** fixed addresses that you took from this list and typed into a device.
 - **DNS records** on the page of a host or an address follow a change of a name some seconds later, also when you remove the name or delete the address. Before, the page showed the old state until you opened it again. It also promised records that never come, for example in a secondary zone.
 
