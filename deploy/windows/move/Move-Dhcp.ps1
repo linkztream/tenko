@@ -762,14 +762,15 @@ WRITE THIS LINE DOWN OR TAKE A PICTURE. It is the way home, on $here or $partner
 "@
   if ((Ask 'Type MOVE to begin') -cne 'MOVE') { Say 'Nothing is changed.'; return }
   $script:evening = $true      # from here on a log that cannot be written stops nothing
-  $r = Invoke-Step Silence; $script:evening = Test-Evening
-  if ($r.Done) { $null = $r.Lines[-1] -match ', (\d+) devices'; Show-Silent (Get-Date) $Matches[1] $r.Lines; return }
+  $since = Get-Date; $r = Invoke-Step Silence; $script:evening = Test-Evening
+  if ($r.Done) { $null = $r.Lines[-1] -match ', (\d+) devices'; Show-Silent $since $Matches[1] $r.Lines; return }
   if ($evening) { Show-Evening $r; return }
   $last = @($r.Lines -match 'STILL SILENT|MAY ANSWER NOBODY') -join "`n"
   $dark = Get-Dark; if (-not $dark) { throw "Nothing has moved. Windows serves on $here and $partner. The reason: $($r.Stop)`n$last" }
   throw "No move is open. Not known to answer devices: $dark. The reason: $($r.Stop)`n$last"
 }
-function Show-Silent($since, $n, $lines) {
+function Show-Silent($since, $n, $lines) {      # $since: when the step began. The time shown is the one in its last words, if they are there
+  if ("$(@($lines) -match '^silent since ')" -match '\d\d:\d\d:\d\d') { $at = $since.Date + [timespan]$Matches[0]; $since = $(if ($at -lt $since.AddMinutes(-1)) { $at.AddDays(1) } else { $at }) }
   $pins = @($lines | ForEach-Object { if ($_ -match '^OLD PIN: delete the host (\S+) ') { $Matches[1] } })
   $new = @($lines | ForEach-Object { if ($_ -match '^LEFT OUT, two devices for one address: (.+?)\. Neither|^Note: (.+), once$') { "$($Matches[1])$($Matches[2])" } })
   Say "`nWINDOWS IS SILENT since $($since.ToString('yyyy-MM-dd HH:mm')), $n devices.  ${here}: silent.  ${partner}: silent."
@@ -779,14 +780,15 @@ function Show-Silent($since, $n, $lines) {
   if ($new) { Say " [LEFT OUT]  These get a new address, once: $($new -join '; ')" }
   $lines | Where-Object { $_ -like 'Note:*' -and $_ -notlike '*, once' } | ForEach-Object { Say " $_" }
   Say @"
- 1. In Tenko, Import: pins.csv (its folder opens now). It must say
-    to create + unchanged = $n, and to update 0. Then Apply.
+ 1. In Tenko, Import: $dir\evening\pins.csv
+    It must say to create + unchanged = $n, and to update 0. Then Apply.
+    To update are only devices that you have reserved in Tenko yourself since the last evening?
+    Take their rows out of the file, for Tenko has them, and import it again.
  2. DHCP, Scopes, $Scope/$Prefix, Settings: tick "Serve clients". Save.
  3. Turn the network of two devices off and on. BOTH must appear in Tenko, DHCP, Leases.
     An address on the device itself proves nothing.
 "@
-  try { Start-Process explorer.exe "/select,`"$dir\evening\pins.csv`"" } catch { Say "The folder does not open: $_ The file is $dir\evening\pins.csv" }
-  if (Ask-Home 'H = go home to Windows    Q = close this window. Windows stays silent.') { return Go-Home }
+  if (Ask-Home 'F = open the folder    H = go home to Windows    Q = close this window. Windows stays silent.') { return Go-Home }
   $off = @($here, $partner | ForEach-Object { Get-Item -LiteralPath "$(At $_)\scavenging-before.xml" -ErrorAction SilentlyContinue } | ForEach-Object { $_.LastWriteTime } | Sort-Object)[0]
   Say @"
 
@@ -796,7 +798,9 @@ address, once, unless also.csv has it: see the page. Turn your alarm for DHCP on
   if ($off) { Say "The clean-up of old DNS names is off since $($off.ToString('yyyy-MM-dd')): the page, `"The end of the move`"." }
   Show-Short
 }
-function Ask-Home($keys) { do { $k = Ask $keys } until ($k -in 'H', 'Q', ''); $k -eq 'H' }
+function Ask-Home($keys) {
+  do { $k = Ask $keys; if ($k -eq 'F' -and $keys -like 'F*') { try { Start-Process explorer.exe "/select,`"$dir\evening\pins.csv`"" } catch { Say "The folder does not open: $_" } } } until ($k -in 'H', 'Q', ''); $k -eq 'H'
+}
 function Show-Evening($failed) {      # an evening is open on one of the two. $failed: the step that has just failed, its reason stands last
   $note = @(Get-Note $here 'evening') + @(Get-Note $partner 'evening') | Select-Object -First 1
   if (-not $note) { throw "STOP, a folder evening is open, but no note in it can be read. Copy note.json there from the other server. Neither has one: see the page, `"That does not work either`"" }
@@ -878,7 +882,7 @@ function Get-FailedServer($r) {      # the one that the reason names, else the f
 }
 function Rename-Evening($s, $as) {      # or the next way home would turn a serving card off
   while (Test-Open $s) {
-    Say "`n$s serves, but a file in its folder evening is open. Close pins.csv in every program, on every machine."
+    Say "`n$s serves, but a file in its folder evening is open. You need not rename it by hand:`nclose pins.csv in every program, on every machine, and press Enter."
     if ((Ask 'Enter = it is closed    Q = leave it') -eq 'Q') { $script:left[$s] = $as; return }
     try { Rename-Item -LiteralPath "$(At $s)\evening" -NewName $as } catch { Say "$_" }
   }

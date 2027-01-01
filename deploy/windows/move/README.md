@@ -122,8 +122,9 @@ and asks for the word `MOVE`. Both servers are silent about 20 seconds later. A 
 its address until its lease ends, for most of them hours, for a few half an hour. So aim at
 ten minutes for the rest, and go home when Tenko does not serve after 30.
 
-1. **Import** `pins.csv` in Tenko, on another machine. A row at *to update* is a device that
-   Tenko has under another host: take the row out of the file and import again.
+1. **Import** `pins.csv` in Tenko, on another machine. The screen says where the file is, and `F`
+   opens its folder. A row at *to update* is a device that Tenko has under another host, such as
+   one that you have reserved there yourself: take the row out of the file and import again.
 2. **Serve clients** on, on the scope's *Settings*.
 3. **Two devices**: their network off and on. Both must stand in Tenko's list of leases.
 

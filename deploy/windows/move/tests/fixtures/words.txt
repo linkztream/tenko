@@ -62,12 +62,14 @@ WINDOWS IS SILENT since <time>, <N> devices.  <W1>: silent.  <W2>: silent.
 ?Tenko serves already? Then skip 1 to 3, and delete nothing.
 ? [OLD PIN]   FIRST delete these hosts in Tenko, with what they contain: <old>
 ? [LEFT OUT]  These get a new address, once: <left>
- 1. In Tenko, Import: pins.csv (its folder opens now). It must say
-    to create + unchanged = <N>, and to update 0. Then Apply.
+ 1. In Tenko, Import: <folder>\evening\pins.csv
+    It must say to create + unchanged = <N>, and to update 0. Then Apply.
+    To update are only devices that you have reserved in Tenko yourself since the last evening?
+    Take their rows out of the file, for Tenko has them, and import it again.
  2. DHCP, Scopes, <net>, Settings: tick "Serve clients". Save.
  3. Turn the network of two devices off and on. BOTH must appear in Tenko, DHCP, Leases.
     An address on the device itself proves nothing.
-H = go home to Windows    Q = close this window. Windows stays silent.
+F = open the folder    H = go home to Windows    Q = close this window. Windows stays silent.
 == C3 on Q
 A device that you reserve in Tenko from now on is unknown to Windows. Going home gives it a new
 address, once, unless also.csv has it: see the page. Turn your alarm for DHCP on again.

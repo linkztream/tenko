@@ -122,10 +122,16 @@ Describe 'C1 and C2: the evening begins' {
 
 Describe 'C3, C4 and C6: after MOVE' {
   BeforeEach { New-Office; $null = Prepare }
-  It 'C3 the silent screen: the time, the file in File Explorer, the three acts, one deadline 30 minutes on' {
-    $r = Move-Now; Assert-Words $r 'C3'; "$($w.W1.run) $($w.W2.run)" | Should -Be 'False False'; $r.Explorer.Count | Should -Be 1; $r.Explorer[0] | Should -Match 'TenkoMove\\evening'
+  It 'C3 the silent screen: the time, where the file is, the three acts, one deadline 30 minutes on; no window opens over it' {
+    $r = Move-Now; Assert-Words $r 'C3' @{ folder = Folder W1 }; "$($w.W1.run) $($w.W2.run)" | Should -Be 'False False'; $r.Explorer | Should -BeNullOrEmpty
     $m = [regex]::Match($r.Text, '(?s)SILENT since [^,]*?(\d\d):(\d\d).*?not serving by [^:]*?(\d\d):(\d\d)'); $m.Success | Should -BeTrue -Because $r.Text
     $min = { param($i) [int]$m.Groups[$i].Value * 60 + [int]$m.Groups[$i + 1].Value }; ((& $min 3) - (& $min 1) + 1440) % 1440 | Should -BeIn 29, 30, 31 }
+  It 'C3 F opens the folder on the file, and the same question stands again' {
+    $null = Move-Now; $before = Get-Windows; $r = Guide @{ Home = 'F', 'Q' }; $r.Explorer | Should -Be "/select,`"$(Folder W1)\evening\pins.csv`""; $r.Asked | Should -Be 'Home', 'Home'; Get-Windows | Should -Be $before }
+  It 'C3 one time for the silence, that of the step''s last line, on the first screen and at a later start, <when>' -ForEach @{ when = 'in the day'; hour = 12 }, @{ when = 'over midnight'; hour = 23.99 } {
+    $global:late = [datetime]::Today.AddDays(1).AddHours($hour) - [datetime]::Now; $longer = { $global:late += [timespan]::FromSeconds(70) }; $global:hook = $longer; $global:tamper = { param($s) if ($s -eq 'Silence') { & $longer } }.GetNewClosure()
+    $r = Move-Now; $global:hook = $null; $m = [regex]::Match($r.Text, 'silent since (\d\d:\d\d):\d\d'); $m.Success | Should -BeTrue; $day = [datetime]::Today.AddDays($(if ($hour -gt 23) { 2 } else { 1 })).ToString('yyyy-MM-dd')
+    foreach ($x in $r, (Guide @{ Home = 'Q' })) { $x.Text | Should -Match "WINDOWS IS SILENT since $day $($m.Groups[1].Value)," } }
   It 'C3 a later start shows the deadline while it is ahead, and no more after it' { $null = Move-Now; (Guide @{ Net = 'y'; Home = 'Q' }).Text | Should -Match 'Tenko not serving by'; $global:late += [timespan]::FromMinutes(32); $r = Guide @{ Net = 'y'; Home = 'Q' }; Assert-Words $r 'C3'; $r.Text | Should -Not -Match 'Tenko not serving by' }
   It 'C3 first what must be done before the import: OLD PIN, LEFT OUT and Note' {
     $null = Move-Now; $null = Guide $goHome; foreach ($s in 'W1', 'W2') { $w[$s].res.Remove('192.0.2.101') }; Leases { Row 192.0.2.130 $a 30; Row 192.0.2.131 $b 25 }      # a has moved; b is reserved at .103, and has .131 now
@@ -160,7 +166,7 @@ Describe 'C3, C4 and C6: after MOVE' {
   It 'C4 undone, but the pair answers nobody: the servers are named, and the next start does not say READY' {
     $global:errAt = 'stop W2'; $global:hook = { param($s, $on) if ($on) { $w[$s].states = @('Startup') } }; $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move=MOVE'; $r.Text | Should -Match 'Not known to answer devices: W1 and w2\.'; $r.Text | Should -Not -CMatch 'ANSWERS DEVICES'
     $global:hook = $null; (Guide @{ Net = 'y'; Clean = ''; Ready = '' }).Text | Should -Not -Match 'READY FOR THE EVENING' }
-  It 'C6 the silent screen has H and Q alone: <_> is no answer, and changes nothing' -ForEach 'done', 'y', 'M', '' {
+  It 'C6 the silent screen has F, H and Q alone: <_> is no answer, and changes nothing' -ForEach 'done', 'y', 'M', '' {
     $null = Move-Now; $before = Get-Windows; $r = Guide @{ Net = 'y'; Home = $_, 'Q' }; Get-Windows | Should -Be $before; @($r.Steps | Where-Object Go) | Should -BeNullOrEmpty; $r.Text | Should -Not -Match '(?m)^.*\bM = ' }
   It 'C3 on Q: what a device reserved from now on means, the alarm, and the short line' { $r = Move-Now; Assert-Words $r 'C3 on Q'; Assert-ShortLine $r }
   It 'C3 on Q, the clean-up is off: it is said' { New-Office; $null = Prepare y; $r = Move-Now; ($r.Lines | Select-Object -Last 6) -join "`n" | Should -Match '(?i)clean-up' }

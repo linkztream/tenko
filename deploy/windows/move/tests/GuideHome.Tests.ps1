@@ -75,6 +75,6 @@ Describe 'D7 and D8: the end, read from Windows' {
     try { $r = Guide ($goHome + @{ Alone = 'y'; Enter = 'Q' }) } finally { $x.Close() }; Assert-Words $r 'D7 one'; Evenings W1 | Should -Be 0; $r.Text | Should -Not -CMatch 'Rename ' }
   It 'D7 pins.csv is held open: the person is told to close it, and the folder is renamed' {
     $script:h = [IO.File]::Open("$(Folder W1)\evening\pins.csv", 'Open', 'Read', 'ReadWrite'); $close = { if ($h -and ($global:g.screen -join "`n") -match 'close pins\.csv in every program') { $h.Close(); $script:h = $null } }; $global:spy = $close; $global:onAsk = $close
-    try { $r = Guide $goHome; $h | Should -BeNullOrEmpty -Because "the person was told: $($r.Text)" } finally { if ($h) { $h.Close() } }; Serving | Should -Be 'W1 W2'; Evenings W1 | Should -Be 0; Evenings W2 | Should -Be 0 }
+    try { $r = Guide $goHome; $h | Should -BeNullOrEmpty -Because "the person was told: $($r.Text)"; Assert-Order $r.Text 'rename it by hand to evening-home-', 'You need not rename it by hand:', 'and press Enter.', 'Enter = it is closed' } finally { if ($h) { $h.Close() } }; Serving | Should -Be 'W1 W2'; Evenings W1 | Should -Be 0; Evenings W2 | Should -Be 0 }
   It 'D8 T stays kept out on both servers after a way home' { $r = Guide $goHome; Serving | Should -Be 'W1 W2' -Because $r.Text; foreach ($s in 'W1', 'W2') { "$($w[$s].out[0].StartRange) $($w[$s].out[0].EndRange)" | Should -Be '192.0.2.200 192.0.2.219' } }
 }
