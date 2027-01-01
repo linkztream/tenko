@@ -6,7 +6,8 @@
 // block and no error.
 import { A } from "@solidjs/router";
 import { createSignal, Index, Match, onCleanup, Show, Switch, type Accessor } from "solid-js";
-import { ApiError } from "../../api/problem";
+import { getNodeRoles } from "../../api/nodes";
+import { ApiError, isApiError } from "../../api/problem";
 import { paths } from "../../app/paths";
 import { isAdmin } from "../../auth/session";
 import { Notice } from "../../components/Notice";
@@ -24,16 +25,28 @@ export const POLL_MS = 4000;
 
 const TIME: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "medium" };
 
+/** Why a node has no report: it was never given the role, or root keeps the role off on its machine (docs/cluster.md section 13.6). */
+export type NoRole = "not_dhcp" | "stopped";
+
 interface Watched {
-  /** The report read last; "not_dhcp" when the node does not run the role, undefined while nothing is known. */
-  node: Accessor<NodeStatus | "not_dhcp" | undefined>;
+  /** The report read last, or why there is none; undefined while nothing is known. */
+  node: Accessor<NodeStatus | NoRole | undefined>;
   /** Whether a read failed after it: then only the times of its last requests are still true. */
   lost: Accessor<boolean>;
 }
 
+/** The report of the role, or why the node does not run it. */
+const nodeOrWhyNot = (id: number, signal: AbortSignal): Promise<NodeStatus | NoRole> =>
+  nodeDhcp(id, signal).catch(async (err: unknown) => {
+    if (!isApiError(err, "dhcp.node.not_dhcp")) throw err;
+    const roles = await getNodeRoles(id, signal);
+    // A stop that cannot be read keeps the role off on a node that was never given it, too.
+    return roles.stopped?.includes("dhcp") && roles.configured.includes("dhcp") ? "stopped" : "not_dhcp";
+  });
+
 /** The report of this server's node, read again while the page is visible, and at once when it is shown again. */
 export function createNodeWatch(): Watched {
-  const [node, setNode] = createSignal<NodeStatus | "not_dhcp">();
+  const [node, setNode] = createSignal<NodeStatus | NoRole>();
   const [lost, setLost] = createSignal(false);
   let id: number | undefined;
   let reading = false;
@@ -46,12 +59,11 @@ export function createNodeWatch(): Watched {
     try {
       // The whole system status, once, for the id alone.
       id ??= await thisNode(signal);
-      if (id !== undefined && !stopped) setNode(await nodeDhcp(id, signal));
+      if (id !== undefined && !stopped) setNode(await nodeOrWhyNot(id, signal));
       setLost(false);
     } catch (err) {
       if (!(err instanceof ApiError)) return;
-      if (err.code === "dhcp.node.not_dhcp") setNode("not_dhcp");
-      else if (err.status === 403) {
+      if (err.status === 403) {
         stop();
         setNode(undefined);
       } else setLost(true);
@@ -130,12 +142,21 @@ function Fineprint(props: { node: NodeStatus }) {
   );
 }
 
-/** This server's node does not run the role, and where the role is switched on. */
-export function NotDhcp() {
+/** This server's node does not run the role: where the role is switched on, or who can start it again and what it then serves. */
+export function NotDhcp(props: { why: NodeStatus | NoRole | undefined }) {
   return (
-    <Notice kind="info" role="status" title={t("dhcp.strip.not_dhcp_title")} testid="heard-not-dhcp">
-      {tx("dhcp.strip.not_dhcp_body", { nodes: <A href={paths.nodes()}>{t("shell.nav.nodes")}</A> })}
-    </Notice>
+    <Show
+      when={props.why === "stopped"}
+      fallback={
+        <Notice kind="info" role="status" title={t("dhcp.strip.not_dhcp_title")} testid="heard-not-dhcp">
+          {tx("dhcp.strip.not_dhcp_body", { nodes: <A href={paths.nodes()}>{t("shell.nav.nodes")}</A> })}
+        </Notice>
+      }
+    >
+      <Notice kind="warn" role="status" title={t("dhcp.strip.stopped_title")} testid="heard-stopped">
+        {t("dhcp.strip.stopped_body")}
+      </Notice>
+    </Show>
   );
 }
 
@@ -144,7 +165,7 @@ export function ScopeHeard(props: { scope: Scope }) {
   const { node, lost } = createNodeWatch();
   const report = () => {
     const read = node();
-    return read === "not_dhcp" ? undefined : read;
+    return typeof read === "string" ? undefined : read;
   };
   // Absent while the role has not taken the scope yet: then nothing is known about its network.
   const row = () => report()?.heard?.find((heard) => heard.scope === props.scope.prefix && (heard.last || !lost()));
@@ -153,11 +174,11 @@ export function ScopeHeard(props: { scope: Scope }) {
     return read && !lost() ? deafTo(read, isV6(props.scope)) : undefined;
   };
   return (
-    <Show when={node() === "not_dhcp" || row() || deaf()}>
+    <Show when={typeof node() === "string" || row() || deaf()}>
       <div class="page-body">
         <section class="page-section" aria-labelledby="dhcp-heard-title" data-testid="scope-heard">
           <h2 id="dhcp-heard-title">{t("dhcp.heard.title")}</h2>
-          <Show when={report()} fallback={<NotDhcp />}>
+          <Show when={report()} fallback={<NotDhcp why={node()} />}>
             {(read) => (
               <>
                 <Show when={row()}>
@@ -213,7 +234,7 @@ export function NetworksHeard() {
   const { node, lost } = createNodeWatch();
   const report = () => {
     const read = node();
-    return read === "not_dhcp" ? undefined : read;
+    return typeof read === "string" ? undefined : read;
   };
   const rows = () => report()?.heard ?? [];
   const deaf = () => {
@@ -227,10 +248,10 @@ export function NetworksHeard() {
     return lost() || (read && deafTo(read, isV6Network(row))) ? "\u2014" : noneWords(row);
   };
   return (
-    <Show when={node() === "not_dhcp" || rows().length > 0}>
+    <Show when={typeof node() === "string" || rows().length > 0}>
       <section class="page-section" aria-labelledby="dhcp-heard-title" data-testid="settings-heard">
         <h2 id="dhcp-heard-title">{t("dhcp.heard.title_all")}</h2>
-        <Show when={report()} fallback={<NotDhcp />}>
+        <Show when={report()} fallback={<NotDhcp why={node()} />}>
           {(read) => (
             <>
               <Index each={deaf()}>{(found) => <DeafNotice why={found().why} node={read()} v6={found().v6} all />}</Index>

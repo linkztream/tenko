@@ -1846,7 +1846,8 @@ case " $(echo $now) " in *" $role "*) stopped=already ;; *) stopped=not ;; esac
 case $verb/$stopped in
 shutdown/already | start/not) echo "$role: $stopped stopped on this machine; nothing changed."; exit 0 ;;
 restart/already) fail 2 "[node.local_stop.stopped] the $role role is stopped on this machine; \"/usr/local/sbin/tenko $role start\" lifts the stop and starts it" ;;
-shutdown/not) new="$now $role" && said="stopped on this machine; nothing the controllers store or send starts it again, and \"/usr/local/sbin/tenko $role start\" lifts the stop; " ;;
+shutdown/not) new="$now $role" && said="stopped on this machine; nothing the controllers store or send starts it again, and \"/usr/local/sbin/tenko $role start\" lifts the stop; "
+  [ "$role" = dns ] || said="${said}every active scope then serves clients again: before that, untick Serve clients in the web UI, on the Settings tab of each scope that must not; " ;;
 start/already) new=$(printf '%s\n' $now | grep -vx "$role") ; said="the local stop is lifted (still stopped: $(echo ${new:-none})); the role runs if the node's role set has it (the Nodes page); " ;;
 esac
 if [ "$verb" != restart ]; then

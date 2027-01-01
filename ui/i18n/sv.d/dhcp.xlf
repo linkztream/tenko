@@ -1879,6 +1879,13 @@
         <notes><note category="description">On the pages of a scope and of the leases when the server that shows the page does not run the DHCP role. {nodes} is a link to the page Nodes; This controller is a heading there (nodes.roles.self_title).</note></notes>
         <segment><source>To serve clients from it, tick DHCP under This controller on the page {nodes}, and save the roles.</source><target>Kryssa i DHCP under Den här controllern på sidan {nodes} och spara rollerna, så kan noden betjäna klienter.</target></segment>
       </unit>
+      <unit id="dhcp.strip.stopped_title">
+        <segment><source>The DHCP role is stopped on this machine.</source><target>DHCP-rollen är stoppad på den här maskinen.</target></segment>
+      </unit>
+      <unit id="dhcp.strip.stopped_body">
+        <notes><note category="description">In place of dhcp.strip.not_dhcp_body when root, or an administrator on Windows, stopped the DHCP role on the machine of the server that shows the page. tenko dhcp start is a command. Serve clients is the checkbox dhcp.scope.field.enabled, and Settings the tab dhcp.scope.tab.settings, of a scope's page.</note></notes>
+        <segment><source>Only the administrator of the machine can start it again, there, with tenko dhcp start. Every active scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.</source><target>Bara maskinens administratör kan starta den igen, på maskinen, med tenko dhcp start. Då betjänar varje aktivt omfång klienter igen. Bocka före det ur Betjäna klienter på fliken Inställningar i de omfång som inte ska göra det.</target></segment>
+      </unit>
       <unit id="dhcp.history.sub">
         <segment><source>What happened to the leases, newest first.</source><target>Vad som hänt med lånen, nyast först.</target></segment>
       </unit>

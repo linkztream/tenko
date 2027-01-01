@@ -427,6 +427,19 @@ describe("the leases", () => {
       await loaded(GRID);
     });
 
+    it("says that the DHCP role is stopped on the machine, and what it serves once it is started again", async () => {
+      server.use(
+        http.get("/api/v1/nodes/:id/dhcp", () => problem(409, "dhcp.node.not_dhcp")),
+        http.get("/api/v1/nodes/:id/roles", () =>
+          HttpResponse.json({ node: 1, configured: ["controller", "dhcp"], running: ["controller"], stopped: ["dhcp"], stored: true, pinned: false, controller: true, restart: "none", findings: [] }),
+        ),
+      );
+      open();
+      expect((await screen.findByTestId("heard-stopped")).textContent).toContain("Every active scope then serves clients again");
+      expect([screen.queryByTestId("heard-not-dhcp"), screen.queryByTestId("dhcp-strip")]).toEqual([null, null]);
+      await loaded(GRID);
+    });
+
     it("hides the strip when the node is unknown, and the list still works", async () => {
       server.use(http.get("/api/v1/nodes/:id/dhcp", () => problem(404, "cluster.node.not_found")));
       const spy = vi.spyOn(globalThis, "fetch");

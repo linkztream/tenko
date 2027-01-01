@@ -10,6 +10,7 @@ import type { IconName } from "../components/Icon";
 import { formatDateTime, formatNumber, t, tDynamic } from "../i18n";
 import { jobTitle } from "../jobs/words";
 import { DISK_CODES, diskText } from "../nodes/format";
+import { findingText } from "../nodes/roles";
 
 export type Finding = components["schemas"]["Finding"];
 export type FindingKind = components["schemas"]["FindingKind"];
@@ -82,6 +83,8 @@ export function findingEvidence(finding: Finding): { text: string; mono: boolean
     }
     case "health":
       if (DISK_CODES.includes(finding.code)) return { text: diskText(finding), mono: false };
+      // In the words of the roles editor, which also say what a role serves once it starts again.
+      if (finding.code === "node.roles.stopped_locally") return { text: findingText({ ...finding, detail: finding.summary }), mono: false };
       // One text per (code, case); the server sends the evidence "none" when no mirror is left,
       // and a finding without it reads "none" too, never an empty list.
       return {

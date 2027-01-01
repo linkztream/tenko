@@ -111,11 +111,14 @@ unit_checks() {
     root_command_text | sed "s#/usr/bin/id -ru#echo 0#; s#/usr/bin/id -u#echo 0#; s#/etc/tenko/#${rc}/etc/#g; s#/usr/bin/systemctl#${rc}/systemctl#g" >"${rc}/root"
     as_root() { sh "${rc}/root" "$@" 2>&1; }
     stop_file() { if [[ -e "${rc}/etc/local-stop" ]]; then stat -c '%a' "${rc}/etc/local-stop" | tr '\n' ' ' && paste -sd, "${rc}/etc/local-stop"; else echo none; fi; }
-    has "$(as_root dns shutdown)" "dns: stopped on this machine;" "root command: dns shutdown"
+    out="$(as_root dns shutdown)"
+    has "$out" "dns: stopped on this machine;" "root command: dns shutdown"
+    lacks "$out" "scope" "root command: a stop of dns says nothing of scopes"
     expect "root command: the stop file, mode 0644" "644 dns" "$(stop_file)"
     has "$(as_root dns shutdown)" "dns: already stopped on this machine; nothing changed." "root command: shutdown twice"
     expect "root command: shutdown twice restarts once" "show active try-restart tenko.service" "$(paste -sd' ' "${rc}/restarts")"
-    as_root dhcp shutdown >/dev/null
+    has "$(as_root dhcp shutdown)" "every active scope then serves clients again: before that, untick Serve clients" \
+      "root command: dhcp shutdown says what a start brings back, and where it is switched off"
     expect "root command: both stopped" "644 dhcp,dns" "$(stop_file)"
     out="$(as_root dns restart)"
     expect "root command: restart of a stopped role is refused" "2" "$?"

@@ -1879,6 +1879,13 @@
         <notes><note category="description">On the pages of a scope and of the leases when the server that shows the page does not run the DHCP role. {nodes} is a link to the page Nodes; This controller is a heading there (nodes.roles.self_title).</note></notes>
         <segment><source>To serve clients from it, tick DHCP under This controller on the page {nodes}, and save the roles.</source></segment>
       </unit>
+      <unit id="dhcp.strip.stopped_title">
+        <segment><source>The DHCP role is stopped on this machine.</source></segment>
+      </unit>
+      <unit id="dhcp.strip.stopped_body">
+        <notes><note category="description">In place of dhcp.strip.not_dhcp_body when root, or an administrator on Windows, stopped the DHCP role on the machine of the server that shows the page. tenko dhcp start is a command. Serve clients is the checkbox dhcp.scope.field.enabled, and Settings the tab dhcp.scope.tab.settings, of a scope's page.</note></notes>
+        <segment><source>Only the administrator of the machine can start it again, there, with tenko dhcp start. Every active scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.</source></segment>
+      </unit>
       <unit id="dhcp.history.sub">
         <segment><source>What happened to the leases, newest first.</source></segment>
       </unit>

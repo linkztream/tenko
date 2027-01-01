@@ -186,6 +186,19 @@ describe("findingEvidence", () => {
     );
   });
 
+  it("says who can start a role that is stopped on its machine, and what the DHCP role then serves", async () => {
+    const words = (roles: string) =>
+      findingEvidence(finding({ kind: "health", source: "health", code: "node.roles.stopped_locally", params: { roles, since: "2026-12-31T22:10:00Z" } })).text;
+    const who = (roles: string) =>
+      `The administrator of this machine stopped the role(s) ${roles} at 2026-12-31T22:10:00Z. Nothing the controllers store or send lifts the stop; only the administrator of the machine can, there, with`;
+    const scopes = "Every active DHCP scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.";
+    expect(words("dns")).toBe(`${who("dns")} tenko dns start.`);
+    expect(words("dhcp")).toBe(`${who("dhcp")} tenko dhcp start. ${scopes}`);
+    expect(words("dns,dhcp")).toBe(`${who("dns,dhcp")} tenko dns start and tenko dhcp start. ${scopes}`);
+    await setLocale("sv");
+    expect(words("dhcp")).toContain("med tenko dhcp start. Då betjänar varje aktivt DHCP-omfång klienter igen.");
+  });
+
   it("words a takeover finding by its code and case, and one without a case by its code", () => {
     const evidence = "dhcp1: push 2026-10-09T12:00:00Z seq 2, bindings not read";
     const window = finding({

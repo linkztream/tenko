@@ -78,6 +78,18 @@ fn elevated(name: &str) -> (&'static str, String) {
     }
 }
 
+/// What the start of `role` after a stop brings back beside the role itself, and where that is
+/// switched off; `deploy/install.sh` says the same.
+const fn comes_back(role: Role) -> &'static str {
+    match role {
+        Role::Dhcp => {
+            "every active scope then serves clients again: before that, untick Serve clients in \
+             the web UI, on the Settings tab of each scope that must not; "
+        }
+        _ => "",
+    }
+}
+
 /// How root lifts the stop of `role`.
 fn lift(role: Role) -> String {
     let (_, command) = elevated(&format!("{role} start"));
@@ -218,7 +230,8 @@ pub fn apply(role: Role, verb: Verb, stop: Option<&LocalStop>) -> Result<Change,
         (Verb::Restart, false) => String::new(),
         (Verb::Shutdown, false) => format!(
             "stopped on this machine; nothing the controllers store or send starts it again, and \
-             {start} lifts the stop; "
+             {start} lifts the stop; {}",
+            comes_back(role)
         ),
         (Verb::Start, true) => format!(
             "the local stop is lifted (still stopped: {still}); the role runs if the node's role \
@@ -535,6 +548,22 @@ pub(crate) mod tests {
             assert_eq!(status, exit::USAGE);
             assert!(line.starts_with("[node.local_stop.stopped]"), "{line}");
         }
+    }
+
+    /// A stop of `dhcp` says that the active scopes come back with the role, and where they are
+    /// switched off; a stop of `dns` says nothing of scopes.
+    #[test]
+    fn a_stop_of_dhcp_names_the_scopes_that_come_back() {
+        for before in [None, Some("dns\n")] {
+            let (_, _, said) = on(before, Role::Dhcp, Verb::Shutdown).expect("stopped");
+            assert!(
+                said.contains("every active scope then serves clients again")
+                    && said.contains("untick Serve clients in the web UI, on the Settings tab"),
+                "{said}"
+            );
+        }
+        let (_, _, said) = on(None, Role::Dns, Verb::Shutdown).expect("stopped");
+        assert!(!said.contains("scope"), "{said}");
     }
 
     /// What the command writes is what the service reads, for every stop it can write.

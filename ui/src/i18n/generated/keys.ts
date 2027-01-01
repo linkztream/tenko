@@ -2728,6 +2728,8 @@ export type MessageKey =
   | "dhcp.strip.server_duid"
   | "dhcp.strip.server_duid_title"
   | "dhcp.strip.serving"
+  | "dhcp.strip.stopped_body"
+  | "dhcp.strip.stopped_title"
   | "dhcp.strip.unreachable"
   | "dhcp.term.add"
   | "dhcp.term.class"
@@ -10536,7 +10538,7 @@ export interface MessageArgs {
   "nodes.roles.finding.dns_resolver": { file: string | number };
   "nodes.roles.finding.local_stop_unreadable": { file: string | number; problem: string | number };
   "nodes.roles.finding.privileges": { capability: string | number; command: string | number; dropins: string | number; roles: string | number };
-  "nodes.roles.finding.stopped_locally": { roles: string | number; since: string | number };
+  "nodes.roles.finding.stopped_locally": { roles: string; since: string | number };
   "nodes.roles.finding.unprepared": { command: string | number; missing: string | number; roles: string | number };
   "nodes.roles.pinned": { roles: string | number };
   "nodes.roles.restart.back": { roles: string | number };
@@ -13605,6 +13607,8 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.strip.server_duid",
   "dhcp.strip.server_duid_title",
   "dhcp.strip.serving",
+  "dhcp.strip.stopped_body",
+  "dhcp.strip.stopped_title",
   "dhcp.strip.unreachable",
   "dhcp.term.add",
   "dhcp.term.class",

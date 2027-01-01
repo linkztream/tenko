@@ -90,6 +90,10 @@ function refuses(status: number, code: string) {
   return reads;
 }
 
+/** The roles of the node as its answer of `GET /nodes/{id}/roles` gives them. */
+const rolesAre = (configured: string[], stopped: string[]) =>
+  server.use(http.get("/api/v1/nodes/:id/roles", () => HttpResponse.json({ node: 1, configured, running: configured.filter((role) => !stopped.includes(role)), stopped, stored: true, pinned: false, controller: true, restart: "none", findings: [] })));
+
 const stored = () => dhcpState().scopes.find((s) => s.prefix === DHCP_IDS.lan)!;
 const openScope = (prefix: string = DHCP_IDS.lan) => renderRoute(ScopePage, { url: `/dhcp/scopes/${prefix}`, path: "/dhcp/scopes/:prefix/:tab?" });
 const openSettings = () => renderRoute(DhcpSettingsPage, { url: "/settings/dhcp", path: "/settings/dhcp" });
@@ -427,6 +431,49 @@ describe("a scope that is active", () => {
     expect(within(notice).getByRole("link", { name: "Nodes" }).getAttribute("href")).toBe("/nodes");
   });
 
+  it("row 18: says that the role is stopped on the machine, who can start it again and what it then serves", async () => {
+    const clock = pollClock();
+    refuses(409, "dhcp.node.not_dhcp");
+    rolesAre(["controller", "dhcp"], ["dhcp"]);
+    const view = openScope();
+    const notice = within(await block()).getByTestId("heard-stopped");
+    expect(notice.textContent).toBe(
+      "The DHCP role is stopped on this machine. Only the administrator of the machine can start it again, there, with tenko dhcp start. Every active scope then serves clients again: before that, untick Serve clients on the Settings tab of each scope that must not.",
+    );
+    // By the names that the page has there.
+    expect([t("dhcp.scope.field.enabled"), t("dhcp.scope.tab.settings")]).toEqual(["Serve clients", "Settings"]);
+    expect(screen.queryByTestId("heard-not-dhcp")).toBeNull();
+    expect(await axeViolations(view.container)).toEqual([]);
+    // Started again without a reload of the page.
+    reports([lan(relayed)]);
+    clock.tick();
+    await screen.findByTestId("heard-last");
+    expect(screen.queryByTestId("heard-stopped")).toBeNull();
+  });
+
+  it("row 18: a stop on a node that was not given the role does not hide where the role is switched on", async () => {
+    refuses(409, "dhcp.node.not_dhcp");
+    rolesAre(["controller", "dns"], ["dns", "dhcp"]);
+    openScope();
+    expect(within(await block()).getByTestId("heard-not-dhcp")).toBeTruthy();
+    expect(screen.queryByTestId("heard-stopped")).toBeNull();
+  });
+
+  it("row 18: says nothing about the role while it is not known why it does not run", async () => {
+    refuses(409, "dhcp.node.not_dhcp");
+    const asked = vi.fn();
+    server.use(
+      http.get("/api/v1/nodes/:id/roles", () => {
+        asked();
+        return HttpResponse.json({ type: "about:blank", status: 503, code: "node.roles.store", title: "No", detail: "no" }, { status: 503, headers: { "content-type": "application/problem+json" } });
+      }),
+    );
+    openScope();
+    await waitFor(() => expect(asked).toHaveBeenCalled());
+    await api.get("/api/v1/system/status");
+    expect(screen.queryByTestId("scope-heard")).toBeNull();
+  });
+
   it("row 19: shows a reader without the right to the node no block and no error, and asks once", async () => {
     const clock = pollClock();
     const asked = refuses(403, "sys.forbidden");
@@ -502,6 +549,17 @@ describe("the DHCP settings page", () => {
     clock.tick();
     await waitFor(() => expect(within(el).queryByTestId("heard-deaf")).toBeNull());
     expect(told(el)).toEqual([counted, ["198.51.100.0/24", "\u2014"], ["2001:db8:0:10::/64", "\u2014"]]);
+  });
+
+  it("row 18: says that the role is stopped on the machine, in Swedish too", async () => {
+    await setLocale("sv");
+    refuses(409, "dhcp.node.not_dhcp");
+    rolesAre(["controller", "dhcp"], ["dhcp"]);
+    openSettings();
+    expect(within(await list()).getByTestId("heard-stopped").textContent).toBe(
+      "DHCP-rollen är stoppad på den här maskinen. Bara maskinens administratör kan starta den igen, på maskinen, med tenko dhcp start. Då betjänar varje aktivt omfång klienter igen. Bocka före det ur Betjäna klienter på fliken Inställningar i de omfång som inte ska göra det.",
+    );
+    expect([t("dhcp.scope.field.enabled"), t("dhcp.scope.tab.settings")]).toEqual(["Betjäna klienter", "Inställningar"]);
   });
 
   it("row 19: shows nothing when the node cannot be read", async () => {

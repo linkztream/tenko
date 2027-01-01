@@ -24,7 +24,7 @@ export function NodeStrip() {
   const { node, lost } = createNodeWatch();
   const shown = () => {
     const read = node();
-    return read === "not_dhcp" || lost() ? undefined : read;
+    return typeof read === "string" || lost() ? undefined : read;
   };
   const deaf = () => {
     const read = shown();
@@ -39,9 +39,9 @@ export function NodeStrip() {
   return (
     <>
       <Switch>
-        <Match when={node() === "not_dhcp"}>
+        <Match when={typeof node() === "string"}>
           <div class="dhcp-strip-note">
-            <NotDhcp />
+            <NotDhcp why={node()} />
           </div>
         </Match>
         <Match when={shown()}>
