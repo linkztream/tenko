@@ -90,6 +90,9 @@
         <notes><note category="description">There are no other DHCP options.</note></notes>
         <segment><source>None</source><target>Inga</target></segment>
       </unit>
+      <unit id="dhcp.windows.option_43">
+        <segment><source>Tenko sends it only to a device that asks for it, or to a network boot client that gets a boot file.</source><target>Tenko skickar det bara till en enhet som ber om det, eller till en nätverksstartande klient som får en startfil.</target></segment>
+      </unit>
       <unit id="dhcp.windows.left">
         <notes><note category="description">Title of the list of DHCP options that are not carried over.</note></notes>
         <segment><source>Windows gives this, Tenko will not:</source><target>Det här ger Windows, men inte Tenko:</target></segment>
@@ -101,6 +104,12 @@
       <unit id="dhcp.windows.left_after">
         <notes><note category="description">Below that list in place of the link, while there is no scope yet.</note></notes>
         <segment><source>After Prepare you can set options by hand on the scope.</source><target>Efter Förbered kan du ställa in alternativ för hand på omfånget.</target></segment>
+      </unit>
+      <unit id="dhcp.windows.by_hand.reservation">
+        <segment><source>For a reserved address: set the option on the host of the device, after the import on the evening of the move.</source><target>För en reserverad adress: ställ in alternativet på enhetens värd, efter importen på flyttkvällen.</target></segment>
+      </unit>
+      <unit id="dhcp.windows.by_hand.class">
+        <segment><source>For a vendor class: Tenko wants the text that the devices send as option 60. That is not the name of the class in Windows; the DHCP console shows it as the ASCII data of the class, under IPv4, Define Vendor Classes, Edit.</source><target>För en tillverkarklass: Tenko vill ha texten som enheterna skickar som alternativ 60. Det är inte klassens namn i Windows; DHCP-konsolen visar texten som klassens ASCII-data, under IPv4, Define Vendor Classes, Edit.</target></segment>
       </unit>
       <unit id="dhcp.windows.reason.class">
         <notes><note category="description">Why an option is not carried over.</note></notes>
@@ -236,7 +245,7 @@
       </unit>
       <unit id="dhcp.windows.next_preview">
         <notes><note category="description">What is left to do: {import} is a link to the import page. pins-preview.csv is a file name.</note></notes>
-        <segment><source>Choose pins-preview.csv under {import}, look at the preview and discard the upload. It must say 0 to update. Tenko cannot see here whether you have done this. To see this list again, choose the file again.</source><target>Välj pins-preview.csv under {import}, titta på förhandsvisningen och kasta uppladdningen. Den ska säga 0 att uppdatera. Tenko kan inte se här om du har gjort det. Välj filen igen när du vill se listan på nytt.</target></segment>
+        <segment><source>Choose pins-preview.csv under {import}, look at the preview and discard the upload. It must say 0 to update, but for devices that you have reserved in Tenko yourself since the last evening. Tenko cannot see here whether you have done this. To see this list again, choose the file again.</source><target>Välj pins-preview.csv under {import}, titta på förhandsvisningen och kasta uppladdningen. Den ska säga 0 att uppdatera, utom för enheter som du själv har reserverat i Tenko sedan förra kvällen. Tenko kan inte se här om du har gjort det. Välj filen igen när du vill se listan på nytt.</target></segment>
       </unit>
       <unit id="dhcp.windows.import">
         <notes><note category="description">The link to the import page.</note></notes>

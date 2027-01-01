@@ -2782,6 +2782,8 @@ export type MessageKey =
   | "dhcp.v6.saved"
   | "dhcp.v6.title"
   | "dhcp.v6.v4_only"
+  | "dhcp.windows.by_hand.class"
+  | "dhcp.windows.by_hand.reservation"
   | "dhcp.windows.check.field"
   | "dhcp.windows.check.list"
   | "dhcp.windows.check.taken"
@@ -2817,6 +2819,7 @@ export type MessageKey =
   | "dhcp.windows.next_heard"
   | "dhcp.windows.next_preview"
   | "dhcp.windows.notes"
+  | "dhcp.windows.option_43"
   | "dhcp.windows.options_none"
   | "dhcp.windows.part.options"
   | "dhcp.windows.part.pool"
@@ -13606,6 +13609,8 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.v6.saved",
   "dhcp.v6.title",
   "dhcp.v6.v4_only",
+  "dhcp.windows.by_hand.class",
+  "dhcp.windows.by_hand.reservation",
   "dhcp.windows.check.field",
   "dhcp.windows.check.list",
   "dhcp.windows.check.taken",
@@ -13641,6 +13646,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.windows.next_heard",
   "dhcp.windows.next_preview",
   "dhcp.windows.notes",
+  "dhcp.windows.option_43",
   "dhcp.windows.options_none",
   "dhcp.windows.part.options",
   "dhcp.windows.part.pool",

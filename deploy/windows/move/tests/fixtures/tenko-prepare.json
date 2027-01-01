@@ -36,6 +36,14 @@
                     {
                         "code":  46,
                         "data":  "08"
+                    },
+                    {
+                        "code":  43,
+                        "data":  "0104c0000207"
+                    },
+                    {
+                        "code":  121,
+                        "data":  "00c0000201"
                     }
                 ],
     "left":  [
@@ -55,19 +63,9 @@
                      "reason":  "class"
                  },
                  {
-                     "code":  43,
-                     "level":  "scope",
-                     "reason":  "binary"
-                 },
-                 {
                      "code":  119,
                      "level":  "scope",
                      "reason":  "unreadable"
-                 },
-                 {
-                     "code":  121,
-                     "level":  "scope",
-                     "reason":  "binary"
                  },
                  {
                      "code":  66,

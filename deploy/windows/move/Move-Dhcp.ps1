@@ -687,7 +687,7 @@ function Get-Lease([switch]$Half) { $t = (Get-Pool $here).Lease; if ($Half) { $t
 function Get-Octets($type, $values) {      # in hexadecimal, what Windows sends for the text it writes of a value. The forms are measured, and those of crates/tenko-migrate/src/mirror/diff.rs. Another form: nothing, never a guess
   $hex = @(foreach ($v in $values) { switch ($type) {
     'IPv4Address' { if ($v -cmatch '^[0-9]+(\.[0-9]+){3}\z' -and "$($v -as [ipaddress])" -eq $v) { '{0:x8}' -f (ToInt $v) } }
-    'Byte' { if ($v -cmatch '^0x([0-9A-Fa-f]{2})\z') { $Matches[1].ToLower() } }
+    { $_ -in 'Byte', 'BinaryData' } { if ($v -cmatch '^0x([0-9A-Fa-f]{2})\z') { $Matches[1].ToLower() } }
     'Word' { if ($v -cmatch '^[0-9]{1,5}\z' -and [long]$v -le 65535) { '{0:x4}' -f [long]$v } }
     'DWord' { if ($v -cmatch '^[0-9]{1,10}\z' -and [long]$v -le 4294967295) { '{0:x8}' -f [long]$v } }
     'String' { if ($v -cmatch '^[\x00-\x7F]+\z') { -join ([Text.Encoding]::ASCII.GetBytes($v) | ForEach-Object { '{0:x2}' -f $_ }) } }
@@ -702,9 +702,9 @@ function Read-Option($look) {      # the options that every device of the networ
     foreach ($o in @(Get-DhcpServerv4OptionValue -ComputerName $here -All @by) | Where-Object { $_ -and $_.OptionId -ne 81 }) {
       if ($o.VendorClass -or $o.UserClass) { $left["$($o.OptionId) $level class"] = 1 } elseif ($o.OptionId -ne 51) { $plain["$($o.OptionId)"] = $o, $level } } }
   $options = @(foreach ($code in $plain.Keys) {
-    $o, $level = $plain[$code]; $d = $def[$code]; $v = @($o.Value | ForEach-Object { "$_" }); $hex = ''; $why = $(if ($d.Type -in 'BinaryData', 'EncapsulatedData') { 'binary' } else { 'unreadable' })
-    # a value can be of another type than its definition, and is sent as it was (measured). One without a type, a list of texts, and an address that is none, cannot be told
-    if ("$($o.Type)" -eq $d.Type -and ($v.Count -eq 1 -or ($d.MultiValued -and $d.Type -ne 'String')) -and ($code -notin '3', '6' -or $d.Type -eq 'IPv4Address')) { $hex = Get-Octets $d.Type $v }
+    $o, $level = $plain[$code]; $d = $def[$code]; $type = "$($o.Type)"; $v = @($o.Value | ForEach-Object { "$_" }); $hex = ''; $why = $(if ($type -in 'BinaryData', 'EncapsulatedData') { 'binary' } else { 'unreadable' })
+    # a value can be of another type than its definition, and is sent as it was (measured): BinaryData is the octets themselves. One without a type, a list of texts, and an address that is none, cannot be told
+    if (($type -eq 'BinaryData' -or ($type -eq $d.Type -and ($v.Count -eq 1 -or ($d.MultiValued -and $type -ne 'String')))) -and ($code -notin '3', '6' -or $type -eq 'IPv4Address')) { $hex = Get-Octets $type $v }
     if ($hex -and $hex.Length -le 510 -and [int]$code -in 1..254) { [pscustomobject]@{ code = [int]$code; data = $hex } } else { $left["$code $level $why"] = 1 }
   })
   $look.Lines | ForEach-Object { if ($_ -match '^  reservation \S+: (\d+) ' -and $Matches[1] -ne '81') { $left["$($Matches[1]) reservation reservation"] = 1 } }

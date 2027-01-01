@@ -116,6 +116,7 @@ function Network(props: { file: MoveFile }) {
                 {(o) => (
                   <div>
                     {found()!.nameOf(o)}: <span class="mono">{o.words}</span>
+                    {o.code === 43 && `. ${t("dhcp.windows.option_43")}`}
                   </div>
                 )}
               </For>
@@ -138,6 +139,7 @@ function Network(props: { file: MoveFile }) {
                 )}
               </For>
             </ul>
+            <For each={(["reservation", "class"] as const).filter((reason) => found()!.notCarried.some((o) => o.reason === reason))}>{(reason) => <p>{t(`dhcp.windows.by_hand.${reason}`)}</p>}</For>
             {/* No link to the server's options before there is a scope: they reach every other scope too. */}
             <Show when={scope()} fallback={t("dhcp.windows.left_after")}>
               {(made) => <A href={dhcpPaths.scope(made().prefix, "options")}>{t("dhcp.windows.left_link")}</A>}

@@ -69,8 +69,10 @@ for weeks. More about the points:
   the machine with the browser, and choose it in Tenko: *DHCP*, *Scopes*, *Move from Windows*.
   Look at the router and the DNS servers that it shows, for every device gets them. Then press
   *Prepare*: that makes the network, the range and the scope. The page lists what it did not take
-  along: an option of a class or of one reservation, a value that is only octets (option 43,
-  121), and one that the script cannot read for certain. Type those that you need by hand.
+  along, and why. Type those that you need by hand. One of a reservation: on the host of the
+  device, after the evening's import. One of a vendor class: Tenko wants the text that the devices
+  send as option 60, not Windows' name of the class. The DHCP console shows it as ASCII data:
+  *IPv4*, *Define Vendor Classes*, *Edit*.
 - **Point 1 by hand, the network.** Make it with *Reverse zones* Off, or with
   `tenko prefix create <network> --dns-reverse off` (from Tenko 0.0.20). Otherwise a Tenko that
   holds DNS zones can make an empty reverse zone, and answer "no such name" for the reverse names

@@ -148,6 +148,15 @@ describe("before the button", () => {
     expect(dns!.textContent).not.toContain("of option");
   });
 
+  it("P2: says of option 43 that Tenko sends it to fewer devices than Windows does, and of no other option", async () => {
+    open();
+    choose({ options: [...CONTENT.options, { code: 43, data: "0104c0000207" }] });
+    await screen.findByTestId("windows-prepare");
+    const [ntp, vendor] = [...screen.getByTestId("windows-options").children].slice(-2).map((el) => el.textContent);
+    expect(vendor).toBe("vendor-encapsulated-options (43): 0x0104c0000207. Tenko sends it only to a device that asks for it, or to a network boot client that gets a boot file.");
+    expect(ntp).toBe("ntp-servers (42): 192.0.2.60");
+  });
+
   it("P2: puts the reader where the file's content begins", async () => {
     open();
     choose();
@@ -233,6 +242,10 @@ describe("before the button", () => {
     expect(within(left).getByRole("link", { name: "Define an option" }).getAttribute("href")).toBe("/dhcp/options");
     expect(within(left).queryAllByRole("link")).toHaveLength(1);
     expect(left.textContent).toContain("After Prepare you can set options by hand on the scope.");
+    expect([...left.querySelectorAll("p")].map((p) => p.textContent)).toEqual([
+      "For a reserved address: set the option on the host of the device, after the import on the evening of the move.",
+      "For a vendor class: Tenko wants the text that the devices send as option 60. That is not the name of the class in Windows; the DHCP console shows it as the ASCII data of the class, under IPv4, Define Vendor Classes, Edit.",
+    ]);
     await press();
     await screen.findByTestId("windows-prepared");
     expectPrepared();
@@ -252,6 +265,7 @@ describe("before the button", () => {
         { code: 77, level: "server", reason: "unreadable" },
       ],
     });
+    expect((await screen.findByTestId("windows-left")).textContent).not.toContain("For a reserved address");
     expect([...(await screen.findByTestId("windows-left")).querySelectorAll("li")].map((li) => li.textContent)).toEqual([
       "vendor-encapsulated-options (43): only for devices of a certain class (on the scope)",
       "tftp-server-name (66): the script could not read its value (on the server)",
@@ -745,7 +759,7 @@ describe("P11: after Prepare", () => {
     reports({ last: "2026-12-31T08:15:30Z" });
     await prepared();
     const next = screen.getByTestId("windows-next");
-    expect(next.textContent).toContain("Choose pins-preview.csv under Import, look at the preview and discard the upload. It must say 0 to update. Tenko cannot see here whether you have done this. To see this list again, choose the file again.");
+    expect(next.textContent).toContain("Choose pins-preview.csv under Import, look at the preview and discard the upload. It must say 0 to update, but for devices that you have reserved in Tenko yourself since the last evening. Tenko cannot see here whether you have done this. To see this list again, choose the file again.");
     expect(within(next).getByRole("link").getAttribute("href")).toBe("/ipam/import");
     const heard = await screen.findByTestId("scope-heard");
     expect(within(heard).getByTestId("heard-last").textContent).toContain("through the relay agent 203.0.113.225");
