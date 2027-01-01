@@ -540,7 +540,7 @@ function Read-Network {      # from this server alone. Gives the network's name 
   if ($with.Count -ne 1) { throw "STOP, $here shares $Scope in failover with $(if ($with) { $with -join ' and ' } else { 'no other server' }). It must be one" }
   if ($with[0] -as [ipaddress]) { throw "STOP, the partner of $Scope is $($with[0]). Windows knows the partner by an address. Make the pair with its name" }      # the steps refuse such a pair, too: there is no way by hand
   if ($with[0] -notmatch '^([a-z0-9-]{1,15})(\.[a-z0-9-]+)*\.?\z') { throw "STOP, the partner of $Scope is written '$($with[0])' in the failover pair. It must be a plain computer name" }
-  [pscustomobject]@{ Name = "$($on[0].Name)" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' '; Partner = $Matches[1] }
+  [pscustomobject]@{ Name = "$($on[0].Name)" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' '; Partner = $Matches[1].ToUpperInvariant() }      # as Windows writes this server's name
 }
 function Get-Plan($found) {      # this server's plan, if Windows still matches it. Else it is put aside
   if (-not (Test-Path -LiteralPath "$dir\plan.json")) { return }
@@ -605,7 +605,7 @@ Until the move Windows has $(Get-FreeCount $from $to) other free addresses for n
 }
 function Test-T { (Test-Fence $here $First $Last) -and (Test-Fence $partner $First $Last) }
 function Add-T {
-  $r = Invoke-Step Fence; if ($r.Done) { return }
+  Say "`nSetting them aside takes about a minute, and the step is silent meanwhile."; $r = Invoke-Step Fence; if ($r.Done) { return }
   if ($r.Stop -match 'T is in use(?: now)?: ([\d., ]*\d)' -and -not (Test-Fence $here $First $Last) -and -not (Test-Fence $partner $First $Last)) {
     Remove-Item -LiteralPath "$dir\plan.json"; throw "These addresses are in use, though Windows does not know it: $($Matches[1])`nKeep them out in Windows first: DHCP, the scope, Address Pool, New Exclusion Range" }
   throw $r.Stop
@@ -624,7 +624,7 @@ function Stop-CleanUp {
 
 Windows deletes DNS names that nobody has renewed for some days (often 14).
 While Tenko gives the addresses, nobody renews the names of phones and things.
-The clean-up stops on $($on -join ' and '), for ALL their DNS zones, until YOU turn it on again
+The clean-up stops on $($on -join ' and '), for ALL $(if ($on.Count -gt 1) { 'their' } else { 'its' }) DNS zones, until YOU turn it on again
 at the end of the move. This script does not do that by itself.
 "@
   if ((Ask 'Stop the clean-up? [y/N]') -ne 'y') { Say 'The clean-up goes on: the names of phones and things begin to go some days after the move.'; return }
@@ -649,15 +649,15 @@ function Get-Unreserved {      # what each server has no reservation for: the li
 }
 function Add-Early {      # every device's address reserved in Windows now, so that a way home takes no name away. Each start asks for what is left: only what is new
   if (-not @($here, $partner | Where-Object { "$((Get-DhcpServerv4DnsSetting -ComputerName $_ -ScopeId $Scope).DynamicUpdates)" -ne 'Never' })) { return }
-  $todo = @(Get-Unreserved); if (-not $todo) { return }
+  $todo = @(Get-Unreserved); if (-not $todo) { return }; $m = @($todo | ForEach-Object { $_.Address } | Select-Object -Unique).Count; $n = (Resolve-Row @(Get-Row)).Keep.Count
   Say @"
 
 A way home normally takes the DNS names of devices away for a while. It does not, if each
 device's address is reserved in Windows some days before the move.
 Doing it now takes each name away until the device renews: at most half a lease ($(Get-Lease -Half)).
-A Windows PC that is set not to register its own name does not get it back by itself: see the page.
+A Windows PC that is set not to register its own name does not get it back by itself: see the page.$(if ($n -ne $m) { "`n$n devices, $m with a lease now and not yet reserved on both servers." })
 "@
-  if ((Ask "Reserve all $(@($todo | ForEach-Object { $_.Address } | Select-Object -Unique).Count) addresses now? [y/N]") -ne 'y') { return }
+  if ((Ask "Reserve all $m addresses now? [y/N]") -ne 'y') { return }
   if (Test-Evening) { throw $anew }
   $todo = @(Get-Unreserved); $all = @{}; foreach ($d in $todo) { $all[$d.Address] = $d.Client }      # read again: the question can have stood for hours, and Windows takes a reservation of an address that another device has by now
   Say "Reserving on $here and $partner. Thousands of devices take some minutes."; $no = @{}; $say = @()

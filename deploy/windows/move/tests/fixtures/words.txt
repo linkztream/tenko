@@ -9,10 +9,12 @@ Windows will stop giving out <first> to <last> (<size> addresses, nobody has one
 Later Tenko gives them to devices that are new. Every device you have keeps its address.
 Until the move Windows has <F> other free addresses for new devices.
 Set these addresses aside? [y/N]
+== B7
+Setting them aside takes about a minute, and the step is silent meanwhile.
 == B8
 Windows deletes DNS names that nobody has renewed for some days (often 14).
 While Tenko gives the addresses, nobody renews the names of phones and things.
-The clean-up stops on <servers>, for ALL their DNS zones, until YOU turn it on again
+The clean-up stops on <servers>, for ALL <whose> DNS zones, until YOU turn it on again
 at the end of the move. This script does not do that by itself.
 Stop the clean-up? [y/N]
 == B10
@@ -20,6 +22,7 @@ A way home normally takes the DNS names of devices away for a while. It does not
 device's address is reserved in Windows some days before the move.
 Doing it now takes each name away until the device renews: at most half a lease (<half>).
 A Windows PC that is set not to register its own name does not get it back by itself: see the page.
+?<all> devices, <N> with a lease now and not yet reserved on both servers.
 Reserve all <N> addresses now? [y/N]
 == B9
 IN TENKO, BEFORE THE EVENING (also in <folder>\tenko-side.txt)

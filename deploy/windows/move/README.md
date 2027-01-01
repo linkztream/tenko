@@ -287,7 +287,8 @@ elevated PowerShell on a server with a DNS service.
    Nobody has renewed the names that Windows' DHCP wrote since the evening. Make each name
    that shall live again by hand: a name without a time stamp is never cleaned up.
 2. **Give every name a new period,** for both zones:
-   `Set-DnsServerZoneAging -Name <zone> -Aging $false`, then the same line with `$true`.
+   `Set-DnsServerZoneAging -Name <zone> -Aging $false`, then the same line with `$true`. Windows
+   warns that *aging was not enabled and hence the settings are ineffective*: harmless.
 3. **Last, the clean-up,** on each server that has `scavenging-before.xml`. Windows cleans
    within a minute of it:
 
@@ -315,7 +316,8 @@ No move is open, and T may be taken away (see "The way home"). In an elevated Po
 foreach ($s in '<server>', '<server>') { Remove-DhcpServerv4ExclusionRange -ComputerName $s -ScopeId <network> -StartRange <first of T> -EndRange <last of T> }
 ```
 
-Then the clean-up, step 3 of "The end of the move", and on each server
+Then the clean-up, step 3 of "The end of the move", only where `scavenging-before.xml` is still
+there: without it the old setting is back already. Last, on each server,
 `Remove-Item 'C:\Program Files\TenkoMove' -Recurse`. The reservations `Tenko move` can stay. To
 prepare again, begin with the first line.
 

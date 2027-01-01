@@ -94,6 +94,7 @@ Describe 'B1 to B4: this server, the yes, the partner, Look' {
   It 'B2 it shows the network and both servers, and sends nothing to the partner before the yes' {
     $global:onAsk = { param($q) if ($q -eq 'Net') { $script:sent = @($contacts).Count } }; $before = Get-Windows; $r = Guide 'Net='
     Assert-Words $r 'B2'; $sent | Should -Be 0; $contacts | Should -BeNullOrEmpty; Get-Windows | Should -Be $before; $r.Steps | Should -BeNullOrEmpty; Get-Plan | Should -BeNullOrEmpty }
+  It 'B2 the partner''s name is written in capitals, as Windows writes this server''s, from the first screen to the last' { foreach ($r in (Prepare y), (Move-Now), (Guide $goHome)) { $r.Text | Should -MatchExactly '\bW2\b'; $r.Text | Should -Not -MatchExactly '\bw2\b' }; Get-Plan | Should -Not -MatchExactly '\bw2\b' }
   It 'B2 a name of the network with line breaks draws no question of its own' {
     $w.W1.scopes = @(New-Scope 192.0.2.0 255.255.255.0 192.0.2.100 192.0.2.219 'Active' "x`", 2 devices.`r`nWindows servers: W1 (this one) and W2.`nAre these the network and the two servers? [y/N]"); $w.W1.partner = 'other.corp.example.test'
     $r = Guide 'Net='; @($r.Lines -match '^Are these').Count | Should -Be 1 -Because $r.Text; $r.Lines | Should -Not -Match '^Windows servers' }
@@ -164,7 +165,7 @@ Describe 'B5 and B6: which addresses' {
 Describe 'B7: the plan, and Fence' {
   BeforeEach { New-Office }
   It 'B7 the plan is written before Fence starts, and holds the network, the servers and T' {
-    $r = Prepare; $f = @($r.Steps | Where-Object { $_.Step -eq 'Fence' -and $_.Go }); $f.Count | Should -Be 1; $f[0].Plan | Should -BeTrue; "$($f[0].First) $($f[0].Last)" | Should -Be '192.0.2.162 192.0.2.219'
+    $r = Prepare; Assert-Words $r 'B7'; Assert-Order $r.Text 'takes about a minute', 'Fence, '; $f = @($r.Steps | Where-Object { $_.Step -eq 'Fence' -and $_.Go }); $f.Count | Should -Be 1; $f[0].Plan | Should -BeTrue; "$($f[0].First) $($f[0].Last)" | Should -Be '192.0.2.162 192.0.2.219'
     $null = Get-Plan | ConvertFrom-Json; foreach ($x in '192\.0\.2\.0', '24', 'W1', 'W2', '192\.0\.2\.162', '192\.0\.2\.219') { Get-Plan | Should -Match $x }; Get-Plan W2 | Should -BeNullOrEmpty -Because 'the plan has one home' }
   It 'B7 the window dies in Fence: the next start has the plan, asks for no T, and runs Fence again' {
     $global:dieAt = 'keep out W1'; $global:dies = 'window'; $r = Guide 'Net=y', 'T=y'; $r.Died | Should -BeTrue; Get-Plan | Should -Match '192\.0\.2\.162'
@@ -183,7 +184,7 @@ Describe 'B7: the plan, and Fence' {
 Describe 'B8 and B9: the clean-up of names, and Tenko''s side' {
   BeforeEach { New-Office }
   It 'B8 yes: the old setting is saved on each server, then the state and the interval are off on both' {
-    $r = Prepare y; Assert-Words $r 'B8' @{ servers = 'W1 and W2' }
+    $r = Prepare y; Assert-Words $r 'B8' @{ servers = 'W1 and W2'; whose = 'their' }
     foreach ($s in 'W1', 'W2') { "$($w[$s].scav.ScavengingState) $($w[$s].scav.ScavengingInterval)" | Should -Be 'False 00:00:00'; $x = Import-Clixml "$(Folder $s)\scavenging-before.xml"; "$($x.ScavengingState) $($x.ScavengingInterval)" | Should -Be 'True 7.00:00:00' }
     $calls | Should -Not -Contain 'the zones too'; $naked | Should -Be 0 -Because 'each block for the partner sets its module path' }
   It 'B8 a setting that was saved before is never written over' {
@@ -194,15 +195,15 @@ Describe 'B8 and B9: the clean-up of names, and Tenko''s side' {
     @(& $said $r).Count | Should -BeGreaterThan 2 -Because "one line more than the question has: $($r.Text)"; $m = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move='; & $said @{ Lines = (Split-At $m Ready M).after -split "`n" } | Should -Not -BeNullOrEmpty -Because $m.Text }
   It 'B8 no DNS role, where the command is not found either: no question, said in one line, and no failure' { $w.W1.dns = $false; $w.W2.dns = $false; $r = Guide 'Net=y', 'T=y', 'Ready='; $r.Text | Should -Match 'W1 has no DNS service, w2 has no DNS service\.'; $r.Text | Should -Not -Match 'not read' }
   It 'B8 the DNS service is there, and its commands are not: that is not said to be no DNS service' { $w.W2.tools = $false; $r = Guide 'Net=y', 'T=y', 'Clean?=', 'Ready='; $r.Text | Should -Match "w2 not read: The term 'Get-DnsServerScavenging'"; $r.Text | Should -Not -Match 'w2 has no DNS' }
-  It 'B8 a DNS service on the partner alone: the question names that one' { $w.W1.dns = $false; $r = Prepare y; Assert-Words $r 'B8' @{ servers = 'W2' }; "$($w.W2.scav.ScavengingInterval)" | Should -Be '00:00:00' }
+  It 'B8 a DNS service on the partner alone: the question names that one' { $w.W1.dns = $false; $r = Prepare y; Assert-Words $r 'B8' @{ servers = 'W2'; whose = 'its' }; "$($w.W2.scav.ScavengingInterval)" | Should -Be '00:00:00' }
   It 'B8 Windows takes the new setting without an error and keeps the old one: that is not said to be off' {
     $good = (Prepare y).Lines | Where-Object { $_ -match '(?i)clean-up' }; New-Office; $w.W2.stuck = $true; $bad = (Guide @{ Net = 'y'; T = 'y'; Clean = 'y'; Ready = '' }).Lines | Where-Object { $_ -match '(?i)clean-up|scaveng' }; "$bad" | Should -Not -Be "$good" }
   It 'B10 the question comes after the clean-up, with the number of devices and half a lease; Enter changes nothing' {
     $x = New-Scope 192.0.2.0 255.255.255.0 192.0.2.100 192.0.2.219; $x.LeaseDuration = [timespan]'8.00:00:00'; foreach ($s in 'W1', 'W2') { $w[$s].scopes = @($x) }
-    $r = Prepare; Assert-Words $r 'B10' @{ half = '4 days' }; $r.Asked | Should -Be 'Net', 'T', 'Clean', 'Reserve', 'Ready'; foreach ($s in 'W1', 'W2') { $w[$s].res.Count | Should -Be 0 } }
+    $r = Prepare; Assert-Words $r 'B10' @{ half = '4 days' }; $r.Text | Should -Not -Match 'not yet reserved' -Because 'the two numbers are the same'; $r.Asked | Should -Be 'Net', 'T', 'Clean', 'Reserve', 'Ready'; foreach ($s in 'W1', 'W2') { $w[$s].res.Count | Should -Be 0 } }
   It 'B10 yes: every living lease is reserved on both servers and read back, and the next start does not ask' {
     $w.W1.res['192.0.2.120'] = $c; $w.W2.res['192.0.2.120'] = $c; foreach ($s in 'W1', 'W2') { $w[$s].lease += Row 192.0.2.104 $d -40 'Expired' }; $w.W1.lease += Row 192.0.2.105 02-00-00-00-00-05 20      # .105 has not come to W2 yet
-    $r = Guide 'Net=y', 'T=y', 'Clean=', 'Reserve=y', 'Ready='; Assert-Words $r 'B10' @{ N = 3 }; foreach ($s in 'W1', 'W2') { "$(@($w[$s].res.Keys | Sort-Object | ForEach-Object { "$_ $($w[$s].res[$_])" }))" | Should -Be "192.0.2.101 $a 192.0.2.103 $b 192.0.2.105 02-00-00-00-00-05 192.0.2.120 $c" }
+    $r = Guide 'Net=y', 'T=y', 'Clean=', 'Reserve=y', 'Ready='; Assert-Words $r 'B10' @{ N = 3 }; $r.Text | Should -Match '\n5 devices, 3 with a lease now and not yet reserved on both servers\.\n'; foreach ($s in 'W1', 'W2') { "$(@($w[$s].res.Keys | Sort-Object | ForEach-Object { "$_ $($w[$s].res[$_])" }))" | Should -Be "192.0.2.101 $a 192.0.2.103 $b 192.0.2.105 02-00-00-00-00-05 192.0.2.120 $c" }
     $r.Text | Should -Match 'W1: 3 of 3 addresses are reserved\.'; $r.Text | Should -Match 'w2: 3 of 3 addresses are reserved\.'; [IO.File]::ReadAllText("$(Folder W1)\log.txt") | Should -Match 'w2: 3 of 3 addresses are reserved'
     (Guide 'Clean?=', 'Ready=').Asked | Should -Not -Contain 'Reserve' }
   It 'B10 a later start: only the new device is asked about and added' {
