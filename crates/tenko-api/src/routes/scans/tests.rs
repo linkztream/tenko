@@ -618,7 +618,8 @@ async fn a_configuration_sends_a_secret_to_a_device_only_from_who_may_reveal_it(
 }
 
 /// The write rests on the configuration that was compared: a device that an administrator takes
-/// away meanwhile does not come back by a token's save.
+/// away meanwhile does not come back by a token's save, also when its `If-Match` names the
+/// revision of the administrator's write.
 #[tokio::test]
 async fn a_configuration_that_changed_after_the_check_is_not_written() {
     let h = Harness::new(Profile::Home).await;
@@ -630,29 +631,38 @@ async fn a_configuration_that_changed_after_the_check_is_not_written() {
     let secret = h.create_secret("switch one", "monitor", "example-1").await;
     let token = h.personal_token().await;
     let (token, admin) = (Credential::Bearer(&token), Credential::Cookie(&h.admin));
-    let put = async |by: Credential<'_>, body: Value| {
-        let request = request("PUT", "/nodes/1/scan-config", by, Some(&body), &[]);
+    let put = async |by: Credential<'_>, body: &Value, headers: &[(&str, &str)]| {
+        let request = request("PUT", "/nodes/1/scan-config", by, Some(body), headers);
         send_to(router.clone(), request).await
     };
-    let stored = async || {
+    let view = async || {
         let view = h.env.store.read(ReadConsistency::Local).await;
-        let row = view.expect("a view").get_typed(&PROBE_CONFIG, &LOCAL);
-        row.expect("the row").expect("a configuration").0
+        view.expect("a view")
     };
-    put(admin, polls("192.0.2.0/24", &[]))
+    let stored = async || {
+        let row = view().await.get_typed(&PROBE_CONFIG, &LOCAL);
+        row.expect("the row").expect("a configuration")
+    };
+    put(admin, &polls("192.0.2.0/24", &[]), &[])
         .await
         .assert_status(200);
-    let without = stored().await;
+    let (without, _) = stored().await;
     let with = polls("192.0.2.0/24", &[(2, &secret)]);
-    put(admin, with.clone()).await.assert_status(200);
-
-    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
-    batch
-        .put_typed(&PROBE_CONFIG, &LOCAL, &without)
-        .expect("encode");
-    *store.change.lock().expect("the change") = Some((1, batch));
-    put(token, with)
-        .await
-        .assert_problem(412, "node.config.revision_mismatch");
-    assert_eq!(stored().await, without);
+    for named in [false, true] {
+        put(admin, &with, &[]).await.assert_status(200);
+        // The token's first use is a write of its own.
+        put(token, &with, &[]).await.assert_status(200);
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+        batch
+            .put_typed(&PROBE_CONFIG, &LOCAL, &without)
+            .expect("encode");
+        let next = view().await.revision().next();
+        *store.change.lock().expect("the change") = Some((1, batch));
+        let tag = format!("\"{next}\"");
+        let headers = [("if-match", tag.as_str())];
+        put(token, &with, if named { &headers } else { &[] })
+            .await
+            .assert_problem(412, "node.config.revision_mismatch");
+        assert_eq!(stored().await, (without.clone(), next), "named: {named}");
+    }
 }

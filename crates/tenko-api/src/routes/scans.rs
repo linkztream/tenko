@@ -39,11 +39,11 @@
 //!
 //! Reading a configuration needs [`Action::Read`] on the node, changing it and the kill
 //! switch [`Action::Update`] on the node (administrators). The probe is handed the secrets
-//! that its configuration names, so one that the stored configuration does not name needs
-//! [`Action::Reveal`] and [`Action::Update`] on it too, which no token has. The
-//! installation-wide switch needs [`Action::Update`] on nodes. Starting a scan needs
-//! [`Action::Execute`] on its target: the prefix or the host, or prefixes and addresses in
-//! general for a network or an address (operators may). Reading scans needs
+//! that its configuration names, so the secrets of an SNMP device that the stored configuration
+//! does not hold as it stands need [`Action::Reveal`] and [`Action::Update`] on them too, which
+//! no token has. The installation-wide switch needs [`Action::Update`] on nodes. Starting a
+//! scan needs [`Action::Execute`] on its target: the prefix or the host, or prefixes and
+//! addresses in general for a network or an address (operators may). Reading scans needs
 //! [`Action::Read`] on jobs, the probe list [`Action::Read`] on nodes.
 //!
 //! # `202 Accepted`
@@ -82,7 +82,7 @@ use uuid::Uuid;
 
 use super::{
     auth::{ApiJson, OptionalJson},
-    common::{if_match, with_etag},
+    common::{expect_checked, if_match, with_etag},
     not_implemented,
 };
 use crate::{
@@ -254,7 +254,7 @@ async fn update_scan_config(
         let changed = devices.filter(|device| !held.contains(device));
         app.authorize_secrets(&cx.principal, changed.flat_map(SnmpDevice::secrets))?;
         // The write rests on the configuration that was compared.
-        expect = expect.or(stored.revision.map(Revision));
+        expect = expect_checked(expect, stored.revision.map(Revision));
     }
     let view = control
         .put_config(&cx, id, config, expect)

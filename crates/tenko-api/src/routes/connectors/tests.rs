@@ -565,7 +565,8 @@ async fn writes_are_switched_on_by_who_may_manage_the_secrets_of_the_instance() 
 }
 
 /// The change rests on the instance that was checked: a secret that an administrator gives it
-/// meanwhile does not come under the writes that an operator switches on.
+/// meanwhile does not come under the writes that an operator switches on, also when the
+/// operator's `If-Match` names the revision of the administrator's write.
 #[tokio::test]
 async fn writes_are_not_switched_on_for_an_instance_that_changed_after_the_check() {
     let h = Harness::new(Profile::Home).await;
@@ -584,34 +585,43 @@ async fn writes_are_not_switched_on_for_an_instance_that_changed_after_the_check
     let key = h
         .create_secret("controller", "tenko", "example-value")
         .await;
-    let call = async |method: &str, path: &str, body: Value| {
-        let request = testkit::request(method, path, Credential::Cookie(&olga), Some(&body), &[]);
+    let call = async |method: &str, path: &str, body: Value, headers: &[(&str, &str)]| {
+        let by = Credential::Cookie(&olga);
+        let request = testkit::request(method, path, by, Some(&body), headers);
         testkit::send_to(fx.router.clone(), request).await
     };
-    let mut plain = new_sample("Core");
-    plain["enabled"] = json!(false);
-    let created = call("POST", "/connectors", plain).await;
-    created.assert_status(201);
-    let id = created.body["id"].as_str().expect("id").to_owned();
-    let stored = async || {
+    let view = async || {
         let view = h.env.store.read(ReadConsistency::Local).await;
-        let id = id.parse().expect("id");
-        let row = view.expect("a view").get_typed(&INSTANCES, &id);
-        row.expect("the row").expect("an instance").0
+        view.expect("a view")
     };
-    let mut bound = stored().await;
-    let secret = serde_json::from_value(json!({ "secret": key })).expect("a reference");
-    bound.secrets.insert("api_key".to_owned(), secret);
+    for named in [false, true] {
+        let mut plain = new_sample(if named { "Core" } else { "Edge" });
+        plain["enabled"] = json!(false);
+        let created = call("POST", "/connectors", plain, &[]).await;
+        created.assert_status(201);
+        let id = created.body["id"].as_str().expect("id").to_owned();
+        let stored = async || {
+            let row = view().await.get_typed(&INSTANCES, &id.parse().expect("id"));
+            row.expect("the row").expect("an instance")
+        };
+        let (mut bound, _) = stored().await;
+        let secret = serde_json::from_value(json!({ "secret": key })).expect("a reference");
+        bound.secrets.insert("api_key".to_owned(), secret);
 
-    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
-    batch
-        .put_typed(&INSTANCES, &bound.id, &bound)
-        .expect("encode");
-    *store.change.lock().expect("the change") = Some((1, batch));
-    let path = format!("/connectors/{id}");
-    call("PATCH", &path, json!({ "writes_enabled": true }))
-        .await
-        .assert_problem(409, "connect.instance.conflict");
-    assert_eq!(stored().await, bound);
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+        batch
+            .put_typed(&INSTANCES, &bound.id, &bound)
+            .expect("encode");
+        let next = view().await.revision().next();
+        *store.change.lock().expect("the change") = Some((1, batch));
+        let tag = format!("\"{next}\"");
+        let headers = [("if-match", tag.as_str())];
+        let path = format!("/connectors/{id}");
+        let on = json!({ "writes_enabled": true });
+        call("PATCH", &path, on, if named { &headers } else { &[] })
+            .await
+            .assert_problem(409, "connect.instance.conflict");
+        assert_eq!(stored().await, (bound, next), "named: {named}");
+    }
     fx.host.shutdown().await;
 }

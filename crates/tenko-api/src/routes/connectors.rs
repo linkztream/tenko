@@ -59,7 +59,7 @@ use tenko_core::{
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::not_implemented;
+use super::{common::expect_checked, not_implemented};
 use crate::{
     dto::Page,
     extract::Ctx,
@@ -395,7 +395,7 @@ async fn update_connector(
             app.authorize_secrets(&cx.principal, held)?;
         }
         // The change rests on the instance that was checked.
-        expect = expect.or(Some(current.revision));
+        expect = expect_checked(expect, Some(current.revision));
     }
     let view = host.update(&cx, id, patch, expect).await.map_err(failed)?;
     Ok(with_etag(StatusCode::OK, view))

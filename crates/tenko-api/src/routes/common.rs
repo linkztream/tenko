@@ -850,6 +850,20 @@ pub(crate) fn if_match(headers: &HeaderMap) -> Result<Option<Revision>, ApiError
     })
 }
 
+/// The revision that a write expects when a check read the object at `checked`, with `given` by
+/// `If-Match`. Another revision than the checked one expects one that no row has, so that the
+/// store refuses it as stale, also when a write in between made it true.
+pub(crate) fn expect_checked(
+    given: Option<Revision>,
+    checked: Option<Revision>,
+) -> Option<Revision> {
+    if given.is_none() || given == checked {
+        checked
+    } else {
+        Some(Revision::ZERO)
+    }
+}
+
 /// Adds `ETag: "<revision>"`.
 pub(crate) fn with_etag(mut response: Response, revision: Revision) -> Response {
     if let Ok(value) = HeaderValue::from_str(&format!("\"{}\"", revision.0)) {
