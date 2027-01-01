@@ -54,15 +54,13 @@
 //! use, or a prerequisite or an operation of the type DHCID. A DHCP server sends that for a
 //! client's name (RFC 4703 section 5), and a client can call itself `*`.
 //!
-//! **The copies of the zone.** In a zone with Kerberos settings, an update from anybody but a
-//! privileged principal that adds a record which a copy may not take is REFUSED as a whole with
-//! `dns.update.record_type`, after the prerequisites and before the first operation. In every such
-//! zone that is a record that does not fit in a DNS message beside the longest signature
-//! ([`largest_rdata`]): it ends the transfers of the zone. Where some client may transfer the zone
-//! without a TSIG key ([`access::copied_without_a_key`]) it is also one of another type than
-//! [`COPIED_TYPES`], and one that fits in no ordinary message of a transfer: a Windows DNS server,
-//! which copies without a key, drops the whole zone over one record of a type that it does not
-//! know, and whether it takes a larger message was not measured. Deletions pass.
+//! **The copies of the zone.** In a zone with Kerberos settings, a set of records to which
+//! anybody but a privileged principal adds holds, with the addition, what every copy was seen to
+//! take: one of [`COPIED_TYPES`], whole data, at most [`COPIED_RECORDS`] records and at most
+//! [`COPIED_OCTETS`] octets of data. Else the update is REFUSED with `dns.update.record_type`: one
+//! such set makes a secondary refuse the whole zone. This comes before what the other records of
+//! the name decide, and after the name itself. A record that stands in the set is added again
+//! whatever the set holds, and a deletion passes.
 //!
 //! **Ownership** (identity plan section 3.6, DNS-28). In a zone whose ownership rules are on
 //! ([`super::policy::ownership_on`]) the planner decides, before the first operation of an
@@ -105,7 +103,7 @@ use tenko_core::{
     dns::{
         DnsName, NameOwner, NameOwnerKey, Origin, OwnerSource, Rdata, RecordData, RrSet, RrSetKey,
         Rtype, ScopeName, Zone, ZoneId, audit, check_apex, check_node, codes,
-        tables::{ACLS, NAME_OWNERS, RRSETS, ZONES},
+        tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::Stamp,
     timestamp::Timestamp,
@@ -118,11 +116,6 @@ use super::{
     policy::{self, Refusal, UpdateProfile},
     prereq::{self, Records, Unmet},
 };
-use crate::wire::MAX_MESSAGE_LEN;
-use crate::xfr::{
-    access,
-    message::{MAX_TRANSFER_MESSAGE, largest_rdata},
-};
 use crate::zone::{
     JournalLimits, Planned, ZoneError, ZoneResult, ZoneService,
     import::claim::is_address_tree,
@@ -131,12 +124,12 @@ use crate::zone::{
     stage_change,
 };
 
-/// The types that an ordinary signer adds in a zone with Kerberos settings that is copied without
-/// a key: what computers, domain controllers and DHCP servers register, NS and SOA, which every
-/// zone holds, and DS and TLSA, which a Windows DNS server was seen to take (`docs/dns.md`
-/// section 10.3). Another type joins them once one was seen to take a zone that holds it. An
-/// added SOA is ignored, and who adds an NS or a DS is decided as in every other zone.
-pub const COPIED_TYPES: [Rtype; 12] = [
+/// The types that an ordinary signer adds in a zone with Kerberos settings: what computers,
+/// domain controllers and DHCP servers register, NS, which every zone holds, and DS and TLSA,
+/// which a Windows DNS server was seen to take (`docs/dns.md` section 10.3). Another type joins
+/// them once a Windows and a BIND server were seen to take it and cut data of it is refused here.
+/// Who adds an NS or a DS is decided as in every other zone.
+pub const COPIED_TYPES: [Rtype; 11] = [
     Rtype::A,
     Rtype::AAAA,
     Rtype::CNAME,
@@ -145,11 +138,18 @@ pub const COPIED_TYPES: [Rtype; 12] = [
     Rtype::MX,
     Rtype::NS,
     Rtype::PTR,
-    Rtype::SOA,
     Rtype::SRV,
     Rtype::TLSA,
     Rtype::TXT,
 ];
+
+/// The most records of a set that an ordinary signer adds to: a BIND server with its defaults
+/// takes no zone with more in one set (`max-records-per-type`).
+pub const COPIED_RECORDS: usize = 100;
+
+/// The most octets of data of such a set. A BIND server takes no zone with a set near 64 KiB, and
+/// a record of 8 KiB fits in an ordinary transfer message beside the longest names and signature.
+pub const COPIED_OCTETS: usize = 8 * 1024;
 
 /// One update of a group.
 #[derive(Debug, Clone)]
@@ -326,7 +326,6 @@ struct NodeState {
 struct Planner<'v> {
     view: &'v dyn ReadView,
     zone: Zone,
-    profile: UpdateProfile,
     stamp: Stamp,
     /// The time the holds of the owners are judged by ([`holds_at`]).
     holds_at: Timestamp,
@@ -658,52 +657,41 @@ impl Planner<'_> {
         }
     }
 
-    /// Why a copy of the zone may not take a record that `item` adds, where that refuses the
-    /// update: a signed message may not hold it, or, where a copy needs no key, its type or an
-    /// ordinary message's size. Only the last two cost a read of the access lists.
-    fn unfit_for_a_copy(&self, item: &Item<'_>) -> ZoneResult<Option<String>> {
-        if self.zone.update.kerberos.is_none() || self.is_privileged(&item.signer) {
-            return Ok(None);
+    /// Whether `signer` may make `records` the set of `rtype` at `name` by adding to it: what the
+    /// copies of a zone with Kerberos settings take.
+    fn check_copies(
+        &self,
+        signer: &Signer,
+        name: &DnsName,
+        rtype: Rtype,
+        records: &[Rdata],
+    ) -> Result<(), Stop> {
+        if self.zone.update.kerberos.is_none() || self.is_privileged(signer) {
+            return Ok(());
         }
-        let added = || {
-            item.message.updates.iter().filter_map(|op| match op {
-                Update::Add {
-                    name, rtype, rdata, ..
-                } => Some((name, rtype, rdata.as_bytes().len())),
-                _ => None,
-            })
+        let lengths = || records.iter().map(|held| held.as_bytes().len());
+        let (count, octets) = (records.len(), lengths().sum::<usize>());
+        // The model checks the data of the other types of the list.
+        let whole = match rtype {
+            DHCID => 3,
+            Rtype::TLSA => 4,
+            _ => 0,
         };
-        // In a scan of its own: it holds in every zone, the reasons below where a copy needs no key.
-        for (name, rtype, len) in added() {
-            let most = largest_rdata(MAX_MESSAGE_LEN, &self.zone.name, name);
-            if len > most {
-                return Ok(Some(format!(
-                    "too large for a zone transfer: {rtype} of {len} octets at {name}; it ends each transfer of the zone whose signature leaves no room for it in a DNS message; make it shorter, at most {most} octets"
-                )));
-            }
-        }
-        let Some(reason) = added().find_map(|(name, rtype, len)| {
-            let most = largest_rdata(MAX_TRANSFER_MESSAGE, &self.zone.name, name);
-            if !COPIED_TYPES.contains(rtype) {
-                Some(format!(
-                    "needs a privileged principal: {rtype} at {name}; a client may copy the zone without a TSIG key, and a Windows DNS server drops the whole zone over a record of a type that it does not know; if none copies the zone, require a TSIG key for its transfers"
-                ))
-            } else if len > most {
-                Some(format!(
-                    "needs a privileged principal: {rtype} of {len} octets at {name}; a client may copy the zone without a TSIG key, and a record of more than {most} octets there needs a message larger than the ordinary ones, which a Windows DNS server was not tested with; make the record shorter, or if none copies the zone, require a TSIG key for its transfers"
-                ))
-            } else {
-                None
-            }
-        }) else {
-            return Ok(None);
+        let why = if !COPIED_TYPES.contains(&rtype) {
+            "not every server that copies the zone takes a record of this type".to_owned()
+        } else if let Some(cut) = lengths().find(|len| *len < whole) {
+            format!("a record of {cut} octets is cut, a whole one has at least {whole}")
+        } else if count > COPIED_RECORDS || octets > COPIED_OCTETS {
+            format!(
+                "the set would hold {count} records with {octets} octets of data, and at most {COPIED_RECORDS} records and {COPIED_OCTETS} octets are sure to be copied"
+            )
+        } else {
+            return Ok(());
         };
-        let mut lists = Vec::new();
-        for id in &self.zone.transfer.allow {
-            lists.extend(self.view.get_typed(&ACLS, id)?.map(|(list, _)| list));
-        }
-        let lists: Vec<_> = lists.iter().collect();
-        Ok(access::copied_without_a_key(&self.zone, &lists, self.profile).then_some(reason))
+        Err(Stop::Refused(
+            codes::UPDATE_RECORD_TYPE,
+            format!("needs a privileged principal: {rtype} at {name}; {why}"),
+        ))
     }
 
     /// Whether `signer` may change `name` at all, by the name alone and in every zone. `owned`:
@@ -994,6 +982,15 @@ impl Planner<'_> {
         if rtype == Rtype::SOA {
             return Ok(());
         }
+        let existing = next.get(&rtype);
+        let mut records = existing.map_or_else(Vec::new, |set| set.rdata.clone());
+        if !records.contains(rdata) {
+            if matches!(rtype, Rtype::CNAME | Rtype::DNAME) {
+                records.clear();
+            }
+            records.push(rdata.clone());
+            self.check_copies(&item.signer, name, rtype, &records)?;
+        }
         let other_data = next
             .keys()
             .any(|held| *held != Rtype::CNAME && !is_dnssec_type(*held));
@@ -1006,18 +1003,7 @@ impl Planner<'_> {
         if is_frozen(next.values()) {
             return Err(frozen(name));
         }
-        let existing = next.get(&rtype);
         self.may_change(&item.signer, name, rtype, existing)?;
-        let records = match existing {
-            Some(existing) if !matches!(rtype, Rtype::CNAME | Rtype::DNAME) => {
-                let mut records = existing.rdata.clone();
-                if !records.contains(rdata) {
-                    records.push(rdata.clone());
-                }
-                records
-            }
-            _ => vec![rdata.clone()],
-        };
         let rrset = self.fresh(&item.scope, name, rtype, ttl, records, &item.signer);
         next.insert(rtype, rrset);
         Ok(())
@@ -1121,9 +1107,6 @@ impl Planner<'_> {
                     "needs no DHCID and no \"name not in use\" at a wildcard: {name}; a DHCP client gets no wildcard name"
                 ),
             ));
-        }
-        if let Some(reason) = self.unfit_for_a_copy(item)? {
-            return Ok(Outcome::Refused(codes::UPDATE_RECORD_TYPE, reason));
         }
         let mut undo = BTreeMap::new();
         // WP13.2: the ownership decision of each name, before its first operation.
@@ -1373,7 +1356,6 @@ pub(crate) fn plan(
     let mut planner = Planner {
         view,
         zone: row.zone,
-        profile,
         stamp: Stamp::new(cx.now, cx.principal.clone()),
         holds_at: holds_at(cx.now),
         nodes: BTreeMap::new(),

@@ -4494,6 +4494,8 @@ async fn a_record_that_stands_is_added_again_whatever_its_set_holds() {
                     Rtype::HTTPS => an_https(2),
                     Rtype::A => nth(Rtype::A, 200, 4),
                     Rtype::TXT => txt("more"),
+                    // A whole record beside one that is cut.
+                    DHCID | Rtype::TLSA => raw(rtype, 35),
                     _ => continue,
                 };
                 let ops = Ops::default().add(&at, &more);

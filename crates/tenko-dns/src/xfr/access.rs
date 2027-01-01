@@ -24,7 +24,7 @@
 //! signed with the primary's key when it has one; under Hardened it must be signed in any
 //! case, so a primary without a key is refreshed on its timers only.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 use ipnet::IpNet;
 use tenko_core::dns::{self, Acl, AclEntry, AclId, KeyName, Zone, ZoneId, ZoneKind};
@@ -270,37 +270,6 @@ pub fn transfer(
         }
     }
     Ok(None)
-}
-
-/// Whether some client may transfer `zone` under `profile` without a TSIG key, over TCP or
-/// TLS; `lists` as for [`transfer`].
-pub fn copied_without_a_key(zone: &Zone, lists: &[&Acl], profile: UpdateProfile) -> bool {
-    if zone.transfer.require_tsig {
-        return false;
-    }
-    // What the lists say of an address changes only where one of their prefixes starts or has
-    // ended, so these addresses stand for all.
-    let after = |address: IpAddr| match address {
-        IpAddr::V4(last) => u32::from(last)
-            .checked_add(1)
-            .map(|n| Ipv4Addr::from(n).into()),
-        IpAddr::V6(last) => u128::from(last)
-            .checked_add(1)
-            .map(|n| Ipv6Addr::from(n).into()),
-    };
-    let edges = lists
-        .iter()
-        .flat_map(|list| &list.entries)
-        .filter_map(|entry| match entry {
-            AclEntry::Prefix { prefix, .. } => Some(prefix),
-            _ => None,
-        })
-        .flat_map(|prefix| [Some(prefix.network()), after(prefix.broadcast())]);
-    let site = Site::new(Vec::new());
-    [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()]
-        .into_iter()
-        .chain(edges.flatten())
-        .any(|client| transfer(zone, lists, profile, &site, client, None, true).is_ok())
 }
 
 /// Whether a NOTIFY from `from`, signed with `key` if any, for `zone` is accepted under
