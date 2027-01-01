@@ -1264,7 +1264,8 @@ of it: `bash install.sh --binary <file>` or `--version <x.y.z>`):
 
 ```
 systemctl stop tenko
-cp -a /var/lib/tenko /srv/backup/tenko-20261009                  # and keep the key apart
+install -d -m 0711 /srv/upgrade                                  # only root can write there
+cp -a /var/lib/tenko /srv/upgrade/tenko-20261009                 # and keep the key apart
 d="$(mktemp -d)" && chmod 0711 "$d"                              # root-owned, the account may pass
 install -m 0755 tenko-0.2.0-linux-x86_64 "$d/tenko"
 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- "$d/tenko" upgrade check \

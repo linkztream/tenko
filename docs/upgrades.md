@@ -1475,11 +1475,14 @@ systemctl stop tenko
 ```
 
 **3. Back up.** Copy the stopped data directory to another disk, and make sure the offline
-copy of the key exists (section 7.2).
+copy of the key exists (section 7.2). The copy goes into a directory that only root can
+write, never into the one of Tenko's own backups: the service account can write there, and
+root would follow a link that it put there.
 
 ```
-cp -a /var/lib/tenko /srv/backup/tenko-20261009
-cp -a /etc/tenko/tenko.toml /srv/backup/tenko-20261009.toml
+install -d -m 0711 /srv/upgrade
+cp -a /var/lib/tenko /srv/upgrade/tenko-20261009
+cp -a /etc/tenko/tenko.toml /srv/upgrade/tenko-20261009.toml
 ```
 
 **4. Check with the new binary.** Run it as the service account, so that nothing it
@@ -1507,7 +1510,7 @@ still has the store open. Add `--json` for a report that a script can read, and
 `--work-dir` when the data volume lacks the free space for a copy of the store.
 
 To keep the downtime short on a large store, start the old version again after step 3, run
-the check against the backup copy (`--data-dir /srv/backup/tenko-20261009`, with any
+the check against the backup copy (`--data-dir /srv/upgrade/tenko-20261009`, with any
 configuration that names the same `node.id`), and then repeat steps 2 and 3 for the switch.
 
 **5. Switch.** `tenko upgrade layout` run by the new binary copies it to
@@ -1538,7 +1541,7 @@ systemctl start tenko
 **7. Verify.**
 
 ```
-systemctl status tenko
+systemctl status tenko | tr -cd '\n[:print:]'
 journalctl -u tenko --since '10 minutes ago' | grep -E 'data format|migrat'
 for live in --live ""; do
   env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TENKO_CREDENTIALS=/nonexistent setsid -w runuser -u tenko -- \
@@ -1564,7 +1567,7 @@ version with `/opt/tenko/cli/tenko health --live …` and a CA root of its own (
   ready. The status bar of the UI shows the version too, and the first sign-in after the
   upgrade shows what is new.
 
-Keep `/srv/backup/tenko-20261009` until the new version has run for as long as you need to
+Keep `/srv/upgrade/tenko-20261009` until the new version has run for as long as you need to
 trust it.
 
 **The installer does steps 1, 2, 4, 5 and 6.** On a node installed with `deploy/install.sh`
@@ -1700,7 +1703,7 @@ docker run -d --name tenko -p 8443:8443 -v tenko-data:/var/lib/tenko \
 **7. Verify.**
 
 ```
-docker logs tenko 2>&1 | grep -E 'data format|migrat'
+docker logs tenko 2>&1 | grep -E 'data format|migrat' | tr -cd '\n[:print:]'
 docker inspect --format '{{.State.Health.Status}}' tenko
 docker exec tenko /usr/local/bin/tenko health --live --url https://localhost:8443 --ca-file /var/lib/tenko/tls/ca-root.pem
 ```
@@ -2151,11 +2154,12 @@ back, or close the program that holds the file; nothing is lost. When the file i
 first make sure that no install job runs (the Jobs page shows no open job of kind
 `sys.update`) and that no DHCP takeover is open (no open job of a takeover there, and no
 takeover window that waits for its next step): while the service is stopped, this node
-answers no DHCP. Then stop the service, move the file aside and start the service. On Linux:
+answers no DHCP. Then stop the service, move the file aside and start the service. On Linux,
+as root; the service account moves the file ([backup.md](backup.md) section 3):
 
 ```sh
 systemctl stop tenko
-mv /var/lib/tenko/updates/attempt.json /var/lib/tenko/updates/attempt.json.damaged
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- mv /var/lib/tenko/updates/attempt.json /var/lib/tenko/updates/attempt.json.damaged </dev/null 2>&1 | tr -cd '\n[:print:]'
 systemctl start tenko
 ```
 
@@ -2163,7 +2167,7 @@ On Windows, in PowerShell as an administrator:
 
 ```powershell
 Stop-Service tenko
-Move-Item C:\ProgramData\Tenko\updates\attempt.json C:\ProgramData\Tenko\updates\attempt.json.damaged
+Rename-Item C:\ProgramData\Tenko\updates\attempt.json attempt.json.damaged
 Start-Service tenko
 ```
 
@@ -2725,8 +2729,8 @@ Every installed version is one binary, so the layout is small. After an install 
 confirmed, the server removes the oldest version directories until at most
 `updates.keep_versions` remain besides the ones `current` and `previous` point at. The
 copies in `upgrade-backups` (the newest 3) and the `store.failed-*` directories of a
-restore are not pruned by the layout; remove a `store.failed-*` directory when the cause of
-a failed upgrade is known.
+restore are not pruned by the layout; remove a `store.failed-*` directory, as the service
+account, when the cause of a failed upgrade is known.
 
 ### 9.7 Recovery when the new version crash-loops
 
