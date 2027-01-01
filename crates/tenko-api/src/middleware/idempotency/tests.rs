@@ -510,6 +510,51 @@ async fn a_replay_runs_the_checks_of_the_first_request_again_before_its_body() {
     assert_eq!(again.headers()[REPLAYED_HEADER], "true");
 }
 
+/// The path of a refused replay is the caller's text: its record holds the path of a route
+/// whole, and the first 512 characters of a longer one.
+#[tokio::test]
+async fn a_refused_replay_records_a_path_of_bounded_length() {
+    let store = MemStore::default();
+    let in_flight = InFlight::default();
+    let principal = principal();
+    let calls = Arc::new(AtomicUsize::new(0));
+    run(
+        &store,
+        &in_flight,
+        post("long", "{}"),
+        &calls,
+        StatusCode::CREATED,
+    )
+    .await;
+    let long = format!("/api/v1/dhcp/leases/{}/release", "a".repeat(60_000));
+    for path in ["/api/v1/prefixes", &long] {
+        let mut request = post("long", "{}");
+        *request.uri_mut() = path.parse().expect("path");
+        let deny = DenyAll;
+        let refused = run_with(
+            &store,
+            &in_flight,
+            Env {
+                authorizer: Some(&deny),
+                ..env(&principal)
+            },
+            request,
+            &calls,
+            StatusCode::CREATED,
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
+    let audits = audit_contexts(&store, REPLAY_REFUSED.as_str()).await;
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0]["route"], "/api/v1/prefixes");
+    assert!(
+        audits[1]["route"] == long[..512],
+        "{} characters of the path",
+        audits[1]["route"].len()
+    );
+}
+
 /// The context of the audit records of `action`.
 async fn audit_contexts(
     store: &MemStore,

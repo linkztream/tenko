@@ -689,6 +689,42 @@ async fn a_personal_token_never_reveals() {
         .assert_problem(403, "auth.forbidden");
 }
 
+/// A refused reveal is recorded each time, and its reason only when it is one: whoever is
+/// refused, the audit log takes no other text from the request.
+#[tokio::test]
+async fn a_refused_reveal_records_a_reason_only_when_it_is_one() {
+    let h = Harness::new(Profile::Home).await;
+    let id = h.create_secret("nas admin", "admin", "example-value").await;
+    let token = h.personal_token().await;
+    let longest = "r".repeat(tenko_vault::operator::MAX_REASON_CHARS);
+    let reasons = [
+        ("console login".to_owned(), json!("console login")),
+        (longest.clone(), json!(longest)),
+        (format!("{longest}r"), Value::Null),
+        ("r".repeat(100_000), Value::Null),
+    ];
+    for (n, (reason, recorded)) in reasons.into_iter().enumerate() {
+        let body = json!({ "reason": reason });
+        h.call(
+            "POST",
+            &reveal_path(&id),
+            Credential::Bearer(&token),
+            Some(&body),
+        )
+        .await
+        .assert_problem(403, "auth.forbidden");
+        let records = h.audit_of("vault.secret.reveal").await;
+        assert_eq!(records.len(), n + 1, "one record for each refusal");
+        let draft = &records[n]["draft"];
+        assert_eq!(draft["outcome"]["kind"], "denied");
+        assert_eq!(draft["details"]["context"]["code"], "auth.forbidden");
+        assert!(
+            draft["details"]["context"]["reason"] == recorded,
+            "the record of reason {n} holds another text"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_standard_profile_asks_for_a_sign_in_within_five_minutes() {
     let h = Harness::new(Profile::Standard).await;

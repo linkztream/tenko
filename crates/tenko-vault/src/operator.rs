@@ -1626,7 +1626,8 @@ impl OperatorSecrets {
     }
 
     /// Records a refused reveal (IAM-16): `vault.secret.reveal` denied, with the code of the
-    /// refusal, the host and the reason. Best effort: the caller returns its own error.
+    /// refusal, the host and the reason, when it is a [`valid_reason`]. Best effort: the
+    /// caller returns its own error.
     pub async fn audit_refused_reveal(
         &self,
         ctx: &RequestCtx,
@@ -1635,7 +1636,9 @@ impl OperatorSecrets {
         reason: Option<&str>,
         error: &(dyn Coded + Sync),
     ) {
-        let audit = reveal_audit(host, reason, None, None);
+        // A caller who is refused first has a reason that nothing has checked.
+        let reason = valid_reason(reason).ok().flatten();
+        let audit = reveal_audit(host, reason.as_deref(), None, None);
         let mut objects = vec![ObjectRef::from(id)];
         objects.extend(audit.objects.iter().copied());
         let mut draft = AuditDraft::denied(crate::actions::REVEAL, objects)

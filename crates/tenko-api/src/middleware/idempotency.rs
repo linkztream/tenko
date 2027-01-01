@@ -146,6 +146,10 @@ pub const REPLAYED_HEADER: HeaderName = HeaderName::from_static("idempotency-rep
 /// The audit action of a replay refused by its re-checks.
 pub const REPLAY_REFUSED: AuditAction = AuditAction::from_static("sys.idempotency.replay");
 
+/// The characters of a path that the record of a refused replay holds: more than the path of
+/// any `POST` route has with a valid name in it.
+const MAX_AUDITED_PATH: usize = 512;
+
 /// The record format this version writes: 2 added the check journal, the principal stamp
 /// and the expiry row. A record of an earlier format is never replayed.
 const RECORD_FORMAT: u8 = 2;
@@ -871,7 +875,8 @@ impl RetryHead {
 }
 
 /// Audits a replay refused by its re-checks: `sys.idempotency.replay`, failed, with the
-/// route and the digest of the key (the record key), never the key.
+/// path, at most [`MAX_AUDITED_PATH`] of it, and the digest of the key (the record key), never
+/// the key.
 async fn audit_refused(
     store: &dyn Store,
     caller: &Caller<'_>,
@@ -881,7 +886,10 @@ async fn audit_refused(
 ) {
     let draft = AuditDraft::failed(REPLAY_REFUSED, objects, refusal)
         .with_source_ip(head.ctx.source_ip)
-        .with_context("route", head.path.clone())
+        .with_context(
+            "route",
+            head.path.chars().take(MAX_AUDITED_PATH).collect::<String>(),
+        )
         .with_context("key_digest", hex(caller.record_key));
     let mut batch = WriteBatch::for_request(&head.ctx);
     batch.audit(draft);

@@ -165,7 +165,7 @@ Every record carries the principal, the time, the source address of a request th
 | `vault.secret.replace` | `PATCH` carried a `value` | success | The secret | `class`, `kek`. |
 | `vault.secret.delete` | `DELETE` | success | The secret | `name`. |
 | `vault.secret.reveal` | A reveal returned the value | success | The secret and the host, if named | `class` (`operator`), `kind`, `name`, `host`, `reason`. |
-| `vault.secret.reveal` | A reveal was refused | denied | The secret and the host, if named | `code` of the refusal (`auth.forbidden`, `auth.step_up_required`, `vault.reveal.host_required`, `vault.reveal.not_bound`, `vault.secret.not_found`, `vault.secret.invalid` for a bad reason), `host`, `reason`. A system secret refused by the vault carries `class` (`system`). |
+| `vault.secret.reveal` | A reveal was refused | denied | The secret and the host, if named | `code` of the refusal (`auth.forbidden`, `auth.step_up_required`, `vault.reveal.host_required`, `vault.reveal.not_bound`, `vault.secret.not_found`, `vault.secret.invalid` for a bad reason), `host`, `reason` when it is valid. A system secret refused by the vault carries `class` (`system`). |
 | `vault.secret.reveal` | The vault failed before or while committing | failed, with the error code | The secret and the host, if named | `kind`, `name`, `host`, `reason`. |
 | `vault.host.credentials` | `PUT /hosts/{id}/credentials` changed the set | success | The host and every secret bound, unbound or changed | One change per secret on the field `role`: old empty for a new binding, new empty for an unbound one. Not written when the set is unchanged. |
 | `vault.secret.adopt` | Server start found secrets without a record (section 6) | success | The adopted secrets | `count`. |
