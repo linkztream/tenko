@@ -45,7 +45,7 @@ function global:Reset-World {
   $global:sddl = "O:BAG:SYD:AI(A;ID;FA;;;$ti)(A;CIIOID;GA;;;$ti)(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)(A;OICIIOID;GA;;;CO)"
   if (Test-Path -LiteralPath $global:Root) { [IO.Directory]::GetDirectories($global:Root) | ForEach-Object { Clear-Folder $_ } }
   foreach ($s in 'W1', 'W2') {
-    $global:w[$s] = @{ up = $true; why = ''; run = $true; start = 'Automatic'; on = $true; broken = ''; res = @{}; lease = @(); out = @(); refuse = @(); skew = 0; gone = 0; slow = 0; shut = $false; states = @(); v6 = $null; policy = $null; filter = $false
+    $global:w[$s] = @{ up = $true; why = ''; run = $true; start = 'Automatic'; card = 'Ethernet'; on = $true; broken = ''; res = @{}; lease = @(); out = @(); refuse = @(); skew = 0; gone = 0; slow = 0; shut = $false; states = @(); v6 = $null; policy = $null; filter = $false
       opt = @((Opt 6 @('192.0.2.5', '192.0.2.6'))); pool = $null; scopes = $null; paired = $true; partner = ''; acl = $global:sddl; file = ''; names = 'Always'; dns = $true; tools = $true; stuck = $false
       scav = [pscustomobject]@{ ScavengingState = $true; ScavengingInterval = [timespan]'7.00:00:00'; RefreshInterval = [timespan]'7.00:00:00'; NoRefreshInterval = [timespan]'7.00:00:00' } }
     Install $s
@@ -112,8 +112,8 @@ function global:Get-DhcpServerv4Failover { param($ComputerName, $ScopeId) $x = S
   $is = @($x.states)[0]; if ("$is" -eq 'unread') { $x.states = @($x.states | Select-Object -Skip 1); throw 'WIN32 1722' }; if ($x.states.Count -gt 1) { $x.states = @($x.states | Select-Object -Skip 1) }
   $n = $(if ($ComputerName) { "$ComputerName".Split('.')[0] } else { $env:COMPUTERNAME })
   [pscustomobject]@{ ScopeId = @([ipaddress]$global:net); Name = 'p'; State = $(if ($is) { $is } else { 'Normal' }); PartnerServer = $(if ($x.partner) { $x.partner } elseif ($n -eq 'W2') { 'W1.corp.example.test' } else { 'w2.corp.example.test' }) } }
-function global:Get-DhcpServerv4Binding { param($ComputerName) [pscustomobject]@{ InterfaceAlias = 'Ethernet'; BindingState = (Srv $ComputerName).on; IPAddress = [ipaddress]'192.0.2.5' } }
-function global:Set-DhcpServerv4Binding { param($ComputerName, $InterfaceAlias, $BindingState) Alive; (Srv $ComputerName).on = $BindingState; $global:calls += "card $ComputerName $BindingState"; if ($global:hook) { & $global:hook $ComputerName $BindingState }; if ($BindingState) { Watch-Answer "$ComputerName".Split('.')[0] }; Changed "card $ComputerName $BindingState" }
+function global:Get-DhcpServerv4Binding { param($ComputerName) $x = Srv $ComputerName; foreach ($n in $x.card) { [pscustomobject]@{ InterfaceAlias = $n; BindingState = $x.on; IPAddress = [ipaddress]'192.0.2.5' } } }
+function global:Set-DhcpServerv4Binding { param($ComputerName, $InterfaceAlias, $BindingState) Alive; $x = Srv $ComputerName; if (@($x.card) -cnotcontains $InterfaceAlias) { throw 'no such interface alias' }; $x.on = $BindingState; $global:calls += "card $ComputerName $BindingState"; if ($global:hook) { & $global:hook $ComputerName $BindingState }; if ($BindingState) { Watch-Answer "$ComputerName".Split('.')[0] }; Changed "card $ComputerName $BindingState" }
 function global:Get-DhcpServerv4Reservation { param($ComputerName, $ScopeId) $r = (Srv $ComputerName).res; foreach ($k in @($r.Keys)) { [pscustomobject]@{ IPAddress = [ipaddress]$k; ClientId = $r[$k]; Name = 'n' } } }
 function global:Add-DhcpServerv4Reservation { param($ComputerName, $ScopeId, [ipaddress]$IPAddress, $ClientId, $Description) Alive; $x = Srv $ComputerName; $ip = "$IPAddress"
   if ($x.res[$ip] -or $x.refuse -contains $ip -or -not (InPool $ip)) { throw 'Failed to reserve IP address' }; $x.res[$ip] = $ClientId; if ($x.lease.Count -in 1..99) { foreach ($l in $x.lease) { if ("$($l.IPAddress)" -eq $ip) { $l.AddressState = 'InactiveReservation'; $l.LeaseExpiryTime = $null } } }; $global:calls += "reserve $ComputerName $ip"; Changed "reserve $ComputerName $ip" }
@@ -266,6 +266,9 @@ function global:Evenings($s, $like = 'evening') { @(Get-ChildItem (Folder $s) -D
 function global:Pins($s) { $d = @(Get-ChildItem (Folder $s) -Directory -Filter evening* | Sort-Object LastWriteTime)[-1]; @(Import-Csv "$($d.FullName)\pins.csv") }
 function global:Also($text, $on = @('W1', 'W2')) { foreach ($s in $on) { [IO.File]::WriteAllText("$(Folder $s)\also.csv", $text) } }
 function global:Leases([scriptblock]$rows) { foreach ($s in 'W1', 'W2') { $global:w[$s].lease = @(& $rows) } }
+# A card's name: every character that may stand in a line to paste, and others that may not. The last ones are letters that a code page can write as a sign
+$global:usual = @('AZ', 'az', '09', 'a b', 'a-b', 'a_b', 'a.b', 'a(1)', 'a #2', "N$([char]0xE4)t", "$([char]0xD6)st")
+$global:unusual = @(@(0, 7, 9, 10, 13) + (33..126 | Where-Object { [char]$_ -notmatch '[A-Za-z0-9_.()#-]' }) + 127, 0xA0, 0x85, 0xAD, 0x2018, 0x2019, 0x201A, 0x201B, 0x201C, 0x201D, 0x2028, 0x2029, 0x202E, 0x1C0, 0x2B9, 0x2BA, 0x2BC | ForEach-Object { "a$([char]$_)b" }) + "az`n" + ''
 $global:a = 'aa-aa-aa-aa-aa-01'; $global:b = 'bb-bb-bb-bb-bb-02'; $global:c = 'cc-cc-cc-cc-cc-03'; $global:d = 'dd-dd-dd-dd-dd-04'; $global:duid = '11-22-33-44-00-02-00-00-ab-11-01-02'
 function global:Evening { Reset-World; Leases { Row 192.0.2.101 $global:a 20; Row 192.0.2.102 $global:b 25 }; $null = M Fence -Go; $r = M Silence -Go; if ($r -notmatch 'silent since') { throw "NO EVENING: $r" } }
 function global:Get-Windows { foreach ($s in 'W1', 'W2') { $x = $global:w[$s]; "$s $($x.run) $($x.start) $($x.on) | $(@($x.res.Keys | Sort-Object | ForEach-Object { "$_ $($x.res[$_])" }) -join ',') | $(@($x.out | ForEach-Object { "$($_.StartRange)-$($_.EndRange)" }) -join ',') | $($x.scav.ScavengingState) $($x.scav.ScavengingInterval)" } }

@@ -35,12 +35,16 @@ function Now { Get-Date -Format HH:mm:ss }
 function Group-On($rows, $key) { $h = [ordered]@{}; foreach ($r in $rows) { $k = "$($r.$key)"; if (-not $h.Contains($k)) { $h[$k] = [Collections.ArrayList]@() }; $null = $h[$k].Add($r) }; $h }      # Group-Object is slow at 2,000
 
 # ---- what a server says
+function Get-Clear($name) { "$name" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' ' }      # a name of Windows as it is shown: on one line
+function Get-CardLine($s, $names, $line) {      # $line for each card, its name at <card>. Somebody pastes it, so only a usual name stands there. Letters with a capital and a small form alone: a code page can write another one as a sign (measured)
+  $names | ForEach-Object { if ($_ -cmatch '^[\p{Lu}\p{Ll}0-9 _.()#-]+\z') { $line.Replace('<card>', $_) } else { "A card with an unusual name is turned on in the DHCP console: $s, Add/Remove Bindings." } } | Select-Object -Unique
+}
 function Get-Card($s) { @(Get-DhcpServerv4Binding -ComputerName $s | Where-Object { $_.BindingState } | ForEach-Object { "$($_.InterfaceAlias)" } | Select-Object -Unique) }
 function Set-Card($s, $names, [bool]$on) {
   foreach ($n in $names) { Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias $n -BindingState $on }
   $is = @(Get-Card $s); $bad = @($names | Where-Object { ($is -contains $_) -ne $on })
-  if ($bad -or (-not $on -and $is)) { throw "$s, cards that did not turn $(if ($on) { 'on' } else { 'off' }): $bad $is" }
-  "$(Now) ${s}: cards on: $(if ($is) { $is -join ', ' } else { 'none' })"
+  if ($bad -or (-not $on -and $is)) { throw "$s, cards that did not turn $(if ($on) { 'on' } else { 'off' }): $(Get-Clear "$bad $is")" }
+  "$(Now) ${s}: cards on: $(if ($is) { Get-Clear ($is -join ', ') } else { 'none' })"
 }
 function On-Server($s, $block, $with) {      # remoting only to the partner: Windows can refuse a server that calls itself (measured in the lab)
   if ("$s".Split('.')[0] -eq $env:COMPUTERNAME) { & $block $with } else { Invoke-Command -ComputerName $s -ScriptBlock $block -ArgumentList @($with) }
@@ -149,7 +153,7 @@ function Get-Policy {      # the policies that are on and do something, of every
     foreach ($p in @(Get-DhcpServerv4Policy @by | Where-Object { $_.Enabled })) {
       $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
       $own = @(if ($level -eq 'scope' -and (Get-DhcpServerv4PolicyIPRange @by -Name $p.Name)) { 'an address range' }; if ($codes -contains 51 -or "$($p.LeaseDuration)" -notin '', '00:00:00') { 'a lease time' }; if ($codes -contains 81) { 'DNS settings' }) -join ' and '
-      if ($own -or $codes) { [pscustomobject]@{ Server = $s; Level = $level; Codes = $codes; Own = $own; Text = "the policy `"$($p.Name -replace '[\p{C}\p{Zl}\p{Zp}]', ' ')`" on the $level" } }
+      if ($own -or $codes) { [pscustomobject]@{ Server = $s; Level = $level; Codes = $codes; Own = $own; Text = "the policy `"$(Get-Clear $p.Name)`" on the $level" } }
     } } }
 }
 function Show-Policy {      # one that only gives options stops nothing
@@ -204,8 +208,8 @@ function Show-Look {
   foreach ($s in $servers) {
     $x = Get-Service67 $s; $c = @(Get-Card $s)
     "$(Now) ${s}: service $($x.Status), $($x.Start); clock $($x.Off) s from this machine's; pair $(Get-State $s); lease $((Get-Pool $s).Lease); conflict detection $((Get-DhcpServerSetting -ComputerName $s).ConflictDetectionAttempts)"
-    "  cards on: $($c -join ', ')"
-    "  by hand, only while Tenko has never served: $(@($c | ForEach-Object { "Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '$_' -BindingState `$true" }) -join '; ')"
+    "  cards on: $(Get-Clear ($c -join ', '))"
+    "  by hand, only while Tenko has never served: $(@(Get-CardLine $s $c "Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '<card>' -BindingState `$true") -join '; ')"
     $d = Get-DhcpServerv4DnsSetting -ComputerName $s -ScopeId $Scope; "  names: updates $($d.DynamicUpdates), protection $($d.NameProtection), delete at the end $($d.DeleteDnsRROnLeaseExpiry)"
     "  kept out: $(@(Get-Fence $s | ForEach-Object { "$(ToIp $_.From) to $(ToIp $_.To)" }) -join ', ')"
   }
@@ -278,7 +282,7 @@ function Start-Silence {
   $home1 = @(Get-ChildItem -Path $dir -Directory -Filter 'evening-home-*' | Sort-Object Name -Descending)[0]; $old = @()      # read now: nothing may fail after the silence
   if ($home1) { try { $old = @(Import-Csv "$($home1.FullName)\way-back.csv") } catch { "Note: the list in $($home1.Name) cannot be read, so no OLD PIN is named. Compare Tenko's hosts pin-... with pins.csv" } }
   if (-not $Go) {
-    foreach ($n in $note.servers) { "$($n.name): cards off: $($n.cards -join ', '). Then its service is stopped and disabled, now $($n.start)" }
+    foreach ($n in $note.servers) { "$($n.name): cards off: $(Get-Clear ($n.cards -join ', ')). Then its service is stopped and disabled, now $($n.start)" }
     $v = Resolve-Row @(Get-Row); "The list has $($v.Keep.Count) devices now"; Show-Left $v; return $dry
   }
   $json = $note | ConvertTo-Json -Depth 4
@@ -384,7 +388,7 @@ function Complete-Back {
       if (-not (Test-Fence $o.Name $o.Note.first $o.Note.last)) { throw "STOP, run Reserve first. $($o.Name) does not keep $($o.Note.first) to $($o.Note.last) out: devices use those addresses from Tenko" }
     }
   }
-  foreach ($o in $open) { "$($o.Name): cards on: $($o.Mine.cards -join ', '). Its service: Running, $($o.Mine.start)" }
+  foreach ($o in $open) { "$($o.Name): cards on: $(Get-Clear ($o.Mine.cards -join ', ')). Its service: Running, $($o.Mine.start)" }
   if (-not $Go) { return $dry }
   $dark = @(); $home2 = @()
   foreach ($o in $open) { try { Start-One $o.Name $o.Mine.start; Set-Card $o.Name $o.Mine.cards $true; $home2 += $o } catch { $dark += $o.Name; "$(Now) STILL SILENT: $($o.Name): $_" } }
@@ -546,7 +550,7 @@ function Show-Off {      # no move is open, and a server is off: two steps at on
     $line = 'Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer'; if ($s -ne $here) { $line = "Invoke-Command $s { $line }" }
     "$s ANSWERS NOBODY, and no move is open. Turn it on, in this window:"
     if ($off) { " powershell -NoProfile -Command `"$line`"" }
-    $cards | Select-Object -Unique | ForEach-Object { " powershell -NoProfile -Command `"Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '$($_.Replace("'", "''"))' -BindingState 1`"" }
+    Get-CardLine $s $cards " powershell -NoProfile -Command `"Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '<card>' -BindingState 1`""
   })
   if ($say) { if (Test-Evening) { throw $anew }; $say = $say -join "`n"; Write-Log $say; Say "`nTenko serves this network already? Then turn nothing on. See the page, `"ANSWERS NOBODY`".`n$say`nThen start this again."; Show-Short; $true }
 }
@@ -559,7 +563,7 @@ function Read-Network {      # from this server alone. Gives the network's name 
   if ($with.Count -ne 1) { throw "STOP, $here shares $Scope in failover with $(if ($with) { $with -join ' and ' } else { 'no other server' }). It must be one" }
   if ($with[0] -as [ipaddress]) { throw "STOP, the partner of $Scope is $($with[0]). Windows knows the partner by an address. Make the pair with its name" }      # the steps refuse such a pair, too: there is no way by hand
   if ($with[0] -notmatch '^([a-z0-9-]{1,15})(\.[a-z0-9-]+)*\.?\z') { throw "STOP, the partner of $Scope is written '$($with[0])' in the failover pair. It must be a plain computer name" }
-  [pscustomobject]@{ Name = "$($on[0].Name)" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' '; Partner = $Matches[1].ToUpperInvariant() }      # as Windows writes this server's name
+  [pscustomobject]@{ Name = Get-Clear $on[0].Name; Partner = $Matches[1].ToUpperInvariant() }      # as Windows writes this server's name
 }
 function Get-Plan($found) {      # this server's plan, if Windows still matches it. Else it is put aside
   if (-not (Test-Path -LiteralPath "$dir\plan.json")) { return }

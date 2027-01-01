@@ -136,9 +136,13 @@ Describe 'C7: no move is open, and a server is off' {
     Assert-Words $r 'C7 first'; Assert-Order $r.Text 'Tenko serves this network already?', 'W1 ANSWERS NOBODY', ' powershell '; foreach ($s in 'W1', 'W2') { Assert-Words $r 'C7' @{ W1 = $s; card = 'Ethernet' } }; $r.Asked | Should -BeNullOrEmpty; Assert-Off $r $before 2
     Get-Way $r W1 | Should -Be "powershell -NoProfile -Command `"$service`"", "powershell -NoProfile -Command `"Set-DhcpServerv4Binding -ComputerName W1 -InterfaceAlias 'Ethernet' -BindingState 1`""
     Get-Way $r W2 | Should -Be "powershell -NoProfile -Command `"Invoke-Command W2 { $service }`"", "powershell -NoProfile -Command `"Set-DhcpServerv4Binding -ComputerName W2 -InterfaceAlias 'Ethernet' -BindingState 1`"" }
-  It 'C7 each card of the newest note has its line, also one with an apostrophe in its name' {
-    Evening; $n = "$(Folder W1)\evening\note.json"; $j = [IO.File]::ReadAllText($n) | ConvertFrom-Json; $j.servers[0].cards = @('LAN 1', "O'Hara"); [IO.File]::WriteAllText($n, ($j | ConvertTo-Json -Depth 4)); [IO.File]::Copy($n, "$(Folder W2)\evening\note.json", $true)
-    foreach ($s in 'W1', 'W2') { [IO.Directory]::Move("$(Folder $s)\evening", "$(Folder $s)\evening-home-20261231-210000") }; @(Get-Way (Guide) W1)[1, 2] | ForEach-Object { [regex]::Match($_, "Alias ('.*') -B").Groups[1].Value } | Should -Be "'LAN 1'", "'O''Hara'" }
+  It 'C7 each card of the newest note has its line, but one with an unusual name: for all of them stands the way in the DHCP console, once' {
+    Evening; $n = "$(Folder W1)\evening\note.json"; $j = [IO.File]::ReadAllText($n) | ConvertFrom-Json; $j.servers[0].cards = $usual + $unusual; [IO.File]::WriteAllText($n, ($j | ConvertTo-Json -Depth 4), [Text.Encoding]::UTF8); [IO.File]::Copy($n, "$(Folder W2)\evening\note.json", $true)
+    foreach ($s in 'W1', 'W2') { [IO.Directory]::Move("$(Folder $s)\evening", "$(Folder $s)\evening-home-20261231-210000") }; $r = Guide
+    Get-Way $r W1 | Select-Object -Skip 1 | Should -BeExactly @($usual | ForEach-Object { "powershell -NoProfile -Command `"Set-DhcpServerv4Binding -ComputerName W1 -InterfaceAlias '$_' -BindingState 1`"" })
+    @($r.Lines -match 'unusual name') | Should -BeExactly 'A card with an unusual name is turned on in the DHCP console: W1, Add/Remove Bindings.'; Assert-Words $r 'C7' @{ W1 = 'W1'; card = 'AZ' } }
+  It 'C7 the cards of <_> are off, there was no move before, and its one card has an unusual name: the way in the DHCP console, and no line' -ForEach 'W1', 'W2' {
+    $w[$_].card = "O'Hara"; $w[$_].on = $false; $before = Get-Windows; $r = Guide @{ Net = 'y' }; Assert-Off $r $before; $r.Lines | Should -Contain "A card with an unusual name is turned on in the DHCP console: $_, Add/Remove Bindings."; $r.Lines | Should -Not -Match '^ powershell -NoProfile -Command ' }
   It 'C7 the cards of <_> are off, and there was no move before: the card that Windows names, and no line for the service that runs' -ForEach 'W1', 'W2' {
     $w[$_].on = $false; $before = Get-Windows; $r = Guide @{ Net = 'y' }; Assert-Words $r 'C7' @{ W1 = $_; card = 'Ethernet' }; Assert-Off $r $before; @(Get-Way $r $_).Count | Should -Be 1; @($r.Lines -match '^ powershell -NoProfile -Command ').Count | Should -Be 1 }
   It 'C7 the service of W2 is stopped, and there was no move before: its line alone, for the cards are not known' {

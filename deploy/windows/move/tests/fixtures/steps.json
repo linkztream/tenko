@@ -1,5 +1,5 @@
 {
-  "about": "Digests of the proven steps, made with Shape.ps1. Get-Shape says what each one covers. The four that read the DHCP policies and the three that know what also.csv may not name (Get-Taken, Get-Also, Start-Silence) are of 2027-01-01, every other of the script that the lab proved first.",
+  "about": "Digests of the proven steps, made with Shape.ps1. Get-Shape says what each one covers. The four that read the DHCP policies, the three that know what also.csv may not name (Get-Taken, Get-Also, Start-Silence) and the six that write a card's name (Get-Clear, Get-CardLine, Set-Card, Show-Look, Start-Silence, Complete-Back) are of 2027-01-01, every other of the script that the lab proved first.",
   "param": "08b003db3a94d97a8a2bff6e66bc007daee1e52f47b97193818e3c9f5dc1657e",
   "statements": [
     "10b1c60230c21545143f30e7aa7b98eaf67642a0375a0e2f99213592cd38b0eb",
@@ -14,8 +14,10 @@
     "At": "f1b8bb4a41298e30c0a0f91c9fa49b91f676b900fc6a371b5c03b676db5ba0c3",
     "Now": "0eb5eb4c78a223744ec60879caa6f4abe297cd57119e00383fd481f8ffd384f9",
     "Group-On": "74ec23f3c1f44c81a3fea645c20eb3d4e3f33f7902d1589aa973699d73fff015",
+    "Get-Clear": "e31aa5964e53590e5a76e5bbdf2b07b99099062176f71aa74cca4eeb3730a6a9",
+    "Get-CardLine": "ed94e9197ba743d207f292fa895d9865b8a43250d6481b77a1fbeb11e675bcc6",
     "Get-Card": "df6776561df5816dcf4e06bb86d655bcda99098bbc459216c432a9bc6cf9d923",
-    "Set-Card": "07d023823b68a79daa57b92894d7ab51d844534a4392ac4075d2f6383029b52f",
+    "Set-Card": "31e67ee99187f9ecbe1cd3f93a337105896a123682ab48030bf2a256d6b89e23",
     "On-Server": "02b4a34f9eb7b48afbdd4b0ced781bd2640810108e25f1dfa369c57ca15cda15",
     "Get-Service67": "0d409710d1cb48de3dcaa5d6f815279a1e00efa7fb2a4bb3ae8b29be5f82ba93",
     "Start-One": "78de9cd0e25ff313463e0e30e323f34a2ca6e1b1c4fc7c43c6591019248ecf1d",
@@ -32,7 +34,7 @@
     "Assert-Forward": "ed3c515fa76da1d0262b2dd50cc47eed8fdcfadf0762061258b3b3632318cf50",
     "Get-State": "23d2975322cc53060dacd93611f1d9971f0c0d65a139339aecc8886ebd671321",
     "Wait-Pair": "104b65c09af7355b108fabb7a18440419ffa33b46cd9ae5dcb1a659d588b7119",
-    "Get-Policy": "dc711deb8e047d6d8daba675f3e393eaa5c2108de14ac254c4d22120f98459fc",
+    "Get-Policy": "680ada7e6f9e0580a54b26a9f04c2b3755a750593d9bbe2dad620c191eda9f8c",
     "Show-Policy": "aa24d8e8c951f30026d6385eb3f01c813e4dbf5eca4e1c47c0a50d2409d26504",
     "Get-Unfit": "1eacbcb65e6901c59e95333d976d8e000a9ec6323d2db78613d9ea94a1b37033",
     "Get-Row": "f0821ca88df4310473322237c23dc2956a723022e40f03f9191415e661d34685",
@@ -40,12 +42,12 @@
     "Show-Left": "0a2de7f4f609266c33c7b8ee150742ed99a6eec40e31edda34ea4f870f2d6f42",
     "Export-Pin": "b3dabed1b879fd06e044c1c5db557e195cb77fbdbd3be4ddefa15d47244344c3",
     "Get-Option": "7ac3ac2bf892513201b3e7d299e3a9ca03abfd57cb12d131a7bb082401e53864",
-    "Show-Look": "7769eb76cd2453e46cbe4177d66ef0e32641416a99613dc951fd32883921e4a4",
+    "Show-Look": "375e0fae2ec058deecb15a967a1b57ddd4377b25fd5630b6279782b4a062fcce",
     "Get-Used": "75e90823b32bb8f97a935bae37ab39678002136f1fabdc5b59b1127076448489",
     "Get-Answering": "3f8eaccfe4802f96c017027e7b96c2ee4de83692d469297d4ab7f598b01316ef",
     "Add-Fence": "522bdd1317371c3a813472dbae7676a4cf813ff94584ef540c560a5bfd5642d3",
     "Undo-Silence": "3c47a1fea9d20a447af49f542875d21345e9384d40f3fe441fb4edd42689ae8b",
-    "Start-Silence": "136626c9ac275aaf5746745b0239e2d7374399639ca037690dd93d48da70b96e",
+    "Start-Silence": "72b41dd6481be0e62da9a5b0f0c54a40325252041bd15e99b13fb73c3c76ff7a",
     "Get-Want": "3de198c2b29e4516baf09314a6d173a05f465b05934a768697837224d362815a",
     "Show-Double": "83e254f1ec0d48cfe9ccde3c64471e72b2cc8eb1c12fd5c04b714f7322b39a80",
     "Get-Risk": "a020df08e95eaa3c8094f97d9605b9079343c903ac1738fc9c593869aad53d60",
@@ -53,7 +55,7 @@
     "Assert-Running": "38e336eba57be1c52b7bbb6edffe37807eee4890befd3561c50d6bc6c98eb912",
     "Start-Windows": "048b4279e7cdba7e05ea370d86acdb1ec89f72382bca1a9d3f49e0a40b04203d",
     "Add-Back": "ee03f38222ded67397db0d384f8e3e121cb96cf7413ec60a26ef898b2d0179f0",
-    "Complete-Back": "26975d8449d644598768278c7a0c6e8ca66f15b4edc586edac74665a17ed7c11"
+    "Complete-Back": "d98318a683eef464eb7dc3465c6f2dacf40061f385f4a56b66ec1a9855a9b1c3"
   },
   "end": "7ea65436fbe0ca71566decbe34bb6004b0e5b3ed7eb3f47b505366a17f65ae4a"
 }

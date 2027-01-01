@@ -200,8 +200,9 @@ Two steps ran at once, or somebody turned that server off.
 
 - If Tenko serves the network already: turn nothing on, or both serve. For a way home, give the
   newest folder `evening-home-<time>` the name `evening` on each server.
-- If Tenko does not serve: paste the lines that stand there, wait two minutes, and start the short
-  line.
+- If Tenko does not serve: paste the lines that stand there (a card with an unusual name is turned
+  on in the DHCP console, *Add/Remove Bindings* of the server; the cards that were on at the last
+  Look stand in `log.txt`, after `cards on`), wait two minutes, and start the short line.
 
 ## The way home
 
@@ -276,7 +277,9 @@ The guide finds a folder `evening`, but no note in it that can be read.
    the broken one, and start the short line.
 2. If neither can be read and Tenko has served: leave Tenko serving, and turn nothing on.
 3. If neither can be read **and Tenko has never served:** on each server start the service and turn
-   its cards on, in an elevated PowerShell. `log.txt` has the line for each card, after `by hand`:
+   its cards on, in an elevated PowerShell. `log.txt` has the line for each card, after `by hand`.
+   A card with an unusual name has none: turn it on in the DHCP console, *Add/Remove Bindings* of
+   the server.
 
    ```powershell
    Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer
