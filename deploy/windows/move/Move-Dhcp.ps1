@@ -37,8 +37,8 @@ function Group-On($rows, $key) { $h = [ordered]@{}; foreach ($r in $rows) { $k =
 
 # ---- what a server says
 function Get-Clear($text) { "$text" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' ' }      # a text of Windows as it is shown: on one line
-function Get-CardLine($s, $names, $line) {      # $line for each card, its name at <card>. Somebody pastes it, so only a usual name stands there. Letters with a capital and a small form alone: a code page can write another one as a sign (measured)
-  $names | ForEach-Object { if ($_ -cmatch '^[\p{Lu}\p{Ll}0-9 _.()#-]+\z') { $line.Replace('<card>', $_) } else { "Turn on each card with an unusual name in the DHCP console: $s, Add/Remove Bindings." } } | Select-Object -Unique
+function Get-CardLine($s, $names, $line) {      # $line for each card, its name at <card>. Somebody pastes it, so only a usual name stands there. Letters with a capital and a small form alone: a code page can write another one as a sign (measured). At most 50: the line is not folded, and no row of the window holds the name alone
+  $names | ForEach-Object { if ($_ -cmatch '^[\p{Lu}\p{Ll}0-9 _.()#-]{1,50}\z') { $line.Replace('<card>', $_) } else { "Turn on each card with an unusual name in the DHCP console: $s, Add/Remove Bindings." } } | Select-Object -Unique
 }
 function Get-Card($s) { @(Get-DhcpServerv4Binding -ComputerName $s | Where-Object { $_.BindingState } | ForEach-Object { "$($_.InterfaceAlias)" } | Select-Object -Unique) }
 function Set-Card($s, $names, [bool]$on) {
@@ -416,9 +416,12 @@ function Open-Lock {      # this server's own lock first, then a look at the par
 $short = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
 $anew = 'everything is read anew'      # thrown to begin again from what Windows says now
 $here = $env:COMPUTERNAME; $partner = $agreed = $warn = ''; $evening = $homeward = $mute = $shown = $false; $left = @{}      # evening: one is open. warn: what stands before a reason when a step has named a switch of this file. shown: the short line stands last already, or must not stand there. left: home, but the folder evening keeps its name
-function Say($text) {      # folded at 100 characters, but never a command: somebody pastes it
+function Say($text) {      # folded at 100 cells, and what goes on stands four blanks further in than its line, but never a command: somebody pastes it. The window itself folds without a blank
   foreach ($line in "$text" -split '\r?\n') {
-    while ($line.Length -gt 100 -and $line -notmatch '^ (powershell|icacls|rmdir) ' -and ($at = $line.LastIndexOf(' ', 100)) -gt 4) { Write-Host $line.Substring(0, $at); $line = "    $($line.Substring($at + 1))" }
+    $whole = $line -match '^ (powershell|icacls|rmdir) |^ +by hand, '; $in = "$([regex]::Match($line, '^(  )*'))    "
+    while (-not $whole -and $line.Length -gt ($to = [math]::Max(50, 100 - ($line.Substring(0, [math]::Min(100, $line.Length)) -replace '[ -~]').Length))) {      # a sign outside ASCII can take two cells (measured)
+      $at = $line.LastIndexOf(' ', $to); if ($at -le $in.Length) { $at = $to }; Write-Host $line.Substring(0, $at); $line = "$in$($line.Substring($at + ($line[$at] -eq ' ')))"
+    }
     Write-Host $line
   }
 }
@@ -465,7 +468,7 @@ function Show-Words($file, $ended, $id) {      # shows the words of a step as th
     $end = & $ended; $raw = "$(Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)"
     if (-not $end) { $raw = $raw.Substring(0, $raw.LastIndexOf("`n") + 1) }      # half a line waits
     $lines = @($raw -split '\r?\n' | Where-Object { $_ })
-    if ($lines.Count -gt $n) { $lines | Select-Object -Skip $n | ForEach-Object { Write-Host "  $_" }; $n = $lines.Count; $heard = Get-Date }
+    if ($lines.Count -gt $n) { $lines | Select-Object -Skip $n | ForEach-Object { Say "  $_" }; $n = $lines.Count; $heard = Get-Date }
     if (-not $end -and $id -and ((Get-Date) - $heard).TotalMinutes -ge 5) {
       if ((Ask 'Five minutes without a new word. E = end this step, Enter = wait on') -eq 'E' -and -not (& $ended)) { try { Stop-Process -Id $id -Force } catch { Say "$_" } }; $heard = Get-Date }      # it can have ended while the question stood, and its number can be another program's by now
     if (-not $end) { Start-Sleep 1 }
@@ -487,7 +490,7 @@ function Show-Cut {      # the newest step that changes something, on either ser
 function Get-Stop($file) {      # an error: Windows folds it at the window's width, in the middle of a word, and adds the place in this file
   $all = @(Get-Content -LiteralPath $file -Encoding UTF8 -ErrorAction SilentlyContinue); $wide = ($all | Measure-Object Length -Maximum).Maximum; $text = ''
   foreach ($l in $all) { if ($l -match '^\s*\+ |\.ps1:\d+ ') { break }; $text += $l; if ($l.Length -lt $wide) { $text += "`n" } }
-  $text.Trim() -replace '(?<=Nothing is changed)(?=\w)', "`n"      # that line about also.csv is as long as the window is wide, by chance
+  $text.Trim() -replace '(?<=^STOP, also\.csv .+Nothing is changed)(?=\w)', "`n"      # that line is as long as the window is wide, by chance
 }
 function Test-Done($step, $lines) {      # exit 0 is not enough: the step's own last words
   $open = @($lines | ForEach-Object { if ($_ -match '^(\S+): evening \d') { $Matches[1] } })
@@ -506,7 +509,7 @@ function Invoke-Step($step, $alone) {
   $p = Start-Process "$PSHOME\powershell.exe" -ArgumentList $a -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir\words\$name.txt" -RedirectStandardError "$dir\words\$name-stop.txt"
   $null = $p.Handle; $env:TENKO_MOVE_WORDS = ''      # without the first its exit code is lost. The name was for that process alone
   $lines = @(Show-Words "$dir\words\$name.txt" { $p.HasExited } $p.Id); $stop = Get-Stop "$dir\words\$name-stop.txt"
-  if ($stop) { Write-Host "  $stop" }; if (@($lines) + $stop -match ' -(Go|Step|W1|W2|First|Last|TenkoIsSilent|Without)\b') { $script:warn = 'Never type the switches named above. ' }
+  if ($stop) { Say "  $stop" }; if (@($lines) + $stop -match ' -(Go|Step|W1|W2|First|Last|TenkoIsSilent|Without)\b') { $script:warn = 'Never type the switches named above. ' }
   $r = [pscustomobject]@{ Step = $step; Done = $p.ExitCode -eq 0 -and (Test-Done $step $lines); Lines = $lines; Stop = $stop }
   Write-Log "$step, exit $($p.ExitCode), done: $($r.Done)`r`n$($lines -join "`r`n")`r`n$stop"
   if ($stop -match 'a step runs already') { Show-Running; throw $anew }      # the step's own look at the two locks is the only one here
@@ -742,7 +745,7 @@ function Write-Prepare($look, $name) {      # the file for Tenko's page "Move fr
     $all = [pscustomobject]@{ format = 'tenko-dhcp-move/1'; made = "$((Get-Date).ToUniversalTime().ToString('s'))Z"; network = "$Scope/$Prefix"; name = $name.Substring(0, [math]::Min(64, $name.Length)); pool = [pscustomobject]@{ first = $First; last = $Last }
       lease_secs = [int]$lease; options = $options; left = $left }
     Set-Content -LiteralPath "$dir\tenko-prepare.json" -Value ($all | ConvertTo-Json -Depth 4) -Encoding UTF8
-  } catch { "$_" }
+  } catch { Get-Clear $_ }
 }
 function Show-TenkoSide($look, $name) {
   $no = Write-Prepare $look $name; $begin = $(if ($no) { "tenko-prepare.json is not written: $no. Do points 1 and 2 by hand." } else { 'Tenko 0.0.20 or later: DHCP, Scopes, Move from Windows, choose tenko-prepare.json. It does points 1 and 2.' })
@@ -1004,8 +1007,10 @@ if (-not $open -and $W1 -and $W2) { $servers = @($W1, $W2); $all = @(Read-Evenin
 if (-not $open) {
   if ($Step -notin 'Look', 'Fence', 'Silence') { throw "STOP, no evening is open on $(@($all | ForEach-Object { $_.Name }) -join ' or '). Nothing is changed" }
   if ($Step -ne 'Look' -and -not ($First -and $Last)) { throw 'STOP, -First and -Last are needed' }
-  Assert-Forward; (Get-Also).Say      # a bad also.csv is found before the silence, not at night
-  switch ($Step) { 'Look' { Show-Look | ForEach-Object { Get-Clear $_ } } 'Fence' { Add-Fence } 'Silence' { Start-Silence } }
+  try {
+    Assert-Forward; (Get-Also).Say      # a bad also.csv is found before the silence, not at night
+    switch ($Step) { 'Look' { Show-Look | ForEach-Object { Get-Clear $_ } } 'Fence' { Add-Fence } 'Silence' { Start-Silence } }
+  } catch { if ("$_" -like 'STOP, also.csv*') { throw }; throw (Get-Clear $_) }      # a reason is one line, that of Windows, too. Only also.csv gives one for each row
   return
 }
 if ($Step -in 'Fence', 'Silence') { throw "STOP, an evening is open on $(@($open | ForEach-Object { $_.Name }) -join ' and '): the way back first. Nothing is changed" }

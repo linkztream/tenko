@@ -81,6 +81,9 @@ Describe 'The wrong place, and what the silence must not hit' {
   It 'a card that does not turn off: its name stands in the reason in the same way' { Leases { Row 192.0.2.101 $a 20 }; $w.W1.card = "a`nb"; $null = M Fence -Go; $global:hook = { param($s, $on) if (-not $on) { $w[$s].on = $true } }; $r = M Silence -Go; $global:hook = $null; Check $r.Contains('cards that did not turn off: a b a b') $r }
   It 'a policy that is gone when Windows is asked what it gives: the reason, with its name, stands on one line' {
     $p = Pol "a`nSTOP, b"; $p.PSObject.Properties.Remove('Enabled'); $w.W2.policy = $p | Add-Member ScriptProperty Enabled { $w.W2.policy = $null; $true } -PassThru; ((M Look -All) -split "`n")[-1] | Should -BeExactly 'THROWN Failed to get the policy a STOP, b' }
+  It 'what Windows says when it refuses <command> stands on one line of the reason, in <step>' -ForEach @{ step = 'Look'; command = 'Get-DhcpServerSetting' }, @{ step = 'Fence'; command = 'Get-NetNeighbor' }, @{ step = 'Silence'; command = 'Get-DhcpServerv4FilterList' }, @{ step = 'Look'; command = 'Get-DhcpServerv4OptionValue' } {
+    $save = Get-Content "function:global:$command"; Set-Item "function:global:$command" { throw "Failed to read a`r`nSTOP, b" }; try { $r = M $step -Go:($step -ne 'Look') -All } finally { Set-Item "function:global:$command" $save }; ($r -split "`n")[-1] | Should -BeExactly 'THROWN Failed to read a  STOP, b' }
+  It 'a partner in the pair whose name has a line break stands on one line of the reason' { $w.W1.partner = "a`nSTOP, b"; (M Look -All) -split "`n" | Select-Object -Last 1 | Should -BeExactly "THROWN STOP, W1 shares 192.0.2.0 with 'a STOP, b' and not with W2" }
   It 'a bad also.csv is found before the silence' { Also 'address;client'; $r = M Silence -Go; Check ($r -match 'STOP, also.csv' -and (Serving) -eq 'W1 W2') $r }
 }
 
