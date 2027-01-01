@@ -1067,6 +1067,28 @@ describe("from the lease list", () => {
     expect(sent).toEqual([null, HOST_IDS["printer-1"]]);
   });
 
+  it.each([
+    ["is refused", "ipam.name_taken"],
+    ["cannot read the address", "sys.store.storage"],
+  ])("says nothing more of the reservation when the new preview %s", async (_what, code) => {
+    await giveOver("192.0.2.41");
+    const box = await screen.findByTestId("dialog-plan");
+    await within(box).findByTestId("plan-preview");
+    expect(box.textContent).toContain(isReserved("192.0.2.41", "thermostat-1"));
+    const { address, host } = ipamState().data;
+    // Another administrator gives the address to a new host of the same name.
+    const id = ADDRESS_IDS["192.0.2.41"] as string;
+    address.set(id, { ...address.get(id)!, interface: INTERFACE_IDS["printer-1"] as string });
+    const printer = host.get(HOST_IDS["printer-1"] as string)!;
+    host.set(printer.id, { ...printer, name: "thermostat-2" });
+    if (code === "sys.store.storage") failing("/api/v1/addresses");
+    await confirmPlan();
+    await within(box).findByText("The data changed since the preview. This is a new preview.");
+    expect((await within(box).findByTestId("error-notice")).dataset.code).toBe(code);
+    expect(box.textContent).not.toContain("is reserved for");
+    expect(box.textContent).not.toContain("The DNS name");
+  });
+
   describe("tells the server which reserved host the row showed", () => {
     /** What the first preview said of the address. */
     async function previewed(writes: ReturnType<typeof recordWrites>) {

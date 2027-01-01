@@ -417,9 +417,9 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
   /** The address, its reserved host and its lease as the last preview showed them: the server refuses a yes to anything else. */
   let seen: ReserveInput["expect"];
   const send = async (o: SendOptions, again = o.dryRun): Promise<ReserveResponse> => {
-    const [row, lease] = o.dryRun ? await Promise.all([findAddress(ipNow(), data.vrf), leaseAt(ipNow(), data.vrf)]) : [];
-    if (o.dryRun) seen = { address: row?.ip ?? null, interface: row?.interface ?? null, leased_to: leasedTo(lease), reserved_for: reservedFor(row) };
     try {
+      const [row, lease] = o.dryRun ? await Promise.all([findAddress(ipNow(), data.vrf), leaseAt(ipNow(), data.vrf)]) : [];
+      if (o.dryRun) seen = { address: row?.ip ?? null, interface: row?.interface ?? null, leased_to: leasedTo(lease), reserved_for: reservedFor(row) };
       const result = await api.post("/api/v1/addresses/reserve", { query: writeQuery(o.dryRun, o.acknowledge), body: { ...reserveRequest(draft(), ctx()!), expect: seen } });
       if (o.dryRun) {
         setHolder(result.warnings.some((w) => HELD.includes(w.code)) ? deviceOf(lease) : undefined);
@@ -429,6 +429,11 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     } catch (err) {
       // Something changed between the reads and the preview.
       if (again && isApiError(err, "ipam.plan.stale")) return send(o, false);
+      if (o.dryRun) {
+        // A preview that fails confirms nothing of what the last one showed.
+        setHolder(undefined);
+        setTaken(undefined);
+      }
       throw err;
     }
   };
