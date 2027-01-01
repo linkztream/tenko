@@ -391,7 +391,7 @@ function Open-Lock {      # this server's own lock first, then a look at the par
 # ---- the guide: it reads, asks, and starts the steps above, each in a hidden window of its own. By itself it changes one thing in DHCP: the reservations that Add-Early asks for
 $short = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
 $anew = 'everything is read anew'      # thrown to begin again from what Windows says now
-$here = $env:COMPUTERNAME; $partner = $agreed = ''; $evening = $homeward = $mute = $ran = $shown = $false; $left = @{}      # evening: one is open. shown: the short line stands last already, or must not stand there. left: home, but the folder evening keeps its name
+$here = $env:COMPUTERNAME; $partner = $agreed = $warn = ''; $evening = $homeward = $mute = $shown = $false; $left = @{}      # evening: one is open. warn: what stands before a reason when a step has named a switch of this file. shown: the short line stands last already, or must not stand there. left: home, but the folder evening keeps its name
 function Say($text) {      # folded at 100 characters, but never a command: somebody pastes it
   foreach ($line in "$text" -split '\r?\n') {
     while ($line.Length -gt 100 -and $line -notmatch '^ (powershell|icacls|rmdir) ' -and ($at = $line.LastIndexOf(' ', 100)) -gt 4) { Write-Host $line.Substring(0, $at); $line = "    $($line.Substring($at + 1))" }
@@ -478,11 +478,11 @@ function Invoke-Step($step, $alone) {
   if ($step -in 'Start', 'Reserve', 'Cards') { $a += '-TenkoIsSilent' }
   if ($step -ne 'Look') { $a += '-Go' }
   if ($alone) { $a += '-Without', $partner }
-  Say "`n$step, $(Now):"; $script:ran = $true
+  Say "`n$step, $(Now):"
   $p = Start-Process "$PSHOME\powershell.exe" -ArgumentList $a -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir\words\$name.txt" -RedirectStandardError "$dir\words\$name-stop.txt"
   $null = $p.Handle      # or its exit code is lost
   $lines = @(Show-Words "$dir\words\$name.txt" { $p.HasExited } $p.Id); $stop = Get-Stop "$dir\words\$name-stop.txt"
-  if ($stop) { Write-Host "  $stop" }
+  if ($stop) { Write-Host "  $stop" }; if (@($lines) + $stop -match ' -(Go|Step|W1|W2|First|Last|TenkoIsSilent|Without)\b') { $script:warn = 'Never type the switches named above. ' }
   $r = [pscustomobject]@{ Step = $step; Done = $p.ExitCode -eq 0 -and (Test-Done $step $lines); Lines = $lines; Stop = $stop }
   Write-Log "$step, exit $($p.ExitCode), done: $($r.Done)`r`n$($lines -join "`r`n")`r`n$stop"
   if ($stop -match 'a step runs already') { Show-Running; throw $anew }      # the step's own look at the two locks is the only one here
@@ -491,17 +491,21 @@ function Invoke-Step($step, $alone) {
 }
 
 # ---- the guide, what is so now
+function Get-Why($e) {      # Windows' reason in one line, and the whole of it in log.txt: a server that cannot be read gives seven lines
+  $all = "$e" -replace '\s+', ' '; $one = ($all -replace '^.* error message : ' -split '(?<=\.) ')[0]; if ($one.Length -gt 70) { $one = "$($one.Substring(0, 70))..." }
+  if ($one -eq $all) { return $all }; Write-Log $all; "$one More in log.txt"
+}
 function Read-Server($s) {      # Read: Windows on that server answered. Open: its port 67. Shut: it answers nobody, whatever its service and its pair say
   $is = 'not known'; $why = ''; $read = $true; $x = $null
   try {
     $x = Get-Service67 $s
     if ($x.Port67) {      # and open is not enough: the pair must be in a state that answers, as in Wait-Pair
-      $p = try { Get-State $s } catch { $why = "$_" -replace '\s+', ' ' }
+      $p = try { Get-State $s } catch { $why = Get-Why $_ }
       if ($p -in 'Normal', 'CommunicationInterrupted', 'PartnerDown', 'ResolutionInterrupted', 'ConflictDone') { $is = 'ANSWERS DEVICES' } elseif ($p) { $is = 'starting, answers nobody yet' } elseif (-not $why) { $why = 'this network is in no pair there' }
     } elseif ($x.Status -eq 'Running') { $is = 'RUNS, ANSWERS NOBODY' }
     elseif ($x.Status -eq 'Stopped' -and $x.Start -eq 'Disabled') { $is = 'silent' } else { $why = "its service is $($x.Status), $($x.Start)" }
     $null = Test-Path -LiteralPath (At $s)      # measured: folders that Windows refuses are an error here, a dead server is not
-  } catch { $read = $false; $why = "$_" -replace '\s+', ' ' }
+  } catch { $read = $false; $why = Get-Why $_ }
   [pscustomobject]@{ Name = $s; Is = $is; Why = $why; Read = $read; Open = [bool]$x.Port67; Text = "${s}: $is$(if ($why) { " ($why)" })." }
 }
 function Test-Open($s) { $s -and (Test-Path -LiteralPath "$(At $s)\evening" -ErrorAction SilentlyContinue) }      # refused: whoever needs the partner's folders says so
@@ -549,7 +553,7 @@ function Get-Plan($found) {      # this server's plan, if Windows still matches 
 # ---- the guide, before the evening
 function Send-File {      # the partner gets the folder and this file. No evening is open on either
   $to = At $partner; $file = "$to\$(Split-Path $PSCommandPath -Leaf)"
-  try { $null = Get-Service67 $partner } catch { throw "STOP, $partner does not answer, or refuses this account: $_. $here $(if (Test-Serves $here) { 'answers' } else { 'is not known to answer' }) devices" }
+  try { $null = Get-Service67 $partner } catch { throw "STOP, $partner does not answer, or refuses this account: $(Get-Why $_). $here $(if (Test-Serves $here) { 'answers' } else { 'is not known to answer' }) devices" }
   try {
     if (-not (Test-Path -LiteralPath $to)) { $null = New-Item -ItemType Directory -Path $to }
     Protect-Folder $partner
@@ -746,7 +750,7 @@ function Start-Evening {
   if (-not (Test-T)) { throw "STOP, $here and $partner do not both keep $First to $Last out" }
   $two = @($look.Lines -like 'STOP, two devices for one address*')
   if ($two) { Say "`n$($two -replace '^STOP, ' -replace ' Mend it in Windows first$' -join "`n")`nBoth devices of such an address get a new one, once."; if ((Ask 'Go on? [y/N]') -ne 'y') { Say 'Nothing is changed.'; return } }
-  $n = $(if ("$($look.Lines)" -match '(\d+) devices, in pins-preview') { $Matches[1] }); Say ''; $null = Show-CleanUp
+  $n = $(if ("$($look.Lines)" -match '(\d+) devices, in pins-preview') { $Matches[1] }); Say ''; $null = Show-CleanUp; $new = @((Resolve-Row @(Get-Row)).Keep | Where-Object { $_.kind -ne 'reserved' }).Count      # only a new reservation takes a name
   Say @"
 
 FIRST LOOK IN TENKO. Sign in there now.
@@ -761,7 +765,7 @@ WHEN YOU TYPE MOVE
  Both Windows servers stop giving addresses, for all $n devices. It takes about 20 seconds.
  Stay signed in until this window says WINDOWS IS SILENT. Signing out stops it halfway.
  Devices keep the address they have. You then have 30 minutes to make Tenko serve.
- You can always go home. $(if (Test-Renewed) { 'Going home then takes no DNS names away.' } else { "After this step that takes the DNS names of devices away,`n for up to most of a lease ($(Get-Lease))." })
+ You can always go home. $(if (Test-Renewed) { 'Going home then takes no DNS names away.' } else { "After this step that takes the DNS names of $(if ($new) { "$new of $n " })devices away,`n for up to most of a lease ($(Get-Lease))." })
 WRITE THIS LINE DOWN OR TAKE A PICTURE. It is the way home, on $here or $partner, also when Tenko is dead:
  $short
 "@
@@ -814,7 +818,8 @@ function Show-Evening($failed) {      # an evening is open on one of the two. $f
   if (-not $b.Read -and -not (Test-Open $here)) { Say $b.Text; return Show-End }
   if ($b.Read -and (Test-Path -LiteralPath (At $partner))) { Protect-Folder $partner }
   $look = Invoke-Step Look (-not $b.Read); $whole = "$($look.Lines)" -match 'the whole way back'
-  if (-not $look.Done) { Say "`nNever type the switches named above. Mend this before a way home: $($look.Stop)" }
+  if (-not $look.Done) { Say "`n${warn}Mend this before a way home: $($look.Stop)" }
+  if ($homeward) { Say "`nThe way home did NOT happen: another step ran at the same time. Press H again." }      # its step was refused, and all is read anew
   $open = @($both | Where-Object { $_.Open }); $on = @($open | ForEach-Object { $_.Name }) -join ' and '      # one that is starting answers in two minutes: Tenko is not to be left beside it
   if ($whole -and $a.Is -eq 'silent' -and $b.Is -eq 'silent') {      # the words of the step that made this evening, by whichever server ran it
     $f = @($here, $partner | ForEach-Object { Get-ChildItem -Path "$(At $_)\words\*-Silence.txt" -ErrorAction SilentlyContinue } | Where-Object { $_.LastWriteTime -ge $since -and (Select-String -LiteralPath $_.FullName -Pattern '^silent since ' -Quiet) } | Sort-Object LastWriteTime -Descending)[0]      # a Silence that was refused has words, too
@@ -825,7 +830,7 @@ function Show-Evening($failed) {      # an evening is open on one of the two. $f
   if ($whole -and $on) { Say "`n$now`nA MOVE IS OPEN since $when, but $on $(if (@($open | Where-Object { $_.Is -ne 'ANSWERS DEVICES' })) { 'IS ON' } else { 'ANSWERS DEVICES' }). Tenko and $on may both serve.`nSee the page, `"A server woke up`"." }
   elseif ($whole -and $dim -eq 1) { Say "`nA MOVE IS OPEN since $when. $now`nTenko serves already: leave it as it is. Tenko does not serve: do not import, go home." }
   else { Say "`n$now`nA MOVE WAS BEGUN $when and not finished. Perhaps NOBODY SERVES.`nDo not import, do not tick `"Serve clients`". Go home." }
-  if ($failed) { Say "`nNever type the switches named above. The reason: $($failed.Stop)"; $failed.Lines -match 'STILL SILENT|MAY ANSWER NOBODY' | ForEach-Object { Say $_ } }
+  if ($failed) { Say "`n${warn}The reason: $($failed.Stop)"; $failed.Lines -match 'STILL SILENT|MAY ANSWER NOBODY' | ForEach-Object { Say $_ } }
   if (Ask-Home 'H = go home to Windows    Q = close this window, change nothing') { Go-Home }
 }
 
@@ -850,7 +855,7 @@ function Go-Home {
   if (-not $look.Done -and -not $alone -and (Get-FailedServer $look) -eq $partner) { $alone = Confirm-Alone 'failed at Look'; if ($alone) { $look = Invoke-Step Look $true } }
   if (-not $look.Done) { throw $look.Stop }      # also a row of also.csv that cannot be used, while Tenko may still serve
   $whole = "$($look.Lines)" -match 'the whole way back'; $list = @($here, $partner | Where-Object { Test-Open $_ })[0]
-  $names = $(if ($whole -and @(Import-Csv "$(At $list)\evening\way-back.csv" | Where-Object { $_.kind -ne 'reserved' })) { ' DNS names of devices are away for up to most of a lease.' })      # only a new reservation takes a name
+  $of = @(if ($whole) { Import-Csv "$(At $list)\evening\way-back.csv" }); $new = @($of | Where-Object { $_.kind -ne 'reserved' }).Count; $names = $(if ($new) { "`nDNS names of $new of $($of.Count) devices are away for up to most of a lease." })
   if (-not $whole) { Say "`nTenko never got a list from this evening, so no DNS name is lost on the way home." }
   Say @"
 
@@ -860,10 +865,16 @@ and look for it in Tenko, DHCP, Leases. Go home when several devices get none.
 FIRST make Tenko silent:
  Its page works:  DHCP, Scopes, $Scope/$Prefix, Settings: take away "Serve clients". Save.
                   Tenko's other networks go on.
- It does not:     turn off the machine that runs Tenko. ALL its networks stop, also those that
-                  Windows never had. Start it again only without its network cable, and take away
-                  "Serve clients" before the cable goes in.
- Proof:           on a Windows PC, ipconfig /renew must END WITH an error. A phone proves nothing.
+ It does not:     on the console of Tenko's machine, again until it says: already stopped
+                   sudo /usr/local/sbin/tenko dhcp shutdown
+                  ALL its networks stop, also those that Windows never had. "Serve clients" is
+                  still on behind it: take it away on the page before anybody types
+                  tenko dhcp start.
+ No console:      turn off that machine. Start it again only without its network cable, and make
+                  Tenko silent as above before the cable goes in.
+ Proof:           on any Windows PC that gets its address from this network, ipconfig /renew must
+                  END WITH an error. The PC asks for its address again, and keeps it.
+                  A phone proves nothing.
 Then this takes about one minute.$names
 "@
   if ((Ask 'Type TENKO IS OFF to go on') -ne 'TENKO IS OFF') { Say 'Nothing is changed.'; return }
@@ -935,7 +946,7 @@ function Start-Guide {
       try { Step-Guide } catch {
         if ("$_" -eq $anew -or (-not $evening -and (Test-Evening))) { $again = $true } else {      # another guide typed MOVE meanwhile, whatever the error says. The next pass knows of the move, so this comes once
           $why = "$_"; try { Write-Log "ended: $why" } catch { $null = $_ }
-          if (-not $shown) { Say "`n$(if ($ran) { 'Never type the switches named above. ' })Mend the reason, then start this again:"; Show-Short }; Say "`n$why"
+          if (-not $shown) { Say "`n${warn}Mend the reason, then start this again:"; Show-Short }; Say "`n$why"
           if ($homeward) { Show-Serving }
         }
       }

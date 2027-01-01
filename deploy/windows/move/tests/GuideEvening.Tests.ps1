@@ -70,6 +70,13 @@ Describe 'P2: the lock' {
     New-Office; $null = Prepare; $before = Get-Windows; $script:s = $_; $null = [IO.Directory]::CreateDirectory("$(Folder $s)\words"); [IO.File]::WriteAllText("$(Folder $s)\words\x.txt", "a word of the other step`r`n")
     $global:onAsk = { param($q) if ($q -eq 'Move') { $global:onAsk = $null; $script:h = Hold $s "Fence`r`n2026-12-31T21:00:00`r`n424242`r`nx.txt`r`n" } }; $global:spy = { if ($h -and ($global:g.screen -join "`n") -match 'a word of the other step') { $h.Close(); $script:h = $null } }
     try { $r = Guide @{ Net = 'y'; Clean = ''; Ready = 'M', ''; Move = 'MOVE' } } finally { if ($h) { $h.Close() } }; Assert-Words $r 'P2' @{ step = 'Fence'; server = $s }; $r.Text | Should -Match 'a word of the other step'; Get-Windows | Should -Be $before; $r.Asked[-1] | Should -Be 'Ready' }
+  It 'P2 and D5 TENKO IS OFF is typed on both servers in the same moment, and both steps are refused: the first line of the screen that comes back says that the way home did not happen' {
+    Evening; $before = Get-Windows; $global:onAsk = { param($q) if ($q -eq 'Off') { $global:onAsk = $null; $script:h = Hold W2 "Start`r`n2026-12-31T21:00:00`r`n424242`r`nx.txt`r`n"; $global:tamper = { $global:tamper = $null; $h.Close() } } }
+    try { $r = Guide @{ Home = 'H', 'Q'; Off = 'TENKO IS OFF' } } finally { $h.Close() }; Get-Windows | Should -Be $before; $after = (Split-At $r Off 'TENKO IS OFF').after; $after | Should -Match 'a step runs already on W2'
+    Assert-Words $r 'D5 refused'; $after | Should -Match '(?m)^The way home did NOT happen[^\n]*\n\nWINDOWS IS SILENT since'; (Split-At $r Home H).before | Should -Not -Match 'did NOT happen' }
+  It 'P3 the switches are warned of when a step has named one, and not else' {
+    Evening; Clear-Folder (Folder W2); $r = Guide @{ Home = 'H'; Alone = '' }; $r.Text | Should -Match '-Without W2'; Assert-Words $r 'P3 switches'; $r.Text | Should -Match 'Never type the switches named above\. Mend this before a way home'
+    New-Office; $w.W2.filter = $true; $r = Guide 'Net=y'; Assert-Words $r 'P3'; $r.Text | Should -Not -Match 'Never type the switches' }
   It 'shape: a window that is closed while a step runs does not stop it' {
     New-Office; $null = Prepare; $global:leave = 'Silence'; $global:dies = 'window'; $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move=MOVE'; $r.Died | Should -BeTrue; "$($w.W1.start) $($w.W2.start)" | Should -Be 'Disabled Disabled'
     Assert-Words (Guide @{ Net = 'y'; Home = 'Q' }) 'C3' }
@@ -110,11 +117,11 @@ Describe 'C1 and C2: the evening begins' {
     $r.Asked | Should -Contain 'YesNo' -Because $r.Text; ($r.Asked -contains 'Move') | Should -Be $goes; $r.Text | Should -Match '192\.0\.2\.150'; Get-Windows | Should -Be $before }
   It 'C2 before MOVE: Tenko, the step, the time, the price, the short line' { $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move='; Assert-Words $r 'C2' $span; Get-Windows | Should -Be $before }
   It 'C2 and B10 every device is reserved: going home takes no names away once each has renewed, and not before' {
-    $null = Guide 'Clean?=', 'Reserve=y', 'Ready='; $r = Guide 'Clean?=', 'Ready=M', 'Move='; Assert-Words $r 'C2' $span; $r.Text | Should -Not -Match 'takes no DNS names away'
+    $null = Guide 'Clean?=', 'Reserve=y', 'Ready='; $r = Guide 'Clean?=', 'Ready=M', 'Move='; Assert-Words $r 'C2' ($span + @{ M = '' }); $r.Text | Should -Not -Match 'takes no DNS names away'
     Renew-All; $r = Guide 'Clean?=', 'Ready=M', 'Move='; Assert-Words $r 'C2 all reserved'; $r.Text | Should -Not -Match 'takes the DNS names of devices away' }
   It 'C2 and B10 all have renewed, but <what>: the names go, as before' -ForEach @(
-    @{ what = 'a new device has no reservation'; n = 3; make = { foreach ($s in 'W1', 'W2') { $w[$s].lease += Row 192.0.2.110 $c 20 } } }, @{ what = 'one sleeps'; n = 2; make = { $w.W2.lease[0].AddressState = 'InactiveReservation' } }, @{ what = 'one is out, with a lease that has ended'; n = 3; make = { $w.W1.lease += Row 192.0.2.111 $d -30 'Expired' } }) {
-    $null = Guide 'Clean?=', 'Reserve=y', 'Ready='; Renew-All; & $make; $r = Guide 'Clean?=', 'Reserve?=', 'Ready=M', 'Move='; Assert-Words $r 'C2' ($span + @{ N = $n }); $r.Text | Should -Not -Match 'takes no DNS names away' }
+    @{ what = 'a new device has no reservation'; n = 3; m = '1 of 3 '; make = { foreach ($s in 'W1', 'W2') { $w[$s].lease += Row 192.0.2.110 $c 20 } } }, @{ what = 'one sleeps'; n = 2; m = ''; make = { $w.W2.lease[0].AddressState = 'InactiveReservation' } }, @{ what = 'one is out, with a lease that has ended'; n = 3; m = '1 of 3 '; make = { $w.W1.lease += Row 192.0.2.111 $d -30 'Expired' } }) {
+    $null = Guide 'Clean?=', 'Reserve=y', 'Ready='; Renew-All; & $make; $r = Guide 'Clean?=', 'Reserve?=', 'Ready=M', 'Move='; Assert-Words $r 'C2' ($span + @{ N = $n; M = $m }); $r.Text | Should -Not -Match 'takes no DNS names away' }
   It 'B10 and D5 a device that was reserved beforehand has its address after the way home, and a new one is reserved then' {
     $null = Guide 'Clean?=', 'Reserve=y', 'Ready='; foreach ($s in 'W1', 'W2') { $w[$s].lease += Row 192.0.2.110 $c 20 }; $null = Move-Now; $global:calls = @(); $null = Guide $goHome; Serving | Should -Be 'W1 W2'; @($calls -like 'reserve *').Count | Should -Be 2; foreach ($s in 'W1', 'W2') { "$($w[$s].res['192.0.2.101']) $($w[$s].res['192.0.2.110'])" | Should -Be "$a $c" } }
   It 'C2 any other word (<_>) changes nothing' -ForEach 'yes', 'MOV', 'MOVE NOW', 'M' { $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', "Move=$_"; Get-Windows | Should -Be $before; $r.Steps.Step | Should -Not -Contain 'Silence' }
@@ -160,7 +167,7 @@ Describe 'C3, C4 and C6: after MOVE' {
   It 'C4 a refusal before the first change: the same words' { $global:onAsk = { param($q) if ($q -eq 'Move') { $w.W2.policy = 1 } }; $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move=MOVE'; Assert-Words $r 'C4'; $r.Text | Should -Match 'The reason: .*W2 has a policy' }
   It 'C4 undone, but W2 stays dark: the way home, and STILL SILENT stands last' {
     $global:errAt = 'stop W2'; $global:hook = { param($s, $on) if ($s -eq 'W2' -and $on) { $w.W2.on = $false; throw 'no such interface alias' } }; $r = Guide 'Net?=y', 'Clean?=', 'Ready=M', 'Move=MOVE', 'Home=Q'
-    Serving | Should -Be 'W1'; Assert-Words $r 'C5d'; Get-Last $r | Should -Match 'STILL SILENT: W2'; (Get-Claim $r.Text).serves | Should -BeFalse }
+    Serving | Should -Be 'W1'; Assert-Words $r 'C5d'; $r.Text | Should -Match 'Never type the switches named above\. The reason:'; Get-Last $r | Should -Match 'STILL SILENT: W2'; (Get-Claim $r.Text).serves | Should -BeFalse }
   It 'C4 undone, but the pair answers nobody: MAY ANSWER NOBODY stands last' {
     $global:errAt = 'stop W2'; $global:hook = { param($s, $on) if ($on) { $w[$s].states = @('Startup') } }; $r = Guide @{ Net = 'y'; Clean = ''; Ready = 'M', ''; Move = 'MOVE'; Home = 'Q' }; Get-Last $r | Should -Match 'MAY ANSWER NOBODY'; (Get-Claim (Split-At $r Move MOVE).after).serves | Should -Not -Be $true -Because $r.Text }
   It 'C4 undone, but the pair answers nobody: the servers are named, and the next start does not say READY' {
@@ -179,6 +186,10 @@ Describe 'C5: an evening is open, and the state is read from Windows' {
     $w[$_].run = $true; $w[$_].on = $true; $r = Guide @{ Net = 'y'; Home = 'Q' }; Assert-Words $r 'C5b' @{ W2 = $_ }; Assert-Words $r 'C5 question'; $r.Text | Should -Not -Match 'WINDOWS IS SILENT' }
   It 'C5c W2 cannot be read (<why>): not known, with Windows'' reason' -ForEach @{ why = 'no power' }, @{ why = 'Access is denied' }, @{ why = 'its service is Stopped, Automatic' } {
     if ($why -eq 'no power') { Cut-Power W2 } elseif ($why -like 'its*') { $w.W2.start = 'Automatic' } else { Hide W2 $why }; $r = Guide @{ Net = 'y'; Home = 'Q' }; Assert-Words $r 'C5c'; Assert-Words $r 'C5 question'; if ($why -ne 'no power') { $r.Text -replace '\n {4}(?=\S)', ' ' | Should -Match "W2: not known \(.*$why" } }
+  It 'C5c and D6 W2 cannot be read, and Windows says why in seven lines: one line on the screen, the rest in log.txt' {
+    Hide W2 "[W2] Connecting to remote server W2 failed with the following error message : WinRM cannot complete the operation. Verify that the specified computer name is valid, that the computer is accessible over the network, and that a firewall exception for the WinRM service is enabled and allows access from this computer."
+    $r = Guide @{ Home = 'H'; Alone = '' }; Assert-Words $r 'C5c' @{ reason = 'WinRM cannot complete the operation. More in log.txt' }; Assert-Words $r 'D6' @{ what = 'cannot be read: WinRM cannot complete the operation. More in log.txt' }
+    $r.Text | Should -Not -Match 'Verify that'; [IO.File]::ReadAllText("$(Folder W1)\log.txt") | Should -Match 'Verify that the specified computer name is valid' }
   It 'C5d W2 runs with its card off: perhaps nobody serves' { $w.W2.run = $true; $w.W2.start = 'Automatic'; $r = Guide @{ Net = 'y'; Home = 'Q' }; Assert-Words $r 'C5d'; Assert-Words $r 'C5 question'; $r.Text | Should -Match 'W2: RUNS, ANSWERS NOBODY' }
   It 'C5d both are stopped and would start with Windows: not known, and no import' { foreach ($s in 'W1', 'W2') { $w[$s].start = 'Automatic' }; $r = Guide @{ Home = 'Q' }; Assert-Words $r 'C5d'; Assert-Words $r 'C5 question' }
   It 'C5b and D7 W2 has port 67 open, and its pair is in <state>: it answers nobody yet, and may serve beside Tenko soon' -ForEach @{ state = 'Startup' }, @{ state = 'Recover' } {

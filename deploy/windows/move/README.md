@@ -186,8 +186,8 @@ One device without an address is no reason to go home. Several are. On either se
 short line, `H`, make Tenko silent as the guide says, type `TENKO IS OFF`. It takes about a
 minute. Then try two devices.
 
-- Tenko runs, but its page does not answer, and you cannot turn the machine off. On that machine, in
-  this order, and the first two again until they do what stands beside them:
+- **Tenko's page does not answer.** On the console of its machine, in this order, and the first two
+  again until they do what stands beside them:
 
   ```sh
   sudo /usr/local/sbin/tenko dhcp shutdown   # says: already stopped
@@ -195,7 +195,8 @@ minute. Then try two devices.
   sudo ss -Hulpn 'sport = :67'               # prints nothing: the proof
   ```
 
-  All of Tenko's networks stop. More in [dhcp.md](../../../docs/dhcp.md), section 17.6, "When
+  All of Tenko's networks stop. *Serve clients* is still on behind it: take it away on the page
+  before anybody types `tenko dhcp start`, or Tenko and Windows both serve. More in [dhcp.md](../../../docs/dhcp.md), section 17.6, "When
   you cannot follow the order", point 1.
 - **The names of devices go out of DNS** when the reservations are made, and come back when
   each device renews: after a minute, or after most of a lease. A second way home takes no
@@ -204,7 +205,8 @@ minute. Then try two devices.
 - The first leases of Windows can be 5 minutes long. They grow by themselves.
 - Leave the reservations `Tenko move` in Windows. Without them the devices lose their
   addresses.
-- Both servers are home: delete `also.csv` on both.
+- Both servers are home: delete `also.csv` on both, from the Command Prompt as administrator:
+  `del "C:\Program Files\TenkoMove\also.csv" "\\<partner>\C$\Program Files\TenkoMove\also.csv"`
 - **T stays kept out** in Windows, for devices can still have those addresses. It may be taken
   away one Tenko lease time after Tenko last served, at the earliest.
 

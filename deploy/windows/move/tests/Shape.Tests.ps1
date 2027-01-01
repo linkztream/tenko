@@ -34,6 +34,7 @@ Describe 'The page' {
     @{ what = 'that Windows is not turned on beside Tenko'; x = 'no move is open`:[^:]*: turn nothing on' }
     @{ what = 'how the guide gets the way home again when Tenko serves and it knows of no move'; x = 'turn nothing on, or both serve\. For a way home, give the newest folder `evening-home-<time>` the name `evening` on each server\.' }
     @{ what = 'which server keeps the scope when the pair is removed'; x = 'Removing the pair deletes the scope on the other server: make the two equal first' }
+    @{ what = 'that the stop at the console leaves the scope on'; x = '\*Serve clients\* is still on behind it: take it away on the page before anybody types `tenko dhcp start`' }
     @{ what = 'to look at the router and the DNS servers before Prepare'; x = 'Look at the router and the DNS servers[^.]*\. Then press \*Prepare\*' }) {
     [regex]::IsMatch(([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\README.md')) -replace '\s+', ' '), $x) | Should -BeTrue }
 }

@@ -52,7 +52,7 @@ WHEN YOU TYPE MOVE
  Both Windows servers stop giving addresses, for all <N> devices. It takes about 20 seconds.
  Stay signed in until this window says WINDOWS IS SILENT. Signing out stops it halfway.
  Devices keep the address they have. You then have 30 minutes to make Tenko serve.
- You can always go home. After this step that takes the DNS names of devices away,
+ You can always go home. After this step that takes the DNS names of <M>devices away,
  for up to most of a lease (<lease>).
 WRITE THIS LINE DOWN OR TAKE A PICTURE. It is the way home, on <W1> or <W2>, also when Tenko is dead:
  <short>
@@ -114,12 +114,21 @@ and look for it in Tenko, DHCP, Leases. Go home when several devices get none.
 FIRST make Tenko silent:
  Its page works:  DHCP, Scopes, <net>, Settings: take away "Serve clients". Save.
                   Tenko's other networks go on.
- It does not:     turn off the machine that runs Tenko. ALL its networks stop, also those that
-                  Windows never had. Start it again only without its network cable, and take away
-                  "Serve clients" before the cable goes in.
- Proof:           on a Windows PC, ipconfig /renew must END WITH an error. A phone proves nothing.
-Then this takes about one minute. DNS names of devices are away for up to most of a lease.
+ It does not:     on the console of Tenko's machine, again until it says: already stopped
+                   sudo /usr/local/sbin/tenko dhcp shutdown
+                  ALL its networks stop, also those that Windows never had. "Serve clients" is
+                  still on behind it: take it away on the page before anybody types
+                  tenko dhcp start.
+ No console:      turn off that machine. Start it again only without its network cable, and make
+                  Tenko silent as above before the cable goes in.
+ Proof:           on any Windows PC that gets its address from this network, ipconfig /renew must
+                  END WITH an error. The PC asks for its address again, and keeps it.
+                  A phone proves nothing.
+Then this takes about one minute.
+?DNS names of <M> of <N> devices are away for up to most of a lease.
 Type TENKO IS OFF to go on:
+== D5 refused
+The way home did NOT happen: another step ran at the same time. Press H again.
 == D6
 <W2> <what>. Go home with <W1> alone?
  y = <W2> has NO POWER, or is shown above as answering nobody. <W1> then answers nobody for about
@@ -138,5 +147,8 @@ They get none: on each server Restart-Service DHCPServer, wait two minutes, try 
 == P2
 A step runs already: <step>, since <time>, on <server>. Its words follow. Nothing new is started.
 == P3
+Mend the reason, then start this again:
+ <short>
+== P3 switches
 Never type the switches named above. Mend the reason, then start this again:
  <short>
