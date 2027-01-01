@@ -8073,12 +8073,6 @@ export type MessageKey =
   | "setup.banner.body"
   | "setup.banner.review"
   | "setup.banner.title"
-  | "setup.cluster.join"
-  | "setup.cluster.join_description"
-  | "setup.cluster.later"
-  | "setup.cluster.new"
-  | "setup.cluster.new_description"
-  | "setup.cluster.title"
   | "setup.dhcp.address"
   | "setup.dhcp.address_direct_help"
   | "setup.dhcp.address_relay_help"
@@ -8206,7 +8200,6 @@ export type MessageKey =
   | "setup.done.change"
   | "setup.done.change_item"
   | "setup.done.choices"
-  | "setup.done.cluster"
   | "setup.done.dhcp"
   | "setup.done.dhcp_detail"
   | "setup.done.dhcp_later"
@@ -8333,7 +8326,6 @@ export type MessageKey =
   | "setup.result.dhcp.saved"
   | "setup.result.dhcp.title"
   | "setup.result.dns.config_help"
-  | "setup.result.dns.config_none"
   | "setup.result.dns.copied"
   | "setup.result.dns.copy"
   | "setup.result.dns.copy_failed"
@@ -18904,12 +18896,6 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.banner.body",
   "setup.banner.review",
   "setup.banner.title",
-  "setup.cluster.join",
-  "setup.cluster.join_description",
-  "setup.cluster.later",
-  "setup.cluster.new",
-  "setup.cluster.new_description",
-  "setup.cluster.title",
   "setup.dhcp.address",
   "setup.dhcp.address_direct_help",
   "setup.dhcp.address_relay_help",
@@ -19037,7 +19023,6 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.done.change",
   "setup.done.change_item",
   "setup.done.choices",
-  "setup.done.cluster",
   "setup.done.dhcp",
   "setup.done.dhcp_detail",
   "setup.done.dhcp_later",
@@ -19164,7 +19149,6 @@ export const messageKeys: readonly MessageKey[] = [
   "setup.result.dhcp.saved",
   "setup.result.dhcp.title",
   "setup.result.dns.config_help",
-  "setup.result.dns.config_none",
   "setup.result.dns.copied",
   "setup.result.dns.copy",
   "setup.result.dns.copy_failed",

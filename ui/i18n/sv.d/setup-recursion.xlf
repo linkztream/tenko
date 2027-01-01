@@ -26,7 +26,8 @@
         <segment><source>Resolved by Tenko itself</source><target>Slås upp av Tenko själv</target></segment>
       </unit>
       <unit id="setup.result.dns.recurse">
-        <segment><source>Tenko resolves names itself; no forwarding rule was written. The forwarders page can add one at any time.</source><target>Tenko slår upp namn själv; ingen vidarebefordringsregel skrevs. Sidan för vidarebefordrare kan lägga till en när som helst.</target></segment>
+        <notes><note category="description">Setup result when the person chose that Tenko resolves names itself. tenko.toml can hold upstream resolvers that the installer wrote.</note></notes>
+        <segment><source>No forwarding rule was written. Tenko resolves names itself, unless tenko.toml sends them to other resolvers. The forwarders page can add a rule at any time.</source><target>Ingen vidarebefordringsregel skrevs. Tenko slår upp namn själv, om inte tenko.toml skickar dem till andra resolvrar. Sidan för vidarebefordrare kan lägga till en regel när som helst.</target></segment>
       </unit>
     </group>
   </file>

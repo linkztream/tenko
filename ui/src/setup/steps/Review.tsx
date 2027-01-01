@@ -113,7 +113,6 @@ export function Review() {
               </Show>
             </Row>
           </Show>
-          <Row label={t("setup.done.cluster")}>{t("setup.cluster.new")}</Row>
         </dl>
         <Show when={w.state.profile === "lab"}>
           <div class="wz-help gap">{t("setup.done.lab_note")}</div>

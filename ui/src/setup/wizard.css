@@ -88,7 +88,6 @@
 input.wz-rd { appearance: none; width: 16px; height: 16px; margin: 1px 0 0; border: 1.5px solid var(--control-line); border-radius: 50%; background: var(--surface); display: inline-grid; place-items: center; vertical-align: middle; cursor: pointer; }
 input.wz-rd:checked { border-color: var(--accent); }
 input.wz-rd:checked::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
-input.wz-rd:disabled { cursor: not-allowed; }
 [data-p="lab"] input.wz-rd:checked { border-color: var(--danger); }
 [data-p="lab"] input.wz-rd:checked::after { background: var(--danger); }
 .wz-choice input.cb { margin-top: 2px; }

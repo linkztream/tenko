@@ -194,10 +194,6 @@
         <notes><note category="description">Line of the DNS checklist under Hardened: who may ask for names outside the zones.</note></notes>
         <segment><source>The clients' view has a recursion access list that lets them in. Without one, Tenko refuses every client names outside your zones under this profile.</source><target>Klienternas vy har en åtkomstlista för rekursion som släpper in dem. Utan en sådan nekar Tenko alla klienter namn utanför dina zoner under den här profilen.</target></segment>
       </unit>
-      <unit id="setup.result.dns.config_none">
-        <notes><note category="description">In place of the lines for tenko.toml when the choices are those of the security profile.</note></notes>
-        <segment><source>tenko.toml needs no line for DNS: you chose what the profile does by itself. Tenko follows the profile from its next start.</source><target>tenko.toml behöver ingen rad för DNS: du valde det som profilen gör av sig själv. Tenko följer profilen från nästa start.</target></segment>
-      </unit>
       <unit id="setup.result.file.title">
         <notes><note category="description">Heading above the steps that bring the shown lines into the configuration file.</note></notes>
         <segment><source>How to write the lines in tenko.toml</source><target>Så skriver du raderna i tenko.toml</target></segment>
@@ -212,7 +208,7 @@
       </unit>
       <unit id="setup.result.file.check">
         <notes><note category="description">Third step; {linux} and {windows} are commands.</note></notes>
-        <segment><source>Check the file, and restart the service tenko only when the file is valid. On Linux, as root, one command does both: {linux} On Windows, in the Command Prompt as administrator, check with {windows}</source><target>Kontrollera filen och starta om tjänsten tenko först när filen är giltig. På Linux, som root, gör ett kommando båda delarna: {linux} På Windows, i Kommandotolken som administratör, kontrollerar du med {windows}</target></segment>
+        <segment><source>Check the file, and restart the service tenko only when the file is valid. On Linux, as root in bash, one command does both: {linux} On Windows, in the Command Prompt as administrator, check with {windows}</source><target>Kontrollera filen och starta om tjänsten tenko först när filen är giltig. På Linux, som root i bash, gör ett kommando båda delarna: {linux} På Windows, i Kommandotolken som administratör, kontrollerar du med {windows}</target></segment>
       </unit>
       <unit id="setup.result.file.container">
         <notes><note category="description">Last step: a container is configured with environment variables.</note></notes>

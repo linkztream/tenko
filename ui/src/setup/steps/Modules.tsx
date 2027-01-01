@@ -59,31 +59,6 @@ export function Modules() {
           {t("setup.roles.where")}
         </p>
       </div>
-
-      <div class="wz-blk">
-        <h2 id="wz-cluster-title">{t("setup.cluster.title")}</h2>
-        <div role="radiogroup" aria-labelledby="wz-cluster-title">
-          <label class="wz-choice">
-            <input class="wz-rd" type="radio" name="wz-cluster" value="new" checked />
-            <span>
-              <span class="t">{t("setup.cluster.new")}</span>
-              <span class="d">{t("setup.cluster.new_description")}</span>
-            </span>
-            <span />
-          </label>
-          <label class="wz-choice">
-            <input class="wz-rd" type="radio" name="wz-cluster" value="join" disabled />
-            <span>
-              <span class="t">
-                {t("setup.cluster.join")}
-                <span class="tag">{t("setup.cluster.later")}</span>
-              </span>
-              <span class="d">{t("setup.cluster.join_description")}</span>
-            </span>
-            <span />
-          </label>
-        </div>
-      </div>
     </div>
   );
 }

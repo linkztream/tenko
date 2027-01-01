@@ -378,7 +378,7 @@ describe("the DNS step of the wizard", () => {
     expect(within(list).getAllByTestId("setup-dns-check").map((el) => el.dataset.key)).toEqual(["role", "port", "capability", "firewall", "networks", "tls_ports"]);
   });
 
-  it("creates no rule when the node resolves names itself, and asks for nothing in tenko.toml", async () => {
+  it("creates no rule when the node resolves names itself, and says nothing of tenko.toml that it cannot know", async () => {
     const before = dnsResolverState().forwarders.length;
     await toDns();
     next();
@@ -389,10 +389,11 @@ describe("the DNS step of the wizard", () => {
     expect(result.dataset.state).toBe("none");
     const none = screen.getByTestId("setup-dns-none");
     expect(none.dataset.resolve).toBe("recurse");
-    expect(none.textContent).toContain("Tenko resolves names itself; no forwarding rule was written.");
+    // install.sh --forwarders has switched recursion off in the file, which the page cannot see.
+    expect(none.textContent).toContain("Tenko resolves names itself, unless tenko.toml sends them to other resolvers.");
     expect(dnsResolverState().forwarders).toHaveLength(before);
     expect(screen.queryByTestId("setup-dns-config")).toBeNull();
-    expect(screen.getByTestId("setup-dns-config-none").textContent).toContain("tenko.toml needs no line");
+    expect(result.textContent).not.toContain("needs no line");
     expect(screen.queryByTestId("setup-result-file")).toBeNull();
     expect(screen.queryByTestId("setup-dns-saved")).toBeNull();
   });
@@ -416,6 +417,9 @@ describe("the DNS step of the wizard", () => {
     const failed = await screen.findByTestId("setup-dns-failed");
     expect(failed.textContent).toContain("The upstreams were not stored as the default forwarder");
     expect(failed.textContent).toContain("Add them on the forwarders page.");
+    // What was typed stays on the page, to type it there.
+    for (const typed of ["9.9.9.9, 149.112.112.112", "DNS over TLS", "dns.quad9.net"]) expect(failed.textContent).toContain(typed);
+    expect(screen.getByTestId("setup-result-dns").textContent).not.toContain("what the profile does by itself");
     expect(screen.getByTestId("setup-result-dns").dataset.state).toBe("failed");
     expect(screen.queryByTestId("setup-dns-saved")).toBeNull();
     expect(dnsResolverState().forwarders).toHaveLength(before);

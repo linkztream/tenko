@@ -166,14 +166,16 @@ describe("the module choice of the first-run wizard", () => {
     await waitFor(() => expect(mockUpdates.modules.configured).toEqual(["ipam"]));
   });
 
-  it("ignores a refusal because tenko.toml pins the modules", async () => {
+  it("says that the choice was not saved when tenko.toml pins the modules", async () => {
     await toModules();
     mockUpdates.modules.pinned = true;
     fireEvent.click(module("dns"));
     await finish();
     await waitFor(() => expect(mockUpdates.modulesPuts).toBe(1));
     expect(mockUpdates.modules.configured).toEqual(["ipam", "dns", "dhcp", "discovery"]);
-    expect(screen.queryByTestId("toast")).toBeNull();
+    const toast = await screen.findByTestId("toast");
+    expect(toast.textContent).toContain("The module choice could not be saved");
+    expect(toast.textContent).toContain("The modules are set in tenko.toml");
     // The wizard went on to its result as usual.
     expect(screen.getByRole("heading", { level: 1, name: "Setup complete" })).toBeTruthy();
   });

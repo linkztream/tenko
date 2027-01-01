@@ -219,9 +219,14 @@ describe("the DHCP step of the wizard", () => {
     await waitFor(() => expect(screen.getByTestId("setup-result-dhcp").dataset.state).toBe("saved"));
     expect(screen.getByTestId("setup-dhcp-saved").textContent).toContain("The scope for 192.0.2.0/24 was created");
     expect(screen.getByTestId("setup-dhcp-config").textContent).toBe('listen = [{ address = "192.0.2.13", mode = "relay" }]\n');
+    // A node without the dhcp role answers nobody, and the MSI, the image and Hardened start without it.
+    const role = screen.getByTestId("setup-dhcp-role").textContent ?? "";
+    for (const part of ["if this node runs the dhcp role", "Nodes page", "Windows", "container", "Hardened"]) expect(role).toContain(part);
     // Where it goes, in words: under the heading that is there, and checked before the restart.
     const file = screen.getByTestId("setup-result-file").textContent ?? "";
     for (const part of ["only once", "/etc/tenko/tenko.toml", "C:\\ProgramData\\Tenko\\tenko.toml", "TENKO_DHCP__LISTEN", "config check"]) expect(file).toContain(part);
+    // The account of the service can replace this program: it gets neither root's terminal nor its input.
+    for (const part of ["pipefail", "setsid -w runuser -u tenko", "</dev/null", "| tr -cd"]) expect(file).toContain(part);
     // A relay agent that nobody listed is refused outside Lab.
     const relay = screen.getByTestId("setup-dhcp-relay");
     expect(relay.textContent).toContain("Trusted relay agents");

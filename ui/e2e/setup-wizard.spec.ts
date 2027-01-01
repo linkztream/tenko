@@ -111,7 +111,7 @@ async function completeWizard(page: Page, token: string, profile: "home" | "lab"
     await expect(dns).toHaveAttribute("data-state", "none");
     await expect(page.getByTestId("setup-dns-none")).toHaveAttribute("data-resolve", "recurse");
   }
-  await expect(page.getByTestId("setup-dns-config-none")).toBeVisible();
+  await expect(page.getByTestId("setup-dns-config")).toHaveCount(0);
   // WP8.6: the first scope is written through the configuration routes after setup, and the
   // listener is a line to put in tenko.toml.
   const dhcp = page.getByTestId("setup-result-dhcp");

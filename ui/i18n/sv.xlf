@@ -2806,25 +2806,6 @@
       <unit id="setup.disk.total_size">
         <segment><source>about 1.1 GB</source><target>cirka 1,1 GB</target></segment>
       </unit>
-      <unit id="setup.cluster.title">
-        <segment><source>Cluster</source><target>Kluster</target></segment>
-      </unit>
-      <unit id="setup.cluster.new">
-        <segment><source>Start a new cluster</source><target>Starta ett nytt kluster</target></segment>
-      </unit>
-      <unit id="setup.cluster.new_description">
-        <segment><source>This node becomes the first controller of a new cluster.</source><target>Den här noden blir första controllern i ett nytt kluster.</target></segment>
-      </unit>
-      <unit id="setup.cluster.join">
-        <segment><source>Join an existing cluster</source><target>Anslut till ett befintligt kluster</target></segment>
-      </unit>
-      <unit id="setup.cluster.later">
-        <notes><note category="description">Tag on a choice that is not available yet.</note></notes>
-        <segment><source>Later</source><target>Senare</target></segment>
-      </unit>
-      <unit id="setup.cluster.join_description">
-        <segment><source>The security profile and administrators come from the cluster. Joining arrives with multi-node clusters.</source><target>Säkerhetsprofilen och administratörerna kommer från klustret. Att ansluta kommer med kluster med flera noder.</target></segment>
-      </unit>
       <unit id="setup.done.lede">
         <segment><source>Check your choices. Nothing is written until you finish setup; finishing creates the administrator, the certificate authority and the configuration of this node.</source><target>Kontrollera dina val. Inget skrivs förrän du slutför installationen; då skapas administratören, certifikatutfärdaren och nodens konfiguration.</target></segment>
       </unit>
@@ -2845,9 +2826,6 @@
       </unit>
       <unit id="setup.done.disk">
         <segment><source>Data directory</source><target>Datakatalog</target></segment>
-      </unit>
-      <unit id="setup.done.cluster">
-        <segment><source>Cluster</source><target>Kluster</target></segment>
       </unit>
       <unit id="setup.done.not_production">
         <segment><source>Not for production</source><target>Inte för produktion</target></segment>

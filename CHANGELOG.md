@@ -24,8 +24,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Fixed
 
-- The last page of the first-run wizard and the quick start no longer tell you to add a `[dns]` or `[dhcp]` section that `tenko.toml` has already. The second heading stopped Tenko at its next start, and DNS, DHCP and the web UI with it. The page shows only the lines that your choices need, where they go on Linux, on Windows and in a container, and how to check the file before a restart.
-- The first-run wizard no longer asks for the roles of the node, the networks of the probe and how TLS is done: setup never saved the answers. It says where they are set. With the Home profile you no longer have to clear the probe role to go on.
+- The last page of the first-run wizard and the quick start no longer tell you to add a `[dns]` or `[dhcp]` section that `tenko.toml` has already. The second heading stopped Tenko at its next start, and DNS, DHCP and the web UI with it. The page shows only the lines that your choices need, where they go on Linux, on Windows and in a container, and how to check the file before a restart. It also says that DHCP answers only on a node that runs the `dhcp` role, which is off after an installation on Windows, in a container or under Hardened unless you chose it.
+- The first-run wizard no longer asks for the roles of the node, the networks of the probe and how TLS is done: setup never saved the answers. It says where they are set. With the Home profile you no longer have to clear the probe role to go on. The choice between a new cluster and "Later" is gone too, and the wizard says so when `tenko.toml` sets the modules and your choice was not saved.
 - The first-run wizard says how you restore a backup, and its last page opens **Connectors** for UniFi and Proxmox. It said that both come in a later build.
 - The quick start says that the node needs a fixed address, gives the node's name an address record, and lists port 8445.
 

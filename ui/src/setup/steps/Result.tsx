@@ -12,15 +12,18 @@ import { fingerprintRows, fingerprintText } from "../format";
 import { CaRootLink } from "../../components/CaRootLink";
 import { FOCUS } from "../gates";
 import { dnsChoice, useWizard } from "../controller";
+import { upstreamText } from "../../dns/forwarders/model";
 import { dnsChecklist } from "../checklist";
 import { generateDnsConfig } from "../generate";
 // WP8.6: the DHCP block.
 import { dhcpPaths } from "../../dhcp/paths";
 import { generateDhcpConfig } from "../dhcp";
 
-// How a person checks the file: as the account of the service on Linux, where root has no `tenko`
-// (deploy/README.md, "Configure and check"), and from the folder of the MSI on Windows.
-const CHECK_LINUX = "runuser -u tenko -- /opt/tenko/cli/tenko config check --config /etc/tenko/tenko.toml && systemctl restart tenko";
+// How a person checks the file: from the folder of the MSI on Windows, and on Linux as the account of
+// the service, where root has no `tenko`. That account can replace the program, so the program gets a
+// session without root's terminal and its output goes through a filter (deploy/README.md, "First-run
+// setup"); without pipefail the restart would follow the filter's status, on an invalid file too.
+const CHECK_LINUX = String.raw`(set -o pipefail; setsid -w runuser -u tenko -- /opt/tenko/cli/tenko config check --config /etc/tenko/tenko.toml </dev/null 2>&1 | tr -cd '\n[:print:]') && systemctl restart tenko`;
 const CHECK_WINDOWS = String.raw`"C:\Program Files\Tenko\tenko.exe" config check --config C:\ProgramData\Tenko\tenko.toml`;
 
 /**
@@ -42,7 +45,8 @@ export function Result() {
     }
   };
 
-  const dnsConfig = () => generateDnsConfig(dnsChoice(w.state.dns, w.state.profile));
+  const dns = () => dnsChoice(w.state.dns, w.state.profile);
+  const dnsConfig = () => generateDnsConfig(dns());
   const copyDns = async () => {
     try {
       await navigator.clipboard.writeText(dnsConfig());
@@ -189,6 +193,11 @@ export function Result() {
             {(failed) => (
               <Notice kind="warn" role="status" testid="setup-dns-failed">
                 {t("setup.result.dns.failed", { reason: errorMessage(failed().error) })}
+                {/* What was typed, to type it there. */}
+                <div>
+                  <span class="mono">{dns().upstreams.map(upstreamText).join(", ")}</span> {t(`setup.dns.transport.${dns().transport}`)}{" "}
+                  <span class="mono">{dns().transport === "plain" ? "" : dns().tlsName}</span>
+                </div>
               </Notice>
             )}
           </Show>
@@ -198,14 +207,7 @@ export function Result() {
               {w.state.dns.resolve === "recurse" ? t("setup.result.dns.recurse") : t("setup.result.dns.none")}
             </p>
           </Show>
-          <Show
-            when={dnsConfig() !== ""}
-            fallback={
-              <p class="wz-help ink" data-testid="setup-dns-config-none">
-                {t("setup.result.dns.config_none")}
-              </p>
-            }
-          >
+          <Show when={dnsConfig() !== ""}>
             <p class="wz-help ink">{t("setup.result.dns.config_help")}</p>
             <pre class="wz-dns-config mono" aria-labelledby="wz-dns-config-title" data-testid="setup-dns-config">
               {dnsConfig()}
@@ -256,7 +258,9 @@ export function Result() {
           <Show when={w.dhcpPlan()}>
             {(plan) => (
               <>
-                <p class="wz-help ink">{t("setup.result.dhcp.config_help")}</p>
+                <p class="wz-help ink" data-testid="setup-dhcp-role">
+                  {t("setup.result.dhcp.config_help")}
+                </p>
                 <pre class="wz-dns-config mono" aria-labelledby="wz-dhcp-config-title" data-testid="setup-dhcp-config">
                   {generateDhcpConfig(plan())}
                 </pre>

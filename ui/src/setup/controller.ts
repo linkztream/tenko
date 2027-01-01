@@ -620,8 +620,8 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
 
   /**
    * Tells the server what the installation is for (OPS-25), when it is not for everything. Needs
-   * the new session. `tenko.toml` may pin the modules (409 `modules.pinned`): then the file wins
-   * and there is nothing to tell. Any other refusal is shown; the choice can be made again later.
+   * the new session. A refusal is shown, also when `tenko.toml` pins the modules (409
+   * `modules.pinned`): then the file's set runs, whatever was chosen here.
    */
   async function saveModules(): Promise<void> {
     const chosen = chosenModules(state.modules);
@@ -629,7 +629,6 @@ export function createWizard(options: { onClosed: () => void; onOpen: () => void
     try {
       await writeModules(chosen);
     } catch (err) {
-      if (isApiError(err, "modules.pinned")) return;
       toast({ kind: "bad", title: t("setup.modules.save_failed"), body: errorMessage(err) });
     }
   }

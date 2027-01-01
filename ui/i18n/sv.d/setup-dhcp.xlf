@@ -267,8 +267,8 @@
         <segment><source>No scope was created. The DHCP pages create scopes from the networks in IPAM.</source><target>Inget scope skapades. På DHCP-sidorna skapas scope från näten i IPAM.</target></segment>
       </unit>
       <unit id="setup.result.dhcp.config_help">
-        <notes><note category="description">Help above the generated listen line for tenko.toml. [dhcp] is a heading in that file.</note></notes>
-        <segment><source>Write this line in tenko.toml, under the heading [dhcp]. The DHCP role answers once Tenko has restarted.</source><target>Skriv den här raden i tenko.toml, under rubriken [dhcp]. DHCP-rollen svarar när Tenko har startats om.</target></segment>
+        <notes><note category="description">Help above the generated listen line for tenko.toml, and the role that the node needs. [dhcp] is a heading in that file, dhcp the name of a role.</note></notes>
+        <segment><source>Write this line in tenko.toml, under the heading [dhcp]. After a restart, Tenko answers DHCP if this node runs the dhcp role. On Windows, in a container and under Hardened the role is off, unless you chose it at the installation. The Nodes page shows the node's roles and switches them on.</source><target>Skriv den här raden i tenko.toml, under rubriken [dhcp]. Efter en omstart svarar Tenko på DHCP om noden kör rollen dhcp. På Windows, i en container och under Härdad är rollen av, om du inte valde den vid installationen. Sidan Noder visar nodens roller och slår på dem.</target></segment>
       </unit>
       <unit id="setup.result.dhcp.copy">
         <notes><note category="description">Button that copies the generated listen line.</note></notes>

@@ -221,6 +221,8 @@ describe("first-run wizard", () => {
     await heading("Modules");
     expect(screen.queryAllByTestId("setup-role")).toHaveLength(0);
     expect(screen.queryByText("Probe networks")).toBeNull();
+    // Nor the cluster, a choice of one: a controller joins with a command before its first start.
+    expect(screen.queryAllByRole("radio")).toHaveLength(0);
     expect(screen.getByTestId("setup-roles-where").textContent).toContain("Nodes page");
     // A Home node passes the step as it stands.
     expect(blocker()).toBe("");
