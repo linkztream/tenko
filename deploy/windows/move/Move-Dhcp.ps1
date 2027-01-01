@@ -548,7 +548,7 @@ function Show-Off {      # no move is open, and a server is off: two steps at on
     if ($off) { " powershell -NoProfile -Command `"$line`"" }
     $cards | Select-Object -Unique | ForEach-Object { " powershell -NoProfile -Command `"Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '$($_.Replace("'", "''"))' -BindingState 1`"" }
   })
-  if ($say) { if (Test-Evening) { throw $anew }; $say = $say -join "`n"; Write-Log $say; Say "`nTenko serves this network already? Then turn nothing on.`n$say`nThen start this again."; Show-Short; $true }
+  if ($say) { if (Test-Evening) { throw $anew }; $say = $say -join "`n"; Write-Log $say; Say "`nTenko serves this network already? Then turn nothing on. See the page, `"ANSWERS NOBODY`".`n$say`nThen start this again."; Show-Short; $true }
 }
 function Read-Network {      # from this server alone. Gives the network's name and the partner's
   try { $on = @(Get-DhcpServerv4Scope -ComputerName $here | Where-Object { "$($_.State)" -eq 'Active' }); $pairs = @(Get-DhcpServerv4Failover -ComputerName $here) }
@@ -754,8 +754,9 @@ $begin
       $($options -join "`r`n      ")
  3. The machine that runs Tenko has an address in $Scope/$Prefix, or a relay sends to it: see the page.
  4. The scope's Settings, "Requests from this network", shows a request.
- 5. Import: pins-preview.csv, only to the preview: $n to create or unchanged, 0 to update, but for
-    devices that you have reserved in Tenko yourself since the last evening. Then discard it.
+ 5. Import: pins-preview.csv, only to the preview: $n to create or unchanged, 0 to update. Then
+    discard it. A device that you have reserved in Tenko yourself, at the same address with the
+    same MAC address, may stand at "to update". Any other row there: see the page.
 "@
   Set-Content -LiteralPath $f -Value $text -Encoding UTF8; Say "`n$text"
 }
@@ -778,14 +779,14 @@ FIRST LOOK IN TENKO. Sign in there now.
  2. Its Settings, "Requests from this network": a request from today.
     None? Turn the network of one device off and on.
  3. pins-preview.csv has been through Import, to the preview: 0 to update, but for devices that
-    you have reserved in Tenko yourself since the last evening.
+    you have reserved in Tenko yourself, at the same address with the same MAC address.
 Is one of them not so: press Enter. Nothing is changed.
 
 WHEN YOU TYPE MOVE
  Both Windows servers stop giving addresses, for all $n devices. It takes about 20 seconds.
  Stay signed in until this window says WINDOWS IS SILENT. Signing out stops it halfway.
  Devices keep the address they have. You then have 30 minutes to make Tenko serve.
- You can always go home. $(if (Test-Renewed) { 'Going home then takes no DNS names away.' } else { "After this step that takes the DNS names of $(if ($new) { "$new of $n " })devices away,`n for up to most of a lease ($(Get-Lease))." })
+ You can always go home. $(if (Test-Renewed) { 'Going home then takes no DNS names away.' } else { "Going home then takes the DNS names of $(if ($new) { "$new of $n " })devices away,`n for up to most of a lease ($(Get-Lease))." })
 WRITE THIS LINE DOWN OR TAKE A PICTURE. It is the way home, on $here or $partner, also when Tenko is dead:
  $short
 "@
@@ -805,24 +806,26 @@ function Show-Silent($since, $n, $lines) {      # $since: when the step began. T
   Say "`nWINDOWS IS SILENT since $($since.ToString('yyyy-MM-dd HH:mm')), $n devices.  ${here}: silent.  ${partner}: silent."
   if ((Get-Date) -lt $since.AddMinutes(30)) { Say "Tenko not serving by $($since.AddMinutes(30).ToString('HH:mm')): go home (H)." }
   if ((Get-Date) -gt $since.AddMinutes(1)) { Say 'Tenko serves already? Then skip 1 to 3, and delete nothing.' }      # a later start: the list can be in Tenko since long
-  if ($pins) { Say " [OLD PIN]   FIRST delete these hosts in Tenko, with what they contain: $($pins -join ', ')" }
+  if ($pins) { Say " [OLD PIN]   FIRST delete these hosts in Tenko, IPAM, Hosts, with what they contain: $($pins -join ', ')" }
   if ($new) { Say " [LEFT OUT]  These get a new address, once: $($new -join '; ')" }
   $lines | Where-Object { $_ -like 'Note:*' -and $_ -notlike '*, once' } | ForEach-Object { Say " $_" }
   Say @"
  1. In Tenko, Import: $dir\evening\pins.csv
     It must say to create + unchanged = $n, and to update 0. Then Apply.
-    Devices that you have reserved in Tenko yourself since the last evening may stand at "to
-    update": take their rows out of the file, for Tenko has them, and import it again.
+    A row at "to update": Tenko has that address already. Did you reserve it there yourself, for
+    the same MAC address? Take the row out of the copy, with Notepad, and the sum above is one
+    less for each. Else delete the host that has it (IPAM, Addresses), with what it contains.
+    Then import again.
  2. DHCP, Scopes, $Scope/$Prefix, Settings: tick "Serve clients". Save.
  3. Turn the network of two devices off and on. BOTH must appear in Tenko, DHCP, Leases.
-    An address on the device itself proves nothing.
+    An address on the device itself proves nothing. One is missing: try a third. Two are: go home.
 "@
   if (Ask-Home 'F = open the folder    H = go home to Windows    Q = close this window. Windows stays silent.') { return Go-Home }
   $off = @($here, $partner | ForEach-Object { Get-Item -LiteralPath "$(At $_)\scavenging-before.xml" -ErrorAction SilentlyContinue } | ForEach-Object { $_.LastWriteTime } | Sort-Object)[0]
   Say @"
 
 A device that you reserve in Tenko from now on is unknown to Windows. Going home gives it a new
-address, once, unless also.csv has it: see the page. Turn your alarm for DHCP on again.
+address, once, unless also.csv has it: see the page.
 "@
   if ($off) { Say "The clean-up of old DNS names is off since $($off.ToString('yyyy-MM-dd')): the page, `"The end of the move`"." }
   Show-Short
@@ -839,7 +842,7 @@ function Show-Evening($failed) {      # an evening is open on one of the two. $f
   if ($b.Read -and (Test-Path -LiteralPath (At $partner))) { Protect-Folder $partner }
   $look = Invoke-Step Look (-not $b.Read); $whole = "$($look.Lines)" -match 'the whole way back'
   if (-not $look.Done) { Say "`n${warn}Mend this before a way home: $($look.Stop)" }
-  if ($homeward) { Say "`nThe way home did NOT happen: another step ran at the same time. Press H again." }      # its step was refused, and all is read anew
+  if ($homeward) { Say "`nThe way home from this window did NOT happen: another step ran at the same time.`nPress H again, unless the window on the other server is going home." }      # its step was refused, and all is read anew
   $open = @($both | Where-Object { $_.Open }); $on = @($open | ForEach-Object { $_.Name }) -join ' and '      # one that is starting answers in two minutes: Tenko is not to be left beside it
   if ($whole -and $a.Is -eq 'silent' -and $b.Is -eq 'silent') {      # the words of the step that made this evening, by whichever server ran it
     $f = @($here, $partner | ForEach-Object { Get-ChildItem -Path "$(At $_)\words\*-Silence.txt" -ErrorAction SilentlyContinue } | Where-Object { $_.LastWriteTime -ge $since -and (Select-String -LiteralPath $_.FullName -Pattern '^silent since ' -Quiet) } | Sort-Object LastWriteTime -Descending)[0]      # a Silence that was refused has words, too
@@ -848,7 +851,7 @@ function Show-Evening($failed) {      # an evening is open on one of the two. $f
   }
   $now = "$($a.Text) $($b.Text)"; $dim = @($both | Where-Object { $_.Is -eq 'not known' }).Count
   if ($whole -and $on) { Say "`n$now`nA MOVE IS OPEN since $when, but $on $(if (@($open | Where-Object { $_.Is -ne 'ANSWERS DEVICES' })) { 'IS ON' } else { 'ANSWERS DEVICES' }). Tenko and $on may both serve.`nSee the page, `"A server woke up`"." }
-  elseif ($whole -and $dim -eq 1) { Say "`nA MOVE IS OPEN since $when. $now`nTenko serves already: leave it as it is. Tenko does not serve: do not import, go home." }
+  elseif ($whole -and $dim -eq 1) { Say "`nA MOVE IS OPEN since $when. $now`nIf Tenko serves already, leave it as it is. If it does not, do not import: go home." }
   else { Say "`n$now`nA MOVE WAS BEGUN $when and not finished. Perhaps NOBODY SERVES.`nDo not import, do not tick `"Serve clients`". Go home." }
   if ($failed) { Say "`n${warn}The reason: $($failed.Stop)"; $failed.Lines -match 'STILL SILENT|MAY ANSWER NOBODY' | ForEach-Object { Say $_ } }
   if (Ask-Home 'H = go home to Windows    Q = close this window, change nothing') { Go-Home }
@@ -885,15 +888,18 @@ and look for it in Tenko, DHCP, Leases. Go home when several devices get none.
 FIRST make Tenko silent:
  Its page works:  DHCP, Scopes, $Scope/$Prefix, Settings: take away "Serve clients". Save.
                   Tenko's other networks go on.
- It does not:     on the console of Tenko's machine, again until it says: already stopped
-                   sudo /usr/local/sbin/tenko dhcp shutdown
-                  ALL its networks stop, also those that Windows never had. "Serve clients" is
-                  still on behind it: take it away on the page before anybody types
-                  tenko dhcp start.
+ It does not:     on the console of Tenko's machine, the first two again until they do as it says:
+                   sudo /usr/local/sbin/tenko dhcp shutdown   # says: already stopped
+                   sudo systemctl restart tenko               # ends without an error
+                   sudo ss -Hulpn 'sport = :67'               # prints nothing: the proof
+                  If they never do: as for "No console". ALL its networks stop, also those that
+                  Windows never had. "Serve clients" is still on behind it: take it away on the
+                  page before anybody types tenko dhcp start.
  No console:      turn off that machine. Start it again only without its network cable, and make
                   Tenko silent as above before the cable goes in.
  Proof:           on any Windows PC that gets its address from this network, ipconfig /renew must
-                  END WITH an error. The PC asks for its address again, and keeps it.
+                  END WITH an error: unable to contact your DHCP server. A line about "media
+                  disconnected" is no proof. The PC asks for its address again, and keeps it.
                   A phone proves nothing.
 Then this takes about one minute.$names
 "@
@@ -925,14 +931,14 @@ function Rename-Evening($s, $as) {      # or the next way home would turn a serv
 }
 function Show-Serving {      # one line, from Windows and from both servers, not only from the step's words
   $on = @($here, $partner | Where-Object { Test-Serves $_ }); $in = @($on | Where-Object { $left[$_] -or $(try { -not (Test-Path -LiteralPath "$(At $_)\evening") } catch { $false }) })
-  if ($in.Count -eq 2) { Say "WINDOWS SERVES AGAIN: $here and $partner." }
+  if ($in.Count -eq 2) { Say "WINDOWS SERVES AGAIN: $here and $partner. Turn your alarm for DHCP on again." }
   elseif ($on) { $one = @($in + $on)[0]; Say "$one SERVES ALONE. $($here, $partner -ne $one) is not home yet: when it is back, start this again." }
   else { Say 'NOT KNOWN THAT ANYBODY SERVES. Do not go to bed. See the page, "One server is dead".' }
   foreach ($s in $left.Keys | Where-Object { Test-Open $_ }) { Say "Rename $(At $s)\evening to $($left[$s]) by hand, before you start this again." }
 }
 function Show-End {
   Say ''; Show-Serving
-  Say "Try a Windows PC: ipconfig /renew must end WITHOUT an error. Turn another device's network off and on.`nThey get none: on each server Restart-Service DHCPServer, wait two minutes, try again."
+  Say "Try a Windows PC: ipconfig /renew must end WITHOUT an error, but for `"media disconnected`". Turn the`nnetwork of another device off and on.`nThey get none: on each server Restart-Service DHCPServer, wait two minutes, try again."
 }
 
 # ---- the guide, from the top

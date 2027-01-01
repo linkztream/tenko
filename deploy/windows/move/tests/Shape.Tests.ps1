@@ -27,16 +27,22 @@ Describe 'A4 and L2: read in the file' {
 }
 
 Describe 'The page' {
-  It 'has a heading for each place that the screens and the steps point to: <_>' -ForEach 'That does not work either', 'One server is dead', 'STILL SILENT', 'A server woke up', 'A policy that gives options', 'The end of the move', 'Taking the preparations back' {
+  It 'has a heading for each place that the screens and the steps point to: <_>' -ForEach 'That does not work either', 'One server is dead', 'STILL SILENT', 'A server woke up', 'ANSWERS NOBODY', 'A policy that gives options', 'The end of the move', 'Taking the preparations back' {
     [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\README.md')) | Should -MatchExactly "(?m)^#+ [^\r\n]*$_" }
   It 'says <what>' -ForEach @(
     @{ what = 'to name the folder evening again before Tenko serves again: else the guide knows of no move, and says to turn Windows on'; x = 'rename the newest folder `evening-home-<time>` to `evening` on each server, and only then tick \*Serve clients\*' }
-    @{ what = 'that Windows is not turned on beside Tenko'; x = 'no move is open`:[^:]*: turn nothing on' }
+    @{ what = 'that Windows is not turned on beside Tenko'; x = 'no move is open[^:]*: turn nothing on' }
     @{ what = 'how the guide gets the way home again when Tenko serves and it knows of no move'; x = 'turn nothing on, or both serve\. For a way home, give the newest folder `evening-home-<time>` the name `evening` on each server\.' }
     @{ what = 'which server keeps the scope when the pair is removed'; x = 'Removing the pair deletes the scope on the other server: make the two equal first' }
     @{ what = 'that the stop at the console leaves the scope on'; x = '\*Serve clients\* is still on behind it: take it away on the page before anybody types `tenko dhcp start`' }
+    @{ what = 'how Tenko''s DHCP comes back after that stop, when Windows serves nobody'; x = 'After `tenko dhcp shutdown` type `sudo /usr/local/sbin/tenko dhcp start` on its console, too' }
+    @{ what = 'how it comes back before a second evening'; x = 'went home with `tenko dhcp shutdown`[^.]*\. Take \*Serve clients\* away on the page, and then type `sudo /usr/local/sbin/tenko dhcp start`' }
+    @{ what = 'when Windows may give T to others again'; x = '\*\*Only when no move is open, and one Tenko lease time has passed since Tenko last served\*\*' }
+    @{ what = 'to begin no clean-up in a zone that had none'; x = 'only in a zone where `Get-DnsServerZoneAging <zone>` says `AgingEnabled : True`' }
     @{ what = 'to look at the router and the DNS servers before Prepare'; x = 'Look at the router and the DNS servers[^.]*\. Then press \*Prepare\*' }) {
     [regex]::IsMatch(([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\README.md')) -replace '\s+', ' '), $x) | Should -BeTrue }
+  It 'has the three lines that make Tenko silent at its console as the screen has them' {
+    $l = @(Read-Words 'D4' | Where-Object { $_ -match '^ +sudo ' } | ForEach-Object { $_.Trim() }); $l.Count | Should -Be 3; $l | ForEach-Object { [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\README.md')).Contains($_) | Should -BeTrue -Because $_ } }
 }
 
 Describe 'The list for Tenko' {

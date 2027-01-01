@@ -759,7 +759,7 @@ describe("P11: after Prepare", () => {
     reports({ last: "2026-12-31T08:15:30Z" });
     await prepared();
     const next = screen.getByTestId("windows-next");
-    expect(next.textContent).toContain("Choose pins-preview.csv under Import, look at the preview and discard the upload. It must say 0 to update, but for devices that you have reserved in Tenko yourself since the last evening. Tenko cannot see here whether you have done this. To see this list again, choose the file again.");
+    expect(next.textContent).toContain("Choose pins-preview.csv under Import, look at the preview and discard the upload. It must say 0 to update, but for devices that you have reserved in Tenko yourself, at the same address with the same MAC address. Tenko cannot see here whether you have done this. To see this list again, choose the file again.");
     expect(within(next).getByRole("link").getAttribute("href")).toBe("/ipam/import");
     const heard = await screen.findByTestId("scope-heard");
     expect(within(heard).getByTestId("heard-last").textContent).toContain("through the relay agent 203.0.113.225");

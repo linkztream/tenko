@@ -15,7 +15,8 @@ runbook".
 - the pair was made with the partner's name. `Get-DhcpServerv4Failover` shows an address as
   *PartnerServer*: no step takes such a pair. Make it anew with the name first. Removing the
   pair deletes the scope on the other server: make the two equal first, and remove it on the
-  server that shall keep the scope;
+  server that shall keep the scope. Type there what only the other one has: replication deletes
+  that instead;
 - your account is an administrator of both, and **both servers have the same administrators**:
   whoever can change the script on one of them acts on the other through you;
 - the servers reach each other with PowerShell remoting and the administrative share `C$`.
@@ -24,27 +25,30 @@ It refuses an IPv6 or multicast scope that is on, a filter list that is on, and 
 is on and has an address range, a lease time or DNS settings of its own.
 
 **Words.** *T*: the addresses that Windows keeps out and only Tenko gives, to devices that are
-new. *Pin*: a reservation in Tenko of the address that a device has now. *Cards*: the network
-cards that the DHCP service answers on. With its cards off a server answers nobody.
+new. *Host*: a device in Tenko; what Windows calls a reservation is a host with its address.
+*Pin*: a host in Tenko that keeps the address that a device has now. *Cards*: the network cards
+that the DHCP service answers on. With its cards off a server answers nobody.
 
 ## Start
 
 1. On one of the two servers, at its console or by Remote Desktop, open the **Command Prompt
    as administrator**.
-2. Paste the **first line** from the notes of the Tenko release. It makes the folder
+2. Paste the **first line** from the notes of the Tenko release on GitHub. It makes the folder
    `C:\Program Files\TenkoMove`, fetches the script if it is not there, checks its SHA-256
-   and starts the guide.
-3. Every later start, on either server, is the **short line**, in the Command Prompt or in
-   Windows PowerShell, opened as administrator. It is also the way home:
+   and starts the guide. A server that does not reach GitHub: first copy `Move-Dhcp.ps1` of the
+   release into that folder.
+3. Every later start is the **short line**, in the Command Prompt or in Windows PowerShell, opened
+   as administrator: on the same server until `MOVE`, on either one after it. It is also the way
+   home:
 
    ```bat
    powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\TenkoMove\Move-Dhcp.ps1"
    ```
 
 **The first line says that the SHA-256 is another one:** another version is in the folder
-already. No move is open: `del "C:\Program Files\TenkoMove\Move-Dhcp.ps1"`, and paste the line
-again. A move is open: go on with the short line, but not when the guide sent you here because
-somebody else may write in the folder. Then delete the file and paste the line again anyway.
+already. If no move is open: `del "C:\Program Files\TenkoMove\Move-Dhcp.ps1"`, and paste the
+line again. If a move is open: go on with the short line, but not when the guide sent you here
+because somebody else may write in the folder. Then delete the file and paste the line again anyway.
 
 The guide finds the network, the partner and the free addresses in Windows. You type no value,
 only yes or no, and Enter alone changes nothing. Each step runs in a hidden window of its own,
@@ -52,11 +56,6 @@ so you can close the guide at any time: the step goes on, and the short line sho
 came. **Do not sign out while a step runs:** that ends it in its middle. The next start names
 the step and its last line, and goes on from what Windows says. The folder is written by
 administrators alone and holds a log, `log.txt`.
-
-**`<server> ANSWERS NOBODY, and no move is open`:** two steps ran at once, or somebody turned
-that server off. Tenko serves the network already: turn nothing on, or both serve. For a way
-home, give the newest folder `evening-home-<time>` the name `evening` on each server. Tenko does
-not serve: paste the lines that stand there, wait two minutes, and start the short line.
 
 ## Days before
 
@@ -74,38 +73,35 @@ for weeks. More about the points:
   device, after the evening's import. One of a vendor class: Tenko wants the text that the devices
   send as option 60, not Windows' name of the class. The DHCP console shows it as ASCII data:
   *IPv4*, *Define Vendor Classes*, *Edit*.
-- **Point 1 by hand, the network.** Make it with *Reverse zones* Off, or with
-  `tenko prefix create <network> --dns-reverse off` (from Tenko 0.0.20). Otherwise a Tenko that
-  holds DNS zones can make an empty reverse zone, and answer "no such name" for the reverse names
-  of the network. Tenko has the network already: run
-  `tenko prefix update <network> --dns-reverse off`, and then delete the empty reverse zone if
-  Tenko has made one. The setting alone does not take it away.
+- **Point 1 by hand, the network.** Set its *Reverse zones* to Off (before Tenko 0.0.20 *Edit*
+  alone has that), and delete the empty reverse zone if Tenko has made one. Else Tenko can answer
+  "no such name" for the reverse names of the network.
 - **Point 2 by hand, the options.** One that the server and the scope both have: the scope's
-  counts.
-- **Point 3, Tenko must hear the devices.** Tenko's machine has an address in the network:
+  counts. One with the word `reservation` or `class`: never on the scope, where every device gets
+  it. See the points above.
+- **Point 3, Tenko must hear the devices.** If Tenko's machine has an address in the network:
   mode `direct` in `[dhcp] listen` ([dhcp.md](../../../docs/dhcp.md), sections 10.2 and
-  10.4). It has none: let the router relay to Tenko *beside* the relay that Windows may use
+  10.4). If it has none: let the router relay to Tenko *beside* the relay that Windows may use
   today, and trust that relay in Tenko (section 9.8). Tenko answers nobody while the scope is
   off.
 - **Point 5, the preview.** Copy `pins-preview.csv` to another machine and open Tenko there,
-  not in a browser on the server. *Discard the upload* ends it. A row at *to update*: Tenko
-  knows that address or device already. You have reserved it there yourself since the last
-  evening: leave it. Else mend it now.
-- Turn off an alarm that watches the Windows DHCP servers. Tell your colleagues that from now
-  on nobody sets a DHCP server back to a backup.
+  not in a browser on the server. *Discard the upload* ends it. A row at *to update*: Tenko has
+  that address already. If you reserved it there yourself, for the same MAC address, leave
+  it. Else delete the host that has it (*IPAM*, *Addresses*), with *Also delete what it contains*,
+  and look at the preview again.
+- Turn off an alarm that watches the Windows DHCP servers, until you are home again. Tell your
+  colleagues that from now on nobody sets a DHCP server back to a backup.
 
 ### Reserving every device beforehand
 
-A way home reserves every device in Windows, and that takes its names out of DNS until it
-renews. The guide offers to do it some days before the move instead. Then going home takes no
-name away. The price is the same, at a time that you choose: each name is away until its device
-renews, half a lease at most.
+The guide offers this some days before the move, and says what it costs. Going home then takes no
+DNS name away.
 
 - **Every device must renew once before the evening.** The guide says before `MOVE` if a way
   home takes no name away. It does not say so while one device sleeps: only that one is at stake.
 - **Devices that came later:** start the short line again the day before, and answer `y`. Only
   they are added.
-- The guide was closed in its middle, or it says that fewer than all are reserved: start the short
+- If the guide was closed in its middle, or says that fewer than all are reserved: start the short
   line again. Windows refused a device, or a device has another address now.
 - **A Windows PC that is set not to register its own name** does not get it back. On the PC,
   `reg query HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters /v DisableDynamicUpdate`
@@ -118,16 +114,16 @@ renews, half a lease at most.
 Windows sends option 43 to every device. Tenko sends it only to a device that asks for it, or
 to a network boot client that gets a boot file. The guide shows a line `RAW OPTION 43`, often
 the address of a controller for access points: look at the request of one such device
-(`tcpdump -vni <card> udp port 67` on Tenko's machine). Its list of wanted options does not
+(`tcpdump -vni <card> udp port 67` on Tenko's machine). If its list of wanted options does not
 have 43: set the controller's address on the device itself before the evening.
 
 ### A policy that gives options
 
 The guide names a policy that gives some devices other options, such as a boot file for one kind
 of device. Tenko gives them what the whole network gets. Look at it in the DHCP console, under
-*Policies* of the server or of the scope: which devices, and which options? Nobody needs it: turn
-it off, and the guide does not name it any more. Somebody does: make a policy for those devices in
-Tenko, *DHCP*, *Policies*, after *Prepare*.
+*Policies* of the server or of the scope: which devices, and which options? If nobody needs it:
+turn it off, and the guide does not name it any more. If somebody does: make a policy for those
+devices in Tenko, *DHCP*, *Policies*, after *Prepare*.
 
 ## The evening
 
@@ -137,15 +133,21 @@ its address until its lease ends, for most of them hours, for a few half an hour
 ten minutes for the rest, and go home when Tenko does not serve after 30.
 
 1. **Import** `pins.csv` in Tenko, on another machine. The screen says where the file is, and `F`
-   opens its folder. A row at *to update* is a device that Tenko has under another host, such as
-   one that you have reserved there yourself: take the row out of the file and import again.
+   opens its folder. A row at *to update*: Tenko has that address already.
+   - If you reserved it there yourself, for the same MAC address: take the row out of the copy,
+     with Notepad (Excel can change the addresses), and import again. The list is then one shorter.
+   - Else delete the host that has it (*IPAM*, *Addresses*), with *Also delete what it contains*,
+     and import again. Left as it is, it keeps the address from the device that has it now.
+
+   Then set the options of single reservations, on their hosts.
 2. **Serve clients** on, on the scope's *Settings*.
-3. **Two devices**: their network off and on. Both must stand in Tenko's list of leases.
+3. **Two devices**: their network off and on. Both must stand in Tenko's list of leases. If one
+   is missing, try a third. If two are, go home.
 
 Then delete `pins.csv` from the other machine, for it lists your devices. Look at the list of
 leases the next day: every device that is awake is there.
 
-The guide does not say `WINDOWS IS SILENT`: do not import, and do what it says. When it can,
+If the guide does not say `WINDOWS IS SILENT`: do not import, and do what it says. When it can,
 it has turned Windows on again by itself.
 
 ## While Tenko serves
@@ -161,7 +163,7 @@ it has turned Windows on again by itself.
   notepad "\\<partner>\C$\Program Files\TenkoMove\also.csv"
   ```
 
-  Write with commas, and without a `01` before the hardware address:
+  Write with commas, and without a `01` before the MAC address:
 
   ```text
   address,client
@@ -175,8 +177,7 @@ it has turned Windows on again by itself.
 ### A server woke up
 
 The guide says that a server `ANSWERS DEVICES`, or `IS ON`, while a move is open. One that starts
-beside a silent partner answers nobody for about two minutes, and then it does. There are two
-reasons.
+beside a silent partner answers nobody for about two minutes, and then it does.
 
 - **You were on the way home,** and one server is home while the other is not: go on with `H`.
 - **A server serves by itself,** after a power cut or because somebody started it. On that
@@ -190,6 +191,15 @@ reasons.
   both. A new one can have an address outside T, which may belong to a device that sleeps:
   find it in `C:\Windows\System32\dhcp\DhcpSrvLog-<day>.log` on that server, a line that
   begins with 10, and turn its network off and on. Do not start the service to read leases.
+
+### ANSWERS NOBODY, and no move is open
+
+Two steps ran at once, or somebody turned that server off.
+
+- If Tenko serves the network already: turn nothing on, or both serve. For a way home, give the
+  newest folder `evening-home-<time>` the name `evening` on each server.
+- If Tenko does not serve: paste the lines that stand there, wait two minutes, and start the short
+  line.
 
 ## The way home
 
@@ -207,8 +217,10 @@ minute. Then try two devices.
   ```
 
   All of Tenko's networks stop. *Serve clients* is still on behind it: take it away on the page
-  before anybody types `tenko dhcp start`, or Tenko and Windows both serve. More in [dhcp.md](../../../docs/dhcp.md), section 17.6, "When
-  you cannot follow the order", point 1.
+  before anybody types `tenko dhcp start`, or Tenko and Windows both serve.
+- **No console, or the first two lines never do it:** turn Tenko's machine off. Start it again only
+  without its network cable (a virtual machine: with its network card disconnected), type the
+  three lines, and only then connect it.
 - **The names of devices go out of DNS** when the reservations are made, and come back when
   each device renews: after a minute, or after most of a lease. A second way home takes no
   name away, nor does one with every device reserved beforehand.
@@ -231,14 +243,15 @@ Start the short line on the one that lives and answer `y` to "Go home with <serv
 when the other has no power or is shown as answering nobody. The living server looks for its
 partner for about two minutes and answers nobody meanwhile. Then it serves alone.
 
-- **`MAY ANSWER NOBODY`, or not known that a server answers devices:** try two devices. They
-  get an address: all is well. They get none: restart the DHCP service, wait two minutes, try
-  again.
-  Still none, and Tenko works: stop the DHCP service on both servers with the line of "A server
-  woke up", rename the newest folder `evening-home-<time>` to `evening` on each server, and only
-  then tick *Serve clients* in Tenko again. The short line has the way home again. This last way
-  has not been tried as a whole. It is not for a move that never came to `WINDOWS IS SILENT`:
-  Tenko has no pins then.
+- **`NOT KNOWN THAT ANYBODY SERVES`, or `MAY ANSWER NOBODY`, also when both live:** try two
+  devices. If they get an address, all is well. If they get none: restart the DHCP service on each
+  server, wait two minutes, try again.
+  If they still get none, and Tenko works: stop the DHCP service on both servers with the line of
+  "A server woke up", rename the newest folder `evening-home-<time>` to `evening` on each server,
+  and only then tick *Serve clients* in Tenko again. After `tenko dhcp shutdown` type
+  `sudo /usr/local/sbin/tenko dhcp start` on its console, too. The short line has the way home
+  again. This last way has not been tried as a whole. It is not for a move that never came to
+  `WINDOWS IS SILENT`: Tenko has no pins then.
 - **The dead server is back:** it can serve by itself. Look at it first ("A server woke up").
   Then start the short line once more, with Tenko silent, and bring it home too.
 
@@ -246,9 +259,9 @@ partner for about two minutes and answers nobody meanwhile. Then it serves alone
 
 The cards of the named server did not come on, though its service runs.
 
-- **The other server serves:** stop the service of the silent one with the line of "A server
-  woke up". Else some devices wait for it.
-- **No other server serves:** leave the service on.
+- If the other server serves: stop the service of the silent one with the line of "A server woke
+  up". Else some devices wait for it.
+- If no other server serves: leave the service on.
 
 Mend the network card, then start the short line and go home once more.
 
@@ -256,10 +269,11 @@ Mend the network card, then start the short line and go home once more.
 
 The guide finds a folder `evening`, but no note in it that can be read.
 
-1. The other server's `C:\Program Files\TenkoMove\evening\note.json` can be read: copy it over
+1. If the other server's `C:\Program Files\TenkoMove\evening\note.json` can be read: copy it over
    the broken one, and start the short line.
-2. Neither can be read, **and Tenko has never served:** on each server start the service
-   and turn its cards on. Look printed the line for each card, and `log.txt` has it:
+2. If neither can be read and Tenko has served: leave Tenko serving, and turn nothing on.
+3. If neither can be read **and Tenko has never served:** on each server start the service and turn
+   its cards on, in an elevated PowerShell. `log.txt` has the line for each card, after `by hand`:
 
    ```powershell
    Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer
@@ -273,29 +287,35 @@ The guide finds a folder `evening`, but no note in it that can be read.
 Prepare and move again in the same way. Delete nothing in Tenko first: the pins are still
 right.
 
-- **`OLD PIN`** on the silent screen names hosts that must be deleted in Tenko before the
-  import, with *Also delete what it contains*. Else a device can go back to its old address.
-- Less than one lease time since Tenko last served: an address that has another device now is
-  still on lease in Tenko, and the new one gets an address of T, once.
-- Tenko lost its data meanwhile: wait one Tenko lease time first.
-- One of the two servers has been replaced since: move the old folders `evening-...` out of
+- **If you went home with `tenko dhcp shutdown`,** Tenko hears nobody until you start its DHCP.
+  Take *Serve clients* away on the page, and then type `sudo /usr/local/sbin/tenko dhcp start` on
+  its console.
+- **`OLD PIN`** on the silent screen names hosts that must be deleted in Tenko (*IPAM*, *Hosts*)
+  before the import, with *Also delete what it contains*. Else a device can go back to its old
+  address.
+- If less than one lease time has passed since Tenko last served: an address that has another
+  device now is still on lease in Tenko, and the new one gets an address of T, once.
+- If Tenko lost its data meanwhile: wait one Tenko lease time first.
+- If one of the two servers has been replaced since: move the old folders `evening-...` out of
   `C:\Program Files\TenkoMove` first, or the script looks for the old server.
 
 ## The end of the move
 
-When you are sure, and at the latest after four weeks or when most of T is in use. Use an
+When you are sure: at the earliest a week after the evening, for Windows writes a new time stamp on
+a PC's own name once a week, and at the latest after four weeks or when most of T is in use. Use an
 elevated PowerShell on a server with a DNS service.
 
-1. **Look at what would go.** For the forward and the reverse zone, 14 days being Windows'
-   standard:
+1. **Look at what will go.** For the forward and the reverse zone, the names that nobody has
+   renewed since the evening:
 
    ```powershell
-   Get-DnsServerResourceRecord -ZoneName <zone> | Where-Object { $_.Timestamp -and $_.Timestamp -lt (Get-Date).AddDays(-14) }
+   Get-DnsServerResourceRecord -ZoneName <zone> | Where-Object { $_.Timestamp -and $_.Timestamp -lt '<the day after the evening, as 2027-02-01>' }
    ```
 
-   Nobody has renewed the names that Windows' DHCP wrote since the evening. Make each name
-   that shall live again by hand: a name without a time stamp is never cleaned up.
-2. **Give every name a new period,** for both zones:
+   They go some weeks after step 3, those that Windows' DHCP wrote among them. Each name that shall
+   live: delete it, and make it again by hand. A name without a time stamp is never cleaned up.
+2. **Give every name a new period,** only in a zone where `Get-DnsServerZoneAging <zone>` says
+   `AgingEnabled : True`. In any other zone Windows cleans nothing, and these lines would begin it:
    `Set-DnsServerZoneAging -Name <zone> -Aging $false`, then the same line with `$true`. Windows
    warns that *aging was not enabled and hence the settings are ineffective*: harmless.
 3. **Last, the clean-up,** on each server that has `scavenging-before.xml`. Windows cleans
@@ -307,7 +327,7 @@ elevated PowerShell on a server with a DNS service.
    "Before: $($o.ScavengingInterval)"; Get-DnsServerScavenging
    ```
 
-   The two intervals are the same: `Remove-Item $f`. Else leave the file: nothing else knows the
+   If the two intervals are the same: `Remove-Item $f`. Else leave the file: nothing else knows the
    old setting.
 4. **Widen the pool in Tenko** to the rest of the Windows pool, less every other address that
    Windows keeps out. From now on the list on the servers is not enough for a way home: a new
@@ -319,7 +339,9 @@ home.
 
 ## Taking the preparations back
 
-No move is open, and T may be taken away (see "The way home"). In an elevated PowerShell:
+**Only when no move is open, and one Tenko lease time has passed since Tenko last served** (it
+never did: at once). Until then devices still have addresses of T, and Windows would give them to
+others. In an elevated PowerShell:
 
 ```powershell
 foreach ($s in '<server>', '<server>') { Remove-DhcpServerv4ExclusionRange -ComputerName $s -ScopeId <network> -StartRange <first of T> -EndRange <last of T> }

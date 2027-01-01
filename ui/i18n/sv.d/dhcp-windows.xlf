@@ -125,7 +125,7 @@
       </unit>
       <unit id="dhcp.windows.reason.binary">
         <notes><note category="description">Why an option is not carried over.</note></notes>
-        <segment><source>its value is raw data that the script could not read</source><target>värdet är rådata som skriptet inte kunde läsa</target></segment>
+        <segment><source>its value is raw data</source><target>värdet är rådata</target></segment>
       </unit>
       <unit id="dhcp.windows.reason.unknown">
         <notes><note category="description">Why an option is not carried over.</note></notes>
@@ -245,7 +245,7 @@
       </unit>
       <unit id="dhcp.windows.next_preview">
         <notes><note category="description">What is left to do: {import} is a link to the import page. pins-preview.csv is a file name.</note></notes>
-        <segment><source>Choose pins-preview.csv under {import}, look at the preview and discard the upload. It must say 0 to update, but for devices that you have reserved in Tenko yourself since the last evening. Tenko cannot see here whether you have done this. To see this list again, choose the file again.</source><target>Välj pins-preview.csv under {import}, titta på förhandsvisningen och kasta uppladdningen. Den ska säga 0 att uppdatera, utom för enheter som du själv har reserverat i Tenko sedan förra kvällen. Tenko kan inte se här om du har gjort det. Välj filen igen när du vill se listan på nytt.</target></segment>
+        <segment><source>Choose pins-preview.csv under {import}, look at the preview and discard the upload. It must say 0 to update, but for devices that you have reserved in Tenko yourself, at the same address with the same MAC address. Tenko cannot see here whether you have done this. To see this list again, choose the file again.</source><target>Välj pins-preview.csv under {import}, titta på förhandsvisningen och kasta uppladdningen. Den ska säga 0 att uppdatera, utom för enheter som du själv har reserverat i Tenko, på samma adress med samma MAC-adress. Tenko kan inte se här om du har gjort det. Välj filen igen när du vill se listan på nytt.</target></segment>
       </unit>
       <unit id="dhcp.windows.import">
         <notes><note category="description">The link to the import page.</note></notes>
