@@ -5725,8 +5725,10 @@ export type MessageKey =
   | "ipam.addresses.filter_terms"
   | "ipam.addresses.free"
   | "ipam.addresses.grid"
+  | "ipam.addresses.held"
   | "ipam.addresses.none"
   | "ipam.addresses.show_free"
+  | "ipam.addresses.unrecorded"
   | "ipam.adoption.clear"
   | "ipam.adoption.cleared"
   | "ipam.adoption.edit"
@@ -10102,6 +10104,8 @@ export interface MessageArgs {
   "ipam.addresses.count": { count: number };
   "ipam.addresses.free": { count: number };
   "ipam.addresses.grid": { cidr: string | number };
+  "ipam.addresses.held": { role: string };
+  "ipam.addresses.unrecorded": { count: number };
   "ipam.adoption.cleared": { prefix: string | number };
   "ipam.adoption.error.sightings": { max: string | number };
   "ipam.adoption.error.vendors_count": { max: string | number };
@@ -16548,8 +16552,10 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.addresses.filter_terms",
   "ipam.addresses.free",
   "ipam.addresses.grid",
+  "ipam.addresses.held",
   "ipam.addresses.none",
   "ipam.addresses.show_free",
+  "ipam.addresses.unrecorded",
   "ipam.adoption.clear",
   "ipam.adoption.cleared",
   "ipam.adoption.edit",

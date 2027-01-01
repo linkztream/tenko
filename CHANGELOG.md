@@ -34,6 +34,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The built-in recursion asks a name server that sends DNS cookies over TCP alone with one query again. Since 0.0.19 it asked such a server twice for every name, and those names took longer. Its UDP answers are used without a cookie, as before 0.0.19. The metric `tenko_dns_authority_queries_total` counts the answers without a due cookie as `no_cookie`.
 - When `tenko dhcp shutdown` or `tenko dns shutdown` has stopped a role on the server, the page of a scope, the lease list, the DHCP settings and the DNS settings say so, and with which command it starts again. Before, they said that the server did not have the role and told you to add it.
 
+### Fixed
+
+- The address list of a network called the addresses of its DHCP pool free, also those on lease. It now says which range holds them, and offers **Claim** outside the DHCP pools only. When Tenko could not read the ranges, and in the list of a supernet, it says that a pool can hold the addresses. **Worth a look:** fixed addresses that you took from this list and typed into a device.
+
 ## [0.0.19] - 2027-01-01
 
 ### Security

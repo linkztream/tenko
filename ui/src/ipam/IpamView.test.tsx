@@ -5,7 +5,7 @@ import { api } from "../api/client";
 import { ADDRESS_IDS, IPAM_IDS, ipamState } from "../api/mock/ipam/api";
 import { ipamRoutes } from "../api/mock/ipam/routes";
 import { recordEvent } from "../api/mock/db";
-import { hold, server } from "../api/mock/node";
+import { failing, hold, server } from "../api/mock/node";
 import { Problem } from "../api/mock/reply";
 import { listScopes } from "../dhcp/api";
 import type { Vrf } from "../api/types";
@@ -500,10 +500,12 @@ describe("the prefix pane", () => {
       "192.0.2.45",
       "192.0.2.58",
       "192.0.2.61",
+      "192.0.2.100",
+      "192.0.2.200",
       "192.0.2.251",
     ]);
     expect(rowOf("192.0.2.6").textContent).toContain("192.0.2.6 – 192.0.2.9");
-    expect(rowOf("192.0.2.6").textContent).toContain("4 free");
+    expect(rowOf("192.0.2.21").textContent).toContain("9 free");
     expect(rowOf("192.0.2.6").textContent).toContain("Claim 192.0.2.6");
     // The gap after the last address ends at the last usable address of the network.
     expect(rowOf("192.0.2.251").textContent).toContain("192.0.2.251 – 192.0.2.254");
@@ -517,7 +519,69 @@ describe("the prefix pane", () => {
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(addressRows()).toHaveLength(20);
     fireEvent.click(toggle);
-    await waitFor(() => expect(freeRows()).toHaveLength(8));
+    await waitFor(() => expect(freeRows()).toHaveLength(10));
+  });
+
+  /** What the rows without an address say, without the button. */
+  const gapWords = (): Record<string, string | undefined> => Object.fromEntries(freeRows().map((r) => [r.dataset.key ?? "", r.querySelector(".free-cell > .muted:last-of-type")?.textContent?.trim()]));
+
+  it("calls no address of a range free, and counts as free what next free can give", async () => {
+    await openNetwork("192.0.2.0/24");
+    // Nothing is recorded from .61 to .249: the DHCP pool from .100 to .199 lies in the middle of that.
+    expect(gapWords()).toEqual({
+      "192.0.2.6": "4 held by the infrastructure range",
+      "192.0.2.16": "4 held by the infrastructure range",
+      "192.0.2.21": "9 free",
+      "192.0.2.31": "10 free",
+      "192.0.2.45": "12 free",
+      "192.0.2.58": "2 free",
+      "192.0.2.61": "39 free",
+      "192.0.2.100": "100 held by the DHCP pool",
+      "192.0.2.200": "50 free",
+      "192.0.2.251": "4 free",
+    });
+    expect(rowOf("192.0.2.100").textContent).toContain("192.0.2.100 – 192.0.2.199");
+    expect(freeRows().filter((r) => !within(r).queryByTestId("claim-gap")).map((r) => r.dataset.key)).toEqual(["192.0.2.100"]);
+    // The same number as in the network's utilization, which next free goes by.
+    const tree = await api.get("/api/v1/prefixes/tree", { query: { vrf: IPAM_IDS.vrf.default } });
+    const free = Object.values(gapWords()).reduce((sum, words) => sum + Number(/^(\d+) free$/.exec(words ?? "")?.[1] ?? 0), 0);
+    expect(String(free)).toBe(tree.nodes.find((n) => n.id === IPAM_IDS.prefix.lan)?.utilization.free);
+  });
+
+  it("says that a pool can hold the addresses when the ranges could not be read, until they are", async () => {
+    const ranges = failing("/api/v1/prefixes/:id/ranges");
+    const { pane } = await openNetwork("192.0.2.0/24");
+    expect(gapWords()["192.0.2.61"]).toBe("189 not recorded; a DHCP pool can hold them");
+    expect(Object.values(gapWords()).filter((words) => words?.includes("free"))).toEqual([]);
+    expect(within(pane).getByTestId("error-notice")).toBeTruthy();
+    expect(within(pane).queryByTestId("address-map")).toBeNull();
+    ranges.over();
+    fireEvent.click(within(pane).getByTestId("ranges-retry"));
+    await waitFor(() => expect(gapWords()["192.0.2.100"]).toBe("100 held by the DHCP pool"));
+    expect(gapWords()["192.0.2.61"]).toBe("39 free");
+    expect(within(pane).queryByTestId("error-notice")).toBeNull();
+    expect(await within(pane).findByTestId("address-map")).toBeTruthy();
+  });
+
+  it("calls nothing free in the list of a supernet, which does not read the ranges of its networks", async () => {
+    renderIpam(paths.prefix("203.0.113.0/24"));
+    await paneOf("203.0.113.0/24");
+    fireEvent.click(tab("Addresses"));
+    await waitFor(() => expect(freeRows().length).toBeGreaterThan(0));
+    for (const words of Object.values(gapWords())) expect(words).toMatch(/^\d+ not recorded; a DHCP pool can hold (it|them)$/);
+  });
+
+  it("shows a pool that somebody else makes while the page is open", async () => {
+    const stop = bridgeMockEvents();
+    try {
+      await openNetwork("192.0.2.0/24");
+      expect(gapWords()["192.0.2.200"]).toBe("50 free");
+      await api.post("/api/v1/prefixes/{id}/ranges", { path: { id: IPAM_IDS.prefix.lan }, body: { first: "192.0.2.200", last: "192.0.2.209", role: "dhcp_pool" } });
+      await waitFor(() => expect(gapWords()["192.0.2.200"]).toBe("10 held by the DHCP pool"));
+      expect(gapWords()["192.0.2.210"]).toBe("40 free");
+    } finally {
+      stop();
+    }
   });
 
   it("asks the server for the free gaps and the hosts only while the toggle is on", async () => {
@@ -578,7 +642,7 @@ describe("the prefix pane", () => {
     fireEvent.input(filter, { target: { value: "no such host" } });
     expect(await screen.findByText("No rows match the filter.")).toBeTruthy();
     fireEvent.input(filter, { target: { value: "" } });
-    await waitFor(() => expect(gridRows()).toHaveLength(28));
+    await waitFor(() => expect(gridRows()).toHaveLength(30));
   });
 
   it("opens an address with a double click", async () => {

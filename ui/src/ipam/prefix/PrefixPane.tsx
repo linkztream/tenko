@@ -13,7 +13,7 @@ import type { components } from "../../api/generated/schema";
 import { createLiveQuery, kept } from "../../api/live";
 import { fetchAll } from "../../api/paginate";
 import { ApiError, isApiError } from "../../api/problem";
-import type { Address, AddressRow, Prefix, Range, Site, TreeNode, TreeResponse, Vrf } from "../../api/types";
+import type { Address, AddressRow, Prefix, Range, RangeRole, Site, TreeNode, TreeResponse, Vrf } from "../../api/types";
 import { currentInView } from "../../components/currentInView";
 import type { MapFinding } from "../../components/addressMapCells";
 import { PageHeader } from "../../components/PageHeader";
@@ -23,6 +23,7 @@ import { session } from "../../auth/session";
 import { Addr } from "../../components/Addr";
 import { Icon } from "../../components/Icon";
 import { Kbd } from "../../components/Kbd";
+import { ReadAgain } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { ActionBar, ActionButton } from "../../grid/ActionBar";
 import { Count, DeletedTag, StatusBadge, Tags } from "../../grid/cells";
@@ -48,6 +49,7 @@ import { AddressMapPanel } from "./AddressMapPanel";
 import { ChildrenTable } from "./ChildrenTable";
 import { ChangesPanel, DhcpPanel, FindingsPanel } from "./PrefixPanels";
 import { UsageMeter } from "./UsageMeter";
+import { cutAtRanges, type PaneRow } from "./freeGaps";
 import { NextFreeAddressDialog, NextFreePrefixDialog } from "./NextFreeDialogs";
 import { PrefixForm } from "./PrefixForm";
 import { delegationWords } from "./delegation";
@@ -133,11 +135,18 @@ export function PrefixPane(props: PrefixPaneProps) {
   // ---------------------------------------------------------------------------
   // Ranges (for the summary facts, the next free dialog and the ranges tab)
 
-  const [rangesRead, { refetch: loadRanges }] = createResource(
-    () => isNetwork() && `${props.prefix.id}@${props.prefix.meta.revision}`,
-    async () => (await fetchAll<Range>("/api/v1/prefixes/{id}/ranges", { path: { id: props.prefix.id } })).items,
-  );
-  const rangesKept = kept(rangesRead);
+  const rangesLive = createLiveQuery<Range[] | undefined>({
+    topics: ["ipam"],
+    relevant: (e) => [...e.objects, ...e.deleted].some((o) => o.kind === "range"),
+    fetch: async (signal) => {
+      if (!isNetwork()) return { value: undefined };
+      const all = await fetchAll<Range>("/api/v1/prefixes/{id}/ranges", { path: { id: props.prefix.id }, signal });
+      return { value: all.items, revision: all.revision as number };
+    },
+  });
+  createEffect(on(() => props.prefix.meta.revision, () => rangesLive.refetch(), { defer: true }));
+  const rangesRead = rangesLive.value;
+  const rangesKept = kept(rangesLive);
   const ranges = () => rangesKept() ?? [];
 
   // ---------------------------------------------------------------------------
@@ -155,17 +164,23 @@ export function PrefixPane(props: PrefixPaneProps) {
     topics: ["ipam"],
     relevant: (e) => [...e.objects, ...e.deleted].some((o) => o.kind === "address" || o.kind === "interface" || o.kind === "host"),
   });
-  const rows = createMemo(() => {
+  const rows = createMemo((): PaneRow[] => {
     const q = text().trim().toLowerCase();
-    if (!q) return source.rows();
+    if (!q) return cutAtRanges(source.rows(), ranges());
     return source.rows().filter((r) => {
       if (r.type === "free") return false;
       const a = r.data;
       return a.ip.includes(q) || (a.dns_name ?? "").toLowerCase().includes(q) || (a.meta.description ?? "").toLowerCase().includes(q);
     });
   });
+  /** What a gap is. Only the ranges tell that it is free, and a supernet does not read those of its networks. */
+  const gapWords = (gap: { size: string; held?: RangeRole }) => {
+    const count = Number(gap.size) || 0;
+    if (gap.held) return t("ipam.addresses.held", { role: gap.held });
+    return isNetwork() && rangesKept() && !rangesRead.error ? t("ipam.addresses.free", { count }) : t("ipam.addresses.unrecorded", { count });
+  };
   /** The address rows shown, without the free gaps: the "recorded" figure of the summary. */
-  const recordedShown = () => (scopes.settled() ? rows() : []).filter((r) => r.type === "address").length;
+  const recordedShown = () => (settled() ? rows() : []).filter((r) => r.type === "address").length;
   const selectable = (r: PrefixRow) => r.type === "address" && !r.data.meta.deleted;
   const selection = createGridSelection(rows, addressRowId, selectable);
   const columns = addressColumns<PrefixRow>(rowAddress, { prefixLength: untrack(length), mayWrite: mayWriteAddress });
@@ -228,6 +243,8 @@ export function PrefixPane(props: PrefixPaneProps) {
   };
 
   const scopes = createScopeIndex();
+  /** Whether the rows have their final shape: the scopes decide their menus, the ranges cut the gaps. Once true it stays. */
+  const settled = createMemo<boolean>((was) => was || (scopes.settled() && !rangesRead.loading), false);
   const rowActions: RowAction<PrefixRow>[] = [
     { id: "open", label: () => t("ipam.do.open"), run: (r) => r.type === "address" && navigate(paths.address(r.data.ip)) },
     {
@@ -487,7 +504,9 @@ export function PrefixPane(props: PrefixPaneProps) {
       <div class="prefix-tabpanel" id="prefix-tabpanel" role="tabpanel" aria-labelledby={`prefix-tab-${tab()}`}>
         <Switch>
           <Match when={tab() === "addresses"}>
-            <Show when={isNetwork()}>
+            <ReadAgain error={rangesRead.error} busy={rangesRead.loading} testid="ranges-retry" onRetry={rangesLive.refetch} />
+            {/* Without the ranges the map would draw the pool as free. */}
+            <Show when={isNetwork() && rangesKept()}>
               <AddressMapPanel
                 prefixId={props.prefix.id}
                 cidr={props.prefix.cidr}
@@ -515,7 +534,7 @@ export function PrefixPane(props: PrefixPaneProps) {
               label={t("ipam.addresses.grid", { cidr: props.prefix.cidr })}
               columns={columns}
               columnState={columnState}
-              rows={scopes.settled() ? rows() : []}
+              rows={settled() ? rows() : []}
               count={{
                 value: recordedShown(),
                 noun: t("ipam.addresses.count", { count: recordedShown() }),
@@ -537,9 +556,9 @@ export function PrefixPane(props: PrefixPaneProps) {
                     </Show>
                     <span class="muted">
                       {" "}
-                      <Count value={r.data.size} /> {t("ipam.addresses.free", { count: Number(r.data.size) || 0 })}
+                      <Count value={r.data.size} /> {gapWords(r.data)}
                     </span>
-                    <Show when={!deleted() && mayClaim()}>
+                    <Show when={!deleted() && mayClaim() && !r.data.held?.startsWith("dhcp_")}>
                       <button
                         type="button"
                         class="btn sm ghost"
@@ -553,8 +572,8 @@ export function PrefixPane(props: PrefixPaneProps) {
                   </span>
                 ) : null
               }
-              loading={source.loading() || !scopes.settled()}
-              initial={source.initial() || !scopes.settled()}
+              loading={source.loading() || !settled()}
+              initial={source.initial() || !settled()}
               hasMore={source.hasMore()}
               onLoadMore={source.loadMore}
               error={source.error()}
@@ -650,7 +669,7 @@ export function PrefixPane(props: PrefixPaneProps) {
               loading={rangesRead.loading}
               initial={!rangesKept()}
               error={rangesRead.error}
-              onRetry={() => void loadRanges()}
+              onRetry={rangesLive.refetch}
               rowId={(r) => r.id}
               rowKey={(r) => `${r.first}-${r.last}`}
               onOpen={(r) => may.inPrefix(r.prefix) && setDialog({ kind: "range", range: r })}
@@ -740,7 +759,7 @@ export function PrefixPane(props: PrefixPaneProps) {
             onClose={() => setDialog(null)}
             onDone={() => {
               setDialog(null);
-              void loadRanges();
+              rangesLive.refetch();
               props.onChanged();
             }}
           />
@@ -758,7 +777,7 @@ export function PrefixPane(props: PrefixPaneProps) {
                 onClose={() => setDialog(null)}
                 onDone={() => {
                   setDialog(null);
-                  void loadRanges();
+                  rangesLive.refetch();
                   props.onChanged();
                 }}
               />
