@@ -67,7 +67,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tenko_core::{Action, CodedError, NodeId, ObjectKind, ObjectRef, Revision, error::codes};
 use tenko_scan::{
-    config::ScanConfig,
+    config::{ScanConfig, SnmpDevice},
     control::{
         ScanControl,
         model::{
@@ -208,9 +208,9 @@ async fn get_scan_config(
 
 /// Replaces the scan configuration of a probe. The body is the `[scan]` section as JSON;
 /// SNMP devices name operator secrets of the vault (`auth_secret`, `privacy_secret`) and
-/// never passwords. A secret that the stored configuration does not name needs the right to
-/// reveal and to update it, so a token cannot add one. The probe receives the configuration
-/// within seconds and applies it atomically.
+/// never passwords. A device that the stored configuration does not hold as it stands needs the
+/// right to reveal and to update the secrets that it names, so a token neither adds nor changes
+/// one. The probe receives the configuration within seconds and applies it atomically.
 #[utoipa::path(
     put,
     path = "/nodes/{id}/scan-config",
@@ -226,7 +226,7 @@ async fn get_scan_config(
         (status = 200, description = "The stored configuration, with `ETag`", body = ProbeConfigView),
         (status = 400, description = "The body is not valid JSON or a header is malformed", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "Not allowed to change nodes, or to reveal and update a secret that the stored configuration does not name (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Not allowed to change nodes, or to reveal and update the secrets of a new or changed SNMP device (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such node (`cluster.node.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The node does not have the role probe (`node.config.not_a_probe`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The configuration changed since it was read (`node.config.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
@@ -246,12 +246,13 @@ async fn update_scan_config(
     let id = parse_node(&id)?;
     app.authorize(&cx.principal, Action::Update, &ObjectRef::node(id))?;
     let mut expect = if_match(&headers)?;
-    let mut secrets = config.secrets();
-    if !secrets.is_empty() {
+    if !config.secrets().is_empty() {
         let stored = control.config(id).await.map_err(failed)?;
-        let held = stored.config.secrets();
-        secrets.retain(|secret| !held.contains(secret));
-        app.authorize_secrets(&cx.principal, secrets)?;
+        // Another address, port or user takes the secret of a stored device elsewhere.
+        let held = &stored.config.snmp.devices;
+        let devices = config.snmp.devices.iter();
+        let changed = devices.filter(|device| !held.contains(device));
+        app.authorize_secrets(&cx.principal, changed.flat_map(SnmpDevice::secrets))?;
         // The write rests on the configuration that was compared.
         expect = expect.or(stored.revision.map(Revision));
     }

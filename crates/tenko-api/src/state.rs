@@ -271,7 +271,7 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// The first denial, which names the action and the secret.
+    /// The first denial, which names the action and the secret, and says who may.
     pub(crate) fn authorize_secrets(
         &self,
         principal: &Principal,
@@ -279,8 +279,16 @@ impl AppState {
     ) -> Result<(), ApiError> {
         for secret in secrets {
             let object = ObjectRef::from(secret);
-            self.authorize(principal, Action::Reveal, &object)?;
-            self.authorize(principal, Action::Update, &object)?;
+            for action in [Action::Reveal, Action::Update] {
+                self.authorize(principal, action, &object)
+                    .map_err(|denied| {
+                        let mut error = denied.coded_error().clone();
+                        error.detail.push_str(
+                            "; only a signed-in administrator puts a secret to use, never an API token",
+                        );
+                        ApiError::from_coded_error(error)
+                    })?;
+            }
         }
         Ok(())
     }

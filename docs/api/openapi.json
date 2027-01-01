@@ -29934,7 +29934,7 @@
             }
           },
           "403": {
-            "description": "Not allowed to change nodes, or to reveal and update a secret that the stored configuration does not name (`auth.forbidden`)",
+            "description": "Not allowed to change nodes, or to reveal and update the secrets of a new or changed SNMP device (`auth.forbidden`)",
             "content": {
               "application/problem+json": {
                 "schema": {

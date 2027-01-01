@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 use tenko_auth::settings::Profile;
 use tenko_cluster::model::{CertificateRef, NodeRecord, ProtocolState, tables::NODES};
 use tenko_core::{
-    Authenticator, NodeId, RequestCtx, Role, SystemComponent, Timestamp, secret::SecretRef,
+    Authenticator, NodeId, Principal, RequestCtx, Role, SystemComponent, Timestamp,
+    secret::SecretRef,
 };
 use tenko_jobs::{EngineConfig, JobEngine};
-use tenko_scan::control::ScanControl;
-use tenko_store::{MemStore, Store, WriteBatch};
+use tenko_scan::control::{ScanControl, model::tables::PROBE_CONFIG};
+use tenko_store::{MemStore, ReadConsistency, ReadViewExt as _, Store, WriteBatch};
 use tenko_vault::{
     MemVault, SecretBytes, SecretPurpose, SecretSpec, Vault, operator::OPERATOR_PURPOSE,
 };
@@ -31,6 +32,7 @@ use crate::{
         auth::testkit::{Credential, request, send_to},
         secrets::tests::Harness,
         tenancy::testkit::{Policy, Reply},
+        tests::zones::Between,
     },
     state::AppState,
 };
@@ -519,21 +521,19 @@ async fn without_the_scan_control_every_endpoint_is_a_stub() {
     }
 }
 
-/// The scan routes of this controller's own probe behind real accounts, sessions and tokens.
-async fn signed_in() -> (Harness, Router) {
-    let h = Harness::new(Profile::Home).await;
-    let store = h.env.store.clone() as Arc<dyn Store>;
+/// The scan routes of this controller's own probe behind the accounts, sessions and tokens of
+/// `h`, with the scan control over `store`.
+fn signed_in(h: &Harness, store: Arc<dyn Store>) -> Router {
     let control = ScanControl::new(
         Arc::clone(&store),
-        &JobEngine::new(Arc::clone(&store), EngineConfig::default()),
+        &JobEngine::new(h.env.store.clone(), EngineConfig::default()),
         Some(h.env.vault.clone() as Arc<dyn Vault>),
         Some(NodeId(LOCAL)),
     );
     let mut state = AppState::new(store);
     state.auth = Some(h.env.service.clone() as Arc<dyn Authenticator>);
     state.authorizer = Some(h.env.service.authorizer());
-    let router = Api::router(state, &control);
-    (h, router)
+    Api::router(state, &control)
 }
 
 /// A configuration that polls 192.0.2.`last` with each of these secrets.
@@ -548,13 +548,14 @@ fn polls(prefix: &str, secrets: &[(u8, &str)]) -> Value {
     json!({ "prefixes": [prefix], "snmp": { "enabled": true, "devices": devices } })
 }
 
-/// A secret that the stored configuration does not name goes to the probe only from who may
-/// reveal and manage it: an administrator's session, never a token of the administrator
-/// (`docs/secrets.md`, section 2). Who could save the configuration still saves it with the
-/// secrets that it holds.
+/// A device that the stored configuration does not hold as it stands gets its secrets only from
+/// who may reveal and manage them: an administrator's session, never a token of the
+/// administrator (`docs/secrets.md`, section 6). Who could save the configuration still saves
+/// it while the devices with secrets are as they were.
 #[tokio::test]
-async fn a_configuration_names_a_new_secret_only_from_who_may_reveal_it() {
-    let (h, router) = signed_in().await;
+async fn a_configuration_sends_a_secret_to_a_device_only_from_who_may_reveal_it() {
+    let h = Harness::new(Profile::Home).await;
+    let router = signed_in(&h, h.env.store.clone());
     let first = h.create_secret("switch one", "monitor", "example-1").await;
     let second = h.create_secret("switch two", "monitor", "example-2").await;
     let token = h.personal_token().await;
@@ -567,6 +568,8 @@ async fn a_configuration_names_a_new_secret_only_from_who_may_reveal_it() {
         let refused = put(token, body).await;
         refused.assert_problem(403, "auth.forbidden");
         assert_eq!(refused.body["params"]["kind"], "secret", "{}", refused.body);
+        let detail = refused.body["detail"].as_str().expect("a detail");
+        assert!(detail.contains("never an API token"), "{detail}");
     };
     put(token, polls("192.0.2.0/24", &[]))
         .await
@@ -587,9 +590,69 @@ async fn a_configuration_names_a_new_secret_only_from_who_may_reveal_it() {
     same.assert_status(200);
     assert_eq!(same.body["config"]["prefixes"][0], "198.51.100.0/24");
     refuses(polls("198.51.100.0/24", &[(2, &first), (3, &second)])).await;
+    // The same secret, sent to another device or used in another way.
+    for (member, value) in [
+        ("address", json!("198.51.100.9")),
+        ("port", json!(1161)),
+        ("user", json!("other")),
+        ("auth", json!("sha1")),
+        ("auth_secret", json!(second)),
+        ("privacy_secret", json!(first)),
+    ] {
+        let mut changed = polls("192.0.2.0/24", &[(2, &first)]);
+        changed["snmp"]["devices"][0][member] = value;
+        refuses(changed).await;
+    }
+    let both = polls("192.0.2.0/24", &[(2, &first), (3, &second)]);
+    put(admin, both).await.assert_status(200);
+    // The devices in another order, one of them gone, and one more that has no secret.
+    let mut fewer = polls("192.0.2.0/24", &[(3, &second), (2, &first)]);
+    put(token, fewer.clone()).await.assert_status(200);
+    fewer["snmp"]["devices"][0] = json!({ "address": "192.0.2.4", "user": "monitor" });
+    put(token, fewer).await.assert_status(200);
     // A secret that left the configuration is a new one again.
     put(token, polls("192.0.2.0/24", &[]))
         .await
         .assert_status(200);
     refuses(polls("192.0.2.0/24", &[(2, &first)])).await;
+}
+
+/// The write rests on the configuration that was compared: a device that an administrator takes
+/// away meanwhile does not come back by a token's save.
+#[tokio::test]
+async fn a_configuration_that_changed_after_the_check_is_not_written() {
+    let h = Harness::new(Profile::Home).await;
+    let store = Arc::new(Between {
+        inner: h.env.store.clone(),
+        change: std::sync::Mutex::new(None),
+    });
+    let router = signed_in(&h, store.clone());
+    let secret = h.create_secret("switch one", "monitor", "example-1").await;
+    let token = h.personal_token().await;
+    let (token, admin) = (Credential::Bearer(&token), Credential::Cookie(&h.admin));
+    let put = async |by: Credential<'_>, body: Value| {
+        let request = request("PUT", "/nodes/1/scan-config", by, Some(&body), &[]);
+        send_to(router.clone(), request).await
+    };
+    let stored = async || {
+        let view = h.env.store.read(ReadConsistency::Local).await;
+        let row = view.expect("a view").get_typed(&PROBE_CONFIG, &LOCAL);
+        row.expect("the row").expect("a configuration").0
+    };
+    put(admin, polls("192.0.2.0/24", &[]))
+        .await
+        .assert_status(200);
+    let without = stored().await;
+    let with = polls("192.0.2.0/24", &[(2, &secret)]);
+    put(admin, with.clone()).await.assert_status(200);
+
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch
+        .put_typed(&PROBE_CONFIG, &LOCAL, &without)
+        .expect("encode");
+    *store.change.lock().expect("the change") = Some((1, batch));
+    put(token, with)
+        .await
+        .assert_problem(412, "node.config.revision_mismatch");
+    assert_eq!(stored().await, without);
 }
