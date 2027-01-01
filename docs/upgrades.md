@@ -1716,13 +1716,14 @@ the marker with the format the previous binary writes:
 
 ```
 setsid -w runuser -u tenko -- head -n 1 /var/lib/tenko/store/format </dev/null
-setsid -w runuser -u tenko -- /var/lib/tenko/updates/0.1.0/tenko upgrade format </dev/null
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- /var/lib/tenko/updates/0.1.0/tenko upgrade format </dev/null
 ```
 
 Both run as the service account: the first reads the marker in its directory, the second
-runs the previous version, which belongs to that account, (root does not run a binary of the layout, and the binary
-refuses it). On Windows, ask the format with the previous release file you kept, which
-belongs to Administrators.
+runs the previous version, which belongs to that account and so gets nothing of root's
+environment (`env -i`). Root does not run a binary of the layout, and the binary refuses
+it. On Windows, ask the format with the previous release file you kept, which belongs to
+Administrators.
 
 The marker line is `tenko-data-format N`. The log of the new version has the line
 `migrated from format` and the directory `upgrade-backups` holds a copy named
