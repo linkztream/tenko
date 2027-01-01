@@ -20,6 +20,10 @@ Describe 'A4 and L2: read in the file' {
   It 'A4 Windows itself refuses a window that is not elevated, and PowerShell 7' { $ast.ScriptRequirements.IsElevationRequired | Should -BeTrue; $ast.ScriptRequirements.RequiredPSEditions | Should -Be 'Desktop'; "$($ast.ScriptRequirements.RequiredPSVersion)" | Should -Be '5.1' }
   It 'the released file is ASCII with CRLF line ends' {
     $b = [IO.File]::ReadAllBytes($Source); @($b | Where-Object { $_ -gt 126 }).Count | Should -Be 0; $x = [Text.Encoding]::ASCII.GetString($b); [regex]::Matches($x, "(?<!`r)`n").Count | Should -Be 0 -Because 'every line ends with CRLF' }
+  # Measured: a console without UTF-8 writes U+25D9 as a line feed, U+266A as a return and U+2190 as an escape, and the guide reads a step's words in that form
+  It 'a text that Get-Clear has passed is one line, and moves nothing on the screen, in code page <_>' -ForEach @([Text.Encoding]::GetEncodings().CodePage | Where-Object { $_ -in 437..869 + 874, 932, 936, 949, 950, 1258 -and $_ -ne 500 }) {
+    . ([scriptblock]::Create($ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-Clear' }, $true).Extent.Text)); $all = -join [char[]](@(0..0xD7FF) + @(0xE000..0xFFFF))
+    $b = [Text.Encoding]::GetEncoding($_).GetBytes((Get-Clear $all)); @(8, 10, 11, 12, 13, 27 | Where-Object { [array]::IndexOf($b, [byte]$_) -ge 0 }) | Should -BeNullOrEmpty; Get-Clear 'Kontor #2 (A-B)' | Should -BeExactly 'Kontor #2 (A-B)' }
   It 'L2 no command and no type in the file reaches out to the network' {
     $c = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })
     @($c | Where-Object { $_ -match '^(Invoke-(WebRequest|RestMethod|Expression)|iwr|irm|iex|curl|wget|Start-BitsTransfer|bitsadmin|certutil|Send-MailMessage|Resolve-DnsName|nslookup|Test-NetConnection|net\.exe|sc\.exe|ssh|scp)(\.exe)?$' }) | Should -BeNullOrEmpty
@@ -39,6 +43,7 @@ Describe 'The page' {
     @{ what = 'how it comes back before a second evening'; x = 'went home with `tenko dhcp shutdown`[^.]*\. Take \*Serve clients\* away on the page, and then type `sudo /usr/local/sbin/tenko dhcp start`' }
     @{ what = 'when Windows may give T to others again'; x = '\*\*Only when no move is open, and one Tenko lease time has passed since Tenko last served\*\*' }
     @{ what = 'where a card with an unusual name is turned on, when the guide turns on a server'; x = 'paste the lines that stand there [^-]*a card with an unusual name is turned on in the DHCP console, \*Add/Remove Bindings\* of the server' }
+    @{ what = 'which cards those are'; x = 'The cards that were on stand after `cards on` in `log.txt` of the server where the guide was started before, and after `cards` in the newest `evening\*\\note\.json`' }
     @{ what = 'and when nothing else works'; x = 'after `by hand`\. A card with an unusual name has none: turn it on in the DHCP console, \*Add/Remove Bindings\* of the server' }
     @{ what = 'that a DNS suffix in a policy stops the move'; x = 'a lease time or DNS settings \(a suffix counts\) of its own' }
     @{ what = 'to begin no clean-up in a zone that had none'; x = 'Steps 1 and 2 are only for a zone, forward or reverse, where `Get-DnsServerZoneAging <zone>` says `AgingEnabled : True`' }

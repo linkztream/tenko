@@ -1,5 +1,5 @@
 {
-  "about": "Digests of the proven steps, made with Shape.ps1. Get-Shape says what each one covers. The four that read the DHCP policies, the three that know what also.csv may not name (Get-Taken, Get-Also, Start-Silence) and the six that write a card's name (Get-Clear, Get-CardLine, Set-Card, Show-Look, Start-Silence, Complete-Back) are of 2027-01-01, every other of the script that the lab proved first.",
+  "about": "Digests of the proven steps, made with Shape.ps1. Get-Shape says what each one covers. The four that read the DHCP policies, the three that know what also.csv may not name (Get-Taken, Get-Also, Start-Silence), the six that write a card's name (Get-Clear, Get-CardLine, Set-Card, Show-Look, Start-Silence, Complete-Back) and the end, where Look's words pass Get-Clear, are of 2027-01-01, every other of the script that the lab proved first.",
   "param": "08b003db3a94d97a8a2bff6e66bc007daee1e52f47b97193818e3c9f5dc1657e",
   "statements": [
     "10b1c60230c21545143f30e7aa7b98eaf67642a0375a0e2f99213592cd38b0eb",
@@ -14,8 +14,8 @@
     "At": "f1b8bb4a41298e30c0a0f91c9fa49b91f676b900fc6a371b5c03b676db5ba0c3",
     "Now": "0eb5eb4c78a223744ec60879caa6f4abe297cd57119e00383fd481f8ffd384f9",
     "Group-On": "74ec23f3c1f44c81a3fea645c20eb3d4e3f33f7902d1589aa973699d73fff015",
-    "Get-Clear": "e31aa5964e53590e5a76e5bbdf2b07b99099062176f71aa74cca4eeb3730a6a9",
-    "Get-CardLine": "ed94e9197ba743d207f292fa895d9865b8a43250d6481b77a1fbeb11e675bcc6",
+    "Get-Clear": "8158be100ea13d8346e0bce5ada8f6223efc1d7930ec4495deab097c099b33a0",
+    "Get-CardLine": "fba54ec63f802e15b8085de0f47c0492444691c425ec4bfc5ea9577f1f8939b8",
     "Get-Card": "df6776561df5816dcf4e06bb86d655bcda99098bbc459216c432a9bc6cf9d923",
     "Set-Card": "31e67ee99187f9ecbe1cd3f93a337105896a123682ab48030bf2a256d6b89e23",
     "On-Server": "02b4a34f9eb7b48afbdd4b0ced781bd2640810108e25f1dfa369c57ca15cda15",
@@ -34,7 +34,7 @@
     "Assert-Forward": "ed3c515fa76da1d0262b2dd50cc47eed8fdcfadf0762061258b3b3632318cf50",
     "Get-State": "23d2975322cc53060dacd93611f1d9971f0c0d65a139339aecc8886ebd671321",
     "Wait-Pair": "104b65c09af7355b108fabb7a18440419ffa33b46cd9ae5dcb1a659d588b7119",
-    "Get-Policy": "a65ad1d29f90f016fc36a8d20a40f4fa281612671981ed694b67913b8ffa5b3b",
+    "Get-Policy": "183c65b4b812414e24cd169489b18f30f8cb435663feb1f3d735135e6158d2c6",
     "Show-Policy": "aa24d8e8c951f30026d6385eb3f01c813e4dbf5eca4e1c47c0a50d2409d26504",
     "Get-Unfit": "1eacbcb65e6901c59e95333d976d8e000a9ec6323d2db78613d9ea94a1b37033",
     "Get-Row": "f0821ca88df4310473322237c23dc2956a723022e40f03f9191415e661d34685",
@@ -42,7 +42,7 @@
     "Show-Left": "0a2de7f4f609266c33c7b8ee150742ed99a6eec40e31edda34ea4f870f2d6f42",
     "Export-Pin": "b3dabed1b879fd06e044c1c5db557e195cb77fbdbd3be4ddefa15d47244344c3",
     "Get-Option": "7ac3ac2bf892513201b3e7d299e3a9ca03abfd57cb12d131a7bb082401e53864",
-    "Show-Look": "375e0fae2ec058deecb15a967a1b57ddd4377b25fd5630b6279782b4a062fcce",
+    "Show-Look": "fd28dd4edbfa91e74e7dcacabd862fbba16507bcadab485aa75af368be2994be",
     "Get-Used": "75e90823b32bb8f97a935bae37ab39678002136f1fabdc5b59b1127076448489",
     "Get-Answering": "3f8eaccfe4802f96c017027e7b96c2ee4de83692d469297d4ab7f598b01316ef",
     "Add-Fence": "522bdd1317371c3a813472dbae7676a4cf813ff94584ef540c560a5bfd5642d3",
@@ -57,5 +57,5 @@
     "Add-Back": "ee03f38222ded67397db0d384f8e3e121cb96cf7413ec60a26ef898b2d0179f0",
     "Complete-Back": "d98318a683eef464eb7dc3465c6f2dacf40061f385f4a56b66ec1a9855a9b1c3"
   },
-  "end": "7ea65436fbe0ca71566decbe34bb6004b0e5b3ed7eb3f47b505366a17f65ae4a"
+  "end": "130df5454a819ecbab9f2cf30c95f7b831ba4e59244e508ac9e1c4b6a0d7928f"
 }

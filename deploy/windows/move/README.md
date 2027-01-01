@@ -201,8 +201,9 @@ Two steps ran at once, or somebody turned that server off.
 - If Tenko serves the network already: turn nothing on, or both serve. For a way home, give the
   newest folder `evening-home-<time>` the name `evening` on each server.
 - If Tenko does not serve: paste the lines that stand there (a card with an unusual name is turned
-  on in the DHCP console, *Add/Remove Bindings* of the server; the cards that were on at the last
-  Look stand in `log.txt`, after `cards on`), wait two minutes, and start the short line.
+  on in the DHCP console, *Add/Remove Bindings* of the server), wait two minutes, and start the
+  short line. The cards that were on stand after `cards on` in `log.txt` of the server where the
+  guide was started before, and after `cards` in the newest `evening*\note.json`.
 
 ## The way home
 

@@ -35,9 +35,9 @@ function Now { Get-Date -Format HH:mm:ss }
 function Group-On($rows, $key) { $h = [ordered]@{}; foreach ($r in $rows) { $k = "$($r.$key)"; if (-not $h.Contains($k)) { $h[$k] = [Collections.ArrayList]@() }; $null = $h[$k].Add($r) }; $h }      # Group-Object is slow at 2,000
 
 # ---- what a server says
-function Get-Clear($name) { "$name" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD]', ' ' }      # a name of Windows as it is shown: on one line
+function Get-Clear($text) { "$text" -replace '[\p{C}\p{Zl}\p{Zp}\u00AD\u2190-\u21FF\u2500-\u26FF]', ' ' }      # a text of Windows as it is shown: on one line. Without arrows and shapes: a code page writes some as control characters, U+25D9 as a line break (measured)
 function Get-CardLine($s, $names, $line) {      # $line for each card, its name at <card>. Somebody pastes it, so only a usual name stands there. Letters with a capital and a small form alone: a code page can write another one as a sign (measured)
-  $names | ForEach-Object { if ($_ -cmatch '^[\p{Lu}\p{Ll}0-9 _.()#-]+\z') { $line.Replace('<card>', $_) } else { "A card with an unusual name is turned on in the DHCP console: $s, Add/Remove Bindings." } } | Select-Object -Unique
+  $names | ForEach-Object { if ($_ -cmatch '^[\p{Lu}\p{Ll}0-9 _.()#-]+\z') { $line.Replace('<card>', $_) } else { "Turn on each card with an unusual name in the DHCP console: $s, Add/Remove Bindings." } } | Select-Object -Unique
 }
 function Get-Card($s) { @(Get-DhcpServerv4Binding -ComputerName $s | Where-Object { $_.BindingState } | ForEach-Object { "$($_.InterfaceAlias)" } | Select-Object -Unique) }
 function Set-Card($s, $names, [bool]$on) {
@@ -148,13 +148,13 @@ function Wait-Pair($names) {      # on is not serving: a server that starts whil
   }
 }
 function Get-Policy {      # the policies that are on and do something, of every server. Windows leaves one that does nothing behind when its option is taken away. What it gives is asked for by its name: -All alone does not show it (measured)
-  foreach ($s in $servers) { foreach ($level in 'server', 'scope') {
+  try { foreach ($s in $servers) { foreach ($level in 'server', 'scope') {
     $by = @{ ComputerName = $s }; if ($level -eq 'scope') { $by.ScopeId = $Scope; if ((Get-DhcpServerv4Scope @by).ActivatePolicies -eq $false) { continue } }      # all of the scope turned off at once. What the same switch of the server does to a scope is not documented, so that one is not asked
     foreach ($p in @(Get-DhcpServerv4Policy @by | Where-Object { $_.Enabled })) {
       $codes = @(Get-DhcpServerv4OptionValue @by -PolicyName $p.Name -All | ForEach-Object { [int]$_.OptionId } | Select-Object -Unique)
       $own = @(if ($level -eq 'scope' -and (Get-DhcpServerv4PolicyIPRange @by -Name $p.Name)) { 'an address range' }; if ($codes -contains 51 -or "$($p.LeaseDuration)" -notin '', '00:00:00') { 'a lease time' }; if ($codes -contains 81) { 'DNS settings (a suffix counts)' }) -join ' and '
       if ($own -or $codes) { [pscustomobject]@{ Server = $s; Level = $level; Codes = $codes; Own = $own; Text = "the policy `"$(Get-Clear $p.Name)`" on the $level" } }
-    } } }
+    } } } } catch { throw (Get-Clear $_) }      # Windows' own reason can hold the policy's name
 }
 function Show-Policy {      # one that only gives options stops nothing
   Get-Policy | Where-Object { -not $_.Own } | ForEach-Object { "$($_.Server): $($_.Text). Windows gives its devices other options ($($_.Codes -join ', ')), and Tenko will not" }
@@ -208,7 +208,7 @@ function Show-Look {
   foreach ($s in $servers) {
     $x = Get-Service67 $s; $c = @(Get-Card $s)
     "$(Now) ${s}: service $($x.Status), $($x.Start); clock $($x.Off) s from this machine's; pair $(Get-State $s); lease $((Get-Pool $s).Lease); conflict detection $((Get-DhcpServerSetting -ComputerName $s).ConflictDetectionAttempts)"
-    "  cards on: $(Get-Clear ($c -join ', '))"
+    "  cards on: $($c -join ', ')"
     "  by hand, only while Tenko has never served: $(@(Get-CardLine $s $c "Set-DhcpServerv4Binding -ComputerName $s -InterfaceAlias '<card>' -BindingState `$true") -join '; ')"
     $d = Get-DhcpServerv4DnsSetting -ComputerName $s -ScopeId $Scope; "  names: updates $($d.DynamicUpdates), protection $($d.NameProtection), delete at the end $($d.DeleteDnsRROnLeaseExpiry)"
     "  kept out: $(@(Get-Fence $s | ForEach-Object { "$(ToIp $_.From) to $(ToIp $_.To)" }) -join ', ')"
@@ -1004,7 +1004,7 @@ if (-not $open) {
   if ($Step -notin 'Look', 'Fence', 'Silence') { throw "STOP, no evening is open on $(@($all | ForEach-Object { $_.Name }) -join ' or '). Nothing is changed" }
   if ($Step -ne 'Look' -and -not ($First -and $Last)) { throw 'STOP, -First and -Last are needed' }
   Assert-Forward; (Get-Also).Say      # a bad also.csv is found before the silence, not at night
-  switch ($Step) { 'Look' { Show-Look } 'Fence' { Add-Fence } 'Silence' { Start-Silence } }
+  switch ($Step) { 'Look' { Show-Look | ForEach-Object { Get-Clear $_ } } 'Fence' { Add-Fence } 'Silence' { Start-Silence } }
   return
 }
 if ($Step -in 'Fence', 'Silence') { throw "STOP, an evening is open on $(@($open | ForEach-Object { $_.Name }) -join ' and '): the way back first. Nothing is changed" }

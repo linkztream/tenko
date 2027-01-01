@@ -110,7 +110,7 @@ Tenko serves this network already? Then turn nothing on. See the page, "ANSWERS 
 <W1> ANSWERS NOBODY, and no move is open. Turn it on, in this window:
 ? powershell -NoProfile -Command "<service>Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer<end>"
 ? powershell -NoProfile -Command "Set-DhcpServerv4Binding -ComputerName <W1> -InterfaceAlias '<card>' -BindingState 1"
-?A card with an unusual name is turned on in the DHCP console: <W1>, Add/Remove Bindings.
+?Turn on each card with an unusual name in the DHCP console: <W1>, Add/Remove Bindings.
 == C7 then
 Then start this again.
  <short>
