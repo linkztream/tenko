@@ -332,7 +332,7 @@ Describe 'B11: tenko-prepare.json, for the page in Tenko' {
     foreach ($s in 'W1', 'W2') { $w[$s].out = @([pscustomobject]@{ StartRange = '192.0.2.200'; EndRange = '192.0.2.200' }) }; $r = Prepare; $r.Text | Should -Match 'stop giving out 192\.0\.2\.152 to 192\.0\.2\.199'; Get-File | Should -Match '192\.0\.2\.199' }
   It 'B11 the same after T was kept out: STOP, no file, and the page''s part that takes the preparations back' {
     $null = Prepare; Set-Options @(Opt 3 '192.0.2.200'); $before = Get-Windows; $r = Guide @{ Clean = ''; Ready = '' }; Assert-Stopped $r $before; $r.Text -replace '\n {4}(?=\S)', ' ' | Should -Match 'Taking the preparations back'; [IO.File]::Exists("$(Folder W1)\tenko-prepare.json") | Should -BeFalse }
-  It 'B11 and B9 the text begins with the file and the version that reads it' { (Prepare).Text -replace '\n {4}(?=\S)', ' ' | Should -Match 'tenko-side\.txt\)\nTenko 0\.0\.20 or later: DHCP, Scopes, Move from Windows, choose tenko-prepare\.json\. It does points 1 and 2\.\n 1\. IPAM' }
+  It 'B11 and B9 the text begins with the role, then the file and the version that reads it' { (Prepare).Text -replace '\n {4}(?=\S)', ' ' | Should -Match 'tenko-side\.txt\)\nNodes, This controller: the role DHCP must be ticked\.[^\n]*\nTenko 0\.0\.20 or later: DHCP, Scopes, Move from Windows, choose tenko-prepare\.json\. It does points 1 and 2\.\n 1\. IPAM' }
   It 'B11 while a move is open the file is left as it was' { $null = Prepare; $null = Move-Now; $f = "$(Folder W1)\tenko-prepare.json"; [IO.File]::WriteAllText($f, 'x'); $null = Guide @{ Home = 'Q' }; [IO.File]::ReadAllText($f) | Should -Be 'x' }
 }
 

@@ -721,20 +721,24 @@ function Show-TenkoSide($look, $name) {
   $options = @($look.Lines | Where-Object { $_ -match '^  (server|scope|reservation \S+): (\d+) ' -and $Matches[2] -notin '51', '81' } | ForEach-Object { $_.Trim() }); if (-not $options) { $options = 'none' }
   $text = @"
 IN TENKO, BEFORE THE EVENING (also in $f)
+Nodes, This controller: the role DHCP must be ticked. Else tick it, Save roles: Tenko restarts.
 $begin
- 1. IPAM: network $Scope/$Prefix. In it ONE range with the role DHCP pool: $First to $Last.
- 2. DHCP, a scope for $Scope/${Prefix}: "Serve clients" OFF. "Authoritative" OFF. All three lease times
-    $(Get-Lease). Names in DNS off. These options: $($options -join "`r`n      ")
+ 1. IPAM: network $Scope/$Prefix, "Reverse zones" Off. In it ONE range with the role DHCP pool:
+    $First to $Last.
+ 2. DHCP, a scope for $Scope/${Prefix}: "Serve clients" OFF. "Authoritative" OFF. Names in DNS off.
+    All three lease times $(Get-Lease). These options (one stands twice: the scope's counts):
+      $($options -join "`r`n      ")
  3. The machine that runs Tenko has an address in $Scope/$Prefix, or a relay sends to it: see the page.
  4. The scope's Settings, "Requests from this network", shows a request.
- 5. Import: pins-preview.csv, only to the preview: $n to create, 0 to update. Then discard it.
+ 5. Import: pins-preview.csv, only to the preview: $n to create or unchanged, 0 to update, but for
+    devices that you have reserved in Tenko yourself since the last evening. Then discard it.
 "@
   Set-Content -LiteralPath $f -Value $text -Encoding UTF8; Say "`n$text"
 }
 
 # ---- the guide, the evening
 function Start-Evening {
-  Say "`nREADY FOR THE EVENING.`n Q = quit, change nothing (Enter)     M = move now: shows what happens, then asks once more"
+  Say "`nREADY FOR THE EVENING, when Tenko's points are done.`n Q = quit, change nothing (Enter)     M = move now: shows what happens, then asks once more"
   if ((Ask 'Q or M') -ne 'M') { return }
   if (Test-Evening) { throw $anew }      # another guide typed MOVE meanwhile
   $plan = Get-Plan (Read-Network); if (-not $plan) { throw $anew }
@@ -749,7 +753,8 @@ FIRST LOOK IN TENKO. Sign in there now.
  1. DHCP, Scopes, $Scope/${Prefix}: the scope says Inactive. Its only pool is $First to $Last.
  2. Its Settings, "Requests from this network": a request from today.
     None? Turn the network of one device off and on.
- 3. pins-preview.csv has been through Import, to the preview: 0 to update.
+ 3. pins-preview.csv has been through Import, to the preview: 0 to update, but for devices that
+    you have reserved in Tenko yourself since the last evening.
 Is one of them not so: press Enter. Nothing is changed.
 
 WHEN YOU TYPE MOVE

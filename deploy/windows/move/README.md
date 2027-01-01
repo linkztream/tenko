@@ -63,6 +63,8 @@ The guide keeps T out in Windows, offers to stop the clean-up of old DNS names a
 every device's address, and prints five points for Tenko, also in `tenko-side.txt`. T can stand
 for weeks. More about the points:
 
+- **First the role.** In Tenko, *Nodes*, *This controller*: tick *DHCP* and press *Save roles*.
+  Tenko restarts. A new node does not have the role, and hears nothing without it.
 - **Points 1 and 2, from Tenko 0.0.20.** Copy `tenko-prepare.json` from the script's folder to
   the machine with the browser, and choose it in Tenko: *DHCP*, *Scopes*, *Move from Windows*.
   Look at the router and the DNS servers that it shows, for every device gets them. Then press
@@ -75,8 +77,8 @@ for weeks. More about the points:
   of the network. Tenko has the network already: run
   `tenko prefix update <network> --dns-reverse off`, and then delete the empty reverse zone if
   Tenko has made one. The setting alone does not take it away.
-- **Point 2 by hand, the options.** Type them at the level where the list has them: the server,
-  the scope or a reservation.
+- **Point 2 by hand, the options.** One that the server and the scope both have: the scope's
+  counts.
 - **Point 3, Tenko must hear the devices.** Tenko's machine has an address in the network:
   mode `direct` in `[dhcp] listen` ([dhcp.md](../../../docs/dhcp.md), sections 10.2 and
   10.4). It has none: let the router relay to Tenko *beside* the relay that Windows may use
@@ -84,7 +86,8 @@ for weeks. More about the points:
   off.
 - **Point 5, the preview.** Copy `pins-preview.csv` to another machine and open Tenko there,
   not in a browser on the server. *Discard the upload* ends it. A row at *to update*: Tenko
-  knows that address or device already. Mend it now.
+  knows that address or device already. You have reserved it there yourself since the last
+  evening: leave it. Else mend it now.
 - Turn off an alarm that watches the Windows DHCP servers. Tell your colleagues that from now
   on nobody sets a DHCP server back to a backup.
 
